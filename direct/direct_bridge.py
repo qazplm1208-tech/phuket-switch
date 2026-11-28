@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import select
 import socket
+import socketserver
 import sys
 import threading
 import time
@@ -146,6 +147,11 @@ def bridge_server(route, resolver, token, allowed, timeout):
             self.clients_lock = threading.Lock()
             self.closing = False
             super().__init__(*args)
+
+        def server_bind(self):
+            # HTTPServer resolves the bound address with getfqdn, which can stall loopback startup.
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
 
         def track(self, sock):
             with self.clients_lock:

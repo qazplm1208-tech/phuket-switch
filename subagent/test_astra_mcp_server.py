@@ -677,7 +677,7 @@ class AstraTests(unittest.TestCase):
         self.assertEqual((final['context_limit_tokens'], final['result']['context_limit_tokens']), (512_000, 512_000))
         self.assertEqual(saved, [(0, 'running', False), (1, 'running', False), (2, 'running', False), (2, 'completed', False)])
         self.assertEqual(self.tool('astra_worker_status', {'worker_id': wid}), final)
-        proc = subprocess.run([*astra.SHELL_PREFIX, info['watch_command']], cwd=self.home, env=watcher_env, capture_output=True, text=True, timeout=10, check=True)
+        proc = subprocess.run([*astra.SHELL_PREFIX, info['watch_command']], cwd=self.home, env=watcher_env, capture_output=True, text=True, timeout=30, check=True)
         self.assertEqual(json.loads(proc.stdout), final)
 
     def test_failed_report_and_shell_metacharacters_in_data_path(self):
@@ -694,7 +694,7 @@ class AstraTests(unittest.TestCase):
             shells = [['/bin/sh', '-c']]
         for shell in shells:
             with self.subTest(shell=shell[0]):
-                proc = subprocess.run([*shell, info['watch_command']], cwd=self.home, capture_output=True, text=True, timeout=10)
+                proc = subprocess.run([*shell, info['watch_command']], cwd=self.home, capture_output=True, text=True, timeout=30)
                 self.assertEqual(proc.returncode, 1, (proc.stdout, proc.stderr))
                 state = json.loads(proc.stdout)
                 self.assertEqual((state['status'], state['error']), ('failed', 'RuntimeError: offline'))

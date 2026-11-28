@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import socketserver
 import struct
 import subprocess
 import sys
@@ -145,7 +146,12 @@ class LiveBridgeTests(unittest.TestCase):
         def read_startup():
             startup.append(child.stdout.readline()); ready.set()
         threading.Thread(target=read_startup, daemon=True).start()
-        self.assertTrue(ready.wait(5), 'no startup record')
+        if not ready.wait(10) or not startup[0]:
+            if child.poll() is None:
+                child.kill()
+            child.wait(5)
+            stderr = child.stderr.read().replace(self.token.encode(), b'[redacted]')
+            self.fail(f'no startup record: returncode={child.returncode}, stderr={stderr!r}')
         self.assertNotIn(self.token.encode(), startup[0]); data = json.loads(startup[0]); self.assertTrue(data['ok']); self.assertTrue(data['route']['systemRoute'])
         return child, data['port']
 
@@ -182,6 +188,14 @@ class LiveBridgeTests(unittest.TestCase):
             peer.sendall(b'ack'); self.assertEqual(client.recv(3), b'ack')
             thread.join(3); self.assertFalse(thread.is_alive(), 'half-closed tunnel did not expire')
 
+    def test_loopback_startup_does_not_use_reverse_dns(self):
+        route = net.DirectRoute(name='System')
+        with patch.object(socket, 'getfqdn', side_effect=AssertionError('unexpected getfqdn')):
+            with bridge.bridge_server(route, dns.Resolver(route), self.token, set(), 1) as server:
+                self.assertEqual((server.server_name, server.server_port), server.socket.getsockname())
+                self.assertEqual(server.server_name, '127.0.0.1')
+                self.assertGreater(server.server_port, 0)
+
     def test_server_close_wakes_both_ends_of_idle_tunnel(self):
         route = net.DirectRoute(name='System')
         server = bridge.bridge_server(route, lambda host, port: ['127.0.0.1'], self.token, set(), 1)
@@ -216,7 +230,12 @@ class LiveBridgeTests(unittest.TestCase):
                 finish.wait(5)
             def log_message(self, *args):
                 pass
-        src = ThreadingHTTPServer(('127.0.0.1', 0), Source)
+        class SourceServer(ThreadingHTTPServer):
+            def server_bind(self):
+                socketserver.TCPServer.server_bind(self)
+                self.server_name, self.server_port = self.server_address[:2]
+
+        src = SourceServer(('127.0.0.1', 0), Source)
         threading.Thread(target=src.serve_forever, daemon=True).start()
         self.addCleanup(src.server_close); self.addCleanup(src.shutdown); self.addCleanup(finish.set); self.addCleanup(resume.set)
         child, port = self.start()
