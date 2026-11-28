@@ -48,12 +48,14 @@ export function directDownloadPaths() {
   const plugin = path.join(home, '.gemini', 'config', 'plugins', 'phuket-direct-download');
   return { dir, script: at('direct_download.py'), torrent: at('direct_torrent.py'), net: at('direct_net.py'), dns: at('direct_dns.py'),
     antigravityPluginManifest: path.join(plugin, 'plugin.json'), antigravityRules: path.join(plugin, 'rules', 'AGENTS.md'),
-    cmd: at('phuket-dl.cmd'), clineRules: path.join(home, '.cline', 'rules', 'phuket-direct-download.md') };
+    cmd: at(process.platform === 'win32' ? 'phuket-dl.cmd' : 'phuket-dl'), clineRules: path.join(home, '.cline', 'rules', 'phuket-direct-download.md') };
 }
 function checkUnlinkedPath(file: string) {
   assertNotCcSwitch(file);
   const home = getUserHome();
-  // LOCALAPPDATA need not be under the home directory. path.relative handles Windows path casing.
+  // All components from the target through the home (inclusive) must be unlinked. Don't
+  // traverse above an isolated home: on macOS /var and /tmp are system symlinks. For a
+  // Windows LOCALAPPDATA outside the home, continue checking up to its volume root.
   for (let p = path.resolve(file); ; p = path.dirname(p)) {
     if (fs.lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink()) throw conflict('Refusing to follow a symlinked CLI configuration.');
     if (path.relative(home, p) === '' || path.dirname(p) === p) break;
@@ -87,7 +89,8 @@ function atomicWrite(file: string, content: Buffer | null) {
   if (content === null) { fs.rmSync(file, { force: true }); return; }
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.phuket-tmp-${randomUUID()}`;
-  try { fs.writeFileSync(tmp, content, { flag: 'wx', mode: 0o600, flush: true }); fs.renameSync(tmp, file); }
+  const mode = process.platform !== 'win32' && file === directDownloadPaths().cmd ? 0o700 : 0o600;
+  try { fs.writeFileSync(tmp, content, { flag: 'wx', mode, flush: true }); fs.renameSync(tmp, file); }
   finally { fs.rmSync(tmp, { force: true }); }
 }
 type AgySnapshot = { bindings: Record<string, string>; env?: AgyEnv };

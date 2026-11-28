@@ -53,7 +53,7 @@ class AstraTests(unittest.TestCase):
     def test_real_stdio_initialize_and_tools_reflect_environment(self):
         init, tools = self.handshake(ASTRA_MODEL='  custom-8b  ', ASTRA_PROTOCOL='OPENAI-CHAT')
         self.assertEqual(init['protocolVersion'], '2025-11-25')
-        self.assertEqual(init['serverInfo']['version'], '1.6.0')
+        self.assertEqual(init['serverInfo']['version'], '1.6.1')
         self.assertEqual(len(tools), 6)
         self.assertEqual(init['_meta'], {'model': 'custom-8b', 'api_format': 'openai-chat'})
         self.assertEqual({t['name'] for t in tools}, {'astra_run_task', 'astra_spawn_worker', 'astra_worker_status', 'astra_wait_worker', 'astra_list_sessions', 'astra_compact_session'})
@@ -95,6 +95,34 @@ class AstraTests(unittest.TestCase):
         with patch.dict(os.environ, {'ASTRA_KEY_STORAGE': 'user-env', 'ASTRA_API_KEY': ''}), patch.dict(sys.modules, {'winreg': None}):
             with self.assertRaisesRegex(RuntimeError, 'ASTRA_API_KEY'):
                 astra.resolve_api_key()
+
+    def test_darwin_shell_and_missing_key(self):
+        with patch.object(sys, 'platform', 'darwin'), patch.object(astra.shutil, 'which', side_effect=AssertionError):
+            for available, shell in [({'/bin/bash', '/bin/zsh'}, '/bin/bash'), ({'/bin/zsh'}, '/bin/zsh'), (set(), '/bin/sh')]:
+                with self.subTest(shell=shell), patch.object(astra.os, 'access', side_effect=lambda p, mode: p in available and mode == os.X_OK):
+                    self.assertEqual(astra._find_shell(), [shell, '-lc'])
+            with patch.dict(os.environ, ASTRA_API_KEY=''):
+                with self.assertRaisesRegex(RuntimeError, 'server environment') as error:
+                    astra.resolve_api_key()
+                self.assertNotIn('Windows', str(error.exception))
+
+    def test_phuket_metadata_stays_on_the_responses_gateway(self):
+        for host, enabled in [('ai.pukitcore.com', True), ('ai.phuketcore.com', True),
+                              ('provider.invalid', False), ('ai.pukitcore.com.example', False)]:
+            with self.subTest(host=host), patch.object(astra, 'DEFAULT_BASE_URL', 'https://'+host), patch.object(astra, '_api_request') as send:
+                astra.call_astra_responses_api([], prompt_cache_key='fixture-id')
+                payload = send.call_args.args[2]
+                self.assertEqual(payload.get('client_metadata'), {'session_id': 'fixture-id', 'thread_id': 'fixture-id'} if enabled else None)
+                self.assertEqual(payload['prompt_cache_key'], 'fixture-id')
+
+    def test_http_error_has_only_status_and_safe_code(self):
+        for protocol in ('openai-responses', 'anthropic-messages', 'gemini-native'):
+            for code, suffix in [('invalid_request', ' (invalid_request)'), ('offline-only', ''), ('secret in message', '')]:
+                body = json.dumps({'error': {'message': 'offline-only', 'code': code}}).encode()
+                failure = HTTPError('https://offline.invalid', 401, 'failed', {}, io.BytesIO(body))
+                with self.subTest(protocol=protocol, code=code), patch.object(astra, '_open_api_request', side_effect=failure), self.assertRaises(RuntimeError) as caught:
+                    astra._api_request(protocol, 'fixture', {}, lambda _: None)
+                self.assertEqual(str(caught.exception), f'HTTP 401 from {protocol} endpoint{suffix}')
 
     def test_model_compaction_environment_controls_schema_prompt_and_dispatch(self):
         probe = [sys.executable, '-c', 'from subagent import astra_mcp_server as a; import json; '
@@ -800,6 +828,38 @@ class AstraTests(unittest.TestCase):
             self.assertIn('error', json.loads(e.execute(tool, json.dumps(args))))
         with self.assertRaises(ValueError):
             astra._session_file('../escape')
+
+    def test_workspace_alias_and_canonical_containment(self):
+        # A symlinked workspace (like /var/folders on macOS) is one canonical root.
+        real, outside, alias = self.home/'workspace', self.home/'workspace-sibling', self.home/'alias'
+        real.mkdir(); outside.mkdir()
+        def dir_link(link, target):
+            try:
+                link.symlink_to(target, target_is_directory=True)
+            except OSError as exc:
+                if os.name != 'nt' or exc.winerror != 1314:
+                    raise
+                import _winapi
+                _winapi.CreateJunction(str(target), str(link))
+        dir_link(alias, real)
+        dir_link(real/'other', outside)
+        protected = real/'.cc-switch'
+        protected.mkdir()
+        dir_link(real/'indirect', protected)
+        (outside/'sibling.txt').write_text('sibling marker', encoding='utf-8')
+        executor = astra.ToolExecutor(str(alias), 'edit', False, lambda _: None)
+        self.assertEqual(executor.root, real.resolve())
+        self.assertTrue(json.loads(executor.execute('write_file', json.dumps({'path': str(alias/'inside'), 'content': 'kept'})))['ok'])
+        self.assertEqual((real/'inside').read_text(), 'kept')
+        for path in ('other/new', 'indirect/new', '../workspace-sibling/new'):
+            with self.subTest(path=path), self.assertRaises(PermissionError):
+                executor._resolve_path(path)
+        self.assertNotIn('other', executor._list_dir('.', 1, 20))
+        self.assertNotIn('sibling marker', executor._search_files('marker', '.', '*', 20))
+        executor.allow_outside_cwd = True
+        self.assertIn(str(outside/'sibling.txt'), executor._search_files('marker', str(outside), '*.txt', 20))
+        with self.assertRaises(PermissionError):
+            executor._resolve_path('indirect/protected')
 
     def test_agent_executes_tool_then_returns_final_text(self):
         replies = [{'output': [astra.call_item('list_dir', {'path': '.'}, 'cid')]}, {'output': [astra.message('finished')]}]

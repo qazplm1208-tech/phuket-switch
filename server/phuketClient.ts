@@ -1,8 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { APP_VERSION, classifyPhuketGroup, FALLBACK_PHUKET_GROUPS, PHUKET_BASE_URL } from '../shared/constants.js';
 import type { CreatePhuketKeyRequest, PhuketAccount, PhuketGroup, PhuketKeysPage, PhuketLoginRequest, PhuketUsageResponse, Provider, ProviderTestResult, UpdatePhuketKeyRequest } from '../shared/types.js';
 import type { CreatePaymentOrderRequest, PaymentOrdersQuery, PaymentPageQuery, VerifyPaymentOrderRequest, RedeemRequest, RedeemResult } from '../shared/types.js';
 import type { PhuketSession, SwitchDb } from './db.js';
-import { ApiError, asNumber, bad, conflict, elapsed, isRecord, missing, normalizeLoginEmail, normalizeLoginPassword, normalizeLoginToken, now, own, redactRecognizable, stripV1, stripV1Beta, upstreamError } from './common.js';
+import { ApiError, asNumber, bad, conflict, elapsed, isPhuketApiHost, isRecord, missing, normalizeLoginEmail, normalizeLoginPassword, normalizeLoginToken, now, own, redactRecognizable, stripV1, stripV1Beta, upstreamError, withPhuketResponsesIdentity } from './common.js';
 import { checkStatus, fetchJson, fetchJsonResponse, type Fetch } from './httpClient.js';
 import { checkInference, diagnosticPrompt } from './diagnosticTransport.js';
 import { isWorkbenchChatModel } from '../shared/constants.js';
@@ -11,7 +12,8 @@ import * as view from './phuketViews.js';
 
 type Credentials = Omit<PhuketSession, 'account'>;
 type LoginResult = (PhuketSession & { requires2fa?: false }) | { requires2fa: true; token: null; account: null; tempToken: string; maskedEmail?: string };
-const userAgent = `PhuketSwitch/${APP_VERSION} (Windows; +${PHUKET_BASE_URL})`;
+const osLabel = process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : process.platform;
+const userAgent = `PhuketSwitch/${APP_VERSION} (${osLabel}; +${PHUKET_BASE_URL})`;
 const sessionChanged = () => conflict('账号会话已变更，请重试。');
 function credential(value: unknown): string | undefined {
   if (typeof value !== 'string' || /[\r\n]/.test(value)) return;
@@ -338,8 +340,9 @@ export class PhuketClient {
       { ...auth(token), 'X-API-Key-ID': String(keyId) }, { model, messages: [{ role: 'user', content: diagnosticPrompt }], stream: true, max_tokens: 32 }, [token]);
   }
   runLocalConnectionCheck(endpoint: string, key: string, model: string) {
-    return checkInference(this.send, endpoint, model, { Authorization: `Bearer ${key}` },
-      { model, input: diagnosticPrompt, max_output_tokens: 32, store: false, stream: true }, [key]);
+    const body = { model, input: diagnosticPrompt, max_output_tokens: 32, store: false, stream: true,
+      ...(isPhuketApiHost(endpoint) ? { prompt_cache_key: randomUUID() } : {}) };
+    return checkInference(this.send, endpoint, model, { Authorization: `Bearer ${key}` }, withPhuketResponsesIdentity(body, endpoint), [key]);
   }
   async getChannelMonitors(token: string | null) { return view.monitors(await this.call('channel-monitors', token)); }
   async getChannelMonitorStatus(token: string | null, id: number) { return view.monitorDetail(await this.call(`channel-monitors/${id}/status`, token)); }

@@ -5,6 +5,8 @@ import { createTray } from './tray.mjs';
 import { createUpdater } from './updater.mjs';
 import { createWebLogin } from './web-login.mjs';
 
+const isMac = process.platform === 'darwin';
+const isWin = process.platform === 'win32';
 const __dirname = import.meta.dirname;
 const iconPath = path.join(__dirname, 'icon.png');
 const webLogin = createWebLogin(BrowserWindow, iconPath);
@@ -68,7 +70,9 @@ function registerIPC() {
 function createWindow() {
   const win = new BrowserWindow({
     title: 'Phuket Switch', width: 1140, height: 760, minWidth: 920, minHeight: 620,
-    frame: false, backgroundColor: '#F7F8FA', show: false, autoHideMenuBar: true, icon: iconPath,
+    backgroundColor: '#F7F8FA', show: false,
+    ...(isMac ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 14, y: 15 } }
+      : { frame: false, autoHideMenuBar: true, icon: iconPath }),
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: false },
   });
   mainWindow = win;
@@ -103,7 +107,8 @@ async function resolvePhuketProxy() {
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.setAppUserModelId('com.phuketcore.switch');
+  if (isWin) app.setAppUserModelId('com.phuketcore.switch');
+  app.on('window-all-closed', () => { if (!isMac) quit(); });
   app.on('second-instance', showWindow);
   app.on('activate', showWindow);
   app.on('before-quit', event => {
@@ -117,12 +122,19 @@ if (!app.requestSingleInstanceLock()) {
     uiOrigin = ui.origin;
     await ensureBackend(() => isQuitting, await resolvePhuketProxy());
     if (isQuitting) return;
-    Menu.setApplicationMenu(null);
-    updater = createUpdater({ app, net, request, notify, prepareQuit, showInstallError: detail => dialog.showErrorBox('Phuket Switch', detail),
+    if (isMac) {
+      Menu.setApplicationMenu(Menu.buildFromTemplate([
+        { label: app.name, submenu: [{ role: 'about' }, { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' }] },
+        { label: 'Edit', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
+        { label: 'Window', submenu: [{ role: 'minimize' }, { role: 'zoom' }, { type: 'separator' }, { role: 'close' }] },
+      ]));
+    } else Menu.setApplicationMenu(null);
+    updater = createUpdater({ app, net, request, notify, prepareQuit, platform: process.platform, arch: process.arch, showInstallError: detail => dialog.showErrorBox('Phuket Switch', detail),
       currentVersion: app.getVersion(), owner: 'qazplm1208-tech', repo: 'phuket-switch' });
     registerIPC();
     const win = createWindow();
-    tray = createTray({ dialog, Menu, nativeImage, Tray, iconPath, request, showWindow, quit, updater, notify: topic => notify('tray:changed', topic),
+    tray = createTray({ dialog, Menu, nativeImage, Tray, iconPath, isMac, trayIconPath: isMac ? path.join(__dirname, 'trayTemplate.png') : iconPath,
+      request, showWindow, quit, updater, notify: topic => notify('tray:changed', topic),
       openUpdates: () => {
         showWindow(); notify('tray:changed', 'updates');
         if (['idle', 'not-available', 'error'].includes(updater.getState().status)) void updater.check();

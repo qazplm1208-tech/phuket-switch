@@ -24,15 +24,25 @@ function releaseLink(raw, prefix) {
   return url && !url.username && !url.password && !url.search && !url.hash && url.href.startsWith(prefix) ? url.href : undefined;
 }
 
-export function parseGithubRelease(payload, currentVersion, repoUrl, mode = 'portable') {
+export function parseGithubRelease(payload, currentVersion, repoUrl, mode = 'portable', arch = process.arch, platform = process.platform) {
   const version = semver.valid(payload?.tag_name);
   if (!version || payload.draft || payload.prerelease || semver.prerelease(version) || compareSemver(version, currentVersion) <= 0) {
     return { status: 'not-available' };
   }
   const releases = `${repoUrl}/releases`;
-  const assets = (Array.isArray(payload.assets) ? payload.assets : []).filter(asset => typeof asset?.name === 'string' && /\.exe$/i.test(asset.name)
+  const assets = (Array.isArray(payload.assets) ? payload.assets : []).filter(asset => typeof asset?.name === 'string'
     && releaseLink(asset.browser_download_url, `${releases}/download/`));
-  const asset = assets.find(({ name }) => /\bsetup\b/i.test(name) === (mode === 'nsis')) ?? assets[0];
+  let asset;
+  if (mode === 'dmg' || (mode === 'dev' && platform === 'darwin')) {
+    for (const ext of ['.dmg', '.zip']) {
+      const candidates = assets.filter(({ name }) => name.toLowerCase().endsWith(ext));
+      asset = candidates.find(({ name }) => name.toLowerCase().slice(0, -ext.length).split(/[^a-z0-9]+/).includes(arch)) ?? candidates[0];
+      if (asset) break;
+    }
+  } else {
+    const executables = assets.filter(({ name }) => /\.exe$/i.test(name));
+    asset = executables.find(({ name }) => /\bsetup\b/i.test(name) === (mode === 'nsis')) ?? executables[0];
+  }
   return { status: 'available', latestVersion: version, releaseName: typeof payload.name === 'string' && payload.name.trim() || `v${version}`,
     releaseNotes: normalizeReleaseNotes(payload.body), releaseDate: payload.published_at || undefined,
     releaseUrl: releaseLink(payload.html_url, `${releases}/tag/`) ?? `${releases}/tag/${encodeURIComponent(payload.tag_name)}`,
@@ -47,8 +57,9 @@ const messages = {
 const timestamp = () => new Date().toISOString();
 const positive = n => Number.isFinite(n) && n > 0 ? n : 0;
 
-export function createUpdater({ app, net, request, notify, prepareQuit, showInstallError, currentVersion, owner, repo, nativeUpdater }) {
-  const mode = !app.isPackaged ? 'dev' : process.env.PORTABLE_EXECUTABLE_DIR ? 'portable' : 'nsis';
+export function createUpdater({ app, net, request, notify, prepareQuit, showInstallError, currentVersion, owner, repo, nativeUpdater, platform = process.platform, arch = process.arch }) {
+  const mode = !app.isPackaged ? 'dev' : platform === 'darwin' ? 'dmg'
+    : platform === 'win32' ? (process.env.PORTABLE_EXECUTABLE_DIR ? 'portable' : 'nsis') : 'portable';
   const repoUrl = `https://github.com/${owner}/${repo}`;
   const initial = { mode, currentVersion, status: 'idle' };
   let state = initial, checking = false, quiet = false, installing = false, installErrorReported = false, timer;
@@ -103,7 +114,7 @@ export function createUpdater({ app, net, request, notify, prepareQuit, showInst
           credentials: 'omit', signal: AbortSignal.timeout(15000),
         });
         if (!response.ok && response.status !== 404) throw new Error();
-        const release = parseGithubRelease(response.status === 404 ? null : await response.json(), currentVersion, repoUrl, mode);
+        const release = parseGithubRelease(response.status === 404 ? null : await response.json(), currentVersion, repoUrl, mode, arch, platform);
         publish({ ...release, checkedAt: timestamp() });
       }
     } catch { fail('check'); } finally { quiet = false; checking = false; }

@@ -65,7 +65,13 @@ export function getDirectDownloadStatus(db: SwitchDb): DirectDownloadStatus {
   return { config, python, runtimeDir: f.dir, scriptPath: f.script, cmdPath: f.cmd,
     scriptInstalled: runtimeKeys.every(key => managedBytes(f[key]) !== null), liveTargets: liveTargets(targetFiles()), previewMarkdown: rule(db, config, python), updatedAt: now() };
 }
-function launcher(exe: string) {
+export function renderDownloadLauncher(executable: string | null, script: string, platform = process.platform) {
+  const exe = executable ?? (platform === 'win32' ? 'python' : 'python3');
+  if (platform !== 'win32') {
+    if ([exe, script].some(s => /[\x00-\x1f\x7f]/.test(s))) throw bad('Unsafe path for the shell launcher.');
+    const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
+    return `#!/bin/sh\nexec ${quote(exe)} -u ${quote(script)} "$@"\n`;
+  }
   if (/["\x00-\x1f\x7f]/.test(exe)) throw bad('Unsafe interpreter path for the Windows launcher.');
   return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"${exe.replaceAll('%', '%%')}" -I -S -B -u "%~dp0direct_download.py" %*\r\n`;
 }
@@ -83,7 +89,7 @@ function installPlan(db: SwitchDb, req: ApplyDirectDownloadRequest, preview: boo
     if (id === 'windsurf' && after.length > 12000) throw conflict('Windsurf global rules would exceed 12,000 characters; shorten the instructions or the existing file.');
     plan.set(files[id].path, after);
   }
-  for (const key of runtimeKeys) plan.set(f[key], key === 'cmd' ? launcher(python.executable ?? 'python') : fs.readFileSync(bundledDirectFile(pythonFiles[key])));
+  for (const key of runtimeKeys) plan.set(f[key], key === 'cmd' ? renderDownloadLauncher(python.meetsMinimum ? python.executable : null, f.script) : fs.readFileSync(bundledDirectFile(pythonFiles[key])));
   return { plan, config, block, python };
 }
 function previewText(db: SwitchDb) {

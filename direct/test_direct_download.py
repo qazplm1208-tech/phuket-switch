@@ -59,6 +59,57 @@ class LocalCLI:
         return server.server_address[1]
 
 
+class PathGuardTests(LocalCLI, unittest.TestCase):
+    @staticmethod
+    def dir_link(link, target):
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError as exc:
+            if os.name != 'nt' or exc.winerror != 1314:
+                raise
+            import _winapi
+            _winapi.CreateJunction(str(target), str(link))
+
+    def test_darwin_alias_allows_normal_files_but_not_descendant_links(self):
+        self.assertEqual({k.as_posix(): v.as_posix() for k, v in dl._DARWIN_ALIASES.items()},
+                         {'/var': '/private/var', '/tmp': '/private/tmp'})
+        for name in ('var', 'tmp'):
+            alias, canonical = self.tmp/name, self.tmp/'private'/name
+            canonical.mkdir(parents=True)
+            self.dir_link(alias, canonical)
+            output = alias/'folders'/'job'
+            real_output = canonical/'folders'/'job'
+            real_output.mkdir(parents=True)
+            elsewhere = canonical/'neighbor'
+            elsewhere.mkdir()
+            with patch.object(dl.sys, 'platform', 'darwin'), patch.object(dl, '_DARWIN_ALIASES', {alias: canonical}):
+                dest = dl.confined(output, 'result.txt')
+                self.assertEqual(dest, real_output/'result.txt')
+                dl.atomic_write(dest, b'fixture')
+                with dl.regular_file(output/'result.txt', 'rb') as f:
+                    self.assertEqual(f.read(), b'fixture')
+                with zipfile.ZipFile(output/'sample.zip', 'w') as z:
+                    z.writestr('sub/result.txt', 'ok')
+                self.assertEqual(dl.extract_archive(output/'sample.zip'), real_output/'sample')
+                for sub in ('result.txt.part', '.phuket-bt-fixture', 'sub'):
+                    self.dir_link(real_output/sub, elsewhere)
+                    with self.assertRaisesRegex(ValueError, 'symlink or reparse'):
+                        dl.confined(output, sub)
+                    with self.assertRaisesRegex(ValueError, 'symlink or reparse'):
+                        dl.regular_file(output/sub/'new', 'xb')
+                self.assertEqual(list(elsewhere.iterdir()), [])
+                marker = elsewhere/'existing'
+                marker.write_bytes(b'keep')
+                os.link(marker, real_output/'same-file.part')
+                with self.assertRaisesRegex(ValueError, 'Unsafe output file'):
+                    dl.regular_file(output/'same-file.part', 'w+b')
+                self.assertEqual(marker.read_bytes(), b'keep')
+            # A similarly named link, or a link pointing somewhere else, is not a system alias.
+            with patch.object(dl.sys, 'platform', 'darwin'), patch.object(dl, '_DARWIN_ALIASES', {alias: elsewhere}):
+                with self.assertRaisesRegex(ValueError, 'symlink or reparse'):
+                    dl.no_links(output)
+
+
 class Origin(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -162,6 +213,18 @@ class HttpTests(LocalCLI, unittest.TestCase):
                 r = self.cli(self.url, '-c', '1', '-f', opt, '0'*size, ok=False)
                 self.assertIn('checksum mismatch', r['error'])
                 self.assert_complete()  # A failed replacement did not publish bad bytes.
+
+    def test_relative_output_stays_below_dir(self):
+        self.cli(self.url, '-o', '../elsewhere.bin', ok=False)
+        self.assertFalse((self.tmp/'elsewhere.bin').exists())
+        self.out.mkdir()
+        neighbor = self.tmp/'neighbor'
+        neighbor.mkdir()
+        PathGuardTests.dir_link(self.out/'linked', neighbor)
+        self.cli(self.url, '-o', 'linked/file.bin', ok=False)
+        self.assertEqual(list(neighbor.iterdir()), [])
+        result = self.cli(self.url, '-c', '1', '-o', 'nested/file.bin')
+        self.assertEqual(Path(result['path']).read_bytes(), DATA)
 
     def test_resume_single_range_and_remove_sidecar(self):
         self.seed_prefix(15003)

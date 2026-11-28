@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -46,6 +47,18 @@ export function getDataDir() {
 export const stripV1 = (url: string) => url.replace(/\/+$/, '').replace(/\/v1$/i, '');
 export const stripV1Beta = (url: string) => url.replace(/\/+$/, '').replace(/\/v1beta$/i, '');
 export const normalizeV1Base = (url: string) => `${stripV1(url)}/v1`;
+export function isPhuketApiHost(urlOrHost: string): boolean {
+  const value = urlOrHost.trim();
+  const hostname = URL.parse(/^[\w.-]+(?::\d+)?$/.test(value) ? `https://${value}` : value)?.hostname.toLowerCase();
+  return hostname === 'ai.pukitcore.com' || hostname === 'ai.phuketcore.com';
+}
+export function withPhuketResponsesIdentity(body: Record<string, any>, endpointUrl: string, fallbackIdentity?: string): Record<string, any> {
+  const url = URL.parse(endpointUrl);
+  if (!url || !isPhuketApiHost(url.hostname) || !url.pathname.replace(/\/+$/, '').endsWith('/responses')) return body;
+  const metadata = own(body.client_metadata), nonempty = (value: unknown) => typeof value === 'string' && value.trim() ? value : undefined;
+  const identity = nonempty(body.prompt_cache_key) || fallbackIdentity?.trim() || randomUUID();
+  return { ...body, client_metadata: { ...metadata, session_id: nonempty(metadata.session_id) || identity, thread_id: nonempty(metadata.thread_id) || identity } };
+}
 export function httpBase(value: string) {
   try {
     const url = new URL(value);

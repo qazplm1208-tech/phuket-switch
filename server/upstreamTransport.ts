@@ -40,6 +40,35 @@ function windowsSettings() {
   }
   return registryCache.value;
 }
+export function parseDarwinScutilProxy(output: string): string | undefined {
+  const settings = new Map<string, string>();
+  let nested = 0;
+  for (const raw of output.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line === '<dictionary> {') continue;
+    if (line.endsWith('{')) { nested++; continue; }
+    if (line === '}') { nested = Math.max(0, nested - 1); continue; }
+    // Scoped interfaces and exception lists are not global proxy settings.
+    const entry = !nested && /^(HTTPS?(?:Enable|Proxy|Port))\s*:\s*(.*)$/.exec(line);
+    if (entry) settings.set(entry[1], entry[2]);
+  }
+  for (const prefix of ['HTTPS', 'HTTP']) {
+    if (settings.get(`${prefix}Enable`) !== '1') continue;
+    const host = settings.get(`${prefix}Proxy`), port = settings.get(`${prefix}Port`) ?? '';
+    if (!host || /[\s\\/@?#]/.test(host) || !/^\d+$/.test(port) || +port < 1 || +port > 65535) continue;
+    const url = URL.parse(`http://${isIP(host) === 6 ? `[${host}]` : host}:${+port}`);
+    if (url?.hostname) return `http://${url.hostname}:${+port}`;
+  }
+}
+let scutilCache: { expires: number; value: Promise<URL | undefined> } | undefined;
+function darwinSettings() {
+  if (!scutilCache || scutilCache.expires <= Date.now()) {
+    const value = runFile('/usr/sbin/scutil', ['--proxy'], { timeout: 1500, maxBuffer: 256 * 1024 })
+      .then(({ stdout }) => proxyAddress(parseDarwinScutilProxy(stdout)), () => undefined);
+    scutilCache = { expires: Date.now() + 10_000, value };
+  }
+  return scutilCache.value;
+}
 export function isLoopbackUrl(url: URL) {
   const host = unbracket(url.hostname.toLowerCase()).replace(/\.$/, '');
   return host === 'localhost' || host.endsWith('.localhost') || (isIP(host) === 4 && host.startsWith('127.')) || host === '::1' || /^::ffff:7f[\da-f]{2}:/.test(host);
@@ -79,7 +108,7 @@ async function alternateRoute(url: URL): Promise<URL | null | undefined> {
   // Electron's proxy is a startup snapshot. A user may since have changed ports or stopped the proxy.
   const settings = await windowsSettings();
   if (settings && bypassesProxy(url, settings.bypass)) return usedEnv ? null : undefined;
-  const live = settings && parseWindowsProxyServer(settings.server, url.protocol);
+  const live = process.platform === 'darwin' ? await darwinSettings() : settings && parseWindowsProxyServer(settings.server, url.protocol);
   if (live && (!usedEnv || live.href !== env?.href)) return live;
   return usedEnv ? null : env;
 }

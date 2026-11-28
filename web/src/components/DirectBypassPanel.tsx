@@ -3,7 +3,7 @@ import { Activity, ArrowRight, RefreshCw, Save } from 'lucide-react';
 import { PHUKET_BASE_URL } from '@shared/constants';
 import type { DirectBypassProbeResult, DirectBypassStatus, UpdateDirectBypassRequest } from '@shared/types';
 import { api } from '../api/client';
-import { ms } from '../lib/display';
+import { isMacPlatform, ms, nicLabels } from '../lib/display';
 import { useAction } from '../lib/feedback';
 import { useStudio } from '../lib/studio';
 import { Badge, Btn, Choices, Field, Notice, Section, Skeleton, Toggle } from './ui';
@@ -28,6 +28,7 @@ export default function DirectBypassPanel() {
   const [url, setUrl] = useState(''), [result, setResult] = useState<DirectBypassProbeResult | null>(null);
   const nic = nicDraft ?? config?.interfaceName ?? '', dns = dnsDraft ?? config?.dnsServers.join(', ') ?? '';
   const missing = [...new Set([config?.interfaceName, nic])].filter(name => name && !status?.adapters.some(a => a.name === name));
+  const labels = nicLabels(isMacPlatform());
   const selected = status?.selected;
 
   function save(patch: UpdateDirectBypassRequest) {
@@ -72,11 +73,11 @@ export default function DirectBypassPanel() {
             e.preventDefault();
             save({ interfaceName: nic.trim(), dnsServers: dns.trim().split(/[,，\s]+/).filter(Boolean) });
           }}>
-            <Field label="物理网卡"><select value={nic} disabled={busy} onChange={e => setNic(e.target.value)}>
-              <option value="">自动选择（优先 IPv4、按跃点数）</option>
+            <Field label={labels.field}><select value={nic} disabled={busy} onChange={e => setNic(e.target.value)}>
+              <option value="">{labels.auto}</option>
               {missing.map(name => <option key={name} value={name}>{name}（未检测到）</option>)}
               {status.adapters.map(a => <option key={a.index ?? a.name} value={a.name}>
-                {[a.name, a.ipv4 || a.ipv6, a.metric != null && `跃点数 ${a.metric}`].filter(Boolean).join(' · ')}
+                {[a.name, a.ipv4 || a.ipv6, a.metric != null && `${labels.rank} ${a.metric}`].filter(Boolean).join(' · ')}
               </option>)}
             </select></Field>
             <Field label="DNS 服务器（可选）"><input value={dns} disabled={busy} onChange={e => setDns(e.target.value)}

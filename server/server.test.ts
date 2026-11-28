@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { afterEach, beforeEach, test } from 'node:test';
+import { afterEach, beforeEach, test, type TestContext } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,9 +16,9 @@ import type { AppType, CreateProviderRequest, GptFastConfig, ModelRouteInput, Mo
 import { createManagementApp, createRuntime } from './app.js';
 import { CLAUDE_DESKTOP_PROFILE_ID, CLAUDE_DESKTOP_PROFILE_NAME, cliPaths } from './configFiles.js';
 import { maskApiKey, SwitchDb } from './db.js';
-import { isRecord, ApiError, redactRecognizable } from './common.js';
+import { isPhuketApiHost, isRecord, ApiError, redactRecognizable, withPhuketResponsesIdentity } from './common.js';
 import { fetchJson, networkError, checkStatus, responseError } from './httpClient.js';
-import { isPreDeliveryNetworkError, parseInternetSettings, parseWindowsProxyServer } from './upstreamTransport.js';
+import { isPreDeliveryNetworkError, parseDarwinScutilProxy, parseInternetSettings, parseWindowsProxyServer } from './upstreamTransport.js';
 import { StreamMetrics } from './streamMetrics.js';
 import { IMAGE_PROMPT_END, IMAGE_PROMPT_START } from './imagePrompt.js';
 
@@ -27,6 +27,7 @@ let remotes: http.Server[], control: http.Server, origin: string;
 let upstream: (url: URL, init: RequestInit) => Response | Promise<Response>;
 const oldData = process.env.PHUKET_SWITCH_HOME, oldHome = process.env.PHUKET_SWITCH_USER_HOME;
 const rawKey = 'sk-941d-private-provider-credential-a580';
+const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const json = (v: unknown, status = 200, headers: Record<string, string> = {}) => new Response(JSON.stringify(v), { status, headers: { 'content-type': 'application/json', ...headers } });
 function file(name: string, value: string) { fs.mkdirSync(path.dirname(name), { recursive: true }); fs.writeFileSync(name, value); }
 const read = (f: string) => fs.readFileSync(f, 'utf8');
@@ -1180,6 +1181,62 @@ test('CC-Switch WAL import reads a private snapshot, translates grokbuild, never
   const skills = await api('extensions/skills'); assert.equal(skills[0].name, 'Shared skill'); assert.equal(skills[0].description, 'read only description');
 });
 
+// Real loopback clients, in-memory upstreams. Don't let an inherited NO_PROXY=* select a real upstream socket.
+function captureInferencePosts(t: TestContext, respond = (_url: URL, _body: Record<string, any>) => json({ output_text: 'OK' })) {
+  const localFetch = fetch, calls: { url: URL; body: Record<string, any> }[] = [];
+  const saved = { no_proxy: process.env.no_proxy, NO_PROXY: process.env.NO_PROXY };
+  Object.assign(process.env, { no_proxy: '127.0.0.1', NO_PROXY: '127.0.0.1' });
+  t.after(() => { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } });
+  t.mock.method(globalThis, 'fetch', async (input: string | URL, init: RequestInit = {}) => {
+    const url = new URL(input);
+    if (url.hostname === '127.0.0.1') return localFetch(input, init);
+    assert.equal(init.method, 'POST'); const body = JSON.parse(String(init.body));
+    calls.push({ url, body }); return respond(url, body);
+  });
+  return calls;
+}
+
+test('proxy attaches PhuketAI identity to native and translated Responses without leaking it to failover', async t => {
+  const model = 'gpt-6.2-astra', phuket = await create('codex', { baseUrl: PHUKET_GPT_BASE_URL, model });
+  await activate(phuket.id); await create('codex', { baseUrl: 'https://api.openai.com/v1', model, inFailoverQueue: true });
+  await api('routes', 'PUT', { rules: [routed('claude', 'alias', phuket.id, model)] });
+  await proxyPort(); const { baseUrl } = await api('proxy/start', 'POST');
+  let failFirst = false;
+  const calls = captureInferencePosts(t, url => json({ output_text: 'OK' }, failFirst && url.hostname === 'ai.pukitcore.com' ? 503 : 200));
+  const post = async (path: string, body: object, headers: Record<string, string>) => {
+    const res = await fetch(baseUrl + path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+    assert.equal(res.status, 200); await res.text(); return calls.at(-1)!;
+  };
+  const native = await post('/v1/responses?test=1', { model, input: 'ping', prompt_cache_key: 'cache', client_metadata: { tag: 'keep', thread_id: 'thread' } }, { session_id: 'unused' });
+  assert.deepEqual(native.body.client_metadata, { tag: 'keep', session_id: 'cache', thread_id: 'thread' });
+  for (const name of ['session_id', 'x-session-id', 'x-thread-id', 'conversation_id']) {
+    const translated = await post('/v1/messages', { model: 'alias', messages: [{ role: 'user', content: 'ping' }] }, { [name]: 'conversation' });
+    assert.equal(translated.url.href, `${PHUKET_GPT_BASE_URL}/responses`);
+    assert.deepEqual(translated.body.client_metadata, { session_id: 'conversation', thread_id: 'conversation' });
+  }
+  const chat = await post('/v1/chat/completions', { model, messages: [] }, { session_id: 'not-for-chat' });
+  assert.equal(chat.body.client_metadata, undefined);
+  failFirst = true;
+  const thirdParty = await post('/v1/responses', { model, input: 'ping' }, { session_id: 'first', 'x-session-id': 'second' });
+  assert.deepEqual(calls.at(-2)!.body.client_metadata, { session_id: 'first', thread_id: 'first' });
+  assert.equal(thirdParty.url.href, 'https://api.openai.com/v1/responses'); assert.equal(thirdParty.body.client_metadata, undefined);
+});
+
+test('Speed Lab sends identity only for PhuketAI Responses, retaining it across a hybrid retry', async t => {
+  const calls = captureInferencePosts(t, (_url, body) => json({ output_text: 'OK' }, body.model?.endsWith('-fast') ? 503 : 200));
+  const model = 'gpt-6-astra';
+  const phuket = await create('codex', { baseUrl: 'https://ai.phuketcore.com/v1', model });
+  const comparison = await api('lab/speed-compare', 'POST', { providerId: phuket.id, fastConfig: { ...DEFAULT_GPT_FAST_CONFIG, strategy: 'hybrid' } });
+  assert.ok(comparison.samples.every((s: { ok: boolean }) => s.ok));
+  assert.deepEqual(calls.map(c => c.body.model), [model, model + '-fast', model]);
+  for (const { body } of calls) { assert.match(body.client_metadata.session_id, uuid); assert.equal(body.client_metadata.thread_id, body.client_metadata.session_id); }
+  assert.deepEqual(calls[1].body.client_metadata, calls[2].body.client_metadata);
+  for (const [app, baseUrl] of [['codex', 'https://api.openai.com/v1'], ['claude', PHUKET_GPT_BASE_URL], ['gemini', PHUKET_GPT_BASE_URL]] as const) {
+    const p = await create(app, { baseUrl }); await api('lab/chat-test', 'POST', { providerId: p.id, prompt: 'ping' });
+    assert.equal(calls.at(-1)!.body.client_metadata, undefined);
+  }
+});
+
 test('lab uses streamed Responses and real token arrival, with protocol-aware chat, provider discovery and local probes', async () => {
   const calls: { path: string; body: any; headers: http.IncomingHttpHeaders }[] = [];
   const url = await mock(async (req, res) => {
@@ -1653,6 +1710,41 @@ test('networkError classifies nested transport failures without exposing credent
   assert.ok(!JSON.stringify(result).includes(secret));
 });
 
+test('Darwin scutil prefers the enabled HTTPS proxy and validates HTTP fallback, host and port', () => {
+  const http = '  HTTPEnable : 1\n  HTTPProxy : localhost\n  HTTPPort : 80';
+  const scoped = '  __SCOPED__ : <dictionary> {\n    en0 : <dictionary> {\n      HTTPSProxy : scoped.invalid\n    }\n  }';
+  const settings = (host: string, port: string, enabled = '1', fallback = http) => `<dictionary> {\n${fallback}\n  HTTPSEnable : ${enabled}\n  HTTPSProxy : ${host}\n  HTTPSPort : ${port}\n${scoped}\n}`;
+  assert.equal(parseDarwinScutilProxy(settings('proxy.example', '65535')), 'http://proxy.example:65535');
+  assert.equal(parseDarwinScutilProxy(settings('proxy.example', '443', '0')), 'http://localhost:80');
+  assert.equal(parseDarwinScutilProxy(settings('::1', '1')), 'http://[::1]:1');
+  for (const port of ['', '0', '65536', '789x', '7.8']) assert.equal(parseDarwinScutilProxy(settings('valid.example', port)), 'http://localhost:80');
+  for (const host of ['', 'bad host', 'user@host', 'host/path']) assert.equal(parseDarwinScutilProxy(settings(host, '80', '1', '')), undefined);
+  assert.equal(parseDarwinScutilProxy(scoped), undefined); assert.equal(parseDarwinScutilProxy(''), undefined);
+});
+
+test('PhuketAI Responses identity matches the parsed host and path; preserves input and independent IDs', () => {
+  const input = Object.freeze({ model: 'gpt-6.2-astra', prompt_cache_key: 'cache', client_metadata: Object.freeze({ tag: 'keep', session_id: 'original', thread_id: ' ' }) });
+  for (const host of ['ai.pukitcore.com', 'AI.PHUKETCORE.COM']) {
+    const url = `https://${host}:8443/api/v1/responses/?q=1`;
+    assert.ok(isPhuketApiHost(host)); assert.ok(isPhuketApiHost(url));
+    const result = withPhuketResponsesIdentity(input, url, 'header'); assert.notEqual(result, input); assert.notEqual(result.client_metadata, input.client_metadata);
+    assert.deepEqual(result, { ...input, client_metadata: { tag: 'keep', session_id: 'original', thread_id: 'cache' } });
+    const preserved = { client_metadata: { session_id: 'session', thread_id: 'thread' } };
+    assert.deepEqual(withPhuketResponsesIdentity(preserved, url), preserved);
+    assert.deepEqual(withPhuketResponsesIdentity({ client_metadata: [] }, url, '  header  ').client_metadata, { session_id: 'header', thread_id: 'header' });
+    const generated = withPhuketResponsesIdentity({ prompt_cache_key: '  ' }, url, ' ').client_metadata;
+    assert.match(generated.session_id, uuid); assert.equal(generated.thread_id, generated.session_id);
+    assert.notEqual(withPhuketResponsesIdentity({}, url).client_metadata.session_id, generated.session_id);
+  }
+  for (const host of ['api.openai.com', 'ai.pukitcore.com.example.org', 'ai.phuketcore.com@custom.example', 'foo.ai.pukitcore.com']) {
+    const url = `https://${host}/v1/responses`;
+    assert.equal(isPhuketApiHost(url), false); assert.equal(withPhuketResponsesIdentity(input, url, 'header'), input);
+  }
+  for (const url of ['invalid url', 'https://ai.pukitcore.com/v1/messages?q=/responses', 'https://ai.phuketcore.com/v1/responses/compact']) {
+    assert.equal(withPhuketResponsesIdentity(input, url), input);
+  }
+});
+
 test('Windows proxy settings honor ProxyEnable and select the proxy for the target scheme', () => {
   const table = 'http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:1080';
   const registry = ['HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
@@ -1721,7 +1813,7 @@ test('password login normalizes full-width email punctuation and preserves ordin
   };
   const result = await api('phuket/login', 'POST', { email: ' \u3000pa\u200bste＠\u3000example.test\ufeff ', password: `\ufeff${password}\u200d\r\n` });
   assert.equal(result.authenticated, true); assert.deepEqual(sent, { email, password });
-  assert.equal(headers?.get('user-agent'), `PhuketSwitch/${APP_VERSION} (Windows; +https://ai.pukitcore.com)`);
+  assert.equal(headers?.get('user-agent'), phuketDesktopUA);
   assert.equal(headers?.get('accept'), 'application/json'); assert.equal(headers?.get('accept-language'), 'zh-CN');
   assert.ok(!JSON.stringify(result).includes(password));
 });
@@ -1766,7 +1858,8 @@ test('non-JSON 403 and 503 login responses show browser and Token login guidance
   }
 });
 
-const phuketDesktopUA = `PhuketSwitch/${APP_VERSION} (Windows; +https://ai.pukitcore.com)`;
+const osLabel = process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'macOS' : process.platform;
+const phuketDesktopUA = `PhuketSwitch/${APP_VERSION} (${osLabel}; +https://ai.pukitcore.com)`;
 const sessionAccount = () => accountView({ id: 38, email: 'refresh@example.test', balance: 5 });
 function seedRefreshSession(remaining = 3_600_000) {
   const s = { token: 'old-access-fixture', refreshToken: 'rt_original_session_fixture', expiresAt: Date.now() + remaining, account: sessionAccount() };
@@ -2120,6 +2213,18 @@ for (const scenario of [
   });
 }
 
+test('direct connection checks pair cache and client identity only on the PhuketAI API host', async () => {
+  const model = 'gpt-6.2-astra', bodies: Record<string, any>[] = [];
+  upstream = (_url, init) => { bodies.push(JSON.parse(String(init.body))); return responseSse(); };
+  for (const host of ['ai.phuketcore.com', 'api.openai.com']) {
+    const check = await runtime.phuket.runLocalConnectionCheck(`https://${host}/v1/responses`, 'fixture', model);
+    assert.ok(check.ok);
+  }
+  const [phuket, other] = bodies; assert.match(phuket.prompt_cache_key, uuid);
+  assert.deepEqual(phuket.client_metadata, { session_id: phuket.prompt_cache_key, thread_id: phuket.prompt_cache_key });
+  assert.equal(other.client_metadata, undefined); assert.equal(other.prompt_cache_key, undefined);
+});
+
 test('two SSE successes use separate credentials, correct request bodies and record both timings', async () => {
   const calls = await diagnosticFixture(url => url.pathname.includes('workbench') ? chatSse() : responseSse());
   const r = await api(diagnosticRoute, 'POST', checkReq);
@@ -2130,7 +2235,9 @@ test('two SSE successes use separate credentials, correct request bodies and rec
   assert.equal(h.get('x-api-key-id'), '17'); assert.equal(h.get('x-user-ui-request'), '1'); assert.equal(h.get('authorization'), `Bearer ${sessionToken}`);
   assert.equal(d.get('authorization'), `Bearer ${rawKey}`); assert.equal(d.get('cookie'), null); assert.equal(d.get('x-api-key-id'), null);
   assert.deepEqual(JSON.parse(String(chat.body)), { model: checkReq.model, messages: [{ role: 'user', content: '请仅回复 OK' }], stream: true, max_tokens: 32 });
-  assert.deepEqual(JSON.parse(String(direct.body)), { model: checkReq.model, input: '请仅回复 OK', stream: true, store: false, max_output_tokens: 32 });
+  const { prompt_cache_key: identity, client_metadata, ...rest } = JSON.parse(String(direct.body));
+  assert.match(identity, uuid); assert.deepEqual(client_metadata, { session_id: identity, thread_id: identity });
+  assert.deepEqual(rest, { model: checkReq.model, input: '请仅回复 OK', stream: true, store: false, max_output_tokens: 32 });
 });
 test('proxy diagnostics handle stopped and running states, JSON fallback and proxy-only credentials', async () => {
   const calls = await diagnosticFixture(url => url.pathname.includes('workbench') ? json({ choices: [{ message: { content: 'OK' } }] }) : json({ output: [{ content: [{ text: 'OK' }] }] }));

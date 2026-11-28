@@ -6,6 +6,7 @@ import { createInterface } from 'node:readline';
 import { SUBAGENT_VERSION } from '../shared/constants.js';
 import type { SubagentProtocol, SubagentPythonInfo } from '../shared/types.js';
 import { conflict } from './common.js';
+import { pythonChildEnv } from './pythonEnv.js';
 
 export function bundledScript() {
   const file = path.resolve(import.meta.dirname, import.meta.filename.endsWith('.ts') ? '..' : '../..', 'subagent', 'astra_mcp_server.py');
@@ -21,13 +22,21 @@ function interpreter(name: string) {
   const file = process.platform === 'win32' && !name.endsWith('.exe') ? name + '.exe' : name;
   return (process.env.PATH ?? '').split(path.delimiter).filter(p => path.isAbsolute(p) && !stub(p)).map(p => path.join(p, file)).find(p => fs.existsSync(p)) ?? null;
 }
+function pythonCandidates() {
+  if (process.platform !== 'darwin') return ['py', 'python', 'python3'];
+  // Finder does not load shell profiles; its python3 may be Apple's older interpreter.
+  const versions = ['3.14', '3.13', '3.12', '3.11', '3.10'];
+  return ['/opt/homebrew/bin/python3', ...versions.map(v => `/opt/homebrew/bin/python${v}`), '/usr/local/bin/python3',
+    ...['Current', ...versions].map(v => `/Library/Frameworks/Python.framework/Versions/${v}/bin/python3`),
+    path.join(os.homedir(), '.pyenv', 'shims', 'python3'), path.join(os.homedir(), '.local', 'bin', 'python3'), 'python3', 'python'];
+}
 const query = 'import json,sys;print(json.dumps([sys.executable,*sys.version_info[:3]]))';
 const cache = new Map<string, { at: number; info: SubagentPythonInfo }>();
 export function detectPython(custom?: string): SubagentPythonInfo {
   const key = custom ?? '', hit = cache.get(key);
   if (hit && Date.now() - hit.at < 30_000) return hit.info;
   let info: SubagentPythonInfo = { available: false, executable: null, version: null, meetsMinimum: false, error: 'Python 3.10 or later was not found.' };
-  for (const candidate of custom ? [custom] : ['py', 'python', 'python3']) {
+  for (const candidate of custom ? [custom] : pythonCandidates()) {
     const exe = interpreter(candidate); if (!exe) continue;
     try {
       const args = /^py(?:\.exe)?$/i.test(path.basename(exe)) ? ['-3'] : [];
@@ -45,7 +54,7 @@ const toolNames = ['astra_run_task','astra_spawn_worker','astra_worker_status','
 export async function handshake(executable: string, model: string, protocol: SubagentProtocol) {
   const script = bundledScript(), temp = fs.mkdtempSync(path.join(os.tmpdir(), 'phuket-mcp-test-'));
   try {
-    const env = Object.fromEntries(['SystemRoot','WINDIR','PATH','TEMP','TMP','PHUKET_SWITCH_USER_HOME'].filter(k => process.env[k] !== undefined).map(k => [k, process.env[k]]));
+    const env = { ...pythonChildEnv(['SystemRoot', 'WINDIR', 'TEMP', 'TMP']), PHUKET_SWITCH_USER_HOME: process.env.PHUKET_SWITCH_USER_HOME };
     const child = spawn(executable, ['-I', '-S', '-B', '-u', script], { cwd: temp, windowsHide: true, stdio: ['pipe','pipe','ignore'], env: { ...env, PLUGIN_DATA: temp, ASTRA_MODEL: model, ASTRA_PROTOCOL: protocol } });
     const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
     try {

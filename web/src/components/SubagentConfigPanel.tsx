@@ -2,7 +2,7 @@ import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Eye, EyeOff, KeyRound, LogIn } from 'lucide-react';
 import { allowedGroupModels, DEFAULT_PROXY_PORT, isAstraModel, isOnlyAstraGroup, MAX_SUBAGENT_CONTEXT_TOKENS, MIN_SUBAGENT_CONTEXT_TOKENS, MODEL_SLUG, providerModelNames } from '@shared/constants';
 import { subagentProtocols, type PhuketApiKeyView, type PhuketGroup, type ProviderView, type SubagentStatus } from '@shared/types';
-import { appName } from '../lib/display';
+import { appName, isMacPlatform } from '../lib/display';
 import { endpointPresets, fallbacks, groupDefaults, maskOnly, needsOriginKey, origin, protocols, providerDefaults, resolvedEndpointPreview, triggerTokenHint, type Draft } from '../lib/subagent';
 import { useStudio } from '../lib/studio';
 import { Btn, Choices, Disclosure, Empty, Field, IconBtn, Notice, Section, Toggle } from './ui';
@@ -28,6 +28,7 @@ interface Props {
 }
 export default function SubagentConfigPanel({ d, status, edit, busy, groups, activeKeys, groupsLoading, keysLoading, groupsError, keysError, reloadGroups, reloadKeys, provider, group, secret, setSecret, secretEpoch }: Props) {
   const s = useStudio(), providers = s.providers.data ?? [], [allModels, setAllModels] = useState(false);
+  const mac = isMacPlatform();
   const localProxyUrl = `http://127.0.0.1:${s.proxy?.settings.port ?? DEFAULT_PROXY_PORT}`;
   const originKey = needsOriginKey(d, status, provider), endpoint = resolvedEndpointPreview(d.baseUrl, d.protocol, d.model);
   const picks = [...new Set([...(originKey ? [] : d.source === 'provider' && provider ? providerModelNames(provider) : d.source === 'phuket-group' ? allowedGroupModels(group) : []), ...fallbacks[d.protocol]])].filter(m => MODEL_SLUG.test(m));
@@ -87,7 +88,7 @@ export default function SubagentConfigPanel({ d, status, edit, busy, groups, act
           {originKey && <div className="subagent-origin-key">
             <SecretField key={secretEpoch} label="新地址 API 密钥" secret={secret} setSecret={setSecret}
               hint={`已切换为其他 API 地址（${origin(d.baseUrl.trim())}），请填写对应的 API 密钥；部署与探测将直接使用此密钥，不会将原地址密钥发往新接口。`} />
-            {d.keyStorage === 'user-env' && status.harnesses.some(h => h.installed && !d.targets.includes(h.id)) && <div className="subagent-storage-hint">
+            {!mac && d.keyStorage === 'user-env' && status.harnesses.some(h => h.installed && !d.targets.includes(h.id)) && <div className="subagent-storage-hint">
               <small>还有已部署的客户端未选中。独立存储可避免更改它们共用的 Windows 环境变量。</small>
               <Btn kind="ghost" icon={KeyRound} onClick={() => edit({ keyStorage: 'mcp-env' })}>改用独立 MCP 密钥存储（mcp-env）</Btn>
             </div>}
@@ -119,10 +120,11 @@ export default function SubagentConfigPanel({ d, status, edit, busy, groups, act
         <div className="subagent-advanced">
           <div className="spread"><div><b>允许单次任务覆写模型</b><small className="subagent-path">ASTRA_ALLOW_MODEL_OVERRIDE</small></div><Toggle label="允许单次任务覆写模型" on={d.allowModelOverride} change={() => edit({ allowModelOverride: !d.allowModelOverride })} /></div>
           <div className="spread"><b>同步写入分工规则 / 系统提示词</b><Toggle label="同步写入分工规则 / 系统提示词" on={d.writeRules} change={() => edit({ writeRules: !d.writeRules })} /></div>
-          <Field label="密钥存储方式" hint={d.keyStorage === 'user-env' ? 'Windows 上不向配置文件写入密钥；其他系统将使用客户端 MCP 环境变量。' : '客户端配置将包含密钥，请妥善保管配置和备份。'}><select value={d.keyStorage} onChange={e => { const keyStorage = e.target.value as Draft['keyStorage']; edit({ keyStorage, ...(!originKey && d.source === 'manual' && d.manual === 'env' && keyStorage === 'mcp-env' ? { manual: status.config.maskedKey ? 'saved' : 'new' } : {}) }); }}>
-            <option value="user-env">Windows 用户环境变量 ASTRA_API_KEY（推荐）</option><option value="mcp-env">写入各客户端 MCP 环境变量（独立 / 跨平台）</option>
+          <Field label="密钥存储方式" hint={!mac && d.keyStorage === 'user-env' ? 'Windows 上不向配置文件写入密钥；其他系统将使用客户端 MCP 环境变量。' : '客户端配置将包含密钥，请妥善保管配置和备份。'}><select value={d.keyStorage} onChange={e => { const keyStorage = e.target.value as Draft['keyStorage']; edit({ keyStorage, ...(!originKey && d.source === 'manual' && d.manual === 'env' && keyStorage === 'mcp-env' ? { manual: status.config.maskedKey ? 'saved' : 'new' } : {}) }); }}>
+            <option value="user-env">{mac ? '用户环境变量模式（macOS 仍会写入 MCP 配置）' : 'Windows 用户环境变量 ASTRA_API_KEY（推荐）'}</option>
+            <option value="mcp-env">{mac ? '写入各客户端 MCP 环境变量（推荐）' : '写入各客户端 MCP 环境变量（独立 / 跨平台）'}</option>
           </select></Field>
-          <Field label="自定义 Python 解释器路径"><input className="mono" spellCheck={false} value={d.pythonPath} maxLength={4096} placeholder="留空自动检测" onChange={e => edit({ pythonPath: e.target.value })} /></Field>
+          <Field label="自定义 Python 解释器路径" hint={mac ? '需 Python 3.10+。可用 brew install python@3.13 安装，再用 command -v python3.13 查看路径。' : undefined}><input className="mono" spellCheck={false} value={d.pythonPath} maxLength={4096} placeholder="留空自动检测" onChange={e => edit({ pythonPath: e.target.value })} /></Field>
           <Field label="补充协作指令（可选）"><textarea rows={3} maxLength={8192} value={d.customInstructions} onChange={e => edit({ customInstructions: e.target.value })} /></Field>
         </div>
       </Disclosure>

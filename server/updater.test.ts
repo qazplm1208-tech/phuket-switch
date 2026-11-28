@@ -11,7 +11,7 @@ const asset = (name: string) => ({ name, browser_download_url: `${repoUrl}/relea
 const setup = asset('Phuket.Switch.Setup.1.0.1.exe'), portable = asset('Phuket.Switch.1.0.1.exe');
 const release = { tag_name: 'v1.0.1', name: 'Maintenance', published_at: '2026-11-24T00:00:00Z', body: 'First\r\nSecond',
   html_url: `${repoUrl}/releases/tag/v1.0.1`, assets: [asset('latest.yml'), setup, portable] };
-const opts = { owner, repo, currentVersion: version, app: { isPackaged: false }, request: async () => ({}),
+const opts = { owner, repo, platform: 'win32', currentVersion: version, app: { isPackaged: false }, request: async () => ({}),
   notify() {}, prepareQuit: async () => {}, net: { fetch: async () => Response.json(release) } };
 
 test('stable release configuration agrees with the lockfile, updater feed and Windows identity', () => {
@@ -44,6 +44,30 @@ test('GitHub release parsing ignores missing, old, equal, draft and prerelease t
   assert.equal(parseGithubRelease({ ...release, assets: [setup] }, version, repoUrl).downloadUrl, setup.browser_download_url);
   const unsafe = parseGithubRelease({ ...release, html_url: 'https://example.invalid/tag', assets: [{ ...portable, browser_download_url: 'file:///bad.exe' }] }, version, repoUrl);
   assert.equal(unsafe.downloadUrl, undefined); assert.equal(unsafe.releaseUrl, release.html_url);
+});
+
+test('Mac releases prefer a verified architecture DMG, then any DMG, then the matching ZIP', () => {
+  const dmg = (arch: string) => asset(`Phuket.Switch-1.0.1-${arch}.dmg`), zip = (arch: string) => asset(`Phuket.Switch-1.0.1-${arch}.zip`);
+  for (const [arch, other] of [['x64', 'arm64'], ['arm64', 'x64']]) {
+    const pick = (assets: ReturnType<typeof asset>[]) => parseGithubRelease({ ...release, assets }, version, repoUrl, 'dmg', arch, 'darwin').downloadUrl;
+    const invalid = { ...dmg(arch), browser_download_url: 'https://example.invalid/foreign.dmg' };
+    assert.equal(pick([invalid, setup, dmg(other), zip(arch), dmg(arch)]), dmg(arch).browser_download_url);
+    assert.equal(pick([zip(arch), dmg(other), invalid]), dmg(other).browser_download_url);
+    assert.equal(pick([setup, invalid, zip(other), zip(arch)]), zip(arch).browser_download_url);
+    assert.equal(pick([zip(other)]), zip(other).browser_download_url);
+    assert.equal(pick([setup, invalid]), undefined);
+  }
+});
+
+test('packaged and development Mac updates use the architecture-specific manual download only', async () => {
+  const arm = asset('Switch-arm64.dmg'), intel = asset('Switch-x64.dmg');
+  for (const isPackaged of [false, true]) {
+    const u = createUpdater({ ...opts, platform: 'darwin', arch: 'arm64', app: { isPackaged },
+      net: { fetch: async () => Response.json({ ...release, assets: [setup, intel, arm] }) } });
+    assert.equal(u.getState().mode, isPackaged ? 'dmg' : 'dev');
+    assert.equal((await u.check()).downloadUrl, arm.browser_download_url);
+    await assert.rejects(u.download()); await assert.rejects(u.install());
+  }
 });
 
 test('manual portable and dev checks use public GitHub metadata, handle 404 and never install', async t => {
@@ -106,6 +130,22 @@ test('tray speed actions apply the freshly read Codex preset both during and out
     assert.deepEqual(writes, [{ method: 'PUT', body: { config: { ...preset, speedMode: 'fast', enabled: true, serviceTier: 'priority' }, applyToCodex: true } }]);
     assert.deepEqual(changed, ['fast-mode']);
   }
+});
+
+test('the Mac template tray keeps its Retina image and builds a fresh menu on either mouse button', async () => {
+  const { createTray } = await import(new URL('../electron/tray.mjs', import.meta.url).href);
+  const menus: unknown[] = [], image = { template: false, setTemplateImage(value: boolean) { this.template = value; }, resize: assert.fail };
+  class Tray extends EventEmitter {
+    constructor(icon: unknown) { super(); assert.equal(icon, image); }
+    setToolTip() {} isDestroyed() { return false; } popUpContextMenu(menu: unknown) { menus.push(menu); }
+  }
+  let reads = 0;
+  const tray = createTray({ isMac: true, trayIconPath: 'trayTemplate.png', Tray, showWindow: assert.fail,
+    Menu: { buildFromTemplate: (items: unknown) => items }, nativeImage: { createFromPath(file: string) { assert.equal(file, 'trayTemplate.png'); return image; } },
+    request: async () => { reads++; return null; } });
+  assert.ok(image.template);
+  for (const event of ['click', 'right-click']) { tray.emit(event); await nextTurn(); }
+  assert.equal(reads, 4); assert.equal(menus.length, 2); assert.notEqual(menus[0], menus[1]);
 });
 
 test('install failures after cleanup are reported without secrets and quit once, including late native errors', async t => {

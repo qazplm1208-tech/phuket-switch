@@ -1,9 +1,21 @@
 import { Download, ExternalLink, RefreshCw, RotateCw } from 'lucide-react';
 import { APP_VERSION, GITHUB_RELEASES_URL } from '@shared/constants';
+import type { DesktopUpdateState } from '../desktop';
 import { time } from '../lib/display';
 import { useAction, useFeedback } from '../lib/feedback';
 import { useStudio } from '../lib/studio';
 import { Badge, Btn, Notice, Section, Toggle } from './ui';
+
+const modeLabel: Record<DesktopUpdateState['mode'], string> = {
+  nsis: '安装版 · 支持自动更新', portable: '便携版', dmg: 'macOS 应用', dev: 'Web / 开发模式',
+};
+function downloadLabel(u: DesktopUpdateState) {
+  if (u.mode === 'nsis') return '下载更新';
+  if (!u.downloadUrl) return '查看发布页';
+  if (/\.dmg$/i.test(u.downloadUrl)) return '下载新版 DMG 安装包';
+  if (/\.zip$/i.test(u.downloadUrl)) return '下载新版 macOS 压缩包';
+  return /setup/i.test(u.downloadUrl) ? '下载新版安装包' : '下载新版便携包';
+}
 
 const mb = (bytes = 0) => (bytes / 1_000_000).toFixed(1);
 export default function SoftwareUpdates() {
@@ -23,7 +35,7 @@ export default function SoftwareUpdates() {
     <div className="grouped-list">
       <div className="setting-row update-version">
         <div className="grow inline"><b>当前版本 v{u?.currentVersion || desktop?.appVersion || APP_VERSION}</b>
-          <Badge>{u?.mode === 'nsis' ? '安装版 · 支持自动更新' : u?.mode === 'portable' ? '便携版' : 'Web / 开发模式'}</Badge>
+          <Badge>{modeLabel[u?.mode ?? 'dev']}</Badge>
         </div>
         <Btn icon={RefreshCw} busy={u?.status === 'checking' || pending === 'check'} onClick={check}
           disabled={!desktop?.updater || !!pending || u?.status === 'downloading' || u?.status === 'downloaded'}>检查更新</Btn>
@@ -41,7 +53,7 @@ export default function SoftwareUpdates() {
       {u.releaseName && u.releaseName !== `v${u.latestVersion}` && <p>{u.releaseName}</p>}
       {u.releaseNotes && <pre className="release-notes">{u.releaseNotes}</pre>}
       <Btn kind="primary" icon={Download} busy={pending === 'download'} onClick={() => void run('download', s.downloadUpdate)}>
-        {u.mode === 'nsis' ? '下载更新' : !u.downloadUrl ? '查看发布页' : /setup/i.test(u.downloadUrl) ? '下载新版安装包' : '下载新版便携包'}
+        {downloadLabel(u)}
       </Btn>
     </div>}
     {u?.status === 'downloading' && <div className="update-result">

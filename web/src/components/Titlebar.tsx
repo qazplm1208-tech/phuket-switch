@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ArrowDownToLine, Copy, Minus, Moon, Square, Sun, UserRound, X } from 'lucide-react';
 import { DEFAULT_PROXY_PORT } from '@shared/constants';
-import { APPS, appName, credits } from '../lib/display';
+import { APPS, appName, credits, isMacElectron } from '../lib/display';
 import { useStudio } from '../lib/studio';
 import { useAction, useFeedback } from '../lib/feedback';
 import { messageOf } from '../lib/resource';
@@ -13,7 +13,7 @@ function WindowButtons() {
   const [maximized, setMaximized] = useState(false);
   const { notify } = useFeedback();
   useEffect(() => {
-    if (!bridge?.isElectron) return;
+    if (!bridge?.isElectron || bridge.platform === 'darwin') return;
     let active = true,
       updated = false;
     const off = bridge.onMaximizeChange((v) => {
@@ -31,7 +31,7 @@ function WindowButtons() {
       off();
     };
   }, [bridge]);
-  if (!bridge?.isElectron) return null;
+  if (!bridge?.isElectron || bridge.platform === 'darwin') return null;
   const call = (fn: () => Promise<void>) => {
     void fn().catch((e) => notify('窗口操作未完成', messageOf(e), true));
   };
@@ -53,8 +53,9 @@ export default function Titlebar({ recharge }: { recharge: () => void }) {
     { run } = useAction();
   const account = s.session?.account,
     logged = !!s.session?.authenticated;
+  const macElectron = isMacElectron();
   return (
-    <header className="titlebar">
+    <header className={macElectron ? 'titlebar platform-mac' : 'titlebar'}>
       <div className="brand">
         <img src={logo} width="20" height="20" alt="" />
         <span>Phuket Switch</span>

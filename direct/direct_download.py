@@ -46,8 +46,17 @@ def safe_segment(name):
     return name
 
 
+_DARWIN_ALIASES = {Path('/tmp'): Path('/private/tmp'), Path('/var'): Path('/private/var')}
+
+
 def no_links(path):
     path = Path(path).absolute()
+    if sys.platform == 'darwin':
+        # Canonicalize only the known system prefix, never a download root or its children.
+        for alias, canonical in _DARWIN_ALIASES.items():
+            if path.is_relative_to(alias) and alias.resolve(strict=True) == canonical:
+                path = canonical / path.relative_to(alias)
+                break
     for node in (*reversed(path.parents), path):
         try:
             st = node.lstat()
@@ -89,7 +98,7 @@ def regular_file(path, mode):
 
 
 def atomic_write(path, data):
-    no_links(path)
+    path = no_links(path)
     fd, tmp = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
@@ -630,7 +639,7 @@ def download_lock(path):
 
 
 def _publish_file(part, dest, overwrite):
-    no_links(dest)
+    part, dest = no_links(part), no_links(dest)
     if overwrite:
         os.replace(part, dest)
     elif os.name == 'nt':
@@ -845,8 +854,10 @@ def run(args):
         raise ValueError('An explicit output or checksum requires one target')
     root, filename = args.dir, None
     if args.output:
-        output = root / args.output
-        root, filename = output.parent, safe_segment(output.name)
+        filename = safe_segment(args.output.name)
+        # An absolute -o is an explicit destination. A relative -o stays beneath --dir.
+        output = no_links(args.output) if args.output.is_absolute() else confined(root, *args.output.parts)
+        root = output.parent
     mode = args.mode or os.environ.get('PHUKET_DIRECT_MODE') or 'physical-nic'
     if mode not in ('physical-nic', 'skip-proxy'):
         raise ValueError('Invalid PHUKET_DIRECT_MODE')
@@ -859,7 +870,7 @@ def run(args):
     if not info_only and len(targets) > 1:
         root = no_links(root)
         root.mkdir(parents=True, exist_ok=True)
-        root = no_links(root).resolve(strict=True)
+        root = no_links(root)
     claims = OutputClaims()
     limiter = RateLimiter(args.max_rate) if args.max_rate else None
     def progress(name, done, total):

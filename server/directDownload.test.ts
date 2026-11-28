@@ -9,7 +9,8 @@ import { afterEach, beforeEach, test } from 'node:test';
 import { directDownloadTargets as ids, type DirectDownloadDiffPreview, type DirectDownloadStatus, type DirectDownloadTestResult } from '../shared/types.js';
 import { createManagementApp, createRuntime } from './app.js';
 import { cliPaths, directDownloadPaths, managedText, subagentPaths } from './configFiles.js';
-import { DIRECT_DOWNLOAD_END as end, DIRECT_DOWNLOAD_START as start, directDownloadBlock } from './directDownloadRules.js';
+import { DIRECT_DOWNLOAD_END as end, DIRECT_DOWNLOAD_START as start, directDownloadBlock, renderDirectDownloadRule } from './directDownloadRules.js';
+import { renderDownloadLauncher } from './directDownloadManager.js';
 import { bundledDirectFile } from './directFiles.js';
 import { IMAGE_PROMPT_START, IMAGE_PROMPT_END } from './imagePrompt.js';
 import { SUBAGENT_END, SUBAGENT_START } from './subagentRules.js';
@@ -42,9 +43,39 @@ async function api(resource: string, body?: unknown, code = 200) {
     ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }) });
   const data = await r.json() as any; assert.equal(r.status, code, JSON.stringify(data.error)); return data;
 }
+const win = process.platform === 'win32', launcherName = win ? 'phuket-dl.cmd' : 'phuket-dl';
 const dd = (suffix = '', body?: unknown, code = 200) => api('direct-download'+suffix, body, code);
 const req = { targets: ids, mode: 'physical-nic', interfaceName: 'Office Ethernet', dnsServers: ['192.0.2.53','2001:db8::53'],
   connections: 8, retries: 2, maxRate: '2.5MB', resume: false, customInstructions: 'Report the SHA-256.' };
+
+test('Darwin launchers quote both paths, preserve argv and generate native shell rules', () => {
+  const exe = "/opt/Python's Tools/python3", script = "/tmp/user's $HOME/direct_download.py";
+  assert.equal(renderDownloadLauncher(exe, script, 'darwin'), `#!/bin/sh\nexec '/opt/Python'\\''s Tools/python3' -u '/tmp/user'\\''s $HOME/direct_download.py' "$@"\n`);
+  assert.match(renderDownloadLauncher(null, script, 'darwin'), /^#!\/bin\/sh\nexec 'python3' -u /);
+  assert.throws(() => renderDownloadLauncher(exe, 'line\nbreak', 'darwin'), /Unsafe path/);
+  const config = runtime.db.state('directDownload'), route = { mode: 'physical-nic' as const, interfaceName: 'Office $LAN', dnsServers: [] };
+  const sh = renderDirectDownloadRule(config, { script }, route, exe, 'darwin');
+  assert.ok(sh.includes(`\n\`\`\`sh\n"${exe}" -u "/tmp/user's \\$HOME/direct_download.py" --physical-nic --interface="Office \\$LAN"`));
+  assert.match(sh, /physical network interface/); assert.doesNotMatch(sh, /Windows|PowerShell/i);
+  assert.match(renderDirectDownloadRule(config, { script }, route, null, 'darwin'), /```sh\npython3 -u /);
+  const ps = renderDirectDownloadRule(config, { script: 'C:\\User Files\\direct_download.py' }, route, 'C:\\Tools\\python.exe', 'win32');
+  assert.ok(ps.includes('```powershell\n& "C:\\Tools\\python.exe" -u "C:\\User Files\\direct_download.py" --physical-nic --interface="Office `$LAN"'));
+});
+
+test('a linked temp ancestor is allowed, but a linked home or managed subtree is rejected', () => {
+  const realRoot = path.join(root, 'private'), alias = path.join(root, 'system-alias'), user = path.join(realRoot, 'user'), outside = path.join(root, 'outside');
+  fs.mkdirSync(user, { recursive: true }); fs.mkdirSync(outside);
+  const link = (target: string, dest: string) => fs.symlinkSync(target, dest, win ? 'junction' : 'dir');
+  link(realRoot, alias);
+  process.env.PHUKET_SWITCH_USER_HOME = path.join(alias, 'user');
+  const f = directDownloadPaths(); write(f.script, 'local content');
+  assert.equal(managedText(f.script), 'local content');
+  fs.renameSync(f.dir, path.join(user, 'previous')); link(outside, f.dir);
+  assert.throws(() => managedText(f.script), /symlinked/); assert.deepEqual(fs.readdirSync(outside), []);
+  const homeLink = path.join(realRoot, 'linked-user'); link(user, homeLink);
+  process.env.PHUKET_SWITCH_USER_HOME = homeLink;
+  assert.throws(() => managedText(cliPaths().codexPrompt), /symlinked/);
+});
 
 test('defaults, target detection, summarized preview and validation have no persistent side effects', async () => {
   const before: DirectDownloadStatus = await dd(), f = directDownloadPaths();
@@ -64,7 +95,7 @@ test('defaults, target detection, summarized preview and validation have no pers
     const data = fs.readFileSync(bundledDirectFile(path.basename(f[k]) as 'direct_download.py'));
     assert.equal(file.before, null); assert.ok(file.after?.includes(`${data.length} bytes; SHA-256 ${createHash('sha256').update(data).digest('hex')}`));
   }
-  assert.match(preview.files.find(v => v.path === f.cmd)!.after!, /^@echo off/);
+  assert.match(preview.files.find(v => v.path === f.cmd)!.after!, process.platform === 'win32' ? /^@echo off/ : /^#!\/bin\/sh\nexec /);
   for (const token of ['-c 8', '--retries 2', '--max-rate 2.5MB', '--no-resume', '--physical-nic', '--interface="Office Ethernet"', '--dns 192.0.2.53,2001:db8::53', '--bt-info', '--bt-select', req.customInstructions]) assert.ok(preview.previewMarkdown.includes(token), token);
   for (const patch of [{ targets: [] }, { targets: ['cursor'] }, { targets: ['codex','codex'] }, { dnsServers: ['invalid'] }, { dnsServers: Array(5).fill('::1') }, { interfaceName: 'x\ny' },
     { interfaceName: 'x'.repeat(129) }, { connections: 17 }, { connections: 1.5 }, { retries: -1 }, { retries: 21 }, { maxRate: '-1M' }, { maxRate: '10P' }, { mode: 'auto' },
@@ -82,9 +113,10 @@ test('apply deploys five exact runtime files and preserves notes and other marke
   for (const t of Object.values(before.liveTargets)) write(t.path, original);
   const { status, system } = await dd('/apply', req); assert.equal(system.applied, true); assert.equal(system.changedPaths.length, 13);
   assert.equal(runtime.db.backups(system.backupId)[0].reason, 'Apply direct downloader'); assert.ok(status.scriptInstalled && status.config.enabled);
-  assert.deepEqual(fs.readdirSync(f.dir).sort(), ['direct_dns.py','direct_download.py','direct_net.py','direct_torrent.py','phuket-dl.cmd']);
+  assert.deepEqual(fs.readdirSync(f.dir).sort(), ['direct_dns.py','direct_download.py','direct_net.py','direct_torrent.py',launcherName]);
   for (const name of ['direct_download.py','direct_torrent.py','direct_net.py','direct_dns.py'] as const) assert.deepEqual(fs.readFileSync(path.join(f.dir,name)), fs.readFileSync(bundledDirectFile(name)));
-  assert.ok(read(f.cmd).includes(`"${status.python.executable}" -I -S -B -u "%~dp0direct_download.py" %*`));
+  if (win) assert.ok(read(f.cmd).includes(`"${status.python.executable}" -I -S -B -u "%~dp0direct_download.py" %*`));
+  else { assert.equal(read(f.cmd), renderDownloadLauncher(status.python.executable, f.script)); assert.equal(fs.statSync(f.cmd).mode & 0o777, 0o700); }
   for (const id of ids) {
     const t = status.liveTargets[id], src = read(t.path);
     assert.ok(t.injected && status.config.targets[id]); assert.equal(t.id, id); assert.ok(src.startsWith(original));
@@ -145,7 +177,7 @@ test('restoring a backup restores original bytes, missing files and the previous
   const applied = await dd('/apply', { ...req, targets: ['codex','cline'] });
   const undo = await api(`backups/${applied.system.backupId}/restore`, {}); assert.ok(undo.applied);
   assert.deepEqual(runtime.db.state('directDownload'), before.config); assert.equal(read(cliPaths().codexPrompt), original); assert.equal(read(f.cmd), 'old launcher\r\n');
-  assert.deepEqual(fs.readdirSync(f.dir), ['phuket-dl.cmd']); assert.equal(fs.existsSync(f.clineRules), false);
+  assert.deepEqual(fs.readdirSync(f.dir), [launcherName]); assert.equal(fs.existsSync(f.clineRules), false);
   await api(`backups/${undo.backupId}/restore`, {}); assert.deepEqual(runtime.db.state('directDownload'), applied.status.config); assert.ok((await dd()).scriptInstalled);
 });
 

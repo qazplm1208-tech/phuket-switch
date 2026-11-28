@@ -1,6 +1,6 @@
 import type { ChatTestRequest, ChatTestResult, GptFastConfig, LocalProbeRequest, LocalProbeResult, Provider, ServiceTier, SpeedCompareRequest, SpeedCompareResult, SpeedCompareSample } from '../shared/types.js';
 import type { SwitchDb } from './db.js';
-import { bad, elapsed, normalizeV1Base, now, stripV1Beta } from './common.js';
+import { bad, elapsed, normalizeV1Base, now, stripV1Beta, withPhuketResponsesIdentity } from './common.js';
 import { readJson } from './httpClient.js';
 import { hybridBase, rewriteResponses } from './fastMode.js';
 import { providerHeaders } from './phuketClient.js';
@@ -14,11 +14,12 @@ async function measure(p: Provider, body: Record<string, any>, timeout: number, 
   const signal = AbortSignal.timeout(timeout);
   const headers: Record<string, string> = { 'content-type': 'application/json', ...(anthropic ? { 'x-api-key': p.apiKey, 'anthropic-version': '2023-06-01', 'User-Agent': 'claude-cli/2.1.0' } : providerHeaders(p)) };
   const endpoint = geminiModel ? `${stripV1Beta(p.baseUrl)}/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent` : `${normalizeV1Base(p.baseUrl)}/${anthropic ? 'messages' : 'responses'}`;
+  const wireBody = !anthropic && !geminiModel ? withPhuketResponsesIdentity(body, endpoint) : body;
   let statusCode: number | null = null, error: string | undefined;
   try {
-    const send = () => adaptiveFetch(endpoint, { method: 'POST', body: JSON.stringify(body), headers, redirect: 'error', signal });
+    const send = () => adaptiveFetch(endpoint, { method: 'POST', body: JSON.stringify(wireBody), headers, redirect: 'error', signal });
     let res = await send();
-    if (fallback && fallback !== body.model && [502,503].includes(res.status)) { await res.body?.cancel(); body.model = fallback; res = await send(); }
+    if (fallback && fallback !== wireBody.model && [502,503].includes(res.status)) { await res.body?.cancel(); wireBody.model = fallback; res = await send(); }
     statusCode = res.status;
     if (!res.ok) { await res.body?.cancel(); error = `Upstream returned HTTP ${res.status}.`; }
     else if (/text\/event-stream/i.test(res.headers.get('content-type') ?? '') && res.body) {
@@ -27,7 +28,7 @@ async function measure(p: Provider, body: Record<string, any>, timeout: number, 
       if (metrics.failed) error = 'Upstream reported a stream failure.';
     } else { metrics.observe(await readJson(res)); if (metrics.failed) error = 'Upstream reported an inference failure.'; }
   } catch { error = signal.aborted ? 'Request timed out.' : 'Unable to complete the provider request.'; }
-  return { metrics, latencyMs: elapsed(start), statusCode, error, effectiveModel: geminiModel ?? String(body.model) };
+  return { metrics, latencyMs: elapsed(start), statusCode, error, effectiveModel: geminiModel ?? String(wireBody.model) };
 }
 function responses(p: Provider, model: string, input: string, limit: number, cfg?: GptFastConfig, explicit = false) {
   const body = { model, input, max_output_tokens: limit, stream: true, store: false };

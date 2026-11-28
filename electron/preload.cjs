@@ -10,6 +10,7 @@ function subscribe(channel, callback) {
 
 contextBridge.exposeInMainWorld('phuketDesktop', {
   isElectron: true,
+  platform: process.platform,
   appVersion: require('../package.json').version,
   getVersion: () => ipcRenderer.invoke('app:getVersion'),
   updater: {

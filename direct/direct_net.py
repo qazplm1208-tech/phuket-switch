@@ -1,4 +1,4 @@
-"""在指定 Windows 物理网卡上建立 TCP/UDP，按原域名校验 HTTP(S) 单跳请求。"""
+"""在指定 Windows 或 macOS 物理网卡上建立 TCP/UDP，按原域名校验 HTTP(S) 单跳请求。"""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import socket
 import ssl
 import struct
@@ -44,9 +45,12 @@ ConvertTo-Json -InputObject $rows -Depth 5 -Compress
 """
 
 
+_UNSUPPORTED_PLATFORM = "自动绑定物理网卡需要 Windows 或 macOS；其他系统可显式使用 --system-route。"
+
+
 def _windows_adapters():
     if sys.platform != "win32":
-        raise OSError("自动绑定物理网卡需要 Windows；其他系统可显式使用 --system-route。")
+        raise OSError(_UNSUPPORTED_PLATFORM)
     exe = (Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" /
            "WindowsPowerShell" / "v1.0" / "powershell.exe")
     encoded = base64.b64encode(_QUERY.encode("utf-16le")).decode("ascii")
@@ -62,6 +66,162 @@ def _windows_adapters():
         return rows
     except (ValueError, UnicodeError, subprocess.TimeoutExpired, FileNotFoundError):
         raise OSError("无法从 Windows 获取物理网卡配置。") from None
+
+
+_VIRTUAL_DEVICES = ('utun', 'ipsec', 'ppp', 'lo', 'awdl', 'llw', 'anpi', 'bridge', 'gif', 'stf',
+                    'feth', 'vmnet', 'vmenet', 'vnic', 'vlan', 'tap', 'tun', 'tailscale', 'wg')
+_VIRTUAL_PORT = re.compile(r'vpn|tunnel|virtual|bridge|tailscale|wireguard|clash|mihomo', re.I)
+_FAKE_IP = ipaddress.IPv4Network('198.18.0.0/15')
+_PUBLIC_DNS = ('1.1.1.1', '8.8.8.8', '2606:4700:4700::1111', '2001:4860:4860::8888')
+
+
+def _darwin_output(executable, *args):
+    # Use fixed system binaries and argv, with a PATH fallback only if the binary is missing.
+    for program in (executable, executable.rsplit('/', 1)[-1]):
+        try:
+            return subprocess.run([program, *args], stdin=subprocess.DEVNULL, capture_output=True,
+                                  check=True, timeout=5, env={'LC_ALL': 'C', 'PATH': '/usr/sbin:/sbin:/usr/bin:/bin'}).stdout.decode('utf-8', 'replace')
+        except FileNotFoundError:
+            continue
+        except (OSError, subprocess.SubprocessError):
+            break
+    raise OSError(f'Could not read macOS network configuration with {executable}.') from None
+
+
+def _darwin_ports(text):
+    ports, label = {}, ''
+    for line in text.splitlines():
+        key, _, value = line.strip().partition(':')
+        if key == 'Hardware Port':
+            label = value.strip()
+        elif key == 'Device':
+            dev = value.strip()
+            if (label and re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_.-]*', dev)
+                    and not dev.lower().startswith(_VIRTUAL_DEVICES) and not _VIRTUAL_PORT.search(label)):
+                ports[dev] = label
+            label = ''
+    return ports
+
+
+def _darwin_ip(value):
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if (ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip in _FAKE_IP
+            or getattr(ip, 'ipv4_mapped', None) is not None):
+        return None
+    return ip
+
+
+def _darwin_host_ip(value):
+    ip = _darwin_ip(value)
+    # Link-local next hops are common on IPv6, but not usable global sources/resolvers.
+    return ip if ip is not None and not ip.is_link_local and not getattr(ip, 'scope_id', None) else None
+
+
+def _darwin_addresses(text, ports):
+    addresses, dev = {}, None
+    for line in text.splitlines():
+        if line and not line[0].isspace():
+            header = re.match(r'^([^:]+):\s+flags=[^<]*<([^>]+)>', line)
+            dev = None
+            if header and header[1] in ports and {'UP', 'RUNNING'} <= set(header[2].split(',')):
+                dev = header[1]
+                addresses[dev] = []
+        elif dev:
+            fields = line.split()
+            if fields[:1] == ['status:'] and fields[1:] != ['active']:
+                del addresses[dev]
+                dev = None
+            elif len(fields) >= 2 and fields[0] in ('inet', 'inet6'):
+                ip = _darwin_host_ip(fields[1])
+                if (ip is not None and ip.version == (4 if fields[0] == 'inet' else 6)
+                        and not {'tentative', 'duplicated', 'detached', 'deprecated'}.intersection(fields)):
+                    addresses[dev].append(str(ip))
+    return addresses
+
+
+def _darwin_defaults(text, ports, family):
+    rows, netif = [], 3
+    for line in text.splitlines():
+        fields = line.split()
+        if fields[:1] == ['Destination'] and 'Netif' in fields:
+            netif = fields.index('Netif')  # Older tables also have Refs/Use columns.
+        if len(fields) <= max(2, netif) or fields[0] not in ('default', '0.0.0.0/0', '::/0'):
+            continue
+        dev, flags, gw = fields[netif], fields[2], _darwin_ip(fields[1])
+        if (dev not in ports or gw is None or gw.version != (4 if family == socket.AF_INET else 6)
+                or 'U' not in flags or 'G' not in flags or 'R' in flags or 'B' in flags):
+            continue
+        if getattr(gw, 'scope_id', None) not in (None, dev):
+            continue
+        rows.append(('I' in flags, dev, str(gw)))
+    # netstat has no numeric metric. Prefer the unscoped default, then kernel table order.
+    for rank, (_, dev, gateway) in enumerate(sorted(rows, key=lambda r: r[0])):
+        yield dev, dict(family=family, metric=rank, gateway=gateway)
+
+
+def _darwin_dns(text, dev, index):
+    scoped, unscoped = [], []
+    for block in re.split(r'(?m)^resolver #\d+[ \t]*$', text)[1:]:
+        # Split-domain, multicast and unreachable resolvers are not general upstreams.
+        if re.search(r'(?im)^[ \t]*(?:domain\s*:|reach\s*:.*\bnot reachable\b|flags\s*:.*\bsupplemental\b)', block):
+            continue
+        interface = re.search(r'(?m)^[ \t]*if_index[ \t]*:(.*)$', block)
+        if interface:
+            if not re.fullmatch(rf'{index}(?:\s+\({re.escape(dev)}\))?', interface[1].strip()):
+                continue
+        elif re.search(r'(?im)^[ \t]*flags[ \t]*:.*\b(?:scoped|service-specific)\b', block):
+            continue  # A scoped resolver without a matching interface is never a global default.
+        servers = scoped if interface else unscoped
+        for value in re.findall(r'(?m)^[ \t]*nameserver\[\d+\][ \t]*:[ \t]*(\S+)[ \t]*$', block):
+            ip = _darwin_host_ip(value)
+            if ip is not None:
+                servers.append(str(ip))
+    return list(dict.fromkeys(scoped + unscoped))
+
+
+def _darwin_adapters():
+    ports = _darwin_ports(_darwin_output('/usr/sbin/networksetup', '-listallhardwareports'))
+    routes = {}
+    for family, table in ((socket.AF_INET, 'inet'), (socket.AF_INET6, 'inet6')):
+        text = _darwin_output('/usr/sbin/netstat', '-rn', '-f', table)
+        for dev, route in _darwin_defaults(text, ports, family):
+            routes.setdefault(dev, []).append(route)
+    addresses = _darwin_addresses(_darwin_output('/sbin/ifconfig', '-a'), ports)
+    try:
+        resolvers = _darwin_output('/usr/sbin/scutil', '--dns')
+    except OSError:
+        resolvers = ''  # A public fallback will still use only the bound physical interface.
+    rows = []
+    for dev, defaults in routes.items():
+        if not addresses.get(dev):
+            continue
+        try:
+            idx = socket.if_nametoindex(dev)
+        except OSError:
+            continue  # The adapter disappeared between snapshots.
+        if idx > 0:
+            rows.append(dict(index=idx, name=dev, description=ports[dev], routes=defaults,
+                             addresses=addresses[dev], dns=_darwin_dns(resolvers, dev, idx)))
+    return rows
+
+
+def _bind_interface(sock, family, index):
+    ipv4 = family == socket.AF_INET
+    if sys.platform == 'darwin':
+        if index <= 0:
+            raise OSError('Invalid physical interface index.')  # Zero would unbind the socket.
+        # Darwin expects the native unsigned interface index for both BOUND_IF options.
+        option = getattr(socket, 'IP_BOUND_IF', 25) if ipv4 else getattr(socket, 'IPV6_BOUND_IF', 125)
+        value = struct.pack('=I', index)
+    elif sys.platform == 'win32':
+        option = getattr(socket, 'IP_UNICAST_IF' if ipv4 else 'IPV6_UNICAST_IF', 31)
+        value = struct.pack('!I' if ipv4 else '=I', index)
+    else:
+        raise OSError(_UNSUPPORTED_PLATFORM)
+    sock.setsockopt(socket.IPPROTO_IP if ipv4 else socket.IPPROTO_IPV6, option, value)
 
 
 def _ip(value):
@@ -148,19 +308,16 @@ class DirectRoute:
         try:
             sock.settimeout(timeout)
             if self.index is not None:
-                # Winsock 的 IPv4 接口索引用网络字节序，IPv6 使用主机字节序。
                 if family == socket.AF_INET:
                     if not self.ipv4:
                         raise OSError("选定物理网卡没有可用的 IPv4 路由和地址。")
-                    sock.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_UNICAST_IF", 31),
-                                    struct.pack("!I", self.index))
+                    _bind_interface(sock, family, self.index)
                     sock.bind((self.ipv4, 0))
                 else:
                     local = self.ipv6_link if dest.is_link_local else self.ipv6
                     if not local:
                         raise OSError("选定物理网卡没有适用的 IPv6 路由和地址。")
-                    sock.setsockopt(socket.IPPROTO_IPV6, getattr(socket, "IPV6_UNICAST_IF", 31),
-                                    struct.pack("=I", self.index))
+                    _bind_interface(sock, family, self.index)
                     sock.bind((local, 0, 0, self.index if dest.is_link_local else 0))
                     if dest.is_link_local:
                         scope = self.index
@@ -172,10 +329,13 @@ class DirectRoute:
 
 
 def list_physical_routes(custom_dns: list[str] | None = None) -> list[DirectRoute]:
-    if custom_dns and (len(custom_dns) > 4 or any(_ip(s).is_unspecified or _ip(s).is_multicast or _ip(s).is_loopback for s in custom_dns)):
+    darwin = sys.platform == 'darwin'
+    if custom_dns and (len(custom_dns) > 4 or any(ip.is_unspecified or ip.is_multicast or ip.is_loopback
+            or darwin and _darwin_host_ip(str(ip)) is None for ip in map(_ip, custom_dns))):
         raise ValueError("指定的物理网卡 DNS 地址无效。")
     matches = []
-    for a in _windows_adapters():
+    adapters = _darwin_adapters if darwin else _windows_adapters
+    for a in adapters():
         idx, name = int(a["index"]), str(a["name"])
         metrics, gateways = {}, {}
         for r in a["routes"]:
@@ -207,6 +367,8 @@ def list_physical_routes(custom_dns: list[str] | None = None) -> list[DirectRout
             if (ip.version == 4 and v4) or (ip.version == 6 and (v6_link if ip.is_link_local else v6)):
                 if str(ip) not in dns:
                     dns.append(str(ip))
+        if darwin and not dns and not custom_dns:
+            dns = [s for s in _PUBLIC_DNS if (v4 if _ip(s).version == 4 else v6)]
         family = socket.AF_INET if v4 else socket.AF_INET6
         matches.append(DirectRoute(idx, name, v4, v6, v6_link, tuple(dns), str(a.get('description', '')), gateways[family], metrics[family]))
     return sorted(matches, key=lambda r: (not bool(r.ipv4), r.metric, r.index))

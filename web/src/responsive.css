@@ -31,6 +31,7 @@
   .titlebar { grid-template-columns: max-content minmax(0, 1fr) max-content; }
   .client-switch { justify-self: center; }
   .client-switch button { padding-inline: 6px; }
+  .titlebar.platform-mac .account-pill .pill-text,
   .title-actions:has(.window-buttons) .account-pill .pill-text { display: none; }
   .title-actions {
     gap: 4px;

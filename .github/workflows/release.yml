@@ -1,37 +1,38 @@
-name: Windows Release
+name: Release
 
-on:
+'on':
   push:
     tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag, for example v1.0.0'
+        description: 'Existing release tag, for example v1.1.6'
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: windows-release-${{ inputs.tag || github.ref_name }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  PYTHONUTF8: '1'
+  npm_config_logs_max: '0'
+  npm_config_update_notifier: 'false'
+
 jobs:
-  release:
+  build-windows:
     runs-on: windows-latest
     defaults:
       run:
         shell: pwsh
-    env:
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-      PYTHONUTF8: '1'
-      npm_config_logs_max: '0'
-      npm_config_update_notifier: 'false'
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -42,7 +43,7 @@ jobs:
       - name: Validate release tag and isolate fixtures
         run: |
           $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
-          if ($env:RELEASE_TAG -cne "v$version" -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Tag must match the stable package version.' }
+          if ($env:RELEASE_TAG -cne "v$version" -or $version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Tag must match the stable package version.' }
           # Keep fixture paths in the runner's native TEMP spelling (which can be an 8.3 alias).
           $root = Join-Path $env:TEMP "phuket-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           foreach ($entry in @{PHUKET_SWITCH_USER_HOME='home'; PHUKET_SWITCH_HOME='db'; PLUGIN_DATA='plugin-data'}.GetEnumerator()) {
@@ -61,44 +62,155 @@ jobs:
         run: npm run dist:win
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-      - name: Publish and verify a single GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
+      - name: Verify Windows assets
+        id: assets
         run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $releaseTag = $env:RELEASE_TAG
-          $version = $releaseTag.Substring(1)
-          $assets = @(
+          $version = $env:RELEASE_TAG.Substring(1)
+          $paths = @(
             "release/Phuket.Switch.Setup.$version.exe"
             "release/Phuket.Switch.Setup.$version.exe.blockmap"
             'release/latest.yml'
             "release/Phuket.Switch.$version.exe"
           )
-          foreach ($asset in $assets) {
+          foreach ($asset in $paths) {
             if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Missing release file: $asset" }
           }
+          'paths<<END' >> $env:GITHUB_OUTPUT
+          $paths >> $env:GITHUB_OUTPUT
+          'END' >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: ${{ steps.assets.outputs.paths }}
+          if-no-files-found: error
 
-          function Get-TagReleases {
-            $pages = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp | ConvertFrom-Json -NoEnumerate
-            foreach ($page in $pages) { $page | Where-Object { $_.tag_name -ceq $releaseTag } }
-          }
-          $existing = @(Get-TagReleases | Sort-Object -Property created_at, id -Descending)
-          foreach ($duplicate in ($existing | Select-Object -Skip 1)) {
-            Write-Host "Deleting duplicate release $($duplicate.id) for $releaseTag; keeping $($existing[0].id)."
-            gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/releases/$($duplicate.id)"
-          }
-          if ($existing.Count -gt 0) {
-            gh release edit $releaseTag --title "Phuket Switch $releaseTag" --notes-file CHANGELOG.md --draft=false --prerelease=false
-            gh release upload $releaseTag @assets --clobber
-          } else {
-            gh release create $releaseTag @assets --title "Phuket Switch $releaseTag" --notes-file CHANGELOG.md --verify-tag
-          }
+  build-macos:
+    runs-on: macos-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Validate release tag and isolate fixtures
+        run: |
+          version=$(node -p "require('./package.json').version")
+          stable='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ "$RELEASE_TAG" != "v$version" || ! "$version" =~ $stable ]]; then
+            echo 'Tag must match the stable package version.' >&2; exit 1
+          fi
+          root="$RUNNER_TEMP/phuket-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$root/home" "$root/db" "$root/plugin-data" "$root/tmp"
+          root=$(cd "$root" && pwd -P)
+          {
+            echo "PHUKET_SWITCH_USER_HOME=$root/home"
+            echo "PHUKET_SWITCH_HOME=$root/db"
+            echo "PLUGIN_DATA=$root/plugin-data"
+            echo "TMPDIR=$root/tmp"
+          } >> "$GITHUB_ENV"
+      - run: npm ci
+      - run: node scripts/api-contract.mjs --check
+      - run: npm run typecheck
+      - run: python3 -m py_compile direct/direct_dns.py direct/direct_net.py direct/direct_bridge.py direct/direct_torrent.py direct/direct_download.py subagent/astra_mcp_server.py
+      - run: python3 -m unittest discover -s direct -p "test_*.py" -v
+      - run: python3 -m unittest discover -s subagent -p "test_*.py" -v
+      - run: npm test
+      - name: Build macOS disk images and archives
+        run: npm run dist:mac
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: Verify macOS assets
+        id: assets
+        run: |
+          version=${RELEASE_TAG#v}
+          paths=(
+            "release/Phuket.Switch.$version-arm64.dmg"
+            "release/Phuket.Switch.$version-x64.dmg"
+            "release/Phuket.Switch.$version-arm64.zip"
+            "release/Phuket.Switch.$version-x64.zip"
+          )
+          for asset in "${paths[@]}"; do
+            [[ -f "$asset" ]] || { echo "Missing release file: $asset" >&2; exit 1; }
+          done
+          {
+            echo 'paths<<END'
+            printf '%s\n' "${paths[@]}"
+            echo 'END'
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: ${{ steps.assets.outputs.paths }}
+          if-no-files-found: error
 
-          if (@(Get-TagReleases).Count -ne 1) { throw "Expected exactly one release for $releaseTag after publishing." }
-          $published = gh release view $releaseTag --json assets | ConvertFrom-Json
-          foreach ($asset in $assets) {
-            $name = Split-Path -Leaf $asset
-            if ($published.assets.name -cnotcontains $name) { throw "Release $releaseTag is missing asset: $name" }
+  publish:
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-macos]
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: release/
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-macos
+          path: release/
+      - name: Publish and verify a single GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=$(jq -er '.version' package.json)
+          assets=(
+            "release/Phuket.Switch.Setup.$version.exe"
+            "release/Phuket.Switch.Setup.$version.exe.blockmap"
+            'release/latest.yml'
+            "release/Phuket.Switch.$version.exe"
+            "release/Phuket.Switch.$version-arm64.dmg"
+            "release/Phuket.Switch.$version-x64.dmg"
+            "release/Phuket.Switch.$version-arm64.zip"
+            "release/Phuket.Switch.$version-x64.zip"
+          )
+          for asset in "${assets[@]}"; do
+            [[ -f "$asset" ]] || { echo "Missing release file: $asset" >&2; exit 1; }
+          done
+
+          tag_releases() {
+            gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
+              jq -c --arg tag "$RELEASE_TAG" '[.[][] | select(.tag_name == $tag)] | sort_by(.created_at, .id) | reverse'
           }
+          existing=$(tag_releases)
+          while read -r id; do
+            gh api --method DELETE "repos/$GH_REPO/releases/$id"
+          done < <(jq -r '.[1:][].id' <<< "$existing")
+
+          metadata=(--title "Phuket Switch $RELEASE_TAG" --notes-file CHANGELOG.md)
+          if [[ $(jq 'length' <<< "$existing") == 0 ]]; then
+            gh release create "$RELEASE_TAG" --verify-tag --draft "${metadata[@]}"
+          fi
+          gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+          gh release edit "$RELEASE_TAG" "${metadata[@]}" --draft=false --prerelease=false
+
+          tag_releases | jq -e 'length == 1' > /dev/null || { echo "Expected exactly one release for $RELEASE_TAG" >&2; exit 1; }
+          published=$(gh release view "$RELEASE_TAG" --json assets)
+          for asset in "${assets[@]}"; do
+            name=${asset##*/}
+            jq -e --arg name "$name" 'any(.assets[]; .name == $name)' <<< "$published" > /dev/null || { echo "Missing published asset: $name" >&2; exit 1; }
+          done

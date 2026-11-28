@@ -17,23 +17,24 @@ export function downloadRouteArgs(route: DownloadRoute) {
 }
 
 // This command is user-facing Markdown. The probe passes an argv array directly, never a shell string.
-function literal(s: string) {
+function literal(s: string, platform: NodeJS.Platform) {
   if (/[\x00-\x1f\x7f]/.test(s)) throw bad('Cannot render a control character in a command.');
-  if (process.platform === 'win32') return '"'+s.replace(/["`$\u2018-\u201e]/g, c => '`'+c)+'"';
+  if (platform === 'win32') return '"'+s.replace(/["`$\u2018-\u201e]/g, c => '`'+c)+'"';
   return '"'+s.replace(/["`$\\]/g, c => '\\'+c)+'"';
 }
-export function renderDirectDownloadRule(config: DirectDownloadConfig, paths: { script: string }, effectiveBypass: DownloadRoute, executable?: string | null) {
-  const python = executable ? (process.platform === 'win32' ? '& ' : '') + literal(executable) : 'python';
+export function renderDirectDownloadRule(config: DirectDownloadConfig, paths: { script: string }, effectiveBypass: DownloadRoute, executable?: string | null, platform = process.platform) {
+  const win = platform === 'win32', quote = (s: string) => literal(s, platform);
+  const python = executable ? (win ? '& ' : '') + quote(executable) : win ? 'python' : 'python3';
   const args = [...downloadRouteArgs(effectiveBypass), '-c', String(config.connections), '--retries', String(config.retries),
     ...(config.maxRate ? ['--max-rate', config.maxRate] : []), ...(config.resume ? [] : ['--no-resume'])];
-  const flags = args.map(a => a.startsWith('--interface=') ? '--interface='+literal(a.slice('--interface='.length)) : a).join(' ');
+  const flags = args.map(a => a.startsWith('--interface=') ? '--interface='+quote(a.slice('--interface='.length)) : a).join(' ');
   return [DIRECT_DOWNLOAD_START, '## File downloads', '',
     'For requested HTTP(S) files, archives and models, use the Phuket Switch downloader instead of curl, wget or Invoke-WebRequest.',
-    effectiveBypass.mode === 'physical-nic' ? 'Bind to the Windows physical NIC to bypass app proxies and VPN/TUN routes. If unavailable, report the error.'
+    effectiveBypass.mode === 'physical-nic' ? 'Bind to the physical network interface to bypass app proxies and VPN/TUN routes. If unavailable, report the error.'
       : 'Use the system route without app proxies. OS routing, including VPN/TUN, still applies.', '',
     'Keep the configured flags. Replace URL and the output directory with the actual values:',
-    '```'+(process.platform === 'win32' ? 'powershell' : 'sh'),
-    `${python} -u ${literal(paths.script)} ${flags} -d "downloads" --json "URL"`, '```', '',
+    '```'+(win ? 'powershell' : 'sh'),
+    `${python} -u ${quote(paths.script)} ${flags} -d "downloads" --json "URL"`, '```', '',
     '- Inspect first: `--info --json` (no payload file).',
     '- Resume is on by default; `--no-resume` restarts. `-c N` sets parallel HTTP connections.',
     '- Batch: `-i urls.txt -j 3 -d "downloads"` (one URL per line).',

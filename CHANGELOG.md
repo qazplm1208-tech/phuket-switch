@@ -1,4 +1,21 @@
-# Phuket Switch v1.1.5 · 2026-11-27
+# Phuket Switch v1.1.6 · 2026-11-29
+
+- **macOS 原生适配（Apple Silicon `arm64` / Intel `x64`）**：标题栏使用原生红绿灯（`hiddenInset`），App / Edit / Window 菜单支持原生快捷键。新增 1024×1024 Dock 图标与 Retina 菜单栏模板图标，左键点击菜单栏图标即可打开菜单。更新检查按架构匹配 DMG 或 ZIP。
+  - **物理网卡与代理**：通过 `networksetup`、`netstat`、`ifconfig` 和 `scutil --dns` 识别网卡、路由与 DNS，使用 `IP_BOUND_IF` / `IPV6_BOUND_IF` 绑定物理网卡；通过 `scutil --proxy` 发现系统代理。
+  - **Python 与下载器**：自动探测 Homebrew、Python.org 和 pyenv 安装的 Python 3.10+；直连下载器提供 POSIX 启动脚本 `phuket-dl`。
+- **PhuketAI 会话标识修复（Astra MCP v1.6.1）**：内置子代理、本地代理（含协议转换）、连通性诊断与测速实验室调用 PhuketAI 官方域名的 `/v1/responses` 时，在 `client_metadata` 中附带稳定的 `session_id` / `thread_id`，修复 `cyber_session_identity_required`（HTTP 400）。第三方 OpenAI 兼容站点不受影响；同时增强错误码脱敏，改善 macOS 路径与 Shell 兼容性。
+
+## 下载与更新
+
+Windows x64 安装版：**`Phuket.Switch.Setup.1.1.6.exe`**；便携版：**`Phuket.Switch.1.1.6.exe`**。安装版可在「扩展与设置 → 偏好设置 → 软件更新」检查更新；便携版请从[官方发布页](https://github.com/qazplm1208-tech/phuket-switch/releases)下载后手动替换。
+
+macOS：Apple Silicon 选 `Phuket.Switch.1.1.6-arm64.dmg` 或 `Phuket.Switch.1.1.6-arm64.zip`；Intel 选 `Phuket.Switch.1.1.6-x64.dmg` 或 `Phuket.Switch.1.1.6-x64.zip`。退出旧版后，将新应用放入「应用程序」。macOS 包未签名；若首次打开被拦截，请先核实来自官方发布页，再到「系统设置 → 隐私与安全性」允许打开。若仍受隔离标记限制，可运行 `xattr -cr "/Applications/Phuket Switch.app"` 后重新打开。
+
+已有子代理部署请在「子代理」页选中原客户端，点击「部署到所选客户端」，即可同步 Astra MCP v1.6.1。
+
+---
+
+## Phuket Switch v1.1.5 · 2026-11-27
 
 - **子代理 1M 上下文与动态调整**：内置 Astra MCP 服务升级为 **v1.6.0**。会话上下文默认仍为 272K，最高可设为 **1M（1,000,000 词元）**；配置面板新增 `400K` 和 `1M` 快捷预设。主模型可在 `astra_run_task` 或 `astra_spawn_worker` 中传入 `max_context_tokens` 指定会话上限。子代理也可通过 `compact_context(action="set_limit", max_context_tokens=...)` 实时调整当前会话上限，自动压缩的触发阈值随之重算。
 - **独立「用量」页面**：左侧导航新增「用量」，按来源分别统计：
@@ -6,7 +23,7 @@
   - **本地代理**：汇总最近 1,000 条本地请求日志的输入、输出和缓存 Token，以及平均耗时与首字延迟。缓存命中率仅统计有缓存读数的请求，按输入 Token 加权。
   - **子代理**：从本地快照只读汇总各会话及模型的累计 Token 和缓存命中率，列出会话上下文占比、压缩次数与最近的后台 Worker 记录。Worker 用量不重复计入总量。
 
-## 下载与更新
+### 下载与更新
 
 Windows x64 安装版：**`Phuket.Switch.Setup.1.1.5.exe`**；便携版：**`Phuket.Switch.1.1.5.exe`**。安装版可在「扩展与设置 → 偏好设置 → 软件更新」检查更新；便携版请从[官方发布页](https://github.com/qazplm1208-tech/phuket-switch/releases)下载后手动替换。
 

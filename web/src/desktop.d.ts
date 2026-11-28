@@ -1,5 +1,5 @@
 export interface DesktopUpdateState {
-  mode: 'nsis' | 'portable' | 'dev';
+  mode: 'nsis' | 'portable' | 'dmg' | 'dev';
   status: 'idle' | 'checking' | 'not-available' | 'available' | 'downloading' | 'downloaded' | 'error';
   currentVersion: string;
   checkedAt?: string;
@@ -17,6 +17,7 @@ declare global {
   interface Window {
     phuketDesktop?: {
       isElectron: boolean;
+      platform?: string;
       appVersion: string;
       getVersion(): Promise<string>;
       updater?: {

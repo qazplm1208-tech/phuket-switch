@@ -4,10 +4,11 @@ const speeds = [
   ['ultrafast', 'ultrafast', '⚡⚡ 速度：UltraFast（Pro500 ultrafast）'],
 ];
 
-export function createTray({ dialog, Menu, nativeImage, Tray, iconPath, request, showWindow, quit, notify, updater, openUpdates }) {
-  const tray = new Tray(nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 }));
+export function createTray({ dialog, Menu, nativeImage, Tray, iconPath, isMac = false, trayIconPath = iconPath, request, showWindow, quit, notify, updater, openUpdates }) {
+  const image = nativeImage.createFromPath(trayIconPath);
+  if (isMac) image.setTemplateImage(true);
+  const tray = new Tray(isMac ? image : image.resize({ width: 16, height: 16 }));
   tray.setToolTip('Phuket Switch');
-  tray.on('click', showWindow);
 
   let pending = Promise.resolve(), openSequence = 0;
   function change(topic, write) {
@@ -19,7 +20,7 @@ export function createTray({ dialog, Menu, nativeImage, Tray, iconPath, request,
 
   // Build a new menu on every open: the web UI (or an independent backend) may
   // have changed either setting since the last click. Never show a stale checkmark.
-  tray.on('right-click', async () => {
+  async function openMenu() {
     const sequence = ++openSequence;
     await pending;
     const [fast, proxy] = await Promise.all([
@@ -50,6 +51,8 @@ export function createTray({ dialog, Menu, nativeImage, Tray, iconPath, request,
       ...(openUpdates ? [{ label: updateLabel, click: openUpdates }] : []),
       { label: '退出 Phuket Switch', click: quit },
     ]));
-  });
+  }
+  tray.on('click', isMac ? openMenu : showWindow);
+  tray.on('right-click', openMenu);
   return tray;
 }

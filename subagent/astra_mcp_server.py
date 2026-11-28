@@ -42,7 +42,7 @@ from typing import Any
 # ---------------------------------------------------------------------------
 
 SERVER_NAME = "gpt-astra-subagent"
-SERVER_VERSION = "1.6.0"
+SERVER_VERSION = "1.6.1"
 DEFAULT_MODEL = os.environ.get("ASTRA_MODEL", "gpt-6.2-astra").strip() or "gpt-6.2-astra"
 LOCKED_MODEL = DEFAULT_MODEL  # v1.2 import/patch compatibility
 _STARTUP_MODEL = DEFAULT_MODEL
@@ -193,8 +193,8 @@ def resolve_api_key() -> str:
         except OSError:
             pass
     raise RuntimeError(
-        "ASTRA_API_KEY is not configured. Set the Windows User environment variable "
-        "ASTRA_API_KEY (or pass it in mcp_config.json env)."
+        "ASTRA_API_KEY is not configured. Set ASTRA_API_KEY in the server environment "
+        "or in mcp_config.json env."
     )
 
 
@@ -207,6 +207,11 @@ def _find_shell() -> list[str]:
         if ps:
             return [ps, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
         return ["cmd.exe", "/c"]
+    if sys.platform == "darwin":
+        for shell in ("/bin/bash", "/bin/zsh"):
+            if os.access(shell, os.X_OK):
+                return [shell, "-lc"]
+        return ["/bin/sh", "-lc"]
     bash = shutil.which("bash")
     return [bash or "/bin/sh", "-lc"]
 
@@ -578,7 +583,7 @@ class ToolExecutor:
                 with fp.open("r", encoding="utf-8", errors="ignore") as f:
                     for lineno, line in enumerate(f, start=1):
                         if regex.search(line):
-                            rel = fp.relative_to(self.root).as_posix() if str(fp).startswith(str(self.root)) else str(fp)
+                            rel = fp.relative_to(self.root).as_posix() if fp.is_relative_to(self.root) else str(fp)
                             matches.append(f"{rel}:{lineno}: {line.strip()[:300]}")
                             if len(matches) >= max_matches:
                                 return
@@ -959,6 +964,30 @@ def _api_request(protocol, model, payload, logger, cache_key=None):
 _transport_slots = threading.BoundedSemaphore(16)
 
 
+def _http_error_code(detail: str, req=None) -> str:
+    try:
+        parsed = json.loads(detail)
+    except ValueError:
+        return ""
+    err = parsed.get("error") if isinstance(parsed, dict) else None
+    code = err.get("code") if isinstance(err, dict) else None
+    if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", code):
+        return ""
+    # A provider can echo a valid-looking request credential even in the code field.
+    if req is not None:
+        for name, value in req.header_items():
+            if name.lower() in ("authorization", "x-api-key", "x-goog-api-key", "session_id"):
+                secret = value.removeprefix("Bearer ")
+                if secret and secret.casefold() in code.casefold():
+                    return ""
+    return code
+
+
+def _uses_phuket_client_metadata(base_url: str) -> bool:
+    host = (urlsplit(base_url).hostname or "").rstrip(".").lower()
+    return host in ("ai.pukitcore.com", "ai.phuketcore.com")
+
+
 def _exchange(req, protocol, model, logger):
     for attempt in range(len(API_RETRY_DELAYS) + 1):
         _check_cancelled()
@@ -983,7 +1012,8 @@ def _exchange(req, protocol, model, logger):
                 if exc.code == 400:
                     raise _ContextLengthError("HTTP 400: context length exceeded") from None
                 raise RuntimeError(f"HTTP {exc.code}: context length exceeded") from None
-            error = f"HTTP {exc.code} from {protocol} endpoint"
+            err_code = _http_error_code(detail, req)
+            error = f"HTTP {exc.code} from {protocol} endpoint" + (f" ({err_code})" if err_code else "")
             if exc.code not in (502, 503, 504):
                 raise RuntimeError(error) from None
         except TRANSIENT_TRANSPORT_ERRORS as exc:
@@ -1008,6 +1038,9 @@ def call_astra_responses_api(input_items, instructions="", tools=None, reasoning
     payload = {"model": model, "store": False, "stream": True, "input": history, "tools": tools or []}
     if prompt_cache_key:
         payload["prompt_cache_key"] = prompt_cache_key
+    if _uses_phuket_client_metadata(DEFAULT_BASE_URL):
+        identity = prompt_cache_key or str(uuid.uuid4())
+        payload["client_metadata"] = {"session_id": identity, "thread_id": identity}
     if reasoning_effort != "none":
         payload.update(reasoning={"effort": reasoning_effort}, include=["reasoning.encrypted_content"])
     return _api_request("openai-responses", model, payload, logger or (lambda _: None), prompt_cache_key)

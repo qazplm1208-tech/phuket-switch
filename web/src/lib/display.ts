@@ -9,6 +9,15 @@ import type {
   SystemApplyResult,
 } from '@shared/types';
 
+export const isMacElectron = () =>
+  typeof window !== 'undefined' && !!window.phuketDesktop?.isElectron && window.phuketDesktop?.platform === 'darwin';
+export const isMacPlatform = () =>
+  isMacElectron() || (typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent));
+
+export const nicLabels = (mac: boolean) => mac
+  ? { field: '物理网卡（Wi-Fi / 有线网卡）', auto: '自动选择（优先 IPv4、按路由优先级）', rank: '路由优先级' }
+  : { field: '物理网卡', auto: '自动选择（优先 IPv4、按跃点数）', rank: '跃点数' };
+
 export const NAV = [
   { path: '/', name: '供应商', icon: Layers2 },
   { path: '/groups', name: '分组与密钥', icon: KeyRound },

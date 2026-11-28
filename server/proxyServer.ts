@@ -7,7 +7,7 @@ import type { Request, Response as LocalResponse } from 'express';
 import { isAstraModel, isOnlyAstraGroup, isUltraFastGroup, providerModelNames } from '../shared/constants.js';
 import type { AppType, GptFastConfig, Provider, ProxyRequestLog, ProxySettings, ProxyStatus, ProxyTakeoverResult, ServiceTier } from '../shared/types.js';
 import type { SwitchDb } from './db.js';
-import { ApiError, bad, conflict, elapsed, isRecord, loopbackRequest, notApplied, now, redactRecognizable, stripV1, stripV1Beta } from './common.js';
+import { ApiError, bad, conflict, elapsed, isRecord, loopbackRequest, notApplied, now, redactRecognizable, stripV1, stripV1Beta, withPhuketResponsesIdentity } from './common.js';
 import { applyProvider, desktopModelNames, restoreBackup } from './configSync.js';
 import { astraDedicatedModels, fallbackCodexModels, hybridBase, missingAstraOnlyMessage, missingUltraFastMessage, parseVirtualSpeedModel, resolveAstraOnlyProvider, resolveRequestSpeedMode, resolveUltraFastProvider, rewriteResponses, speedMenuModels } from './fastMode.js';
 import { readJson } from './httpClient.js';
@@ -173,6 +173,7 @@ export class ProxyServer {
     }
     const anthropicApp: AnthropicApp = isDesktop ? 'claude-desktop' : 'claude';
     const anthropic = isDesktop || isClaude(route), responses = route === '/v1/responses', gptRequest = responses || route === '/v1/chat/completions';
+    const headerIdentity = req.get('session_id') || req.get('x-session-id') || req.get('x-thread-id') || req.get('conversation_id');
     const raw = req.method === 'GET' ? {} : req.body;
     if (!isRecord(raw) || raw.model !== undefined && (typeof raw.model !== 'string' || raw.model.length > 256 || /[\r\n]/.test(raw.model))) throw bad('Expected a JSON object and a valid model name.');
     const virtual = gptRequest ? parseVirtualSpeedModel(raw.model ?? '') : { baseModel: String(raw.model ?? '') };
@@ -250,11 +251,12 @@ export class ProxyServer {
           res.json({ input_tokens: Math.max(1, Math.ceil(Buffer.byteLength(prompt) / 4)) }); return;
         }
         const routedModel = target && !i ? baseModel : claudeModel(baseModel, p);
-        const body = translated ? (toClaude ? responsesToAnthropicRequest(input, routedModel) : anthropicToResponsesRequest(input, baseModel, p, cfg))
+        const outgoing = translated ? (toClaude ? responsesToAnthropicRequest(input, routedModel) : anthropicToResponsesRequest(input, baseModel, p, cfg))
           : gptRequest ? rewriteResponses(target ? { ...input, model: baseModel } : input, cfg, p, !!virtual.forcedMode || forcedMode === 'ultrafast', forcedMode)
           : anthropic ? { ...input, model: target ? routedModel : claudeModel(model, p) } : { ...input };
         const path = translated ? (toClaude ? '/v1/messages' : '/v1/responses') : upstreamOriginalUrl;
         const url = `${gemini ? stripV1Beta(p.baseUrl) : stripV1(p.baseUrl)}${path}`;
+        const body = req.method === 'POST' && !toClaude && (responses || translated) ? withPhuketResponsesIdentity(outgoing, url, headerIdentity) : outgoing;
         const endpoint = new URL(url);
         if (['localhost','127.0.0.1','[::1]'].includes(endpoint.hostname) && Number(endpoint.port || (endpoint.protocol === 'https:' ? 443 : 80)) === settings.port) throw conflict('A provider must not point back to the proxy.');
         const headers: Record<string, string> = toClaude ? {

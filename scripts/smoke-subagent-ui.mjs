@@ -127,6 +127,8 @@ async function exercise(temp) {
   }
 }
 async function renderer({ app, BrowserWindow, session }) {
+  const mac = process.platform === 'darwin';
+  const nicField = mac ? '物理网卡（Wi-Fi / 有线网卡）' : '物理网卡';
   const origin = process.env.PHUKET_UI_TEST_ORIGIN; assert.ok(origin && process.env.PHUKET_SWITCH_USER_HOME);
   await app.whenReady(); session.defaultSession.webRequest.onBeforeRequest((d, cb) => cb({ cancel: !d.url.startsWith(origin + '/') }));
   const w = new BrowserWindow({ show: false, width: 1060, height: 820, webPreferences: { sandbox: true, nodeIntegration: false, contextIsolation: true } });
@@ -228,7 +230,7 @@ async function renderer({ app, BrowserWindow, session }) {
     await wait("location.pathname==='/extensions' && location.hash==='#direct-download' && btn('AI 直连下载')?.getAttribute('aria-selected')==='true' && document.querySelectorAll('.direct-download input[type=checkbox]').length===7", 'direct download tab');
     assert.ok(await js("btn('写入脚本与规则').disabled && field('并行连接数（1–16）').value==='4' && field('重试次数（0–20）').value==='5'"));
     assert.equal(await js("btn('物理网卡直连（绕过代理 + TUN）').getAttribute('aria-pressed')"), 'true');
-    await wait("!!field('物理网卡')?.querySelector('option[value=\"Fixture Ethernet\"]')", 'saved offline download adapter');
+    await wait(`!!field(${JSON.stringify(nicField)})?.querySelector('option[value="Fixture Ethernet"]')`, 'saved offline download adapter');
     await click('仅跳过系统代理'); await click('选择已检测客户端');
     await wait("!btn('写入脚本与规则').disabled", 'detected download targets');
     const downloadTarget = name => `document.querySelector('.direct-download input[aria-label="选择 ${name}"]')`;
@@ -241,7 +243,7 @@ async function renderer({ app, BrowserWindow, session }) {
     assert.equal(await js("fetch('/api/direct-download').then(r=>r.json()).then(s=>s.scriptInstalled)"), false);
     await click('确认并写入'); await wait("!document.querySelector('dialog[open]') && document.querySelector('.direct-download').textContent.includes('已部署脚本') && !btn('移除所选').disabled && !!btn('移除全部')", 'deployed downloader');
     const paths = await js("fetch('/api/direct-download').then(r=>r.json()).then(s=>[s.scriptPath,s.cmdPath])");
-    for (const [i,label] of ['复制Python 脚本路径','复制Windows 启动器路径'].entries()) {
+    for (const [i,label] of ['复制Python 脚本路径', mac ? '复制macOS 启动器路径' : '复制Windows 启动器路径'].entries()) {
       await js(`document.querySelector('[aria-label="${label}"]').click()`); assert.equal(await js('window.copied'), paths[i]);
     }
     await js("[...document.querySelectorAll('.direct-download summary')].find(s=>s.textContent.startsWith('AI 规则预览')).click()");
@@ -328,7 +330,11 @@ async function renderer({ app, BrowserWindow, session }) {
     await set('凭据选择','new'); assert.ok(await js("field('API 密钥').value==='' && field('API 密钥').type==='password'")); await set('凭据选择','saved');
     await click('OpenRouter'); assert.equal(await js("field('新地址 API 密钥')?.value"), '');
     await set('密钥存储方式','user-env'); await js("document.querySelector('input[aria-label=\"选择 Codex\"]').click()");
-    await set('新地址 API 密钥', 'new-origin-only'); await click('改用独立 MCP 密钥存储（mcp-env）');
+    await set('新地址 API 密钥', 'new-origin-only');
+    if (mac) {
+      assert.ok(!await js("!!btn('改用独立 MCP 密钥存储（mcp-env）')"));
+      await set('密钥存储方式','mcp-env');
+    } else await click('改用独立 MCP 密钥存储（mcp-env）');
     assert.ok(await js("field('密钥存储方式').value==='mcp-env' && field('新地址 API 密钥').value==='new-origin-only'"));
     await set('默认子代理模型','new-model'); await wait("document.querySelector('.subagent-harness .badge.amber')?.textContent.includes('my-custom:8b')", 'drift badge');
     for (const [width,theme] of [[920,'light'],[440,'dark']]) {
@@ -345,8 +351,8 @@ async function renderer({ app, BrowserWindow, session }) {
     await js("document.querySelector('.sidebar a[href=\"/proxy\"]').click()");
     await wait("document.querySelector('.direct-shortcut .badge')?.textContent==='未启用'", 'direct shortcut');
     await click('详细设置');
-    await wait("location.hash==='#preferences' && field('物理网卡')?.value==='Fixture Ethernet'", 'offline adapter');
-    assert.ok(await js("field('物理网卡').selectedOptions[0].textContent.includes('未检测到')"));
+    await wait(`location.hash==='#preferences' && field(${JSON.stringify(nicField)})?.value==='Fixture Ethernet'`, 'offline adapter');
+    assert.ok(await js(`field(${JSON.stringify(nicField)}).selectedOptions[0].textContent.includes('未检测到')`));
     const dnsField = 'DNS 服务器（可选）';
     await set(dnsField, 'invalid.invalid'); await click('保存网卡与 DNS');
     await wait("document.querySelector('.toast-stack').textContent.includes('DNS 服务器必须是 IPv4 或 IPv6 地址')", 'DNS validation');

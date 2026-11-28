@@ -1,6 +1,6 @@
 {
   "name": "phuket-switch",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "repository": {
     "type": "git",
     "url": "https://github.com/qazplm1208-tech/phuket-switch.git"
@@ -62,6 +62,21 @@
         }
       ]
     },
+    "mac": {
+      "icon": "electron/icon-mac.png",
+      "category": "public.app-category.developer-tools",
+      "identity": null,
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "target": [
+        { "target": "dmg", "arch": ["arm64", "x64"] },
+        { "target": "zip", "arch": ["arm64", "x64"] }
+      ],
+      "artifactName": "Phuket.Switch.${version}-${arch}.${ext}"
+    },
+    "dmg": {
+      "artifactName": "Phuket.Switch.${version}-${arch}.${ext}"
+    },
     "portable": {
       "artifactName": "Phuket.Switch.${version}.${ext}"
     },
@@ -87,6 +102,7 @@
   "scripts": {
     "dev": "concurrently --kill-others --names server,web \"tsx watch server/index.ts\" \"vite\"",
     "build": "tsc -p tsconfig.server.json && vite build",
+    "dist:mac": "npm run build && electron-builder --mac --publish never",
     "dist:win": "npm run build && electron-builder --win --publish never",
     "dist:win:publish": "npm run build && electron-builder --win --publish always",
     "start": "node dist/server/index.js",

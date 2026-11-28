@@ -1,8 +1,8 @@
 # Phuket Switch
 
-**v1.1.5 · Windows x64**　[下载正式版](https://github.com/qazplm1208-tech/phuket-switch/releases/latest) · [更新日志](CHANGELOG.md) · [本地 API](shared/api-contract.md)
+**v1.1.6 · Windows x64 / macOS arm64（Apple Silicon）与 x64（Intel）**　[下载正式版](https://github.com/qazplm1208-tech/phuket-switch/releases/latest) · [更新日志](CHANGELOG.md) · [本地 API](shared/api-contract.md)
 
-Phuket Switch 是面向 [PhuketAI](https://ai.pukitcore.com) 的 Windows 桌面工作台。在本机管理供应商、切换客户端、接管代理、检查分组额度与渠道状态；也可为不同工具配置自己的兼容端点。桌面应用版本与内置 Astra MCP 服务版本分别维护。
+Phuket Switch 是面向 [PhuketAI](https://ai.pukitcore.com) 的 Windows 和 macOS 桌面工作台。在本机管理供应商、切换客户端、接管代理、检查分组额度与渠道状态；也可为不同工具配置自己的兼容端点。桌面应用版本与内置 Astra MCP 服务版本分别维护。
 
 ## 安装与更新
 
@@ -10,12 +10,16 @@ Phuket Switch 是面向 [PhuketAI](https://ai.pukitcore.com) 的 Windows 桌面�
 
 | 发行包 | 首次使用 | 之后怎样更新 |
 | --- | --- | --- |
-| `Phuket.Switch.Setup.1.1.5.exe`（NSIS 安装版） | 运行安装向导，选择目录，使用开始菜单或桌面快捷方式启动 | 在「扩展与设置 → 偏好设置 → 软件更新」检查并下载。下载完成后可确认重启安装，也可留待下次正常退出时安装。 |
-| `Phuket.Switch.1.1.5.exe`（便携版） | 将单文件放到可写目录，直接运行，无需安装 | 同一面板会显示新版说明和下载入口。下载后退出旧程序，再手动替换；不会自动覆盖运行中的文件。 |
+| `Phuket.Switch.Setup.1.1.6.exe`（NSIS 安装版） | 运行安装向导，选择目录，使用开始菜单或桌面快捷方式启动 | 在「扩展与设置 → 偏好设置 → 软件更新」检查并下载。下载完成后可确认重启安装，也可留待下次正常退出时安装。 |
+| `Phuket.Switch.1.1.6.exe`（便携版） | 将单文件放到可写目录，直接运行，无需安装 | 同一面板会显示新版说明和下载入口。下载后退出旧程序，再手动替换；不会自动覆盖运行中的文件。 |
+| `Phuket.Switch.1.1.6-arm64.dmg` / `Phuket.Switch.1.1.6-x64.dmg`（macOS） | Apple Silicon 选 `arm64`，Intel 选 `x64`。打开磁盘映像，将 Phuket Switch 拖到「应用程序」。 | 「软件更新」会在浏览器中打开对应架构的新版下载；退出旧版后手动替换应用。 |
+| `Phuket.Switch.1.1.6-arm64.zip` / `Phuket.Switch.1.1.6-x64.zip`（macOS） | 选择同架构的 ZIP，解压后把 `.app` 移到「应用程序」。 | 与 DMG 相同，不会在后台安装。 |
 
-桌面版自带 Electron 和后端。子代理、物理网卡直连和 AI 下载脚本需要 Python 3.10+；仅让桌面后端跳过系统代理不需要 Python。便携指程序免安装，业务数据默认仍在当前用户的 `~/.phuket-switch/`。首次运行可在「供应商」添加兼容端点，或先登录 PhuketAI 选择分组密钥；预览 Diff 后再决定是否写入客户端。关闭窗口会收起到托盘，**退出 Phuket Switch** 才会关闭自有后台。
+macOS 包未做 Developer ID 签名或公证。若 Gatekeeper 阻止首次打开，请先确认应用来自上述官方 Release，再到「系统设置 → 隐私与安全性」允许打开。仍受隔离标记限制时，可仅对已核实来源的应用运行 `xattr -cr "/Applications/Phuket Switch.app"` 后重新打开，无需关闭系统 Gatekeeper。
 
-安装版与便携版均可关闭「启动时自动检查更新」。检查使用公开 GitHub Releases，不需要 GitHub Token，也不发送 PhuketAI 凭据。启动检查失败不会弹错；手动检查可重试。安装包未做 Windows 代码签名，更新器使用 `latest.yml` 中的 SHA-512 校验安装包完整性；这不等同于发布者签名。不要从转载站或第三方更新源安装。安装或替换前请先完成本地代理上的活跃请求。
+桌面版自带 Electron 和后端。子代理、物理网卡直连和 AI 下载脚本需要 Python 3.10+；macOS 可用 Homebrew 安装：`brew install python@3.13`。若未自动检测到，在子代理高级选项中填写 `command -v python3.13` 返回的绝对路径。仅让桌面后端跳过系统代理不需要 Python。便携指程序免安装，业务数据默认仍在当前用户的 `~/.phuket-switch/`。首次运行可在「供应商」添加兼容端点，或先登录 PhuketAI 选择分组密钥；预览 Diff 后再决定是否写入客户端。关闭窗口会收起到托盘，**退出 Phuket Switch** 才会关闭自有后台。
+
+所有桌面发行包均可关闭「启动时自动检查更新」。检查使用公开 GitHub Releases，不需要 GitHub Token，也不发送 PhuketAI 凭据。启动检查失败不会弹错；手动检查可重试。安装包未做 Windows 代码签名，更新器使用 `latest.yml` 中的 SHA-512 校验安装包完整性；这不等同于发布者签名。不要从转载站或第三方更新源安装。安装或替换前请先完成本地代理上的活跃请求。
 
 ## 能力一览
 
@@ -24,14 +28,14 @@ Phuket Switch 是面向 [PhuketAI](https://ai.pukitcore.com) 的 Windows 桌面�
 | 六类客户端 | Claude Code、Codex、Claude Desktop、Gemini CLI、Antigravity、Grok / 国产（GPT 原生）。统一管理供应商、模型和密钥；按各客户端能力预览并应用配置。PhuketAI Gemini 分组也可添加为 Claude Code 或 Claude Desktop 供应商，通过 Anthropic Messages 使用该组的 Gemini 模型。 |
 | 本地代理 | 按客户端接管、故障转移、模型路由、标准 / Fast / UltraFast 与 Codex 目录同步；Anthropic Messages ↔ OpenAI Responses 的 JSON / SSE 转换，Gemini 原生转发。 |
 | Astra 分流 | 默认关闭。在 Codex 速度栏选择「一键配置并启用 Only astra」可复用或新建分组密钥并开启代理接管。标准 / Fast 的 Astra 模型优先使用 Only astra（分组 155，参考倍率 0.08x）；其他模型仍走当前分组，UltraFast 仍走 Pro500 ultrafast。 |
-| 网络直连 | 默认关闭。「扩展与设置 → 偏好设置」可绑定 Windows 物理网卡、自选 DNS 并测试直连；也可仅跳过 HTTP 代理，沿用系统路由。在「本地代理」可快速开关，子代理需重新应用才会同步。 |
+| 网络直连 | 默认关闭。「扩展与设置 → 偏好设置」可绑定 Windows 或 macOS 物理网卡（Wi-Fi / 有线网卡）、自选 DNS 并测试直连；也可仅跳过 HTTP 代理，沿用系统路由。在「本地代理」可快速开关，子代理需重新应用才会同步。 |
 | AI 直连下载 | 在「扩展与设置 → AI 直连下载」部署可选脚本，向七种 AI 客户端写入可单独移除的标记规则。支持 HTTP(S) 断点续传、并行分片、批量并发、`.torrent` / `magnet:`、哈希校验、限速、安全解压与元数据探测；可预览变更并从配置备份恢复。 |
 | PhuketAI 账号 | 密码 / Token / 桌面网页登录、双重认证、分组与密钥、余额与用量、充值与订单、兑换、渠道状态及连通性 / 测速诊断。 |
 | 用量 | 左侧「用量」页可按时段查看 PhuketAI 账户消耗与调用明细、查看本地代理请求的 Token 和延迟，或检查子代理会话的上下文占比与后台 Worker 记录。 |
-| 模型子代理 | Astra MCP **v1.6.0**；会话上下文默认 272K，可动态调整至 1M（1,000,000 词元）。OpenAI Responses、OpenAI Chat、Anthropic Messages、Gemini 原生四种协议。支持自定义模型、只读 / 编辑与会话恢复。默认 `max_steps=0`，直到任务完成；显式传正数可限步。后台启动并行 worker 返回的 `watch_command`（`--wait-worker`）后即可结束回合，完成时由宿主自动唤醒，无需主模型轮询。模型可主动分块压缩历史；默认保留最近 2 组交互，88% 阈值触发自动压缩。 |
+| 模型子代理 | Astra MCP **v1.6.1**；会话上下文默认 272K，可动态调整至 1M（1,000,000 词元）。OpenAI Responses、OpenAI Chat、Anthropic Messages、Gemini 原生四种协议。支持自定义模型、只读 / 编辑与会话恢复。默认 `max_steps=0`，直到任务完成；显式传正数可限步。后台启动并行 worker 返回的 `watch_command`（`--wait-worker`）后即可结束回合，完成时由宿主自动唤醒，无需主模型轮询。模型可主动分块压缩历史；默认保留最近 2 组交互，88% 阈值触发自动压缩。 |
 | 九种 Harness | Antigravity、Claude Code、Codex、Gemini CLI、Claude Desktop、Cursor、Windsurf、OpenCode、Cline。可按目标检测、预览、部署、验证握手及移除。 |
 | 扩展与生图 | MCP 服务、提示词预设、Skills 浏览；Codex / Claude 生图提示词适配；配置备份恢复和 CC-Switch 只读导入。 |
-| 软件更新 | 标题栏与托盘展示更新状态；NSIS 支持分块下载、校验及重启安装。便携版和 Electron 开发模式使用发布页下载；普通浏览器不调用本机安装接口。 |
+| 软件更新 | 标题栏与托盘展示更新状态；NSIS 支持分块下载、校验及重启安装。便携版、macOS 与 Electron 开发模式在浏览器中下载新版，找不到对应安装包时打开发布页；普通浏览器不调用本机安装接口。 |
 
 ## 架构与数据安全
 
@@ -43,7 +47,7 @@ Phuket Switch 是面向 [PhuketAI](https://ai.pukitcore.com) 的 Windows 桌面�
 
 ## 开发、测试与打包
 
-Windows 开发环境使用 **Node.js 24.x**、npm 和 **Python 3.13**（服务最低要求 3.10）。在 PowerShell 中进入仓库，**先隔离再运行**，以下环境变量仅影响当前终端和子进程：
+Windows 与 macOS 开发环境均使用 **Node.js 24.x**、npm 和 **Python 3.13**（服务最低要求 3.10）。在仓库目录中**先隔离再运行**。Windows 使用 PowerShell：
 
 ```powershell
 $fixture = Join-Path ([IO.Path]::GetTempPath()) ('phuket-test-' + [guid]::NewGuid())
@@ -58,9 +62,19 @@ $env:npm_config_update_notifier = 'false'
 npm.cmd ci
 ```
 
-`npm.cmd run dev` 启动前后端热更新。`npm.cmd run build` 构建 `dist/`；`npm.cmd run desktop:start` 启动桌面模式。如果首次开发运行缺少 Electron 可执行文件，可运行 `node node_modules/electron/install.js`。
+macOS 在单独的终端中准备测试目录：
 
-在**同一隔离终端**执行完整验证。测试使用临时目录和本地模拟上游，不需要真实 API 密钥或 GitHub 发布权限。设置 `PHUKET_SWITCH_USER_HOME` 后，Windows 用户环境变量操作不会写入真实注册表。
+```sh
+fixture=$(mktemp -d)
+trap 'rm -rf "$fixture"' EXIT
+export PHUKET_SWITCH_USER_HOME="$fixture/home" PHUKET_SWITCH_HOME="$fixture/db" PLUGIN_DATA="$fixture/plugin-data"
+mkdir -p "$PHUKET_SWITCH_USER_HOME" "$PHUKET_SWITCH_HOME" "$PLUGIN_DATA"
+npm ci
+```
+
+`npm run dev` 启动前后端热更新。`npm run build` 构建 `dist/`；`npm run desktop:start` 启动桌面模式。如果首次开发运行缺少 Electron 可执行文件，可运行 `node node_modules/electron/install.js`。
+
+在**同一隔离终端**执行完整验证。下例使用 PowerShell；macOS 将 `python` 替换为 `python3.13`，将 `npm.cmd` 替换为 `npm`。测试使用临时目录和本地模拟上游，不需要真实 API 密钥或 GitHub 发布权限。设置 `PHUKET_SWITCH_USER_HOME` 后，Windows 用户环境变量操作不会写入真实注册表。
 
 ```powershell
 python -m py_compile direct/direct_dns.py direct/direct_net.py direct/direct_bridge.py direct/direct_torrent.py direct/direct_download.py subagent/astra_mcp_server.py
@@ -73,6 +87,6 @@ npm.cmd run build
 node scripts/smoke-subagent-ui.mjs
 ```
 
-本地打包使用 `npm.cmd run dist:win`（`--publish never`，无需 `GH_TOKEN`）。`release/` 下应有两个 `.exe`、安装包的 `.blockmap` 和 `latest.yml`；`win-unpacked/resources/app-update.yml` 是内嵌更新源配置，不是需要单独上传的安装包。
+本地打包请在对应系统上运行 `npm run dist:win` 或 `npm run dist:mac`（均为 `--publish never`，无需 `GH_TOKEN`）。Windows 的 `release/` 下应有两个 `.exe`、安装包的 `.blockmap` 和 `latest.yml`；macOS 会生成 `arm64` 和 `x64` 各一份 DMG 与 ZIP。`win-unpacked/resources/app-update.yml` 是内嵌更新源配置，不单独上传。完成测试并退出应用后，可删除临时测试目录；上述 macOS 终端退出时会自动清理。
 
-维护者发版时同步 `package.json`、锁文件、`shared/constants.ts` 中的版本与变更记录，验证后推送对应的稳定标签（如 `v1.1.5`）。[发布工作流](.github/workflows/release.yml) 检查标签、运行测试，并用 `npm run dist:win` 打包，再用 `gh release` 将四个文件发布到该标签的同一个 GitHub Release；也可对已有标签手动运行。不要把发布令牌写入应用或配置文件。
+维护者发版时同步 `package.json`、锁文件、`shared/constants.ts` 中的版本与变更记录，验证后推送对应的稳定标签（如 `v1.1.6`）。[发布工作流](.github/workflows/release.yml) 在 Windows 和 macOS 分别检查标签、运行测试并打包；两端均成功后才将八个文件上传至该标签的同一个 GitHub Release。也可对已有标签手动运行。不要把发布令牌写入应用或配置文件。

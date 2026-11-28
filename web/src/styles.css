@@ -107,6 +107,9 @@
   -webkit-app-region: drag;
   app-region: drag;
 }
+.titlebar.platform-mac {
+  padding-left: 78px; /* Leave the native traffic lights in the draggable part of the header. */
+}
 .titlebar :is(button, .client-switch, .title-actions) {
   -webkit-app-region: no-drag;
   app-region: no-drag;

@@ -14,7 +14,7 @@ import {
 import type { ProviderView } from '@shared/types';
 import { isUltraFastGroup } from '@shared/constants';
 import { api } from '../api/client';
-import { appName, hasCliConfig, isClaude, ms, num, protocolName, systemNote, time } from '../lib/display';
+import { appName, hasCliConfig, isClaude, isMacPlatform, ms, num, protocolName, systemNote, time } from '../lib/display';
 import { useAction, useFeedback } from '../lib/feedback';
 import { useStudio } from '../lib/studio';
 import { Badge, Btn, Empty, IconBtn, Modal, Notice, Skeleton } from '../components/ui';
@@ -29,9 +29,14 @@ function ProviderCard({ p }: { p: ProviderView }) {
   const [dialog, setDialog] = useState<'edit' | 'diff' | 'activate' | null>(null);
   const writable = hasCliConfig(p.appType),
     [write, setWrite] = useState(writable);
+  const mac = isMacPlatform();
   const syncHint = p.appType === 'gemini' ? '同步 ~/.gemini/.env 和 ~/.gemini/settings.json。'
-    : p.appType === 'antigravity' ? '同步 ~/.gemini/antigravity-cli/settings.json。在 Windows 上还会更新用户环境变量 GEMINI_API_KEY 和 GOOGLE_GEMINI_BASE_URL，请重新打开终端运行 agy。'
-    : p.appType === 'claude-desktop' ? '写入 configLibrary 后，请重启 Claude Desktop。' : '';
+    : p.appType === 'antigravity' ? (mac
+      ? '同步 ~/.gemini/antigravity-cli/settings.json。请在启动 agy 的终端设置 GEMINI_API_KEY 和 GOOGLE_GEMINI_BASE_URL。'
+      : '同步 ~/.gemini/antigravity-cli/settings.json。在 Windows 上还会更新用户环境变量 GEMINI_API_KEY 和 GOOGLE_GEMINI_BASE_URL，请重新打开终端运行 agy。')
+    : p.appType === 'claude-desktop' ? (mac
+      ? '写入 ~/Library/Application Support/Claude-3p/configLibrary 后，请重启 Claude Desktop。'
+      : '写入 configLibrary 后，请重启 Claude Desktop。') : '';
   const activate = (apply: boolean) =>
     void run('switch', async () => {
       const r = await api.activateProvider(p.id, { applyToSystem: apply });

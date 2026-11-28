@@ -4,7 +4,7 @@ import { PHUKET_BASE_URL } from '@shared/constants';
 import { directDownloadTargets, type ApplyDirectDownloadRequest, type DirectDownloadDiffPreview,
   type DirectDownloadStatus, type DirectDownloadTestResult } from '@shared/types';
 import { api } from '../api/client';
-import { ms, num, systemNote } from '../lib/display';
+import { isMacPlatform, ms, nicLabels, num, systemNote } from '../lib/display';
 import { copyText, useAction, useFeedback } from '../lib/feedback';
 import { useResource } from '../lib/resource';
 import { useStudio } from '../lib/studio';
@@ -68,17 +68,22 @@ function TestReport({ result }: { result: DirectDownloadTestResult }) {
   </div>;
 }
 
-const examples = String.raw`$dl = Join-Path $HOME '.phuket-switch\direct-download\direct_download.py'
+function commandExamples(mac: boolean) {
+  const launcher = mac ? 'dl="$HOME/.phuket-switch/direct-download/phuket-dl"'
+    : String.raw`$dl = Join-Path $HOME '.phuket-switch\direct-download\direct_download.py'`;
+  const run = mac ? '"$dl"' : 'python -u $dl';
+  return `${launcher}
 # 无需绑定物理网卡时可改用 --system-route
 # HTTP：并行下载，中断后重跑同一命令即可续传
-python -u $dl --physical-nic -c 4 -d downloads 'https://example.invalid/model.bin'
+${run} --physical-nic -c 4 -d downloads 'https://example.invalid/model.bin'
 # 批量并发：urls.txt 每行一个地址
-python -u $dl --physical-nic -i urls.txt -j 3 -d downloads
+${run} --physical-nic -i urls.txt -j 3 -d downloads
 # 本地种子或磁力链接：替换为实际文件或链接
-python -u $dl --physical-nic -d downloads 'example.torrent'
-python -u $dl --physical-nic -d downloads 'magnet:?xt=urn:btih:<info-hash>'
+${run} --physical-nic -d downloads 'example.torrent'
+${run} --physical-nic -d downloads 'magnet:?xt=urn:btih:<info-hash>'
 # 使用发布方提供的 SHA-256 校验，通过后解压
-python -u $dl --physical-nic --sha256 '<64位十六进制摘要>' --extract -d downloads 'https://example.invalid/archive.zip'`;
+${run} --physical-nic --sha256 '<64位十六进制摘要>' --extract -d downloads 'https://example.invalid/archive.zip'`;
+}
 
 export default function DirectDownloadPanel() {
   const r = useResource('direct-download', api.directDownload), status = r.data;
@@ -91,6 +96,7 @@ export default function DirectDownloadPanel() {
   if (!status || !form) return r.error ? <Notice retry={r.reload}>{r.error}</Notice> : <Skeleton rows={3} />;
 
   const { python, liveTargets } = status, busy = !!pending || r.loading;
+  const mac = isMacPlatform(), labels = nicLabels(mac);
   const adapters = network.data?.adapters ?? [];
   const missing = [...new Set([status.config.interfaceName, form.interfaceName, network.data?.config.interfaceName])]
     .filter((name): name is string => !!name && !adapters.some(a => a.name === name));
@@ -131,9 +137,9 @@ export default function DirectDownloadPanel() {
       <IconBtn icon={RefreshCw} label="刷新下载器状态" disabled={busy} onClick={refresh} />
     </>} />
     {r.error && <Notice retry={refresh}>{r.error}</Notice>}
-    {!python.meetsMinimum && <Notice>部署与自检需要 Python 3.10 或更高版本；仍可预览规则和文件差异。</Notice>}
+    {!python.meetsMinimum && <Notice>部署与自检需要 Python 3.10 或更高版本{mac && <>（Homebrew：<code>brew install python@3.13</code>）</>}；仍可预览规则和文件差异。</Notice>}
     <div className="grouped-list">
-      {([['Python 脚本', status.scriptPath], ['Windows 启动器', status.cmdPath]] as const).map(([label, path]) =>
+      {([['Python 脚本', status.scriptPath], [mac ? 'macOS 启动器' : 'Windows 启动器', status.cmdPath]] as const).map(([label, path]) =>
         <div className="setting-row" key={label}><div className="grow"><b>{label}</b><small><code>{path}</code></small></div>
           <IconBtn icon={Copy} label={`复制${label}路径`} onClick={() => void copyText(path, notify)} /></div>)}
     </div>
@@ -146,8 +152,8 @@ export default function DirectDownloadPanel() {
       {network.error && <Notice retry={network.reload}>{network.error}</Notice>}
       {network.data?.error && <Notice retry={network.reload}>{network.data.error}</Notice>}
       <div className="form-grid">
-        <Field label="物理网卡"><select value={form.interfaceName} disabled={busy || network.loading} onChange={e => change({ interfaceName: e.target.value })}>
-          <option value="">自动选择（优先 IPv4、按跃点数）</option>
+        <Field label={labels.field}><select value={form.interfaceName} disabled={busy || network.loading} onChange={e => change({ interfaceName: e.target.value })}>
+          <option value="">{labels.auto}</option>
           {missing.map(name => <option key={name} value={name}>{name}（未检测到）</option>)}
           {adapters.map(a => <option key={a.index ?? a.name} value={a.name}>{[a.name, a.ipv4 || a.ipv6].filter(Boolean).join(' · ')}</option>)}
         </select></Field>
@@ -191,7 +197,10 @@ export default function DirectDownloadPanel() {
         <Btn icon={Copy} onClick={() => void copyText(markdown, notify)}>复制 AI 规则</Btn></div>
       <pre className="skill-preview" tabIndex={0}>{markdown}</pre>
     </Disclosure>
-    <Disclosure title="快捷命令示例"><small>PowerShell · 示例绑定 Windows 物理网卡。</small><pre className="skill-preview" tabIndex={0}>{examples}</pre></Disclosure>
+    <Disclosure title="快捷命令示例">
+      <small>{mac ? 'macOS 终端 · 示例绑定 Wi-Fi 或有线网卡。' : 'PowerShell · 示例绑定 Windows 物理网卡。'}</small>
+      <pre className="skill-preview" tabIndex={0}>{commandExamples(mac)}</pre>
+    </Disclosure>
 
     <Section title="自检与探测" />
     <form className="stack" onSubmit={e => { e.preventDefault(); test(); }}>
