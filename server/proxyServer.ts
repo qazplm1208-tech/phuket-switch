@@ -16,7 +16,7 @@ import { anthropicToResponsesRequest, responsesToAnthropicRequest, responsesToAn
 
 const isClaude = (route: string) => route === '/v1/messages' || route === '/v1/messages/count_tokens';
 type GeminiApp = 'gemini' | 'antigravity';
-const geminiRoute = /^\/(?:(gemini|antigravity)\/)?v1beta\/.+$/;
+const geminiRoute = /^\/(?:(gemini|antigravity|deepseek-harness)\/)?v1beta\/.+$/;
 function googleError(err: ApiError) {
   const statuses: Record<number, string> = { 400: 'INVALID_ARGUMENT', 401: 'UNAUTHENTICATED', 403: 'PERMISSION_DENIED', 404: 'NOT_FOUND', 413: 'RESOURCE_EXHAUSTED', 429: 'RESOURCE_EXHAUSTED', 499: 'CANCELLED', 502: 'UNAVAILABLE', 503: 'UNAVAILABLE', 504: 'DEADLINE_EXCEEDED' };
   return { error: { code: err.status, message: err.message, status: statuses[err.status] ?? 'INTERNAL' } };
@@ -28,7 +28,11 @@ function geminiCandidates(all: Provider[], app: GeminiApp, bare: boolean, failov
   return [...(first ? [first] : []), ...queue.filter(p => p.appType === app), ...queue.filter(p => p.appType !== app)];
 }
 type AnthropicApp = 'claude' | 'claude-desktop';
-const desktopPrefix = '/claude-desktop';
+const desktopPrefix = '/claude-desktop', dshPrefix = '/deepseek-harness';
+const isDshPath = (route: string) => route.startsWith(`${dshPrefix}/`);
+function currentClaude(all: Provider[]) {
+  return all.find(p => p.appType === 'claude' && p.isCurrent) ?? all.find(p => p.appType === 'claude-desktop' && p.isCurrent);
+}
 const isDesktopPath = (route: string) => route.startsWith(`${desktopPrefix}/`);
 const inferenceError = (err: ApiError, anthropic: boolean) => anthropic
   ? { type: 'error', error: { type: err.status === 400 ? 'invalid_request_error' : 'api_error', message: err.message } }
@@ -79,14 +83,15 @@ export class ProxyServer {
       const job = this.forward(req, res);
       this.pending.add(job); void job.finally(() => this.pending.delete(job)).catch(() => {}); return job;
     };
-    app.post(['/v1/messages','/v1/messages/count_tokens','/claude-desktop/v1/messages','/claude-desktop/v1/messages/count_tokens','/v1/responses','/v1/chat/completions'], handler);
+    const posts = ['/v1/messages', '/v1/messages/count_tokens', '/v1/responses', '/v1/chat/completions'];
+    app.post([...posts, ...posts.map(path => `/deepseek-harness${path}`), '/claude-desktop/v1/messages', '/claude-desktop/v1/messages/count_tokens'], handler);
     app.all(geminiRoute, handler);
-    app.get(['/v1/models','/claude-desktop/v1/models'], handler);
+    app.get(['/v1/models','/claude-desktop/v1/models','/deepseek-harness/v1/models'], handler);
     app.use((_req, _res, next) => next(new ApiError(404, 'NOT_FOUND', 'Unknown inference route.')));
     const errors: express.ErrorRequestHandler = (err, req, res, next) => {
       if (res.headersSent) return next(err);
       const failure = err instanceof ApiError ? err : new ApiError(err.status === 413 ? 413 : 400, 'INVALID_REQUEST', 'Invalid inference request.');
-      res.status(failure.status).json(geminiRoute.test(req.path) ? googleError(failure) : inferenceError(failure, isDesktopPath(req.path) || isClaude(req.path)));
+      res.status(failure.status).json(geminiRoute.test(req.path) ? googleError(failure) : inferenceError(failure, isDesktopPath(req.path) || isClaude(isDshPath(req.path) ? req.path.slice(dshPrefix.length) : req.path)));
     };
     app.use(errors);
     const s = http.createServer(app);
@@ -144,14 +149,13 @@ export class ProxyServer {
       return { proxy: this.getStatus(), system };
     });
   }
-  private candidates(route: string, model: string, failover: boolean, all: Provider[], anthropicApp: AnthropicApp, target?: Provider, preferCodex = false) {
+  private candidates(route: string, model: string, failover: boolean, all: Provider[], anthropic: boolean, target?: Provider, preferCodex = false) {
     if (target) return [target, ...(failover && target.protocol === 'anthropic-messages'
       ? all.filter(p => p.id !== target.id && p.protocol === target.protocol && p.inFailoverQueue) : [])];
-    if (isClaude(route) || anthropicApp === 'claude-desktop') {
-      const sameApp = all.filter(p => p.protocol === 'anthropic-messages' && p.appType === anthropicApp);
-      const first = sameApp.find(p => p.isCurrent);
-      return [...(first ? [first] : []), ...(failover ? sameApp.filter(p => p.inFailoverQueue && p.id !== first?.id) : []),
-        ...(failover && anthropicApp === 'claude-desktop' ? all.filter(p => p.appType !== anthropicApp && p.protocol === 'anthropic-messages' && p.inFailoverQueue) : [])];
+    if (anthropic) {
+      const pool = all.filter(p => p.protocol === 'anthropic-messages' && (p.appType === 'claude' || p.appType === 'claude-desktop'));
+      const first = currentClaude(pool);
+      return [...(first ? [first] : []), ...(failover ? pool.filter(p => p.inFailoverQueue && p.id !== first?.id) : [])];
     }
     const providers = all.filter(p => ['codex','gpt-native'].includes(p.appType) && p.protocol === 'openai-responses');
     const native = !preferCodex && route === '/v1/responses' && model ? providers.filter(p => p.appType === 'gpt-native' && (p.model === model || p.availableModels?.includes(model))) : [];
@@ -160,9 +164,9 @@ export class ProxyServer {
   }
   private async forward(req: Request, res: LocalResponse) {
     const start = performance.now(), settings = this.db.state('proxySettings'), isDesktop = isDesktopPath(req.path);
-    const native = geminiRoute.exec(req.path), gemini = !!native;
+    const native = geminiRoute.exec(req.path), gemini = !!native, dsh = isDshPath(req.path);
     const geminiApp: GeminiApp = native?.[1] === 'antigravity' ? 'antigravity' : 'gemini';
-    const prefix = native?.[1] ? `/${native[1]}` : isDesktop ? desktopPrefix : '';
+    const prefix = dsh ? dshPrefix : native?.[1] ? `/${native[1]}` : isDesktop ? desktopPrefix : '';
     const route = req.path.slice(prefix.length).replace(/\/$/, '');
     let upstreamOriginalUrl = req.originalUrl.slice(prefix.length);
     if (native) {
@@ -172,19 +176,29 @@ export class ProxyServer {
       if (req.method !== 'GET' && req.method !== 'POST') throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Expected GET or POST.');
     }
     const anthropicApp: AnthropicApp = isDesktop ? 'claude-desktop' : 'claude';
-    const anthropic = isDesktop || isClaude(route), responses = route === '/v1/responses', gptRequest = responses || route === '/v1/chat/completions';
+    const discovery = route === '/v1/models';
+    const claudeDiscovery = discovery && !dsh && (isDesktop || !!req.get('anthropic-version'));
+    const anthropic = isDesktop || isClaude(route) || claudeDiscovery, responses = route === '/v1/responses', gptRequest = responses || route === '/v1/chat/completions';
     const headerIdentity = req.get('session_id') || req.get('x-session-id') || req.get('x-thread-id') || req.get('conversation_id');
     const raw = req.method === 'GET' ? {} : req.body;
     if (!isRecord(raw) || raw.model !== undefined && (typeof raw.model !== 'string' || raw.model.length > 256 || /[\r\n]/.test(raw.model))) throw bad('Expected a JSON object and a valid model name.');
-    const virtual = gptRequest ? parseVirtualSpeedModel(raw.model ?? '') : { baseModel: String(raw.model ?? '') };
+    const virtual = !dsh && gptRequest ? parseVirtualSpeedModel(raw.model ?? '') : { baseModel: String(raw.model ?? '') };
     const model = gemini ? decodeURIComponent(/^\/v1beta\/models\/([^/:]+)/.exec(route)?.[1] ?? '') : virtual.baseModel;
     let input = virtual.forcedMode ? { ...raw, model } : raw;
     if (virtual.forcedMode && (!model || parseVirtualSpeedModel(model).forcedMode)) throw bad('Invalid virtual speed model.');
     const all = this.db.providers(), rules = this.db.state('modelRoutes');
-    const client = gemini ? geminiApp : anthropic ? anthropicApp : 'codex', sourceProtocol = gemini ? 'gemini-native' : anthropic ? 'anthropic-messages' : 'openai-responses';
-    const discovery = route === '/v1/models';
-    const enabled = rules.filter(r => r.enabled && r.sourceClient === client && all.some(p => p.id === r.targetProviderId && p.protocol !== 'gemini-native'));
-    const rule = (anthropic || responses) ? enabled.find(r => r.sourceModel === model) ?? enabled.find(r => r.sourceModel === '*') : undefined;
+    const currentDsh = dsh ? all.find(p => p.appType === 'deepseek-harness' && p.isCurrent) : undefined;
+    const googleDiscovery = discovery && currentDsh?.protocol === 'gemini-native';
+    if (googleDiscovery) {
+      const url = new URL(upstreamOriginalUrl, 'http://localhost'); url.searchParams.delete('key');
+      upstreamOriginalUrl = `/v1beta/models${url.search}`;
+    }
+    const client = dsh ? 'deepseek-harness' : gemini ? geminiApp : anthropic ? anthropicApp : 'codex';
+    const sourceProtocol = discovery && currentDsh ? currentDsh.protocol : gemini ? 'gemini-native' : anthropic ? 'anthropic-messages' : 'openai-responses';
+    const enabled = rules.filter(r => r.enabled && r.sourceClient === (isDesktop ? 'claude' : client) && all.some(p => p.id === r.targetProviderId &&
+      (gemini || googleDiscovery ? dsh && p.protocol === 'gemini-native' : p.protocol !== 'gemini-native' && (route !== '/v1/chat/completions' || p.protocol === 'openai-responses'))));
+    const canRoute = !discovery && (anthropic || responses || (dsh && (gptRequest || (gemini && model))));
+    const rule = canRoute ? enabled.find(r => r.sourceModel === model) ?? enabled.find(r => r.sourceModel === '*') : undefined;
     const target = rule && all.find(p => p.id === rule.targetProviderId);
     const globalFast = this.db.state('fastMode'), currentCodex = all.find(p => p.isCurrent && p.appType === 'codex');
     const codexFast = currentCodex?.codexFastConfig ?? globalFast;
@@ -195,9 +209,10 @@ export class ProxyServer {
     const localNames: string[] = [];
     if (discovery) {
       const active = all.filter(p => p.isCurrent);
-      if (isDesktop) {
-        const desktop = active.find(p => p.appType === 'claude-desktop');
-        localNames.push(...(desktop ? [desktop] : active.filter(p => p.protocol === 'anthropic-messages')).flatMap(desktopModelNames));
+      if (claudeDiscovery || dsh) {
+        const provider = dsh ? currentDsh : currentClaude(active);
+        if (provider) localNames.push(...(dsh ? providerModelNames(provider) : desktopModelNames(provider)));
+        localNames.push(...enabled.filter(r => r.sourceModel !== '*').map(r => r.sourceModel));
       } else {
         const astraModels = astraDedicatedModels(astraDedicated);
         localNames.push(...[...active.flatMap(p => providerModelNames(p)), ...astraModels, ...rules.filter(r => r.enabled && r.sourceModel !== '*').map(r => r.sourceModel)].filter(m => !parseVirtualSpeedModel(m).forcedMode));
@@ -216,7 +231,13 @@ export class ProxyServer {
     res.on('close', abort);
     const metrics = new StreamMetrics(start);
     try {
-      if (gemini) list = geminiCandidates(all, geminiApp, !native?.[1], settings.failoverEnabled);
+      if (dsh) {
+        const first = target ?? (currentDsh?.protocol === sourceProtocol ? currentDsh : undefined);
+        if (first) {
+          const queue = settings.failoverEnabled ? all.filter(p => p.inFailoverQueue && p.id !== first.id && p.protocol === first.protocol) : [];
+          list = [first, ...queue.filter(p => p.appType === 'deepseek-harness'), ...queue.filter(p => p.appType !== 'deepseek-harness')];
+        }
+      } else if (gemini) list = geminiCandidates(all, geminiApp, !native?.[1], settings.failoverEnabled);
       else if (gptRequest && !rule) {
         forcedMode = virtual.forcedMode ?? resolveRequestSpeedMode(input.service_tier, codexFast);
         if (forcedMode === 'ultrafast') {
@@ -226,14 +247,14 @@ export class ProxyServer {
           // Exclude dedicated keys even from normal failover, unless explicitly selected as current Codex.
           const requestedModel = model || currentCodex?.model || '';
           const normal = all.filter(p => p === currentCodex || (p.id !== codexFast.ultraFastProviderId && !isUltraFastGroup(p) && p.id !== codexFast.astraOnlyProviderId && !isOnlyAstraGroup(p)));
-          list = this.candidates(route, model, settings.failoverEnabled, normal, anthropicApp, undefined, virtual.forcedMode === 'fast');
+          list = this.candidates(route, model, settings.failoverEnabled, normal, anthropic, undefined, virtual.forcedMode === 'fast');
           if (codexFast.routeAstraToOnlyAstra && isAstraModel(requestedModel)) {
             if (!astraDedicated) throw new ApiError(503, 'ASTRA_ONLY_PROVIDER_MISSING', missingAstraOnlyMessage);
             if (!model) input = { ...input, model: requestedModel };
             list = [astraDedicated, ...(settings.failoverEnabled ? list.filter(p => p.id !== astraDedicated.id) : [])];
           }
         }
-      } else list = this.candidates(route, model, settings.failoverEnabled, all, anthropicApp, target);
+      } else list = this.candidates(route, model, settings.failoverEnabled, all, anthropic, target);
       if (!list.length && discovery) { log.statusCode = 200; res.json(modelList(localNames)); return; }
       if (!list.length) throw new ApiError(503, 'NO_PROVIDER', 'No active provider is available for this protocol.');
       for (const [i, p] of list.entries()) {
@@ -242,9 +263,9 @@ export class ProxyServer {
         const cfg = virtual.forcedMode ? { ...preset, strategy: 'tier_only' as const } : preset;
         const toClaude = p.protocol === 'anthropic-messages';
         const translated = !!target && p.protocol !== sourceProtocol;
-        const modelOnPath = gemini ? model : undefined;
+        const modelOnPath = gemini ? rule?.targetModel ?? model : undefined;
         const baseModel = modelOnPath ?? (target ? rule!.targetModel : model || p.model || '');
-        Object.assign(log, { providerId: p.id, providerName: p.name, appType: anthropic || target || native?.[1] ? client : p.appType, protocol: p.protocol, translatedFrom: translated ? sourceProtocol : undefined, failoverCount: i });
+        Object.assign(log, { providerId: p.id, providerName: p.name, appType: dsh || anthropic || target || native?.[1] ? client : p.appType, protocol: p.protocol, translatedFrom: translated ? sourceProtocol : undefined, failoverCount: i });
         if (translated && route === '/v1/messages/count_tokens') {
           log.statusCode = 200; log.effectiveModel = baseModel;
           const prompt = JSON.stringify({ system: input.system, messages: input.messages, tools: input.tools });
@@ -252,10 +273,12 @@ export class ProxyServer {
         }
         const routedModel = target && !i ? baseModel : claudeModel(baseModel, p);
         const outgoing = translated ? (toClaude ? responsesToAnthropicRequest(input, routedModel) : anthropicToResponsesRequest(input, baseModel, p, cfg))
+          : dsh ? (rule && !gemini ? { ...input, model: baseModel } : { ...input })
           : gptRequest ? rewriteResponses(target ? { ...input, model: baseModel } : input, cfg, p, !!virtual.forcedMode || forcedMode === 'ultrafast', forcedMode)
           : anthropic ? { ...input, model: target ? routedModel : claudeModel(model, p) } : { ...input };
-        const path = translated ? (toClaude ? '/v1/messages' : '/v1/responses') : upstreamOriginalUrl;
-        const url = `${gemini ? stripV1Beta(p.baseUrl) : stripV1(p.baseUrl)}${path}`;
+        const path = translated ? (toClaude ? '/v1/messages' : '/v1/responses') : gemini && rule
+          ? upstreamOriginalUrl.replace(/^\/v1beta\/models\/[^/:?]+/, () => `/v1beta/models/${encodeURIComponent(rule.targetModel)}`) : upstreamOriginalUrl;
+        const url = `${p.protocol === 'gemini-native' ? stripV1Beta(p.baseUrl) : stripV1(p.baseUrl)}${path}`;
         const body = req.method === 'POST' && !toClaude && (responses || translated) ? withPhuketResponsesIdentity(outgoing, url, headerIdentity) : outgoing;
         const endpoint = new URL(url);
         if (['localhost','127.0.0.1','[::1]'].includes(endpoint.hostname) && Number(endpoint.port || (endpoint.protocol === 'https:' ? 443 : 80)) === settings.port) throw conflict('A provider must not point back to the proxy.');
@@ -263,11 +286,11 @@ export class ProxyServer {
           'x-api-key': p.apiKey, 'anthropic-version': (!translated && req.get('anthropic-version')) || '2023-06-01',
           ...(!translated && req.get('user-agent') ? { 'user-agent': req.get('user-agent')! } : {}),
           ...(translated ? { 'user-agent': 'claude-cli/2.1.0 (external, cli)' } : req.get('anthropic-beta') ? { 'anthropic-beta': req.get('anthropic-beta')! } : {}),
-        } : { Authorization: `Bearer ${p.apiKey}`, ...(gemini ? { 'x-goog-api-key': p.apiKey } : {}) };
+        } : { Authorization: `Bearer ${p.apiKey}`, ...(p.protocol === 'gemini-native' ? { 'x-goog-api-key': p.apiKey } : {}) };
         if (req.method !== 'GET') headers['content-type'] = req.get('content-type') || 'application/json';
         if (req.get('accept')) headers.accept = req.get('accept')!;
         if (translated) headers.accept = input.stream ? 'text/event-stream' : 'application/json';
-        const retryModel = !toClaude && (gptRequest || translated) ? hybridBase(baseModel, cfg, resolveRequestSpeedMode(body.service_tier, cfg)) : undefined;
+        const retryModel = !dsh && !toClaude && (gptRequest || translated) ? hybridBase(baseModel, cfg, resolveRequestSpeedMode(body.service_tier, cfg)) : undefined;
         for (;;) {
           log.effectiveModel = modelOnPath ?? (body.model || baseModel); log.serviceTier = ['default','auto','priority','fast','ultrafast','flex'].includes(body.service_tier) ? body.service_tier as ServiceTier : undefined;
           let upstream: Response;
@@ -283,13 +306,18 @@ export class ProxyServer {
           if (retryable(upstream.status) && i + 1 < list.length) { await upstream.body?.cancel(); break; }
           if (discovery && (upstream.ok || localNames.length)) {
             const value = upstream.ok ? await readJson(upstream) : await upstream.body?.cancel();
-            log.statusCode = 200; res.json(modelList(localNames, isRecord(value) ? value : undefined)); return;
+            log.statusCode = 200;
+            if (googleDiscovery && isRecord(value) && Array.isArray(value.models)) {
+              const ids = value.models.flatMap(m => isRecord(m) && typeof m.name === 'string' ? [m.name.replace(/^models\//, '')] : []);
+              res.json(modelList([...ids, ...localNames]));
+            } else res.json(modelList(localNames, isRecord(value) ? value : undefined));
+            return;
           }
           log.statusCode = upstream.status;
           res.status(upstream.status);
           for (const k of ['retry-after','request-id','x-request-id']) { const v = upstream.headers.get(k); if (v) res.setHeader(k, v); }
           const contentType = upstream.headers.get('content-type') || '', isSse = /text\/event-stream/i.test(contentType);
-          if ((gemini || anthropic || translated) && !upstream.ok) {
+          if ((dsh || gemini || anthropic || translated) && !upstream.ok) {
             await upstream.body?.cancel(); throw new ApiError(upstream.status, 'UPSTREAM_ERROR', `Provider returned HTTP ${upstream.status}.`);
           }
           if (translated) {

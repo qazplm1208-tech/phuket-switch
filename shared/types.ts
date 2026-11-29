@@ -1,5 +1,5 @@
 /** Shared JSON contract. Timestamps are ISO 8601 strings, durations are milliseconds. */
-export type AppType = 'claude' | 'codex' | 'gpt-native' | 'claude-desktop' | 'gemini' | 'antigravity';
+export type AppType = 'claude' | 'codex' | 'gpt-native' | 'claude-desktop' | 'gemini' | 'antigravity' | 'deepseek-harness';
 export type ProtocolType = 'anthropic-messages' | 'openai-responses' | 'gemini-native';
 export type ServiceTier = 'default' | 'auto' | 'priority' | 'fast' | 'ultrafast' | 'flex';
 export type SpeedMode = 'standard' | 'fast' | 'ultrafast';
@@ -548,7 +548,7 @@ export interface LocalProbeResult {
   error?: string;
 }
 
-export type RouteSourceClient = 'claude' | 'codex';
+export type RouteSourceClient = 'claude' | 'codex' | 'deepseek-harness';
 export interface ModelRouteInput {
   id?: string;
   enabled: boolean;
@@ -562,7 +562,7 @@ export interface ModelRouteInput {
 export interface ModelRouteRule extends ModelRouteInput { id: string }
 export interface UpdateModelRoutesRequest { rules: ModelRouteInput[] }
 export interface AutoPopulateRoutesRequest {
-  sourceClient?: RouteSourceClient | 'all';
+  sourceClient?: 'claude' | 'codex' | 'all';
   syncCodexCatalog?: boolean;
 }
 export interface AutoPopulateRoutesResult {
@@ -597,7 +597,7 @@ export interface DirectBypassRouteInfo {
 export interface DirectBypassStatus {
   config: DirectBypassConfig; bridgeRunning: boolean; selected: DirectBypassRouteInfo | null; adapters: DirectBypassRouteInfo[]; error: string | null;
 }
-export const directDownloadTargets = ['codex', 'claude-code', 'gemini-cli', 'antigravity', 'windsurf', 'opencode', 'cline'] as const;
+export const directDownloadTargets = ['codex', 'claude-code', 'gemini-cli', 'antigravity', 'deepseek-harness', 'windsurf', 'opencode', 'cline'] as const;
 export type DirectDownloadTarget = typeof directDownloadTargets[number];
 export const directDownloadModes = ['follow-bypass', 'physical-nic', 'skip-proxy'] as const;
 export type DirectDownloadMode = typeof directDownloadModes[number];
@@ -774,7 +774,7 @@ export interface RemoveImagePromptRequest { targets: ImagePromptTarget[]; }
 export interface ApplyImagePromptResult { status: ImagePromptStatus; system: SystemApplyResult; }
 
 
-export const subagentHarnessIds = ['antigravity', 'claude-code', 'codex', 'gemini-cli', 'claude-desktop', 'cursor', 'windsurf', 'opencode', 'cline'] as const;
+export const subagentHarnessIds = ['antigravity', 'claude-code', 'codex', 'gemini-cli', 'deepseek-harness', 'cursor', 'windsurf', 'opencode', 'cline'] as const;
 export type SubagentHarnessId = typeof subagentHarnessIds[number];
 export const subagentProtocols = ['openai-responses', 'openai-chat', 'anthropic-messages', 'gemini-native'] as const;
 export type SubagentProtocol = typeof subagentProtocols[number];
@@ -1039,6 +1039,16 @@ export type ApiResponse<R extends keyof ApiContract> = ApiContract[R]['response'
 type InferenceJson = Record<string, unknown>;
 type InferenceOutput = InferenceJson | string;
 export interface InferenceContract {
+  'POST /deepseek-harness/v1/messages': Route<InferenceJson, InferenceOutput>;
+  'POST /deepseek-harness/v1/messages/count_tokens': Route<InferenceJson, { input_tokens: number }>;
+  'POST /deepseek-harness/v1/responses': Route<InferenceJson, InferenceOutput>;
+  'POST /deepseek-harness/v1/chat/completions': Route<InferenceJson, InferenceOutput>;
+  'GET /deepseek-harness/v1/models': Route<NoBody, InferenceJson>;
+  'GET /deepseek-harness/v1beta/models': Route<NoBody, InferenceJson>;
+  'GET /deepseek-harness/v1beta/models/:model': Route<NoBody, InferenceJson>;
+  'POST /deepseek-harness/v1beta/models/:model:generateContent': Route<InferenceJson, InferenceJson>;
+  'POST /deepseek-harness/v1beta/models/:model:streamGenerateContent': Route<InferenceJson, InferenceOutput>;
+  'POST /deepseek-harness/v1beta/models/:model:countTokens': Route<InferenceJson, { totalTokens: number }>;
   'POST /claude-desktop/v1/messages': Route<InferenceJson, InferenceOutput>;
   'POST /claude-desktop/v1/messages/count_tokens': Route<InferenceJson, { input_tokens: number }>;
   'GET /claude-desktop/v1/models': Route<NoBody, InferenceJson>;

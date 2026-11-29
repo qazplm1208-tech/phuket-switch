@@ -1,9 +1,21 @@
-# Phuket Switch v1.2.0 · 2026-11-29
+# Phuket Switch v1.2.1 · 2026-11-30
+
+- **Claude CLI 与桌面端合二为一**：供应商切换、本地代理接管与子代理部署共用「Claude」入口。自动检测 Claude Code CLI 和 Claude Desktop，只写入已安装的一端；两者共存时同步双写，并提示配置漂移。升级时自动迁移旧版 `claude-desktop` 记录。
+- **全面适配 DeepSeek Harness（`~/.dsh/`）**：供应商切换与代理接管无损写入 `.credentials.yaml` 和 `profiles/desktop/cordis.patch.yml`，保留现有登录、其他模型与 `!!js` 表达式。按供应商协议及模型自动映射 `openai-responses`、`openai-completions`、`anthropic-messages` 或 `google-generative-ai`；重启 DeepSeek Harness 后生效。子代理 MCP 通过 `~/.dsh/cordis.patch.yml` 的 `@deepseek-ai/dsh-mcp-client` 部署，直连下载规则写入 `~/.dsh/AGENTS.md`。
+
+## 下载与更新
+
+- **Windows x64**：安装版 `Phuket.Switch.Setup.1.2.1.exe`；便携版 `Phuket.Switch.1.2.1.exe`。安装版可在「软件更新」检查并安装，便携版请退出后手动替换。
+- **macOS**：Apple Silicon 选 `Phuket.Switch.1.2.1-arm64.dmg` 或 `Phuket.Switch.1.2.1-arm64.zip`；Intel 选 `Phuket.Switch.1.2.1-x64.dmg` 或 `Phuket.Switch.1.2.1-x64.zip`。从[官方发布页](https://github.com/qazplm1208-tech/phuket-switch/releases)下载对应架构，退出旧版后替换应用。
+
+---
+
+## Phuket Switch v1.2.0 · 2026-11-29
 
 - **模型自由选择与跨分组多子代理（Astra MCP v1.7.0）**：在「子代理」页从 PhuketAI 分组、已有供应商或手动密钥添加扩展分组。启用的分组及密钥写入 `0o600` 私有 `profiles.json`，支持热加载。主模型可用新增的 `astra_list_profiles` 查看目录，按任务传入 `model` 或 `profile`；仅在一个分组出现的模型会自动路由。同一主模型可并行启动使用不同分组、协议与密钥的后台 worker。「用量 → 子代理」显示各会话与 worker 的分组标识。
 - **macOS 打包签名加固**：构建时对整个应用包执行 ad-hoc 重签名；CI 使用 `codesign --verify --deep --strict` 校验两个架构，避免原始签名破损导致的「已损坏」提示。
 
-## 下载与更新
+### 下载与更新
 
 Windows x64 安装版：**`Phuket.Switch.Setup.1.2.0.exe`**；便携版：**`Phuket.Switch.1.2.0.exe`**。安装版可在「软件更新」检查更新；便携版请从[官方发布页](https://github.com/qazplm1208-tech/phuket-switch/releases)下载后手动替换。
 

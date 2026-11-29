@@ -218,6 +218,10 @@ test('live proxy and Codex catalog agree on Astra routing, UltraFast precedence,
     assert.ok(names.includes(pro) && names.includes(`${pro}--fast`)); assert.ok(!names.includes('gpt-unrelated')); assert.equal(new Set(names).size, names.length);
   }
   assert.ok(!(await discover('/claude-desktop/v1/models')).includes(pro));
+  const dsh = add('DeepSeek Harness', 49, { appType: 'deepseek-harness', baseUrl, model: sol });
+  db.setCurrentProvider('deepseek-harness', dsh.id);
+  assert.ok(!(await discover('/deepseek-harness/v1/models')).includes(pro));
+  assert.equal((await run({ model: astra }, 200, '/deepseek-harness/v1/responses')).group, '49');
   await api('/api/fast-mode', 'PUT', { config: { ...setup.fastMode, catalogSpeedVariants: false }, applyToCodex: true });
   for (const names of [await discover(), catalog()]) { assert.ok(names.includes(pro)); assert.ok(!names.includes(`${pro}--fast`)); }
   calls.length = 0; fail.add('155');

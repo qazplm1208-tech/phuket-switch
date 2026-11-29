@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ArrowDownToLine, Copy, Minus, Moon, Square, Sun, UserRound, X } from 'lucide-react';
 import { DEFAULT_PROXY_PORT } from '@shared/constants';
-import { APPS, appName, credits, isMacElectron } from '../lib/display';
+import { APPS, appTabName, credits, isMacElectron } from '../lib/display';
 import { useStudio } from '../lib/studio';
 import { useAction, useFeedback } from '../lib/feedback';
 import { messageOf } from '../lib/resource';
@@ -47,7 +47,7 @@ function WindowButtons() {
     </div>
   );
 }
-const clients = APPS.map((a) => [a, appName[a]] as const);
+const clients = APPS.map((a) => [a, appTabName(a)] as const);
 export default function Titlebar({ recharge }: { recharge: () => void }) {
   const s = useStudio(),
     { run } = useAction();

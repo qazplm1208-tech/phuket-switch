@@ -16,7 +16,7 @@ import { detectPython } from './subagentPython.js';
 import { isLoopbackUrl } from './upstreamTransport.js';
 import { testDirectDownload as testInput } from './validation.js';
 
-const names: Record<Id, string> = { codex: 'Codex', 'claude-code': 'Claude Code', 'gemini-cli': 'Gemini CLI', antigravity: 'Antigravity', windsurf: 'Windsurf', opencode: 'OpenCode', cline: 'Cline' };
+const names: Record<Id, string> = { codex: 'Codex', 'claude-code': 'Claude Code', 'gemini-cli': 'Gemini CLI', antigravity: 'Antigravity', 'deepseek-harness': 'DeepSeek Harness', windsurf: 'Windsurf', opencode: 'OpenCode', cline: 'Cline' };
 const pythonFiles = { script: 'direct_download.py', torrent: 'direct_torrent.py', net: 'direct_net.py', dns: 'direct_dns.py' } as const;
 const runtimeKeys = ['script', 'torrent', 'net', 'dns', 'cmd'] as const;
 function perTarget<T>(value: (id: Id) => T): Record<Id, T> {
@@ -25,7 +25,7 @@ function perTarget<T>(value: (id: Id) => T): Record<Id, T> {
 function targetFiles() {
   const cli = cliPaths(), sub = subagentPaths(), dd = directDownloadPaths();
   const files: Record<Id, string> = { codex: cli.codexPrompt, 'claude-code': cli.claudePrompt, 'gemini-cli': sub.geminiRules,
-    antigravity: dd.antigravityRules, windsurf: sub.windsurfRules, opencode: sub.opencodeRules, cline: dd.clineRules };
+    antigravity: dd.antigravityRules, 'deepseek-harness': cli.dshRules, windsurf: sub.windsurfRules, opencode: sub.opencodeRules, cline: dd.clineRules };
   return perTarget(id => ({ path: files[id], src: managedText(files[id]) }));
 }
 function liveTargets(files: ReturnType<typeof targetFiles>) {

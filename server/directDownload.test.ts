@@ -84,12 +84,12 @@ test('defaults, target detection, summarized preview and validation have no pers
   assert.equal(runtime.db.state('directBypass').enabled, false);
   assert.match(before.previewMarkdown, /--physical-nic\b/);
   assert.ok(before.python.meetsMinimum); assert.equal(before.scriptInstalled, false); assert.equal(before.runtimeDir, f.dir); assert.equal(before.scriptPath, f.script); assert.equal(before.cmdPath, f.cmd);
-  assert.deepEqual(Object.keys(before.liveTargets), ids); assert.ok(Object.values(before.liveTargets).every(t => !t.detected && !t.exists && !t.injected));
+  assert.deepEqual(Object.keys(before.liveTargets), ids); assert.equal(before.liveTargets['deepseek-harness'].path, path.join(home, '.dsh', 'AGENTS.md')); assert.ok(Object.values(before.liveTargets).every(t => !t.detected && !t.exists && !t.injected));
   const secret = 'fixture-manual-value'; runtime.db.setState('imagePrompt', { ...runtime.db.state('imagePrompt'), apiKey: secret });
   const src = `User notes\r\n${IMAGE_PROMPT_START}\r\n${secret}\r\n${IMAGE_PROMPT_END}\r\n`;
   write(cliPaths().codexPrompt, src);
   const preview: DirectDownloadDiffPreview = await dd('/preview-diff', req);
-  assert.equal(preview.files.length, 13); assert.deepEqual(preview.warnings, []); assert.ok(!JSON.stringify(preview).includes(secret));
+  assert.equal(preview.files.length, ids.length + 6); assert.deepEqual(preview.warnings, []); assert.ok(!JSON.stringify(preview).includes(secret));
   for (const k of ['script', 'torrent', 'dns', 'net'] as const) {
     const file = preview.files.find(v => v.path === f[k])!;
     const data = fs.readFileSync(bundledDirectFile(path.basename(f[k]) as 'direct_download.py'));
@@ -107,11 +107,11 @@ test('defaults, target detection, summarized preview and validation have no pers
   assert.throws(() => managedText(f.dir), /not a managed/); assert.throws(() => managedText(path.join(f.dir,'arbitrary.py')), /not a managed/);
 });
 
-test('apply deploys five exact runtime files and preserves notes and other marker blocks for all seven targets', async () => {
+test('apply deploys five exact runtime files and preserves notes and other marker blocks for all eight targets', async () => {
   const before: DirectDownloadStatus = await dd(), f = directDownloadPaths();
   const original = `Personal $& notes\r\n${SUBAGENT_START}\r\nsub\r\n${SUBAGENT_END}\r\n${IMAGE_PROMPT_START}\r\nimg\r\n${IMAGE_PROMPT_END}\r\n`;
   for (const t of Object.values(before.liveTargets)) write(t.path, original);
-  const { status, system } = await dd('/apply', req); assert.equal(system.applied, true); assert.equal(system.changedPaths.length, 13);
+  const { status, system } = await dd('/apply', req); assert.equal(system.applied, true); assert.equal(system.changedPaths.length, ids.length + 6);
   assert.equal(runtime.db.backups(system.backupId)[0].reason, 'Apply direct downloader'); assert.ok(status.scriptInstalled && status.config.enabled);
   assert.deepEqual(fs.readdirSync(f.dir).sort(), ['direct_dns.py','direct_download.py','direct_net.py','direct_torrent.py',launcherName]);
   for (const name of ['direct_download.py','direct_torrent.py','direct_net.py','direct_dns.py'] as const) assert.deepEqual(fs.readFileSync(path.join(f.dir,name)), fs.readFileSync(bundledDirectFile(name)));
@@ -126,6 +126,22 @@ test('apply deploys five exact runtime files and preserves notes and other marke
   const refreshed = await dd('/apply', { targets: ['codex'], enableTorrent: false, mode: 'skip-proxy' });
   assert.ok(!refreshed.status.previewMarkdown.includes('magnet:')); assert.ok(!read(cliPaths().codexPrompt).includes('--bt-info'));
   assert.ok(read(cliPaths().claudePrompt).includes('--bt-info')); assert.ok(read(cliPaths().codexPrompt).includes('--system-route'));
+});
+
+test('DeepSeek Harness subagent and direct download coexist in AGENTS.md and restore independently', async () => {
+  const f = cliPaths(), targets = ['deepseek-harness'], original = '# Personal policy\r\n';
+  write(f.dshRules, original);
+  await api('subagent/apply', { targets, keyStorage: 'mcp-env', apiKey: 'fixture' });
+  const sub = read(f.dshRules);
+  const result = await dd('/apply', { targets }); assert.ok(result.status.liveTargets[targets[0]].injected);
+  assert.ok(read(f.dshRules).includes(SUBAGENT_START)); assert.ok(directDownloadBlock(read(f.dshRules)));
+  const backup = path.join(process.env.PHUKET_SWITCH_HOME!, 'backups', result.system.backupId, 'direct-download.json');
+  const old = JSON.parse(read(backup)); delete old.config.targets['deepseek-harness']; write(backup, JSON.stringify(old));
+  await api(`backups/${result.system.backupId}/restore`, {}); assert.equal(read(f.dshRules), sub);
+  assert.equal(runtime.db.state('directDownload').targets['deepseek-harness'], false);
+  await dd('/apply', { targets }); await api('subagent/remove', { targets });
+  assert.ok(directDownloadBlock(read(f.dshRules))); assert.ok(!read(f.dshRules).includes(SUBAGENT_START));
+  await dd('/remove', { targets }); assert.equal(read(f.dshRules), original);
 });
 
 test('Antigravity downloader is registered standalone; subagent rule toggles and removal cannot unlink it', async () => {

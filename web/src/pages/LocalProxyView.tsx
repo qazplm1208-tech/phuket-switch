@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowRight, Cable, Copy, Laptop, Play, RefreshCw, Square, Terminal, Trash2 } from 'lucide-react';
+import { ArrowRight, Bot, Cable, Copy, Play, RefreshCw, Square, Terminal, Trash2 } from 'lucide-react';
 import type { ProxySettings, ProxyStatus } from '@shared/types';
 import { api } from '../api/client';
 import { appName, ms, systemNote, time } from '../lib/display';
@@ -124,7 +124,7 @@ function Logs() {
             <tr key={l.id}>
               <td className="mono">{time(l.createdAt)}</td>
               <td>
-                {l.appType === 'claude-desktop' ? 'Claude Desktop' : l.translatedFrom === 'anthropic-messages' ? 'Claude Code' : appName[l.appType]}
+                {appName[l.appType]}
                 <small>{l.providerName}</small>
               </td>
               <td>
@@ -233,15 +233,17 @@ function ProxyControls() {
       <section className="stack">
         <Section title="客户端一键代理接管" />
         <div className="grouped-list">
-          {(['claude', 'codex', 'gemini', 'antigravity', 'claude-desktop'] as const).map((a) => {
+          {(['claude', 'codex', 'gemini', 'antigravity', 'deepseek-harness'] as const).map((a) => {
             const on = !!p?.takeover[a],
               current = s.providers.data?.some((v) => v.appType === a && v.isCurrent),
-              label = a === 'claude' ? 'Claude Code' : a === 'gemini' ? 'Gemini CLI' : a === 'antigravity' ? '反重力 (Antigravity CLI)' : appName[a],
-              Icon = a === 'claude-desktop' ? Laptop : Terminal;
+              label = a === 'gemini' ? 'Gemini CLI' : a === 'antigravity' ? '反重力 (Antigravity CLI)' : appName[a],
+              Icon = a === 'deepseek-harness' ? Bot : Terminal;
+            const restart = a === 'deepseek-harness' ? '重启 DeepSeek Harness 生效' : a === 'antigravity' ? '请重新打开终端运行 agy' : '';
+            const hint = a === 'claude' ? '启用与关闭接管均应用于已安装的 Claude Code CLI 或 Claude Desktop；两者共存时同时更新。' : restart;
             return (
               <div className="setting-row" key={a}>
                 <Icon size={16} />
-                <b className="grow">{label}</b>
+                <div className="grow"><b>{label}</b>{hint && <small>{hint}</small>}</div>
                 <small>
                   {!p ? '状态未知' : on ? '已接管' : !current ? '请先启用供应商' : '直连'}
                 </small>
@@ -254,7 +256,6 @@ function ProxyControls() {
                       const out = await api.takeover({ appType: a, enable: !on });
                       s.proxyResource.replace(out.proxy);
                       s.overview.reload();
-                      const restart = a === 'antigravity' ? '请重新打开终端运行 agy' : a === 'claude-desktop' ? '重启 Claude Desktop 生效' : '';
                       const note = [systemNote(out.system), !out.system.warnings?.length && restart].filter(Boolean).join(' · ');
                       notify(on ? '已恢复客户端配置' : '已接管客户端', note);
                     })

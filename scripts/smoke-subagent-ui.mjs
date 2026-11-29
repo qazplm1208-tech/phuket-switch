@@ -28,10 +28,10 @@ function seedAstraUsage(data, home) {
 function seedProxyUsage(db) {
   const base = { createdAt: new Date().toISOString(), appType: 'codex', protocol: 'openai-responses', providerId: null,
     model: 'requested-model', effectiveModel: 'proxy-model', statusCode: 200, latencyMs: 100, failoverCount: 0 };
-  db.addLog({ ...base, id: 'legacy', model: 'legacy-model', effectiveModel: '', statusCode: 502, totalTokens: 77 });
+  db.addLog({ ...base, id: 'legacy', appType: 'claude-desktop', model: 'legacy-model', effectiveModel: '', statusCode: 502, totalTokens: 77 });
   db.addLog({ ...base, id: 'without-cache', inputTokens: 80, outputTokens: 10 });
-  db.addLog({ ...base, id: 'reported', translatedFrom: 'anthropic-messages', inputTokens: 120, cachedTokens: 60, outputTokens: 20, ttftMs: 8 });
-  db.addLog({ ...base, id: 'miss', translatedFrom: 'anthropic-messages', inputTokens: 40, cachedTokens: 0, outputTokens: 5 });
+  db.addLog({ ...base, id: 'reported', appType: 'claude', translatedFrom: 'anthropic-messages', inputTokens: 120, cachedTokens: 60, outputTokens: 20, ttftMs: 8 });
+  db.addLog({ ...base, id: 'miss', appType: 'deepseek-harness', translatedFrom: 'anthropic-messages', inputTokens: 40, cachedTokens: 0, outputTokens: 5 });
 }
 function accountUsageFixture(url, reads) {
   const start = url.searchParams.get('start_date'), end = url.searchParams.get('end_date');
@@ -68,13 +68,14 @@ async function exercise(temp) {
   const group = { id: 124, name: '测试 Gemini 分组', platform: 'gemini', status: 'active', models: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-9-image', 'gemini-8-flash-lite', 'gemini-other'].map(name => ({ name })) };
   const groups = [group, { id: 106, name: '受限 Claude', platform: 'anthropic', status: 'active', operating_access: { allowed: false } },
     { id: 107, name: 'Claude', platform: 'anthropic', status: 'active' }, { id: 65, name: 'GPT', platform: 'openai', status: 'active' },
-    { id: 800, name: '反重力', platform: 'antigravity', status: 'active' }, { id: 127, name: 'DeepSeek', platform: 'deepseek', status: 'active' }];
+    { id: 800, name: '反重力', platform: 'antigravity', status: 'active' }, { id: 127, name: 'DeepSeek', platform: 'deepseek', status: 'active' },
+    { id: 128, name: 'Grok', platform: 'xai', status: 'active' }];
   const exampleKey = { id: 18, name: '测试密钥', key: 'fixture-group-credential', status: 'active', group_id: 124 };
   const keys = [exampleKey, { ...exampleKey, id: 19, status: 'inactive' }];
   const runtime = createRuntime({ directBypass: { systemRoute: true }, fetch: async (u, init) => {
     const url = new URL(String(u)); let value = {};
-    if (url.hostname === 'catalog.invalid') { assert.equal(new Headers(init.headers).get('authorization'), 'Bearer fixture-provider-credential'); return Response.json({ data: [] }); }
-    if (url.href === customBase + '/models') { assert.equal(new Headers(init.headers).get('authorization'), `Bearer ${secret}`); return Response.json({ data: [] }); }
+    if (url.hostname === 'catalog.invalid') { assert.ok(new Headers(init.headers).get('authorization') === 'Bearer fixture-provider-credential', 'catalog fixture authorization'); return Response.json({ data: [] }); }
+    if (url.href === customBase + '/models') { assert.ok(new Headers(init.headers).get('authorization') === `Bearer ${secret}`, 'custom fixture authorization'); return Response.json({ data: [] }); }
     assert.equal(url.origin, 'https://ai.pukitcore.com');
     value = accountUsageFixture(url, usageReads);
     if (url.pathname.endsWith('/model-plaza') || url.pathname.endsWith('/groups/available')) value = groups;
@@ -123,11 +124,12 @@ async function exercise(temp) {
     assert.equal(runtime.db.state('subagent').keySource, 'manual');
     const imported = runtime.db.providers().filter(p => p.phuketGroupId === group.id);
     assert.equal(imported.length, 4);
-    for (const [name, app, key] of [['CLI form', 'claude', exampleKey.key], [exampleKey.name, 'claude', exampleKey.key],
-      ['Desktop form', 'claude-desktop', 'fixture-issued-20'], ['Desktop issued', 'claude-desktop', 'fixture-issued-21']]) {
-      const p = imported.find(p => p.name === name); assert.ok(p, name); assert.equal(p.appType, app); assert.equal(p.apiKey, key);
-      assert.equal(p.protocol, 'anthropic-messages'); assert.equal(p.baseUrl, 'https://ai.pukitcore.com'); assert.equal(p.model, 'gemini-2.5-pro');
-      assert.deepEqual(p.claudeModelMap, { opus: p.model, sonnet: p.model, defaultModel: p.model, haiku: 'gemini-2.5-flash' });
+    for (const [name, app, key] of [['Claude form', 'claude', exampleKey.key], [exampleKey.name, 'claude', exampleKey.key],
+      ['Harness form', 'deepseek-harness', 'fixture-issued-20'], ['Harness issued', 'deepseek-harness', 'fixture-issued-21']]) {
+      const p = imported.find(p => p.name === name); assert.ok(p, name); assert.equal(p.appType, app); assert.ok(p.apiKey === key, 'expected fixture credential');
+      assert.equal(p.protocol, app === 'claude' ? 'anthropic-messages' : 'gemini-native');
+      assert.equal(p.baseUrl, 'https://ai.pukitcore.com'); assert.equal(p.model, 'gemini-2.5-pro');
+      if (app === 'claude') assert.deepEqual(p.claudeModelMap, { opus: p.model, sonnet: p.model, defaultModel: p.model, haiku: 'gemini-2.5-flash' });
     }
     assert.deepEqual(runtime.db.state('directBypass'), { enabled: false, mode: 'skip-proxy', interfaceName: 'Fixture Ethernet',
       dnsServers: ['192.0.2.53', '2001:db8::53'], applyToSubagent: false });
@@ -146,6 +148,23 @@ async function renderer({ app, BrowserWindow, session }) {
   w.webContents.on('console-message', event => { if (event.level === 'error') errors.push(event.message); });
   w.webContents.on('render-process-gone', (_event, details) => errors.push(`Renderer exited: ${details.reason}`));
   const js = code => w.webContents.executeJavaScript(code), wait = async (code, what) => { for (let i=0;i<240;i++) { if (await js(code)) return; await delay(40); } throw Error('UI timeout: ' + what); };
+  async function claudeInstallations() {
+    const { cliPaths } = await import('../dist/server/configFiles.js');
+    const { claude, claudeDesktopMeta } = cliPaths();
+    const dir = path.dirname(claude);
+    const seed = file => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, '{}'); };
+    async function check(prefix) {
+      await w.loadURL(origin + '/');
+      const button = "[...document.querySelectorAll('.client-switch button')].find(b=>b.textContent==='Claude')";
+      await wait(`!!(${button})`, 'Claude client button'); await js(`${button}.click()`);
+      await wait(`document.querySelector('.hub .footnote')?.textContent.startsWith(${JSON.stringify(prefix)})`, prefix);
+    }
+    await check('默认写入 Claude Code CLI');
+    seed(claude); await check('已检测 Claude Code CLI。');
+    fs.renameSync(dir, dir + '-fixture');
+    seed(claudeDesktopMeta); await check('已检测 Claude Desktop');
+    fs.renameSync(dir + '-fixture', dir); await check('已检测 Claude Code CLI + Claude Desktop');
+  }
   async function page() {
     await w.loadURL(origin + '/subagent'); await wait("document.querySelectorAll('.subagent-harness').length === 9", 'nine targets');
     await js(`addEventListener('error', e => console.error('Page error:', e.message));
@@ -191,37 +210,79 @@ async function renderer({ app, BrowserWindow, session }) {
     await js("document.querySelector('.subagent-test-actions input').click()"); await click('验证子代理');
     await wait("document.querySelector('.subagent-result')?.textContent.includes('模型列表可访问')", 'model discovery');
   };
-  async function geminiGroupFlows() {
-    for (const [client, id] of [['Codex',65], ['Gemini',124], ['反重力',800], ['Grok · 国产',127], ['Claude Desktop',107], ['Claude',107]]) {
-      await click(client); await click('添加配置');
-      await wait(`field('配置来源')?.value==='${id}'`, `${client} native group`);
-      if (client !== 'Claude') await click('取消');
+  async function titlebarLayouts() {
+    w.setContentSize(920, 700);
+    for (const platform of ['win32', 'darwin']) {
+      // Exercise the actual Titlebar branches without exposing Electron IPC to the fixture page.
+      await js(`window.phuketDesktop = { isElectron: true, platform: '${platform}', onMaximizeChange: () => () => {}, isMaximized: async () => false }; btn('Claude', document.querySelector('.client-switch')).click()`);
+      await wait(`innerWidth===920 && document.querySelector('.titlebar').classList.contains('platform-mac')===${platform === 'darwin'} && !!document.querySelector('.window-buttons')===${platform === 'win32'}`, `${platform} titlebar`);
+      assert.ok(await js(`(() => {
+        const header=document.querySelector('.titlebar'), rect=el=>el.getBoundingClientRect(), buttons=[...header.querySelectorAll('.client-switch button')];
+        const first=rect(buttons[0]), last=rect(buttons.at(-1));
+        return first.left>=rect(header.querySelector('.brand')).right && last.right<=rect(header.querySelector('.title-actions')).left &&
+          header.scrollWidth<=header.clientWidth && buttons.every((b,i)=>b.clientWidth>=b.scrollWidth && rect(b).width>0 && rect(b).top===first.top && (!i || rect(b).left>=rect(buttons[i-1]).right));
+      })()`), `${platform}: six unobstructed client buttons at 920px`);
     }
-    await set('配置来源', '124');
+    await js("delete window.phuketDesktop; btn('Codex', document.querySelector('.client-switch')).click()");
+  }
+  async function providerFlows() {
+    const clients = [['Claude',107], ['Codex',65], ['Gemini',124], ['反重力',800], ['DeepSeek',127], ['Grok · 国产',128]];
+    const ids = ['claude','codex','gemini','antigravity','deepseek-harness','gpt-native'];
+    assert.deepEqual(await js("[...document.querySelectorAll('.client-switch button')].map(b=>b.textContent)"), clients.map(([label])=>label));
+    await titlebarLayouts();
+    for (const [client, id] of clients) {
+      await js(`btn(${JSON.stringify(client)}, document.querySelector('.client-switch')).click()`);
+      if (client === 'Claude') assert.ok(await js("document.querySelector('.hub').textContent.includes('已检测 Claude Code CLI + Claude Desktop')"));
+      if (client === 'DeepSeek') assert.ok(await js("['DeepSeek Harness','~/.dsh/profiles/desktop/cordis.patch.yml','~/.dsh/.credentials.yaml'].every(t=>document.querySelector('.hub').textContent.includes(t))"));
+      await click('添加配置'); await wait(`field('配置来源')?.value==='${id}'`, `${client} native group`); await click('取消');
+    }
+    await click('Claude'); await click('添加配置');
+    await wait("field('配置来源')?.value==='107'", 'Claude form catalog ready'); await set('配置来源', '124');
     await wait("field('客户端')?.value==='claude' && field('API 密钥')?.value==='key:18'", 'Gemini group keeps Claude client and uses existing key');
-    assert.deepEqual(await js("[...field('客户端').options].map(o=>o.value)"), ['gemini','antigravity','claude','claude-desktop','codex']);
+    assert.deepEqual(await js("[...field('客户端').options].map(o=>o.value)"), ids.slice(0, -1));
     assert.equal(await js("field('端点地址 · Anthropic').value"), 'https://ai.pukitcore.com');
     await set('Haiku', 'gemini-other'); await click('自动填充全部');
     assert.deepEqual(await js("['默认模型','Opus','Sonnet','Haiku'].map(label=>field(label).value)"), ['gemini-2.5-pro','gemini-2.5-pro','gemini-2.5-pro','gemini-2.5-flash']);
-    await set('供应商名称', 'CLI form'); await click('保存配置');
-    await wait("document.querySelector('.provider-list')?.textContent.includes('CLI form')", 'saved CLI form');
+    await set('供应商名称', 'Claude form'); await click('保存配置');
+    await wait("document.querySelector('.provider-list')?.textContent.includes('Claude form')", 'saved Claude form');
     await click('从分组添加'); await wait("!!btn('我的密钥')", 'group tabs'); await click('我的密钥');
     const importKey = "document.querySelector('tbody tr button[aria-label=导入到供应商]')";
     await wait(`${importKey}?.disabled===false`, 'import existing key'); await js(`${importKey}.click()`);
     await wait("fetch('/api/providers?appType=claude').then(r=>r.json()).then(ps=>ps.some(p=>p.name==='测试密钥'))", 'existing key imported for Claude');
 
-    await click('Claude Desktop'); await click('从分组添加');
+    await click('DeepSeek'); await click('添加配置'); await wait("field('配置来源')?.value==='127'", 'DeepSeek native group');
+    await set('配置来源', '');
+    assert.deepEqual(await js("[...field('客户端').options].map(o=>o.value)"), ids);
+    const protocols = ['openai-responses','anthropic-messages','gemini-native'];
+    assert.deepEqual(await js("[...field('供应商协议').options].map(o=>o.value)"), protocols);
+    for (const protocol of protocols) await set('供应商协议', protocol);
+    await set('端点地址 · Gemini', 'https://custom.invalid');
+    for (const [id, label, suffix] of [[65,'GPT Responses','/v1'], [107,'Anthropic',''], [800,'Gemini','/antigravity'], [124,'Gemini','']]) {
+      await set('配置来源', String(id));
+      assert.equal(await js(`field('端点地址 · ${label}').value`), 'https://ai.pukitcore.com' + suffix);
+      assert.ok(await js("field('客户端').value==='deepseek-harness' && !field('供应商协议')"));
+    }
+    await set('配置来源', ''); await set('供应商协议', 'anthropic-messages');
+    await set('端点地址 · Anthropic', 'https://manual.invalid'); await set('供应商名称', 'Custom Harness');
+    await set('API 密钥', secret); await set('默认模型', ':custom:'); await set('自定义模型', 'manual-model');
+    await click('保存配置');
+    await wait("document.querySelector('.provider-list')?.textContent.includes('Custom Harness')", 'saved custom Harness');
+    await js("document.querySelector('.provider [aria-label=编辑]').click()");
+    assert.ok(await js("field('供应商协议').value==='anthropic-messages' && field('端点地址 · Anthropic').value==='https://manual.invalid' && field('默认模型').value==='manual-model'"));
+    await click('取消'); await click('从分组添加');
     const card = "[...document.querySelectorAll('.group-card')].find(c=>c.querySelector('h3').textContent==='测试 Gemini 分组')";
     await wait(`${card}?.textContent.includes('多协议')`, 'Gemini multi-protocol card');
+    assert.ok(await js("[...document.querySelectorAll('.group-card .badge')].some(b=>b.textContent==='DeepSeek Harness')"));
     await js(`btn('添加为供应商', ${card}).click()`);
-    await wait("field('配置来源')?.value==='124' && field('客户端')?.value==='claude-desktop' && field('API 密钥')?.value==='key:18'", 'Gemini card keeps Desktop selection');
-    await set('API 密钥', 'auto'); await set('供应商名称', 'Desktop form'); await click('保存配置');
-    await wait("document.querySelector('.provider-list')?.textContent.includes('Desktop form')", 'saved Desktop form with auto-created key');
+    await wait("field('配置来源')?.value==='124' && field('客户端')?.value==='deepseek-harness' && field('API 密钥')?.value==='key:18'", 'Gemini card keeps Harness selection');
+    await set('API 密钥', 'auto'); await set('供应商名称', 'Harness form'); await click('保存配置');
+    await wait("document.querySelector('.provider-list')?.textContent.includes('Harness form')", 'saved Harness form with auto-created key');
+    assert.ok(await js("(() => { const metadata=[...document.querySelectorAll('.provider')].find(p=>p.querySelector('h3').textContent==='Harness form').querySelector('.metadata'); return ['Gemini','gemini-2.5-pro'].every(t=>metadata.textContent.includes(t)); })()"));
     await click('从分组添加'); await wait(`!!(${card})`, 'Gemini card reloaded');
     await js(`btn('用此分组新建密钥', ${card}).click()`); await wait("field('绑定分组')?.value==='124'", 'new key for Gemini group');
-    await set('名称', 'Desktop issued'); await click('创建密钥');
+    await set('名称', 'Harness issued'); await click('创建密钥');
     await wait("!!document.querySelector('.issued')", 'one-time key available'); await click('导入到供应商');
-    await wait("btn('已导入')?.disabled===true", 'new key imported for Claude Desktop');
+    await wait("btn('已导入')?.disabled===true", 'new key imported for DeepSeek Harness');
   }
   async function usagePage() {
     const metrics = () => js("[...document.querySelectorAll('.usage-view .metric strong')].map(el => el.textContent)");
@@ -242,7 +303,8 @@ async function renderer({ app, BrowserWindow, session }) {
     await wait("location.hash==='#proxy' && document.querySelector('.usage-view tbody')?.textContent.includes('legacy-model')", 'proxy usage');
     assert.deepEqual(await metrics(), ['4','75%','352','37.5%','100 ms']);
     assert.ok(await js("['已上报 2 次','8 ms'].every(detail => document.querySelector('.usage-view .metrics').textContent.includes(detail))"));
-    assert.ok((await cells(0)).some(r => r[0] === 'proxy-model' && r[1] === 'Claude Code'));
+    const summaryClients = (await cells(0)).map(r=>r[1]).sort();
+    assert.deepEqual(summaryClients, ['Claude','Claude Desktop','Codex','DeepSeek Harness']);
     const requests = await cells(1);
     assert.equal(requests.length, 4);
     assert.deepEqual(requests.find(r => r[2] === 'legacy-model').slice(3,8), ['502','—','—','—','77']);
@@ -266,16 +328,16 @@ async function renderer({ app, BrowserWindow, session }) {
     await click('详细设置'); await wait("!!btn('前往配置')", 'download settings shortcut');
     await js("window.downloadErrors=[]; addEventListener('error',e=>downloadErrors.push(e.message)); addEventListener('unhandledrejection',e=>downloadErrors.push(String(e.reason))); void 0");
     await click('前往配置');
-    await wait("location.pathname==='/extensions' && location.hash==='#direct-download' && btn('AI 直连下载')?.getAttribute('aria-selected')==='true' && document.querySelectorAll('.direct-download input[type=checkbox]').length===7", 'direct download tab');
+    await wait("location.pathname==='/extensions' && location.hash==='#direct-download' && btn('AI 直连下载')?.getAttribute('aria-selected')==='true' && document.querySelectorAll('.direct-download input[type=checkbox]').length===8", 'eight direct download targets');
     assert.ok(await js("btn('写入脚本与规则').disabled && field('并行连接数（1–16）').value==='4' && field('重试次数（0–20）').value==='5'"));
     assert.equal(await js("btn('物理网卡直连（绕过代理 + TUN）').getAttribute('aria-pressed')"), 'true');
     await wait(`!!field(${JSON.stringify(nicField)})?.querySelector('option[value="Fixture Ethernet"]')`, 'saved offline download adapter');
     await click('仅跳过系统代理'); await click('选择已检测客户端');
     await wait("!btn('写入脚本与规则').disabled", 'detected download targets');
     const downloadTarget = name => `document.querySelector('.direct-download input[aria-label="选择 ${name}"]')`;
-    assert.ok(await js(`${downloadTarget('Codex')}.checked`));
-    if (!await js(`${downloadTarget('Claude Code')}.checked`)) await js(`${downloadTarget('Claude Code')}.click()`);
-    assert.equal(await js("document.querySelectorAll('.direct-download input:checked').length"), 2);
+    assert.ok(await js(`${downloadTarget('Codex')}.checked && ${downloadTarget('Claude Code')}.checked && ${downloadTarget('DeepSeek Harness')}.checked`));
+    assert.match((await js(`${downloadTarget('DeepSeek Harness')}.closest('label').querySelector('code').textContent`)).replaceAll('\\','/'), /\/\.dsh\/AGENTS\.md$/);
+    assert.equal(await js("document.querySelectorAll('.direct-download input:checked').length"), 3);
     await set('并行连接数（1–16）','17'); assert.ok(await js("btn('预览变更').disabled"));
     await set('并行连接数（1–16）','6'); await click('预览变更');
     await wait("document.querySelector('dialog[open] .diff-grid') && document.querySelector('.download-diff').textContent.includes('direct_download.py')", 'download file diffs');
@@ -297,7 +359,7 @@ async function renderer({ app, BrowserWindow, session }) {
     await js(`${downloadTarget('Codex')}.click()`); await js(`${downloadTarget('Cline')}.click()`);
     await click('移除所选'); await wait("!!btn('确认移除')", 'selected download targets');
     const selected = await js("document.querySelector('.dialog-copy').textContent");
-    assert.match(selected, /Claude Code/); assert.doesNotMatch(selected, /Codex|Cline/); await click('确认移除');
+    assert.match(selected, /Claude Code/); assert.match(selected, /DeepSeek Harness/); assert.doesNotMatch(selected, /Codex|Cline/); await click('确认移除');
     await wait("!document.querySelector('dialog[open]') && document.querySelectorAll('.direct-download .setting-row .badge.good').length===1 && !btn('移除全部').disabled", 'partial download removal');
     assert.ok(await js("fetch('/api/direct-download').then(r=>r.json()).then(s=>s.scriptInstalled && s.liveTargets.codex.injected && !s.liveTargets['claude-code'].injected)"));
     await js(`${downloadTarget('Codex')}.click()`); assert.ok(await js("btn('移除所选').disabled"));
@@ -308,8 +370,13 @@ async function renderer({ app, BrowserWindow, session }) {
     assert.deepEqual(await js('window.downloadErrors'), []);
   }
   try {
+    await claudeInstallations();
     await page(); assert.deepEqual(await js(`[...document.querySelectorAll('.sidebar nav a')].slice(-3).map(x=>x.pathname)`), ['/lab','/subagent','/extensions']);
     assert.ok(await js("document.querySelector('.subagent-profiles h2').textContent==='跨分组多模型子代理池' && document.querySelectorAll('[aria-label=允许模型自由选择模型与跨分组调度]').length===1"));
+    const harness = name => `document.querySelector('.subagent-harness input[aria-label="选择 ${name}"]')`;
+    const unified = 'Claude（CLI / 桌面端）';
+    assert.ok(await js(`${harness(unified)}.closest('li').textContent.includes('同步写入 · Claude Desktop 配置') && !${harness('Claude Desktop')}`));
+    assert.ok((await js(`${harness('DeepSeek Harness')}.closest('li').textContent`)).replaceAll('\\','/').includes('/.dsh/cordis.patch.yml'));
     const toggle = "document.querySelector('[role=switch][aria-label=允许模型自由选择模型与跨分组调度]')";
     const before = await js(`${toggle}.ariaChecked`); await js(`${toggle}.click()`); assert.notEqual(await js(`${toggle}.ariaChecked`), before); await js(`${toggle}.click()`);
     await click('验证子代理'); await wait("document.querySelector('.subagent-result')?.textContent.includes('astra_list_profiles')", 'profile discovery handshake');
@@ -325,7 +392,8 @@ async function renderer({ app, BrowserWindow, session }) {
     await set('接口 Base URL','https://catalog.invalid:443/relay/v3'); assert.ok(!await js("field('新地址 API 密钥')"));
     await set('接口 Base URL','https://ark.cn-beijing.volces.com/api/v3/chat/completions/');
     assert.ok(await js("field('新地址 API 密钥')?.type==='password' && field('新地址 API 密钥').closest('.subagent-endpoint').textContent.includes('实际请求：https://ark.cn-beijing.volces.com/api/v3/responses')"));
-    await set('新地址 API 密钥','first-origin-only'); await click('DeepSeek');
+    const preset = label => js(`btn(${JSON.stringify(label)}, document.querySelector('.subagent-endpoint')).click()`);
+    await set('新地址 API 密钥','first-origin-only'); await preset('DeepSeek');
     assert.ok(await js("field('新地址 API 密钥').value==='' && field('默认子代理模型').value==='provider-other' && field('接口协议').value==='openai-chat'"));
     await set('新地址 API 密钥','invalid key'); assert.ok(await js("btn('预览变更 Diff').disabled && document.querySelector('.subagent-test-actions input').disabled"));
     await set('新地址 API 密钥', secret); await click('验证子代理'); await wait("document.querySelector('.subagent-result')?.textContent.includes('未探测')", 'local-only test'); await probe();
@@ -340,7 +408,7 @@ async function renderer({ app, BrowserWindow, session }) {
     await js("document.querySelector('[aria-label=\"隐藏API 密钥\"]').click()"); await leaks();
     await click('PhuketAI 分组'); await wait("!!field('分组密钥')?.querySelector('option[value=\"key:18\"]')", 'group keys');
     assert.equal(await js("field('默认子代理模型').value"),'gemini-2.5-pro'); assert.ok(!await js("field('分组密钥').querySelector('option[value=\"key:19\"]')!==null"));
-    await set('分组密钥','key:18'); await set('默认子代理模型','my-custom:8b'); await click('DeepSeek');
+    await set('分组密钥','key:18'); await set('默认子代理模型','my-custom:8b'); await preset('DeepSeek');
     assert.ok(await js(`field('接口 Base URL').value===${JSON.stringify(customBase)} && field('接口协议').value==='openai-chat' && field('默认子代理模型').value==='my-custom:8b' && field('新地址 API 密钥').value===''`));
     await set('新地址 API 密钥', secret); await js("document.querySelector('[aria-label=\"显示新地址 API 密钥\"]').click()");
     assert.equal(await js("field('新地址 API 密钥').type"), 'text'); await js("document.querySelector('[aria-label=\"隐藏新地址 API 密钥\"]').click()");
@@ -356,7 +424,9 @@ async function renderer({ app, BrowserWindow, session }) {
     assert.ok(await js("document.querySelector('.subagent-compaction').textContent.includes('96,000')"));
     await js("document.querySelector('.subagent-fields summary').click()"); await set('密钥存储方式','mcp-env'); await set('默认执行模式','readonly');
     await js("document.querySelector('[aria-label=刷新子代理状态]').click()"); await wait("!document.querySelector('[aria-label=刷新子代理状态]').disabled", 'refresh'); assert.equal(await js("field('默认子代理模型').value"),'my-custom:8b');
-    await click('全选'); assert.equal(await js("document.querySelectorAll('.subagent-harness input:checked').length"),9); await click('清空'); await click('勾选已检测'); await js("document.querySelector('input[aria-label=\"选择 Codex\"]').click()");
+    await click('全选'); assert.equal(await js("document.querySelectorAll('.subagent-harness input:checked').length"),9); await click('清空'); await click('勾选已检测');
+    assert.ok(await js(`${harness(unified)}.checked`));
+    for (const name of [unified, 'Codex', 'DeepSeek Harness']) await js(`${harness(name)}.click()`);
     await set('自动兜底触发阈值（%）','96'); assert.ok(await js("btn('预览变更 Diff').disabled && document.querySelector('.subagent-footer-state').textContent.includes('40 至 95')"));
     await click('75%'); await set('分块保留最近交互组','21'); assert.ok(await js("btn('预览变更 Diff').disabled && document.querySelector('.subagent-footer-state').textContent.includes('0 至 20')"));
     await set('分块保留最近交互组','0'); await addProfiles();
@@ -365,8 +435,8 @@ async function renderer({ app, BrowserWindow, session }) {
     await js("document.querySelector('.modal-body').scrollTop=120");
     assert.ok(await js(`(() => { const body=document.querySelector('.modal-body'), foot=body.querySelector('.subagent-modal-foot'), a=body.getBoundingClientRect(), b=foot.getBoundingClientRect();
       return body.scrollTop>0 && Math.abs(a.bottom-b.bottom)<=1 && Math.abs(a.left-b.left)<=1 && Math.abs(body.clientWidth-b.width)<=1 && getComputedStyle(foot).zIndex==='3' && getComputedStyle(foot).backgroundColor!=='rgba(0, 0, 0, 0)'; })()`), 'sticky diff footer seals the scrollport');
-    await click('确认并写入'); await wait("!document.querySelector('dialog[open]') && document.querySelectorAll('.subagent-harness .badge.good').length === 2", 'applied snapshot');
-    assert.ok(await js("document.querySelector('.subagent-metrics').textContent.includes('3 个扩展分组') && [...document.querySelectorAll('.subagent-harness-badges')].filter(e=>e.textContent.includes('+3 个跨分组')).length===2"));
+    await click('确认并写入'); await wait("!document.querySelector('dialog[open]') && document.querySelectorAll('.subagent-harness .badge.good').length === 3", 'applied snapshot');
+    assert.ok(await js("document.querySelector('.subagent-metrics').textContent.includes('3 个扩展分组') && [...document.querySelectorAll('.subagent-harness-badges')].filter(e=>e.textContent.includes('+3 个跨分组')).length===3"));
     await js("btn('验证上游',card('relay')).click()"); await wait("card('relay').querySelector('.subagent-result')?.textContent.includes('模型列表可访问')", 'saved profile upstream probe');
     await js("card('audit').querySelector('[aria-expanded]').click()"); assert.equal(await js("pfield('凭据选择').value"), 'saved');
     await pset('接口 Base URL','https://REVIEW.invalid:443/relay'); assert.ok(!await js("!!pfield('分组新密钥')"));
@@ -378,6 +448,11 @@ async function renderer({ app, BrowserWindow, session }) {
     await js("document.querySelector('[aria-label=\"Codex 配置片段\"]').click()"); await wait("!!document.querySelector('.subagent-snippet')", 'snippet dialog'); await leaks();
     await js("document.querySelector('[aria-label=\"复制MCP 配置\"]').click()"); assert.ok(await js(`window.copied.includes('[REDACTED]') && !window.copied.includes(${JSON.stringify(secret)})`));
     await js("document.querySelector('[aria-label=\"复制分工规则\"]').click()"); assert.ok(await js("window.copied.includes('astra_run_task')")); await js("document.querySelector('dialog button[aria-label=关闭]').click()");
+    await js("document.querySelector('[aria-label=\"DeepSeek Harness 配置片段\"]').click()");
+    await wait("!!document.querySelector('.subagent-snippet')", 'Harness YAML snippet'); await leaks();
+    await js("document.querySelector('[aria-label=\"复制MCP 配置\"]').click()");
+    assert.ok(await js(`window.copied.includes('@deepseek-ai/dsh-mcp-client') && window.copied.includes('ASTRA_API_KEY: "[REDACTED]"') && !window.copied.includes(${JSON.stringify(secret)})`), 'copied YAML is redacted');
+    await js("document.querySelector('dialog button[aria-label=关闭]').click()");
     assert.equal(await js("field('凭据选择').value"), 'saved');
     await set('凭据选择','new'); assert.ok(await js("field('API 密钥').value==='' && field('API 密钥').type==='password'")); await set('凭据选择','saved');
     await click('OpenRouter'); assert.equal(await js("field('新地址 API 密钥')?.value"), '');
@@ -393,15 +468,20 @@ async function renderer({ app, BrowserWindow, session }) {
       w.setContentSize(width,700); await js(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`); await delay(100);
       assert.ok(await js("[...document.querySelectorAll('main,.subagent-profiles,.subagent-profile-head,.subagent-profile-body')].every(el=>el.scrollWidth<=el.clientWidth+1)"), 'profile layout overflow at '+width);
     }
-    await js("document.querySelector('[aria-label=\"移除 Cursor\"]').click()"); await wait("!!btn('确认移除')", 'confirm remove'); await click('取消'); assert.equal(await js("document.querySelectorAll('.subagent-harness .badge.good').length"), 2);
+    await js("document.querySelector('[aria-label=\"移除 Cursor\"]').click()"); await wait("!!btn('确认移除')", 'confirm remove'); await click('取消'); assert.equal(await js("document.querySelectorAll('.subagent-harness .badge.good').length"), 3);
     await js("document.querySelector('input[aria-label=\"选择 Windsurf\"]').click()");
-    await js("document.querySelector('[aria-label=\"移除 Cursor\"]').click()"); await click('确认移除'); await wait("document.querySelectorAll('.subagent-harness .badge.good').length===1", 'single removal');
-    assert.deepEqual(await js("[...document.querySelectorAll('.subagent-harness input:checked')].map(el=>el.ariaLabel)"), ['选择 Windsurf']);
+    await js("document.querySelector('[aria-label=\"移除 Cursor\"]').click()"); await click('确认移除'); await wait("document.querySelectorAll('.subagent-harness .badge.good').length===2", 'single removal');
+    assert.deepEqual(await js("[...document.querySelectorAll('.subagent-harness input:checked')].map(el=>el.ariaLabel)"), ['选择 DeepSeek Harness','选择 Windsurf']);
     assert.ok(await js("field('默认子代理模型').value==='new-model' && field('接口 Base URL').value==='https://openrouter.ai/api/v1' && field('接口协议').value==='openai-chat' && field('新地址 API 密钥').value==='new-origin-only'"));
     await click('移除全部已部署'); await click('确认移除'); await wait("document.querySelectorAll('.subagent-harness .badge.good').length===0", 'all removed');
     await usagePage();
     await js("document.querySelector('.sidebar a[href=\"/proxy\"]').click()");
     await wait("document.querySelector('.direct-shortcut .badge')?.textContent==='未启用'", 'direct shortcut');
+    assert.deepEqual(await js("[...document.querySelectorAll('[role=switch][aria-label^=接管]')].map(el=>el.ariaLabel)"), ['接管 Claude','接管 Codex','接管 Gemini CLI','接管 反重力 (Antigravity CLI)','接管 DeepSeek Harness']);
+    assert.ok(await js(`document.querySelector('[aria-label="接管 Claude"]').closest('.setting-row').textContent.includes('两者共存') && document.querySelector('[aria-label="接管 DeepSeek Harness"]').closest('.setting-row').textContent.includes('重启 DeepSeek Harness 生效')`));
+    await click('请求日志'); await wait("document.querySelectorAll('main tbody tr').length===4", 'proxy request logs');
+    assert.deepEqual(await js("[...document.querySelectorAll('main tbody tr')].map(tr=>tr.cells[1].firstChild.textContent).sort()"), ['Claude','Claude Desktop','Codex','DeepSeek Harness']);
+    await click('代理与接管'); await wait("!!btn('详细设置')", 'proxy settings');
     await click('详细设置');
     await wait(`location.hash==='#preferences' && field(${JSON.stringify(nicField)})?.value==='Fixture Ethernet'`, 'offline adapter');
     assert.ok(await js(`field(${JSON.stringify(nicField)}).selectedOptions[0].textContent.includes('未检测到')`));
@@ -439,11 +519,12 @@ async function renderer({ app, BrowserWindow, session }) {
     assert.ok(await js("field('API 密钥').validity.valueMissing")); await click('取消');
     await click('跨协议路由'); await wait("btn('一键填充全部跨协议路由')?.disabled===false", 'route population available');
     await click('一键填充全部跨协议路由'); await wait("!!document.querySelector('.route-table tbody tr')", 'populate routes without Codex takeover');
-    await geminiGroupFlows();
+    assert.deepEqual(await js("[...document.querySelector('.route-table .client-choice').options].map(o=>o.value)"), ['claude','codex','deepseek-harness']);
+    await providerFlows();
     await w.loadURL(origin+'/extensions#backups'); await wait("document.querySelector('.backup-list')?.textContent.includes('部署子代理插件与配置') && document.querySelector('.backup-list')?.textContent.includes('移除子代理配置')", 'backups');
     assert.ok(await js("['部署 AI 直连下载脚本与规则','移除 AI 直连下载规则'].every(s=>document.querySelector('.backup-list').textContent.includes(s)) && [...document.querySelectorAll('.backup-list .badge')].filter(b=>b.textContent==='AI 直连下载').length===3"));
     assert.equal(errors.length, 0, 'renderer console and page errors');
-    console.log('Renderer passed: cross-group pool, seven MCP tools, profile credentials and saved probes, redacted diff/apply and session/worker profile tags; all three usage tabs, account periods and refresh, proxy cache reporting, Astra sessions and workers, 1M context validation, no renderer errors; native group defaults, Gemini group Claude forms and key imports, provider and subagent origin-key guards, configured proxy preset, read-only discovery, redacted diff/apply, MCP handshake, chunk policy, draft-preserving removal, shared bypass settings, downloader apply/probe/selected and all removal, backups, route population without takeover, light/dark widths.');
+    console.log('Renderer passed: 6 client tabs at 920px (Windows and macOS titlebars), 4 Claude installation states, 5 takeover cards, 9 MCP harnesses, 8 download targets. DeepSeek group and custom protocols, key imports, redacted YAML copy, proxy logs and usage, MCP deployment and download rules verified; 0 renderer errors.');
   } finally { w.destroy(); }
 }
 if (process.versions.electron) { const electron = await import('electron'); renderer(electron).then(() => electron.app.exit(0), e => { console.error(e); electron.app.exit(1); }); }

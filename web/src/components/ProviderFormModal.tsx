@@ -4,6 +4,7 @@ import type {
   ClaudeModelMap,
   CreateProviderRequest,
   PhuketGroup,
+  ProtocolType,
   ProviderView,
 } from '@shared/types';
 import {
@@ -64,13 +65,16 @@ export default function ProviderFormModal({
   let gid = source;
   if (source === undefined && logged && !p && !group) {
     const eligible = groups.filter(g => g.supportedAppTypes.includes(app) && canCreateGroupKey(g, allowed));
-    const nativeApp = app === 'claude-desktop' ? 'claude' : app;
-    gid = (eligible.find(g => groupApp(g) === nativeApp) ?? eligible[0])?.id;
+    gid = (eligible.find(g => groupApp(g) === app) ?? eligible[0])?.id;
   }
   const chosen = groups.find((g) => g.id === gid);
   const [nameOverride, setName] = useState(p?.name);
   const name = nameOverride ?? chosen?.name ?? '';
-  const defaultUrl = defaultBaseUrlForApp(app, chosen);
+  const dsh = app === 'deepseek-harness';
+  const [manualProtocol, setManualProtocol] = useState<ProtocolType>(p?.protocol ?? 'openai-responses');
+  const protocol = dsh ? chosen?.protocol ?? manualProtocol : protocolForApp(app);
+  const defaultUrl = dsh && !chosen && protocol !== 'openai-responses'
+    ? defaultBaseUrlForApp(protocol === 'gemini-native' ? 'gemini' : 'claude') : defaultBaseUrlForApp(app, chosen);
   const [urlOverride, setUrl] = useState<string | undefined>(p?.baseUrl);
   const url = urlOverride ?? defaultUrl;
   const urlOrigin = URL.parse(url)?.origin;
@@ -97,8 +101,7 @@ export default function ProviderFormModal({
   // Derive untouched slots from the live catalog, so a late response never replaces edits.
   const models = included ?? sortModelsNewestFirst(groupModels);
   const candidates = groupModels.length ? groupModels : models;
-  const protocol = protocolForApp(app);
-  const supportsFast = protocol === 'openai-responses';
+  const supportsFast = !dsh && protocol === 'openai-responses';
   const model = modelOverride ?? pickRecommendedModel(candidates, protocol) ?? '';
   const mapping = { ...(isClaude(app) ? buildSuggestedClaudeMap(candidates) : {}), ...mapOverrides };
   const modelChoices = sortModelsNewestFirst([
@@ -130,9 +133,9 @@ export default function ProviderFormModal({
     setCustomNames([]);
     setNewName('');
     setMapping({});
-    if (url === defaultUrl) setUrl(undefined);
+    const a = g && !g.supportedAppTypes.includes(app) ? groupApp(g) : app;
+    if (url === defaultUrl || (g && a === 'deepseek-harness')) setUrl(undefined);
     if (!g) return;
-    const a = g.supportedAppTypes.includes(app) ? app : groupApp(g);
     setApp(a);
     setName(g.name);
   }
@@ -245,10 +248,10 @@ export default function ProviderFormModal({
               onChange={(e) => {
                 const a = e.target.value as AppType;
                 setApp(a);
-                if (url === defaultUrl) setUrl(undefined);
+                if (url === defaultUrl || (chosen && a === 'deepseek-harness')) setUrl(undefined);
               }}
             >
-              {(chosen?.supportedAppTypes ?? APPS).map((a) => (
+              {APPS.filter(a => !chosen || chosen.supportedAppTypes.includes(a)).map((a) => (
                 <option value={a} key={a}>
                   {appName[a]}
                 </option>
@@ -257,6 +260,18 @@ export default function ProviderFormModal({
           </Field>
         </div>
         {catalog.error && <Notice retry={catalog.reload}>分组目录暂不可用，显示离线参考分组。</Notice>}
+        {dsh && gid == null && (
+          <Field label="供应商协议">
+            <select value={protocol} onChange={e => {
+              setManualProtocol(e.target.value as ProtocolType);
+              if (url === defaultUrl) setUrl(undefined);
+            }}>
+              <option value="openai-responses">OpenAI Responses（含 DeepSeek 兼容模型）</option>
+              <option value="anthropic-messages">Anthropic Messages</option>
+              <option value="gemini-native">Gemini 原生</option>
+            </select>
+          </Field>
+        )}
         <Field label="供应商名称">
           <input
             autoFocus
@@ -314,7 +329,7 @@ export default function ProviderFormModal({
             {!logged && chosen && <div className="inline"><Btn kind="ghost" onClick={() => s.setLogin(true)}>登录 PhuketAI 后免填密钥</Btn></div>}
           </div>
         </div>
-        <Field label="默认模型">
+        <Field label="默认模型" hint={dsh ? '同步到 DeepSeek Harness 时，至少需要一个默认模型或可用模型。' : undefined}>
           <select className="mono" value={customModel ? CUSTOM : model} onChange={e => {
             setCustomModel(e.target.value === CUSTOM);
             setModel(e.target.value === CUSTOM ? '' : e.target.value);

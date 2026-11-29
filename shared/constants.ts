@@ -1,7 +1,7 @@
 import type { PhuketApiKeyView, PhuketGroupMetadata } from './types.js';
 import type { AppType, ClaudeModelMap, GptFastConfig, PhuketGroup, ProtocolType, ProxySettings, SpeedMode } from './types.js';
 
-export const APP_VERSION = '1.2.0';
+export const APP_VERSION = '1.2.1';
 export const SUBAGENT_VERSION = '1.7.0';
 export const MIN_SUBAGENT_CONTEXT_TOKENS = 5712;
 export const MAX_SUBAGENT_CONTEXT_TOKENS = 1_000_000;
@@ -19,10 +19,15 @@ export function protocolForApp(app: AppType): ProtocolType {
   switch (app) {
     case 'claude': case 'claude-desktop': return 'anthropic-messages';
     case 'gemini': case 'antigravity': return 'gemini-native';
-    case 'codex': case 'gpt-native': return 'openai-responses';
+    case 'codex': case 'gpt-native': case 'deepseek-harness': return 'openai-responses';
   }
 }
-export function defaultBaseUrlForApp(app: AppType, group?: Pick<PhuketGroup, 'adapterCategory' | 'platform'> | null): string {
+export function defaultBaseUrlForApp(app: AppType, group?: Pick<PhuketGroup, 'adapterCategory' | 'platform'> & Partial<Pick<PhuketGroup, 'protocol'>> | null): string {
+  if (app === 'deepseek-harness') {
+    if (group?.protocol === 'anthropic-messages') return PHUKET_BASE_URL;
+    if (group?.protocol === 'gemini-native') return group.adapterCategory === 'antigravity' ? PHUKET_ANTIGRAVITY_BASE_URL : PHUKET_GEMINI_BASE_URL;
+    return PHUKET_GPT_BASE_URL;
+  }
   const protocol = protocolForApp(app);
   if (protocol === 'openai-responses') return PHUKET_GPT_BASE_URL;
   if (group?.adapterCategory === 'antigravity' || group?.platform.trim().toLowerCase() === 'antigravity') return PHUKET_ANTIGRAVITY_BASE_URL;
@@ -178,16 +183,17 @@ export function classifyPhuketGroup({ id, name, platform }: GroupIdentity): Grou
   if (id === 129 || /视频|video/i.test(identity)) {
     return { adapterCategory: 'media_coming_soon', protocol: null, supportedAppTypes: [] };
   }
-  if (/antigravity|反重力/i.test(identity)) return { adapterCategory: 'antigravity', protocol: 'gemini-native', supportedAppTypes: ['antigravity', 'gemini', 'claude', 'claude-desktop', 'codex'] };
-  if (/gemini/i.test(identity)) return { adapterCategory: 'gemini', protocol: 'gemini-native', supportedAppTypes: ['gemini', 'antigravity', 'claude', 'claude-desktop', 'codex'] };
+  if (/antigravity|反重力/i.test(identity)) return { adapterCategory: 'antigravity', protocol: 'gemini-native', supportedAppTypes: ['antigravity', 'gemini', 'claude', 'codex', 'deepseek-harness'] };
+  if (/gemini/i.test(identity)) return { adapterCategory: 'gemini', protocol: 'gemini-native', supportedAppTypes: ['gemini', 'antigravity', 'claude', 'codex', 'deepseek-harness'] };
   if (/anthropic|claude/i.test(identity)) {
-    return { adapterCategory: 'claude', protocol: 'anthropic-messages', supportedAppTypes: ['claude', 'claude-desktop'] };
+    return { adapterCategory: 'claude', protocol: 'anthropic-messages', supportedAppTypes: ['claude', 'deepseek-harness'] };
   }
 
   const adapterCategory = /deepseek|kimi|glm|zhipu|moonshot/i.test(identity) ? 'domestic'
     : /grok|xai/i.test(identity) ? 'grok'
     : /openai|gpt/i.test(identity) ? 'gpt' : 'domestic';
-  return { adapterCategory, protocol: 'openai-responses', supportedAppTypes: ['codex', 'gpt-native'] };
+  return { adapterCategory, protocol: 'openai-responses', supportedAppTypes: /deepseek/i.test(identity)
+    ? ['deepseek-harness', 'codex', 'gpt-native'] : ['codex', 'deepseek-harness', 'gpt-native'] };
 }
 
 export function canCreateGroupKey(group: PhuketGroup, allowed?: number[] | null) {

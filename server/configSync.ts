@@ -1,11 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isUltraFastGroup, sortModelsNewestFirst } from '../shared/constants.js';
+import { dshPlan, readDshState, dshEndpoint } from './dshConfig.js';
+import { redactDshYaml } from './dshYaml.js';
 import { googleCliPlan, readGoogleCliState, redactEnvFile } from './geminiConfig.js';
 import type { AppType, ConfigDiffPreview, GptFastConfig, LiveCliState, ModelRouteRule, Provider, ProxyStatus, SystemApplyResult } from '../shared/types.js';
-import { apps, type SwitchDb } from './db.js';
+import { apps, canonicalApp, type SwitchDb } from './db.js';
 import { conflict, isRecord, normalizeV1Base, notApplied, now, own, redactRecognizable, secretField, stripV1, stripV1Beta } from './common.js';
-import { CLAUDE_DESKTOP_PROFILE_ID, CLAUDE_DESKTOP_PROFILE_NAME, cliPaths, commitFiles, desktopConfigText, jsonText, parseJson, readBackupPlan, textFile, type Plan } from './configFiles.js';
+import { CLAUDE_DESKTOP_PROFILE_ID, CLAUDE_DESKTOP_PROFILE_NAME, cliPaths, commitFiles, desktopConfigText, jsonText, managedText, parseJson, readBackupPlan, textFile, type Plan } from './configFiles.js';
 import { checkUserKeyDestinations, planTouchesMcp } from './subagentHarnesses.js';
 import { readAstraUserEnvKey } from './subagentEnvironment.js';
 import { astraDedicatedModels, codexConfigTier, effectiveSpeedMode, fallbackCodexModels as fallbackModels, fastModel, missingUltraFastMessage, parseVirtualSpeedModel, resolveAstraOnlyProvider, resolveUltraFastProvider, speedMenuModels } from './fastMode.js';
@@ -126,6 +128,11 @@ function catalog(provider: Provider, fast: GptFastConfig, routes: ModelRouteRule
   return jsonText({ ...base, models });
 }
 const virtualWarning = 'GPT Native is a virtual route on the local proxy.';
+export function detectClaudeInstallations(f: ReturnType<typeof cliPaths>) {
+  const hasCli = fs.existsSync(f.claude) || fs.existsSync(path.dirname(f.claude)) || fs.existsSync(f.claudeMcp);
+  const hasDesktop = fs.existsSync(f.claudeDesktopMeta) || fs.existsSync(path.dirname(f.claudeDesktopMeta));
+  return { hasCli, hasDesktop, writeCli: hasCli || !hasDesktop, writeDesktop: hasDesktop };
+}
 function desktopActivePath(f: ReturnType<typeof cliPaths>, id: unknown) {
   if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(id) || /^(_meta|con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(id)) return f.claudeDesktopProfile;
   return path.join(path.dirname(f.claudeDesktopMeta), `${id}.json`);
@@ -203,7 +210,9 @@ export function restoreBackup(db: SwitchDb, id: string): SystemApplyResult {
     for (const live of getLiveCliStates(db.providers(), undefined, active)) {
       const app = live.appType;
       const original = originals[app]?.backupId === id;
-      if (!original && (!live.configPaths.some(file => plan.has(file)) || usesProxyEndpoint(app, live.baseUrl, settings))) continue;
+      if (!original && (!live.configPaths.some(file => plan.has(file)) || (app === 'claude'
+        ? readClaudeConfigs(cliPaths()).every(c => usesProxyEndpoint(c.client, c.baseUrl, settings))
+        : usesProxyEndpoint(app, live.baseUrl, settings)))) continue;
       takeover[app] = false; delete originals[app]; changed = true;
     }
     if (changed) db.transaction(() => { db.setState('proxyOriginalConfigs', originals); db.setState('proxyTakeover', takeover); });
@@ -216,15 +225,20 @@ export function providerPlan(p: Provider, fast: GptFastConfig, proxyRoot?: strin
   const upstream = directUltra ? ultraFastProvider ?? (isUltraFastGroup(p) ? p : null) : p;
   if (!upstream) throw conflict(missingUltraFastMessage);
   const url = proxyRoot || upstream.baseUrl, key = proxyRoot ? 'phuket-switch-local' : upstream.apiKey;
-  if (p.appType === 'claude') {
-    const settings = parseJson(textFile(f.claude));
-    if (settings.env !== undefined && !isRecord(settings.env)) throw conflict('Claude env is not an object.');
-    const env = { ...settings.env, ANTHROPIC_BASE_URL: stripV1(url), ANTHROPIC_AUTH_TOKEN: key };
-    const map = p.claudeModelMap;
-    for (const [k, v] of Object.entries({ ANTHROPIC_MODEL: map?.defaultModel, ANTHROPIC_DEFAULT_OPUS_MODEL: map?.opus, ANTHROPIC_DEFAULT_SONNET_MODEL: map?.sonnet, ANTHROPIC_DEFAULT_HAIKU_MODEL: map?.haiku })) if (v) env[k] = v;
-    return new Map([[f.claude, jsonText({ ...settings, env })]]);
+  if (p.appType === 'claude' || p.appType === 'claude-desktop') {
+    const { writeCli, writeDesktop } = detectClaudeInstallations(f), plan: Plan = new Map();
+    if (writeCli) {
+      const settings = parseJson(managedText(f.claude));
+      if (settings.env !== undefined && !isRecord(settings.env)) throw conflict('Claude env is not an object.');
+      const env = { ...settings.env, ANTHROPIC_BASE_URL: stripV1(url), ANTHROPIC_AUTH_TOKEN: key };
+      const map = p.claudeModelMap;
+      for (const [k, v] of Object.entries({ ANTHROPIC_MODEL: map?.defaultModel, ANTHROPIC_DEFAULT_OPUS_MODEL: map?.opus, ANTHROPIC_DEFAULT_SONNET_MODEL: map?.sonnet, ANTHROPIC_DEFAULT_HAIKU_MODEL: map?.haiku })) if (v) env[k] = v;
+      plan.set(f.claude, jsonText({ ...settings, env }));
+    }
+    if (writeDesktop) for (const [file, content] of desktopPlan(f, p, proxyRoot ? `${stripV1(proxyRoot)}/claude-desktop` : stripV1(upstream.baseUrl), key)) plan.set(file, content);
+    return plan;
   }
-  if (p.appType === 'claude-desktop') return desktopPlan(f, p, proxyRoot ? `${stripV1(proxyRoot)}/claude-desktop` : stripV1(upstream.baseUrl), key);
+  if (p.appType === 'deepseek-harness') return dshPlan(f, p, proxyRoot);
   if (p.appType === 'gemini' || p.appType === 'antigravity') return googleCliPlan(p, proxyRoot, agyBindings);
   if (p.appType !== 'codex') return new Map();
   const current = textFile(f.codex) ?? '', existing = parseToml(current);
@@ -267,41 +281,105 @@ export function previewProviderDiff(db: SwitchDb, p: Provider, proxyRoot?: strin
   const secrets = [...db.providers().map(p => p.apiKey), session?.token, session?.refreshToken].filter((v): v is string => !!v);
   function safe(file: string, text: string | null) {
     if (text === null) return null;
-    let s = file.endsWith('.toml') ? redactToml(text) : path.basename(file) === '.env' ? redactEnvFile(text) : jsonText(redactJson(parseJson(text)));
+    let s = /\.ya?ml$/i.test(file) ? redactDshYaml(text, file === cliPaths().dshCredentials ? 'credentials' : 'patch')
+      : file.endsWith('.toml') ? redactToml(text) : path.basename(file) === '.env' ? redactEnvFile(text) : jsonText(redactJson(parseJson(text)));
     for (const value of secrets) s = s.replaceAll(value, '[REDACTED]');
     return redactRecognizable(s);
   }
-  return { appType: p.appType, providerId: p.id, files: [...plan].map(([file, after]) => ({ path: file, before: safe(file, textFile(file)), after: safe(file, after as string) })), warnings: plan.size ? [] : [virtualWarning] };
+  return { appType: p.appType, providerId: p.id, files: [...plan].map(([file, after]) => ({ path: file, before: safe(file, managedText(file)), after: safe(file, after as string) })), warnings: plan.size ? [] : [virtualWarning] };
 }
 function usesProxyEndpoint(app: AppType, baseUrl: string | null, settings: ProxyStatus['settings']) {
   if (!baseUrl) return false;
-  const google = app === 'gemini' || app === 'antigravity';
-  const root = `http://${settings.host}:${settings.port}${google || app === 'claude-desktop' ? `/${app}` : ''}`;
-  return URL.parse((google ? stripV1Beta : stripV1)(baseUrl))?.href === new URL(root).href;
+  const native = app === 'gemini' || app === 'antigravity', dsh = app === 'deepseek-harness';
+  const root = `http://${settings.host}:${settings.port}${native || dsh || app === 'claude-desktop' ? `/${app}` : ''}`;
+  const normalized = native ? stripV1Beta(baseUrl) : dsh ? stripV1(stripV1Beta(baseUrl)) : stripV1(baseUrl);
+  return URL.parse(normalized)?.href === new URL(root).href;
+}
+type Observed = { baseUrl: string | null; model: string | null; key?: string; api?: unknown };
+function readClaudeConfigs(f: ReturnType<typeof cliPaths>) {
+  const { hasCli, hasDesktop, writeCli } = detectClaudeInstallations(f);
+  type Installation = Observed & { client: 'claude' | 'claude-desktop'; paths: string[]; detected: boolean; error?: boolean };
+  const configs: Installation[] = [];
+  if (writeCli) {
+    const c: Installation = { client: 'claude', paths: [f.claude], detected: hasCli, baseUrl: null, model: null };
+    configs.push(c);
+    if (hasCli) try {
+      const env = own(parseJson(managedText(f.claude)).env);
+      c.baseUrl = env.ANTHROPIC_BASE_URL; c.model = env.ANTHROPIC_MODEL; c.key = env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY;
+    } catch { c.error = true; }
+  }
+  if (hasDesktop) {
+    const c: Installation = { client: 'claude-desktop', paths: [f.claudeDesktopMeta, f.claudeDesktopProfile], detected: true, baseUrl: null, model: null };
+    configs.push(c);
+    try {
+      const meta = parseJson(desktopConfigText(f.claudeDesktopMeta));
+      c.paths[1] = desktopActivePath(f, meta.appliedId);
+      const profile = parseJson(desktopConfigText(c.paths[1])), first = Array.isArray(profile.inferenceModels) ? own(profile.inferenceModels[0]) : {};
+      c.baseUrl = profile.inferenceGatewayBaseUrl; c.key = profile.inferenceGatewayApiKey; c.model = first.labelOverride || first.name;
+    } catch { c.error = true; }
+  }
+  for (const c of configs) {
+    if (typeof c.baseUrl !== 'string') c.baseUrl = null;
+    if (typeof c.model !== 'string') c.model = null;
+  }
+  return configs;
+}
+function identify(client: AppType, o: Observed, providers: Provider[], proxy: ProxyStatus | undefined, warnings: string[]) {
+  const app = canonicalApp(client), current = providers.find(p => p.appType === app && p.isCurrent);
+  if (!o.baseUrl) return null;
+  const native = app === 'gemini' || app === 'antigravity', dsh = app === 'deepseek-harness';
+  const normalize = native ? stripV1Beta : stripV1;
+  function matchesDsh(p: Provider, root?: string) {
+    const { baseURL, api } = dshEndpoint(p, root);
+    return (o.api === undefined || api === o.api) && baseURL.replace(/\/+$/, '') === o.baseUrl!.replace(/\/+$/, '');
+  }
+  const matches = providers.filter(p => p.appType === app && (dsh ? matchesDsh(p) && o.key === p.apiKey
+    : normalize(p.baseUrl) === normalize(o.baseUrl!) && (!o.key || o.key === p.apiKey)));
+  const atProxy = proxy && usesProxyEndpoint(client, o.baseUrl, proxy.settings);
+  if (atProxy && proxy.takeover[app] && (proxy.running || app === 'codex')) {
+    if (dsh && current && !matchesDsh(current, `http://${proxy.settings.host}:${proxy.settings.port}`)) {
+      warnings.push('DeepSeek Harness 的代理协议与当前供应商不一致，请点击「同步写入」更新配置。'); return null;
+    }
+    return current?.id ?? null;
+  }
+  const endpoint = URL.parse(o.baseUrl);
+  if (app !== 'codex' && endpoint && ['127.0.0.1', 'localhost', '[::1]'].includes(endpoint.hostname) && (atProxy || !matches.length)) {
+    const name = client === 'claude-desktop' ? 'Claude Desktop' : client === 'claude' ? 'Claude Code CLI' : dsh ? 'DeepSeek Harness' : native && app === 'gemini' ? 'Gemini CLI' : 'Antigravity CLI';
+    warnings.push(`${name} 指向未接管或已停止的本地代理（${endpoint.host}）。请关闭接管后在「供应商」点击「同步写入」使用直连，或在「本地代理」启用 ${name} 接管并启动代理，然后重启 ${name}。`);
+    return null;
+  }
+  return (matches.find(p => p.isCurrent) ?? matches[0])?.id ?? null;
 }
 export function getLiveCliStates(providers: Provider[], proxy?: ProxyStatus, appTypes: readonly AppType[] = apps): LiveCliState[] {
   const f = cliPaths();
-  return appTypes.map(appType => {
-    const paths = { gemini: [f.geminiEnv, f.geminiSettings], antigravity: [f.antigravitySettings], claude: [f.claude], codex: [f.codex, f.auth], 'claude-desktop': [f.claudeDesktopMeta, f.claudeDesktopProfile], 'gpt-native': [] }[appType];
+  return [...new Set(appTypes.map(canonicalApp))].map(appType => {
+    const paths = { gemini: [f.geminiEnv, f.geminiSettings], antigravity: [f.antigravitySettings], claude: [f.claude], codex: [f.codex, f.auth], 'deepseek-harness': [f.dshCredentials, f.dshDesktopPatch], 'gpt-native': [] }[appType];
     const current = providers.find(p => p.appType === appType && p.isCurrent);
     const s: LiveCliState = { appType, detected: paths.some(file => fs.existsSync(file)), configPaths: paths, providerId: null, baseUrl: null, model: null, checkedAt: now(), warnings: [] };
     try {
-      let key: string | undefined;
+      let key: string | undefined, api: unknown;
       if (appType === 'gpt-native') {
         s.detected = !!current || !!proxy?.running; s.providerId = current?.id ?? null; s.model = current?.model ?? null;
         s.baseUrl = proxy?.running ? `${proxy.baseUrl}/v1` : current?.baseUrl ?? null; return s;
+      }
+      if (appType === 'claude') {
+        const configs = readClaudeConfigs(f), [first, second] = configs;
+        s.detected = configs.some(c => c.detected); s.configPaths = configs.flatMap(c => c.paths);
+        s.baseUrl = first.baseUrl; s.model = first.model;
+        const ids = configs.map(c => { if (c.error) s.warnings.push('Unable to read the live configuration.'); return identify(c.client, c, providers, proxy, s.warnings); });
+        const bothAtProxy = proxy && configs.every(c => usesProxyEndpoint(c.client, c.baseUrl, proxy.settings));
+        if (second && (configs.some(c => c.error) || first.key !== second.key || ids[0] !== ids[1] || (!bothAtProxy && stripV1(first.baseUrl ?? '') !== stripV1(second.baseUrl ?? '')))) {
+          s.warnings.push('Claude Code CLI 与 Claude Desktop 当前配置不一致，请点击「同步写入」统一两者。');
+        } else s.providerId = ids[0];
+        return s;
       }
       if (appType === 'gemini' || appType === 'antigravity') {
         const state = readGoogleCliState(appType, providers);
         s.baseUrl = state.base ?? null; s.model = state.model ?? null; key = state.key;
         if (state.warning) s.warnings.push(state.warning);
-      } else if (appType === 'claude-desktop') {
-        const meta = parseJson(desktopConfigText(f.claudeDesktopMeta)), active = desktopActivePath(f, meta.appliedId);
-        s.configPaths = [f.claudeDesktopMeta, active]; s.detected = s.configPaths.some(file => fs.existsSync(file));
-        const profile = parseJson(desktopConfigText(active)), first = Array.isArray(profile.inferenceModels) ? own(profile.inferenceModels[0]) : {};
-        s.baseUrl = profile.inferenceGatewayBaseUrl; key = profile.inferenceGatewayApiKey; s.model = first.labelOverride || first.name || null;
-      } else if (appType === 'claude') {
-        const env = own(parseJson(textFile(f.claude)).env); s.model = env.ANTHROPIC_MODEL ?? null; s.baseUrl = env.ANTHROPIC_BASE_URL ?? null; key = env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY;
+      } else if (appType === 'deepseek-harness') {
+        s.detected ||= fs.existsSync(path.dirname(f.dshGlobalPatch));
+        const state = readDshState(f); s.baseUrl = state.base; s.model = state.model; key = state.key; api = state.api;
       } else {
         const t = parseToml(textFile(f.codex) ?? ''), custom = own(own(t.model_providers)[String(t.model_provider || 'custom')]);
         s.baseUrl = custom.base_url ?? null; s.model = typeof t.model === 'string' ? t.model : null;
@@ -310,18 +388,7 @@ export function getLiveCliStates(providers: Provider[], proxy?: ProxyStatus, app
       }
       if (typeof s.baseUrl !== 'string') s.baseUrl = null;
       if (typeof s.model !== 'string') s.model = null;
-      if (s.baseUrl) {
-        const desktop = appType === 'claude-desktop', google = appType === 'gemini' || appType === 'antigravity';
-        const normalize = google ? stripV1Beta : stripV1;
-        const managed = proxy?.takeover[appType] && usesProxyEndpoint(appType, s.baseUrl, proxy.settings);
-        const endpoint = desktop || google ? URL.parse(s.baseUrl) : null;
-        const matches = providers.filter(p => p.appType === appType && normalize(p.baseUrl) === normalize(s.baseUrl!) && (!key || key === p.apiKey));
-        if (managed && (!(desktop || google) || proxy.running)) s.providerId = current?.id ?? null;
-        else if (endpoint && ['127.0.0.1', 'localhost', '[::1]'].includes(endpoint.hostname) && (desktop || managed || !matches.length)) {
-          const name = desktop ? 'Claude Desktop' : appType === 'gemini' ? 'Gemini CLI' : 'Antigravity CLI';
-          s.warnings.push(`${name} 指向未接管或已停止的本地代理（${endpoint.host}）。请关闭接管后在「供应商」点击「同步写入」使用直连，或在「本地代理」启用 ${name} 接管并启动代理，然后重启 ${name}。`);
-        } else s.providerId = (matches.find(p => p.isCurrent) ?? matches[0])?.id ?? null;
-      }
+      s.providerId = identify(appType, { baseUrl: s.baseUrl, model: s.model, key, api }, providers, proxy, s.warnings);
     } catch { s.warnings.push('Unable to read the live configuration.'); }
     return s;
   });

@@ -15,7 +15,8 @@ export function maskApiKey(key: string): string {
 export function toProviderView({ apiKey, ...provider }: Provider): ProviderView {
   return { ...provider, maskedKey: maskApiKey(apiKey) };
 }
-export const apps = ['claude', 'codex', 'gpt-native', 'claude-desktop', 'gemini', 'antigravity'] as const;
+export const apps = ['claude', 'codex', 'gpt-native', 'claude-desktop', 'gemini', 'antigravity', 'deepseek-harness'] as const;
+export const canonicalApp = (app: AppType) => app === 'claude-desktop' ? 'claude' : app;
 /** Private local state, not a management response DTO. Older sessions contain only token and account. */
 export interface PhuketSession { token: string; refreshToken?: string; expiresAt?: number; account: PhuketAccount }
 export type StoredSubagentProfile = SubagentProfile & { apiKey: string };
@@ -44,7 +45,7 @@ const defaults: State = {
   directDownload: { enabled: false, mode: 'physical-nic', interfaceName: '', dnsServers: [], connections: 4, retries: 5, maxRate: '', resume: true, enableTorrent: true,
     targets: Object.fromEntries(directDownloadTargets.map(id => [id, false])) as DirectDownloadConfig['targets'] },
   proxySettings: DEFAULT_PROXY_SETTINGS,
-  proxyTakeover: { claude: false, codex: false, 'gpt-native': false, 'claude-desktop': false, gemini: false, antigravity: false },
+  proxyTakeover: { claude: false, codex: false, 'gpt-native': false, 'claude-desktop': false, gemini: false, antigravity: false, 'deepseek-harness': false },
   phuketSession: null, proxyOriginalConfigs: {}, antigravityModelBindings: {}, codexIncludeRoutedModels: false, codexCatalogRouteSlugs: [],
   subagent: { profiles: [], apiKey: '', keySource: 'manual', providerId: null, groupId: null, groupName: '', keyId: null, keyName: '', maskedKey: '',
     model: 'gpt-6.2-astra', protocol: 'openai-responses', baseUrl: PHUKET_GPT_BASE_URL, reasoningEffort: 'max', defaultMode: 'edit', maxContextTokens: 272000,
@@ -100,6 +101,39 @@ function migratePhuketBaseUrls(sql: DatabaseSync) {
   }
 }
 
+export function normalizeSubagentTargets(targets: Partial<SubagentConfig['targets']> & { 'claude-desktop'?: boolean }) {
+  const { 'claude-desktop': desktop, ...rest } = targets;
+  return { ...defaults.subagent.targets, ...rest, 'claude-code': Boolean(rest['claude-code'] || desktop), 'deepseek-harness': rest['deepseek-harness'] ?? false };
+}
+function migrateClientState(sql: DatabaseSync) {
+  sql.exec(`UPDATE providers SET isCurrent=0 WHERE appType='claude-desktop' AND isCurrent=1
+      AND EXISTS(SELECT 1 FROM providers WHERE appType='claude' AND isCurrent=1);
+    UPDATE providers SET appType='claude' WHERE appType='claude-desktop';
+    UPDATE prompts SET enabled=0 WHERE appType='claude-desktop' AND EXISTS(SELECT 1 FROM prompts WHERE appType='claude' AND enabled=1);
+    UPDATE prompts SET appType='claude' WHERE appType='claude-desktop';`);
+  const get = sql.prepare('SELECT value FROM kv_state WHERE key=?'), set = sql.prepare('UPDATE kv_state SET value=? WHERE key=?');
+  function migrate<T>(key: keyof State, convert: (value: T) => unknown) {
+    const before = String(get.get(key)!.value), after = JSON.stringify(convert(JSON.parse(before)));
+    if (after !== before) set.run(after, key);
+  }
+  migrate<ProxyTakeoverState>('proxyTakeover', t => ({ ...t, claude: Boolean(t.claude || t['claude-desktop']), 'claude-desktop': false, 'deepseek-harness': t['deepseek-harness'] ?? false }));
+  migrate<State['proxyOriginalConfigs']>('proxyOriginalConfigs', ({ 'claude-desktop': legacy, ...originals }) => {
+    if (legacy) originals.claude ??= legacy;
+    return originals;
+  });
+  type LegacyRule = Omit<ModelRouteRule, 'sourceClient'> & { sourceClient: ModelRouteRule['sourceClient'] | 'claude-desktop' };
+  migrate<LegacyRule[]>('modelRoutes', rules => {
+    const covered = new Set(rules.filter(r => r.sourceClient === 'claude').map(r => r.sourceModel));
+    return rules.flatMap(r => {
+      if (r.sourceClient !== 'claude-desktop') return [r];
+      if (covered.has(r.sourceModel)) return [];
+      covered.add(r.sourceModel); return [{ ...r, sourceClient: 'claude' }];
+    });
+  });
+  migrate<StoredSubagentConfig>('subagent', c => ({ ...c, targets: normalizeSubagentTargets(c.targets ?? {}) }));
+  migrate<DirectDownloadConfig>('directDownload', c => ({ ...c, targets: { ...c.targets, 'deepseek-harness': c.targets?.['deepseek-harness'] ?? false } }));
+}
+
 export class SwitchDb {
   private readonly sql: DatabaseSync;
   constructor() {
@@ -120,6 +154,7 @@ export class SwitchDb {
       const insert = this.sql.prepare('INSERT OR IGNORE INTO kv_state(key,value) VALUES(?,?)');
       for (const [k, v] of Object.entries(defaults)) insert.run(k, JSON.stringify(v));
       migratePhuketBaseUrls(this.sql);
+      migrateClientState(this.sql);
     });
   }
   close() { this.sql.close(); }
@@ -151,7 +186,7 @@ export class SwitchDb {
   }
   createProvider(req: Omit<CreateProviderRequest, 'phuketKeyId' | 'autoCreatePhuketKey'> & { apiKey: string }): Provider {
     const stamp = now();
-    const p: Provider = { priority: 100, inFailoverQueue: false, ...req, maskedKey: maskApiKey(req.apiKey), isCurrent: false, id: randomUUID(), createdAt: stamp, updatedAt: stamp };
+    const p: Provider = { priority: 100, inFailoverQueue: false, ...req, appType: canonicalApp(req.appType), maskedKey: maskApiKey(req.apiKey), isCurrent: false, id: randomUUID(), createdAt: stamp, updatedAt: stamp };
     const keys = Object.keys(columns) as (keyof Provider)[];
     this.sql.prepare(`INSERT INTO providers (${keys.join(',')}) VALUES (${keys.map(() => '?').join(',')})`).run(...keys.map(k => encode(k, p[k])));
     return this.provider(p.id);

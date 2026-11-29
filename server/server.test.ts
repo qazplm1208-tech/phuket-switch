@@ -15,6 +15,8 @@ import { APP_VERSION, buildAllFastModelMap, buildSuggestedClaudeMap, classifyPhu
 import type { AppType, CreateProviderRequest, GptFastConfig, ModelRouteInput, ModelRouteRule, SpeedMode } from '../shared/types.js';
 import { createManagementApp, createRuntime } from './app.js';
 import { CLAUDE_DESKTOP_PROFILE_ID, CLAUDE_DESKTOP_PROFILE_NAME, cliPaths } from './configFiles.js';
+import { DshJsExpr, dshCredentials, dshPatch, dumpDshYaml, redactDshYaml } from './dshYaml.js';
+import { DSH_API_KEY_ENV, DSH_PROVIDER_ID } from './dshConfig.js';
 import { maskApiKey, SwitchDb } from './db.js';
 import { isPhuketApiHost, isRecord, ApiError, redactRecognizable, withPhuketResponsesIdentity } from './common.js';
 import { fetchJson, networkError, checkStatus, responseError } from './httpClient.js';
@@ -310,7 +312,7 @@ test('translated SSE logs upstream cache reads and writes across frames without 
 test('health, empty overview, SPA navigation, local host and JSON guards', async () => {
   assert.deepEqual(await api('health'), { ok: true, app: 'phuket-switch', apiVersion: 1 });
   const overview = await api('overview'); assert.equal(overview.liveCliStates.length, 6);
-  assert.deepEqual(overview.providerCounts, { claude: 0, codex: 0, 'gpt-native': 0, 'claude-desktop': 0, gemini: 0, antigravity: 0 });
+  assert.deepEqual(overview.providerCounts, { claude: 0, codex: 0, 'gpt-native': 0, 'claude-desktop': 0, gemini: 0, antigravity: 0, 'deepseek-harness': 0 });
   assert.deepEqual(overview.currentProviders, []); assert.equal(overview.proxy.running, false); assert.equal(overview.phuket.account, null);
   assert.deepEqual(await api('phuket/usage'), { source: 'none', dashboard: null, keyUsage: null });
   assert.equal((await api('unknown', 'GET', undefined, 404)).error.code, 'NOT_FOUND');
@@ -419,6 +421,7 @@ test('Claude settings preserve unmanaged keys and model slots; takeover restorat
   const f = cliPaths(); const original = { spinnerVerbs: ['Dance'], spinnerTipsOverride: true, language: 'zh-CN', enableWorkflows: true, env: { OTHER: 'keep', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'existing' } };
   file(f.claude, JSON.stringify(original)); const p = await create('claude', { claudeModelMap: { defaultModel: 'claude-x', opus: 'opus-x' } });
   const applied = (await activate(p.id, true)).system; assert.ok(applied.backupId);
+  assert.deepEqual(applied.changedPaths, [f.claude]); assert.ok(!fs.existsSync(f.claudeDesktopMeta));
   const direct = read(f.claude), live = JSON.parse(direct); assert.deepEqual(live, { ...original, env: { ...original.env, ANTHROPIC_BASE_URL: 'https://example.invalid', ANTHROPIC_AUTH_TOKEN: rawKey, ANTHROPIC_MODEL: 'claude-x', ANTHROPIC_DEFAULT_OPUS_MODEL: 'opus-x' } });
   assert.equal((await api('overview')).liveCliStates.find((s: any) => s.appType === 'claude').providerId, p.id);
   const port = await proxyPort(); const t = await api('proxy/takeover', 'POST', { appType: 'claude', enable: true }); assert.equal(t.proxy.takeover.claude, true);
@@ -443,7 +446,7 @@ test('disabling takeover uses the latest provider and keeps unrelated edits; exp
 
 test('explicit takeover backup restore reconciles state for every client with managed files', async () => {
   await proxyPort();
-  for (const appType of ['codex', 'gemini', 'antigravity', 'claude-desktop', 'claude'] as const) {
+  for (const appType of ['codex', 'gemini', 'antigravity', 'deepseek-harness', 'claude'] as const) {
     const p = await create(appType); await activate(p.id, true);
     const prior = (await api('overview')).liveCliStates.find((s: { appType: AppType }) => s.appType === appType);
     const enabled = await api('proxy/takeover', 'POST', { appType, enable: true });
@@ -470,7 +473,7 @@ function desktopFixture() {
   const otherText = JSON.stringify(original, null, 4) + '\r\n'; file(meta, metaText); file(other, otherText);
   return { meta, profile, other, metaText, otherText, entry, original, models, oldUrl, oldKey };
 }
-const liveDesktop = async () => (await api('overview')).liveCliStates.find((s: { appType: AppType }) => s.appType === desktopType);
+const liveDesktop = async () => (await api('overview')).liveCliStates.find((s: { appType: AppType }) => s.appType === 'claude');
 
 test('Claude Desktop detects a stale gateway, previews a redacted migration and applies only its owned profile and metadata', async () => {
   const f = desktopFixture(), p = await create(desktopType);
@@ -487,6 +490,35 @@ test('Claude Desktop detects a stale gateway, previews a redacted migration and 
   const direct = await liveDesktop(); assert.deepEqual(direct.configPaths, [f.meta, f.profile]); assert.deepEqual(direct.warnings, []); assert.equal(direct.providerId, p.id);
   assert.equal((await activate(p.id, true)).system.applied, false);
   await api(`backups/${system.backupId}/restore`, 'POST'); assert.equal(read(f.meta), f.metaText); assert.equal(read(f.other), f.otherText); assert.equal(fs.existsSync(f.profile), false);
+});
+
+test('unified Claude verifies both installations, rolls back a failed dual write, and takes over both together', async t => {
+  const f = cliPaths(), desktop = desktopFixture(), original = '{"env":{"USER_SETTING":"keep"}}\r\n';
+  file(f.claude, original);
+  const p = await create('claude-desktop'); assert.equal(p.appType, 'claude');
+  const paths = [f.claude, f.claudeDesktopMeta, f.claudeDesktopProfile];
+  assert.deepEqual((await api(`providers/${p.id}/preview-diff`)).files.map((row: { path: string }) => row.path), paths);
+  const rename = fs.renameSync, fail = t.mock.method(fs, 'renameSync', (src: fs.PathLike, dest: fs.PathLike) => {
+    if (dest === f.claudeDesktopProfile) throw new Error('simulated third write failure');
+    rename(src, dest);
+  });
+  try { await api(`providers/${p.id}/activate`, 'POST', { applyToSystem: true }, 500); } finally { fail.mock.restore(); }
+  assert.equal(read(f.claude), original); assert.equal(read(f.claudeDesktopMeta), desktop.metaText); assert.ok(!fs.existsSync(f.claudeDesktopProfile));
+  assert.equal(runtime.db.current('claude'), null);
+  const { system } = await activate(p.id, true); assert.deepEqual(system.changedPaths, paths);
+  assert.equal((await liveDesktop()).providerId, p.id); const profile = read(f.claudeDesktopProfile);
+  for (const patch of [{ inferenceGatewayApiKey: 'different' }, { inferenceGatewayBaseUrl: 'http://127.0.0.1:1/claude-desktop' }]) {
+    file(f.claudeDesktopProfile, JSON.stringify({ ...JSON.parse(profile), ...patch }));
+    const state = await liveDesktop(); assert.equal(state.providerId, null); assert.ok(state.warnings.includes('Claude Code CLI 与 Claude Desktop 当前配置不一致，请点击「同步写入」统一两者。'));
+    if (patch.inferenceGatewayBaseUrl) assert.match(state.warnings.join(' '), /已停止/);
+  }
+  await proxyPort(); const on = await api('proxy/takeover', 'POST', { appType: desktopType, enable: true });
+  assert.equal(JSON.parse(read(f.claude)).env.ANTHROPIC_BASE_URL, on.proxy.baseUrl);
+  assert.equal(JSON.parse(read(f.claudeDesktopProfile)).inferenceGatewayBaseUrl, on.proxy.baseUrl + '/claude-desktop');
+  assert.equal((await liveDesktop()).providerId, p.id); assert.deepEqual((await liveDesktop()).warnings, []);
+  await api('proxy/takeover', 'POST', { appType: 'claude', enable: false }); assert.equal(read(f.claudeDesktopProfile), profile);
+  assert.equal((await liveDesktop()).providerId, p.id); assert.equal(read(desktop.other), desktop.otherText);
+  await api(`backups/${system.backupId}/restore`, 'POST'); assert.equal(read(f.claude), original); assert.equal(read(f.claudeDesktopMeta), desktop.metaText);
 });
 
 test('Claude Desktop rejects unsafe applied IDs, seeds a valid model list and preserves subsequent owned settings', async () => {
@@ -514,11 +546,11 @@ test('Claude Desktop takeover isolates credentials and discovery, strips the pre
   });
   const desktop = await create(desktopType, { baseUrl: await upstream('desktop'), apiKey: 'desktop-upstream-key', model: 'desktop-model' });
   const cli = await create('claude', { baseUrl: await upstream('cli'), apiKey: 'cli-upstream-key', model: 'cli-model' });
-  await activate(desktop.id); await activate(cli.id); await proxyPort();
-  await api('routes', 'PUT', { rules: [routed('claude', '*', cli.id, cli.model)] });
+  await activate(cli.id); await activate(desktop.id); await proxyPort();
+  await api('routes', 'PUT', { rules: [routed('claude', cli.model, cli.id, cli.model)] });
   const toggle = (enable: boolean) => api('proxy/takeover', 'POST', { appType: desktopType, enable });
   const enabled = await toggle(true), root = enabled.proxy.baseUrl, gateway = `${root}/claude-desktop`;
-  assert.ok(enabled.system.backupId); assert.equal(enabled.proxy.takeover[desktopType], true); assert.equal(enabled.proxy.takeover.claude, false);
+  assert.ok(enabled.system.backupId); assert.equal(enabled.proxy.takeover[desktopType], false); assert.equal(enabled.proxy.takeover.claude, true);
   const profile = JSON.parse(read(f.profile)); assert.equal(profile.inferenceGatewayBaseUrl, gateway); assert.equal(profile.inferenceGatewayApiKey, 'phuket-switch-local'); assert.deepEqual(profile.inferenceModels, f.models);
   const preview = await api(`providers/${desktop.id}/preview-diff`); assert.equal(JSON.parse(preview.files[1].after).inferenceGatewayBaseUrl, gateway);
   const active = await liveDesktop(); assert.deepEqual(active.warnings, []); assert.equal(active.providerId, desktop.id);
@@ -527,13 +559,19 @@ test('Claude Desktop takeover isolates credentials and discovery, strips the pre
   for (const path of ['/v1/messages?beta=1', '/v1/messages/count_tokens', '/v1/models?limit=10', '/v1/models/?limit=10']) {
     const response = await fetch(gateway + path, path.includes('/models') ? { headers } : { method: 'POST', headers, body: JSON.stringify({ model: desktop.model, messages: [] }) });
     assert.equal(response.status, 200); const out = await responseJson(response);
-    if (path.includes('/models')) assert.deepEqual(out.data.map((m: { id: string }) => m.id), ['desktop-upstream', desktop.model]);
+    if (path.includes('/models')) assert.deepEqual(out.data.map((m: { id: string }) => m.id), ['desktop-upstream', desktop.model, cli.model]);
     const call = calls.at(-1)!; assert.equal(call.app, 'desktop'); assert.equal(call.url, path); assert.equal(call.headers['x-api-key'], 'desktop-upstream-key');
     assert.equal(call.headers['user-agent'], headers['user-agent']); assert.equal(call.headers.authorization, undefined);
     const log = (await api('proxy/logs?limit=1')).items[0]; assert.equal(log.appType, desktopType); assert.equal(log.protocol, 'anthropic-messages'); assert.equal(log.providerId, desktop.id);
   }
+  const discovered = await fetch(root + '/v1/models', { headers }); assert.equal(discovered.status, 200);
+  assert.ok((await responseJson(discovered)).data.some((row: { id: string }) => row.id === desktop.model));
+  assert.equal(calls.at(-1)!.app, 'desktop'); assert.equal((await api('proxy/logs?limit=1')).items[0].appType, 'claude');
   const cliResponse = await fetch(root + '/v1/messages', { method: 'POST', headers, body: JSON.stringify({ model: cli.model }) }); await cliResponse.text();
   assert.equal(cliResponse.status, 200); assert.equal(calls.at(-1)!.app, 'cli'); assert.equal(calls.at(-1)!.headers['x-api-key'], 'cli-upstream-key');
+  const routedDesktop = await fetch(gateway + '/v1/messages', { method: 'POST', headers, body: JSON.stringify({ model: cli.model }) }); await routedDesktop.text();
+  assert.equal(routedDesktop.status, 200); assert.equal(calls.at(-1)!.app, 'cli');
+  assert.equal((await api('proxy/logs?limit=1')).items[0].appType, desktopType);
   await api('proxy/stop', 'POST'); const stopped = await liveDesktop(); assert.match(stopped.warnings.join(' '), /已停止.*启动代理/); assert.equal(stopped.providerId, null);
   file(f.profile, JSON.stringify({ ...profile, userSetting: 'edited during takeover' }));
   const off = await toggle(false); assert.ok(off.system.backupId); assert.equal(off.proxy.takeover[desktopType], false);
@@ -569,20 +607,20 @@ test('inference never fails over after an accepted POST drops; a safe GET or ref
   const log = (await api('proxy/logs')).items[0]; assert.equal(log.providerId, backup.id); assert.equal(log.failoverCount, 1);
 });
 
-test('Claude Desktop retries its own queue before shared Anthropic failover and returns Anthropic proxy errors', async () => {
+test('Claude Desktop uses the unified Anthropic queue in priority order and returns Anthropic proxy errors', async () => {
   const calls: string[] = []; let status = 503;
   const endpoint = await mock((req, res) => { const key = String(req.headers['x-api-key']); calls.push(key); sendJson(res, {}, key === 'cli-queued' ? 200 : status); });
   const rootPort = await proxyPort(); await api('proxy/start', 'POST');
   const post = (body: unknown) => fetch(`http://127.0.0.1:${rootPort}/claude-desktop/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   const cli = await create('claude', { apiKey: 'cli-current', baseUrl: endpoint }); await activate(cli.id);
-  const none = await post({}); assert.equal(none.status, 503); assert.equal((await responseJson(none)).error.type, 'api_error'); assert.deepEqual(calls, []);
+  const shared = await post({}); assert.equal(shared.status, 503); assert.equal((await responseJson(shared)).error.type, 'api_error'); assert.deepEqual(calls.splice(0), ['cli-current']);
   const invalid = await post({ model: [] }); assert.equal(invalid.status, 400); assert.equal((await responseJson(invalid)).error.type, 'invalid_request_error');
   await create('claude', { apiKey: 'cli-queued', baseUrl: endpoint, priority: 0, inFailoverQueue: true });
   await create(desktopType, { apiKey: 'desktop-queued', baseUrl: endpoint, inFailoverQueue: true });
   const current = await create(desktopType, { apiKey: 'desktop-current', baseUrl: endpoint }); await activate(current.id);
   const result = await post({}); await result.text(); assert.equal(result.status, 200);
-  assert.deepEqual(calls.splice(0), ['desktop-current', 'desktop-queued', 'cli-queued']);
-  const log = (await api('proxy/logs')).items[0]; assert.equal(log.appType, desktopType); assert.equal(log.failoverCount, 2);
+  assert.deepEqual(calls.splice(0), ['desktop-current', 'cli-queued']);
+  const log = (await api('proxy/logs')).items[0]; assert.equal(log.appType, desktopType); assert.equal(log.failoverCount, 1);
   status = 401; const denied = await post({}); assert.equal(denied.status, 401); assert.equal((await responseJson(denied)).error.type, 'api_error'); assert.deepEqual(calls, ['desktop-current']);
 });
 
@@ -601,11 +639,11 @@ test('Phuket public and exclusive catalogs merge by numeric ID without granting 
   authenticated = true; const groups = await runtime.phuket.getMergedGroups('user-session');
   const by = (id: number) => groups.find(g => g.id === id)!;
   assert.equal(by(65).models[0].name, 'gpt-test'); assert.equal(by(65).rate_multiplier, 0.22); assert.equal(by(200).is_exclusive, true);
-  for (const id of [65,34,127,134,201]) { assert.equal(by(id).protocol, 'openai-responses'); assert.deepEqual(by(id).supportedAppTypes, ['codex','gpt-native']); }
+  for (const id of [65,34,127,134,201]) { assert.equal(by(id).protocol, 'openai-responses'); assert.deepEqual(by(id).supportedAppTypes, id === 127 ? ['deepseek-harness', 'codex', 'gpt-native'] : ['codex', 'deepseek-harness', 'gpt-native']); }
   assert.equal(by(201).adapterCategory, 'domestic'); assert.equal(by(34).adapterCategory, 'grok'); assert.equal(by(107).protocol, 'anthropic-messages');
   assert.equal(by(32).adapterCategory, 'image_prompt'); assert.equal(by(32).protocol, null); assert.deepEqual(by(32).supportedAppTypes, []); assert.equal(canCreateGroupKey(by(32)), true);
   assert.equal(by(129).adapterCategory, 'media_coming_soon'); assert.equal(by(129).protocol, null); assert.deepEqual(by(129).supportedAppTypes, []);
-  for (const id of [124, 132]) { assert.equal(by(id).adapterCategory, 'gemini'); assert.equal(by(id).protocol, 'gemini-native'); assert.deepEqual(by(id).supportedAppTypes, ['gemini', 'antigravity', 'claude', 'claude-desktop', 'codex']); }
+  for (const id of [124, 132]) { assert.equal(by(id).adapterCategory, 'gemini'); assert.equal(by(id).protocol, 'gemini-native'); assert.deepEqual(by(id).supportedAppTypes, ['gemini', 'antigravity', 'claude', 'codex', 'deepseek-harness']); }
   upstream = () => { throw new Error('offline'); }; assert.deepEqual((await api('phuket/groups')).groups, FALLBACK_PHUKET_GROUPS);
 });
 
@@ -841,9 +879,9 @@ test('Gemini chat recommendations and Claude aliases never select image models',
 test('Gemini and Antigravity imports choose the protocol and endpoint for each supported app', async () => {
   const base = 'https://ai.pukitcore.com', ag = `${base}/antigravity`;
   const geminiGroup = classifyPhuketGroup(geminiFixture), agyGroup = classifyPhuketGroup(gravityFixture);
-  assert.deepEqual(geminiGroup, { adapterCategory: 'gemini', protocol: 'gemini-native', supportedAppTypes: ['gemini', 'antigravity', 'claude', 'claude-desktop', 'codex'] });
+  assert.deepEqual(geminiGroup, { adapterCategory: 'gemini', protocol: 'gemini-native', supportedAppTypes: ['gemini', 'antigravity', 'claude', 'codex', 'deepseek-harness'] });
   assert.deepEqual(classifyPhuketGroup({ id: 132, name: '0.6 gemini', platform: 'other' }), geminiGroup);
-  assert.deepEqual(agyGroup, { adapterCategory: 'antigravity', protocol: 'gemini-native', supportedAppTypes: ['antigravity', 'gemini', 'claude', 'claude-desktop', 'codex'] });
+  assert.deepEqual(agyGroup, { adapterCategory: 'antigravity', protocol: 'gemini-native', supportedAppTypes: ['antigravity', 'gemini', 'claude', 'codex', 'deepseek-harness'] });
   assert.deepEqual(classifyPhuketGroup({ ...gravityFixture, name: '反重力 Gemini', platform: 'other' }), agyGroup);
   assert.equal(classifyPhuketGroup({ ...gravityFixture, name: 'Gemini Image' }).adapterCategory, 'image_prompt');
   assert.equal(classifyPhuketGroup({ ...geminiFixture, id: 129 }).adapterCategory, 'media_coming_soon');
@@ -851,7 +889,7 @@ test('Gemini and Antigravity imports choose the protocol and endpoint for each s
   for (const [g, routing] of [[geminiFixture, geminiGroup], [gravityFixture, agyGroup]] as const) for (const app of routing.supportedAppTypes) {
     const expectedProtocol = app === 'codex' ? 'openai-responses' : app.startsWith('claude') ? 'anthropic-messages' : 'gemini-native';
     const expectedUrl = app === 'codex' ? `${base}/v1` : g === gravityFixture ? ag : base;
-    assert.equal(protocolForApp(app), expectedProtocol); assert.equal(defaultBaseUrlForApp(app, { ...g, ...routing }), expectedUrl);
+    assert.equal(protocolForApp(app), app === 'deepseek-harness' ? 'openai-responses' : expectedProtocol); assert.equal(defaultBaseUrlForApp(app, { ...g, ...routing }), expectedUrl);
     const imported = await api(`phuket/keys/${g.id}/import-provider`, 'POST', { appType: app }, 201);
     assert.equal(imported.appType, app); assert.equal(imported.phuketGroupId, g.id); assert.equal(imported.protocol, expectedProtocol);
     assert.equal(imported.baseUrl, expectedUrl); assertProviderKey(imported, rawKey);
@@ -875,6 +913,7 @@ test('activating Gemini-group Claude providers writes the Anthropic endpoint, ke
   await activate(cli.id, true);
   assert.deepEqual(JSON.parse(read(f.claude)).env, { ANTHROPIC_BASE_URL: base, ANTHROPIC_AUTH_TOKEN: rawKey,
     ANTHROPIC_MODEL: flagship, ANTHROPIC_DEFAULT_OPUS_MODEL: flagship, ANTHROPIC_DEFAULT_SONNET_MODEL: flagship, ANTHROPIC_DEFAULT_HAIKU_MODEL: flash });
+  assert.equal(desktop.appType, 'claude'); fs.mkdirSync(path.dirname(f.claudeDesktopMeta), { recursive: true });
   await activate(desktop.id, true);
   assert.equal(JSON.parse(read(f.claudeDesktopMeta)).appliedId, CLAUDE_DESKTOP_PROFILE_ID);
   const profile = JSON.parse(read(f.claudeDesktopProfile));
@@ -896,7 +935,7 @@ test('Gemini-group Claude clients forward Messages with Gemini model names, not 
     await activate(p.id);
   }
   const post = await startRouted([]), messages = [{ role: 'user', content: 'fixture' }];
-  for (const [prefix, alias, selected, key] of [['', 'haiku', flash, 'fixture-claude'], ['/claude-desktop', 'sonnet', flagship, 'fixture-claude-desktop']]) {
+  for (const [prefix, alias, selected, key] of [['', 'haiku', flash, 'fixture-claude-desktop'], ['/claude-desktop', 'sonnet', flagship, 'fixture-claude-desktop']]) {
     const response = await post(`${prefix}/v1/messages`, { model: alias, messages, max_tokens: 16 });
     assert.equal(response.status, 200); assert.deepEqual(await response.json(), { type: 'message', content: [] });
     assert.deepEqual(calls.splice(0), [{ path: '/v1/messages', body: { model: selected, messages, max_tokens: 16 }, version: '2023-06-01', key, googleKey: undefined }]);
@@ -904,6 +943,108 @@ test('Gemini-group Claude clients forward Messages with Gemini model names, not 
 });
 
 const nativeLive = async (app: AppType) => (await api('overview')).liveCliStates.find((x: { appType: AppType }) => x.appType === app);
+const dshType = 'deepseek-harness' as const;
+const dshCases = [
+  ['anthropic-messages', 'claude-test', 'anthropic-messages', '/v1/', ''],
+  ['openai-responses', 'gpt-test', 'openai-responses', '/v1/', '/v1'],
+  ['openai-responses', 'deepseek-test', 'openai-completions', '/', '/v1'],
+  ['gemini-native', 'gemini-test', 'google-generative-ai', '/v1beta/', '/v1beta'],
+] as const;
+for (const [protocol, model, wire, suffix, basePath] of dshCases) test(`DeepSeek Harness ${wire} preserves login and provider patches, redacts previews and uses the prefixed proxy`, async () => {
+  const f = cliPaths(), live = () => nativeLive(dshType);
+  assert.equal((await live()).detected, false);
+  const credentials = '\uFEFFversion: 3\r\nrecords: {login: [private-session, {device: private-device}]}\r\nrefs: {DEEPSEEK1_API_KEY: private-ref}\r\n';
+  const expression = 'globalThis.phuketDshExecuted = true';
+  const patch = `- id: unrelated\n  condition: !!js '${expression}'\n  headers: {custom: private-header}\n- id: llm-pi-ai\n  config:\n    other: keep\n    providers:\n      deepseek1: {custom: true}\n- id: agent-default-model\n  config: {context: keep, model: prior}\n`;
+  file(f.dshCredentials, credentials); file(f.dshDesktopPatch, patch); assert.ok((await live()).detected);
+  const calls: { url: string; body: any; authOk: boolean }[] = [];
+  const origin = await mock(async (req, res) => {
+    const authOk = protocol === 'anthropic-messages' ? req.headers['x-api-key'] === rawKey && !req.headers.authorization : protocol === 'gemini-native' ? req.headers['x-goog-api-key'] === rawKey : req.headers.authorization === `Bearer ${rawKey}`;
+    calls.push({ url: req.url!, body: await bodyOf(req), authOk });
+    sendJson(res, req.method === 'GET' ? (protocol === 'gemini-native' ? { models: [{ name: `models/${model}` }, { name: 'models/remote-model' }] } : { data: [{ id: model }] }) : { ok: true });
+  });
+  const p = await create(dshType, { protocol, baseUrl: origin + '/relay' + suffix, model, availableModels: ['alternate', model] });
+  const preview = await api(`providers/${p.id}/preview-diff`);
+  assert.deepEqual(preview.files.map((row: { path: string }) => row.path), [f.dshCredentials, f.dshDesktopPatch]);
+  const sanitized = JSON.stringify(preview); assert.ok(sanitized.includes('DEEPSEEK1_API_KEY') && sanitized.includes('[REDACTED]'));
+  for (const secret of [rawKey, 'private-session', 'private-device', 'private-ref', 'private-header']) assert.ok(!sanitized.includes(secret));
+  assert.equal(read(f.dshDesktopPatch), patch); assert.equal(read(f.dshCredentials), credentials);
+  const result = await activate(p.id, true), items = dshPatch(read(f.dshDesktopPatch)) as any[];
+  const config = (id: string) => items.find(i => i.id === id).config;
+  assert.ok(items[0].condition instanceof DshJsExpr && items[0].condition.source === expression); assert.equal(Reflect.has(globalThis, 'phuketDshExecuted'), false);
+  assert.deepEqual(config('llm-pi-ai').providers.deepseek1, { custom: true }); assert.equal(config('llm-pi-ai').other, 'keep');
+  assert.deepEqual(config('agent-default-model'), { context: 'keep', provider: DSH_PROVIDER_ID, model, reasoningEffort: 'max' });
+  const managed = config('llm-pi-ai').providers[DSH_PROVIDER_ID];
+  assert.deepEqual([managed.apiKeyEnv, managed.api, managed.baseURL, managed.displayName], [DSH_API_KEY_ENV, wire, origin + '/relay' + basePath, p.name]);
+  assert.deepEqual(managed.models, [model, 'alternate'].map(id => ({ id, name: id, input: ['text','image'], reasoningEfforts: { off: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' } })));
+  const saved = dshCredentials(read(f.dshCredentials)); assert.equal(saved.version, 3); assert.deepEqual(saved.records, dshCredentials(credentials).records);
+  const refs = saved.refs as Record<string, string>; assert.ok(refs[DSH_API_KEY_ENV] === rawKey && refs.DEEPSEEK1_API_KEY === 'private-ref');
+  for (const file of [f.dshCredentials, f.dshDesktopPatch]) { assert.doesNotMatch(read(file), /^\uFEFF|\r/); if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600); }
+  const direct = await live(); assert.equal(direct.providerId, p.id); assert.equal(direct.model, model); assert.equal(direct.baseUrl, managed.baseURL);
+  assert.equal((await activate(p.id, true)).system.applied, false);
+  upstream = () => json({ balance: 1 }); assert.equal((await api('phuket/usage')).providerId, p.id);
+  await proxyPort(); const toggle = (enable: boolean) => api('proxy/takeover', 'POST', { appType: dshType, enable });
+  const on = await toggle(true), gateway = `${on.proxy.baseUrl}/${dshType}`; assert.equal((await live()).baseUrl, gateway + basePath); assert.equal((await live()).providerId, p.id);
+  assert.ok(!read(f.dshCredentials).includes(rawKey));
+  const routes = protocol === 'gemini-native' ? ['/v1/models', '/v1beta/models', `/v1beta/models/${model}:generateContent?key=caller&alt=sse`]
+    : ['/v1/models', ...(protocol === 'anthropic-messages' ? ['/v1/messages','/v1/messages/count_tokens'] : [wire === 'openai-completions' ? '/v1/chat/completions' : '/v1/responses'])];
+  for (const route of routes) {
+    const body = protocol === 'gemini-native' ? { contents: [] } : { model, messages: [] };
+    const get = route.endsWith('/models');
+    const response = await fetch(gateway + route, get ? {} : { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer caller' }, body: JSON.stringify(body) });
+    assert.equal(response.status, 200); const result = await responseJson(response); const call = calls.at(-1)!;
+    const googleDiscovery = route === '/v1/models' && protocol === 'gemini-native';
+    if (googleDiscovery) assert.ok(result.data.some((row: { id: string }) => row.id === 'remote-model'));
+    assert.equal(call.url, '/relay' + (googleDiscovery ? '/v1beta/models' : route.replace('key=caller&',''))); assert.ok(call.authOk); if (!get) assert.deepEqual(call.body, body);
+    const log = (await api('proxy/logs?limit=1')).items[0]; assert.equal(log.providerId, p.id); assert.equal(log.appType, dshType); assert.equal(log.protocol, protocol);
+  }
+  if (wire === 'openai-responses') {
+    await api(`providers/${p.id}`, 'PUT', { protocol: 'gemini-native' });
+    const stale = await live(); assert.equal(stale.providerId, null); assert.match(stale.warnings.join(' '), /同步写入/);
+    await api(`providers/${p.id}`, 'PUT', { protocol });
+  }
+  await api('proxy/stop', 'POST'); assert.equal((await live()).providerId, null); assert.match((await live()).warnings.join(' '), /已停止/);
+  await toggle(false); assert.equal((await live()).providerId, p.id);
+  await api(`backups/${result.system.backupId}/restore`, 'POST'); assert.equal(read(f.dshDesktopPatch), patch); assert.equal(read(f.dshCredentials), credentials);
+});
+
+test('DeepSeek Harness model routes and queued failover stay on compatible wire formats and preserve the source client', async () => {
+  const calls: string[] = [];
+  const endpoint = (tag: string, status: number) => mock(async (req, res) => {
+    const body = await bodyOf(req); calls.push(`${tag} ${req.url} ${body.model ?? ''}`); sendJson(res, {}, status);
+  });
+  const current = await create(dshType, { baseUrl: await endpoint('current', 503) }); await activate(current.id);
+  const queued = await create('codex', { baseUrl: await endpoint('queued', 200), inFailoverQueue: true });
+  const native = await create('gemini', { baseUrl: await endpoint('native', 200), inFailoverQueue: true, priority: 1 });
+  const rules = [queued, native].map((p, i) => ({ enabled: true, sourceClient: dshType, sourceModel: 'alias', targetProviderId: p.id, targetModel: i ? 'gemini-target' : 'gpt-target' }));
+  await api('routes', 'PUT', { rules: [{ ...rules[1], targetModel: '..' }] }, 400);
+  const post = await startRouted(rules), prefix = `/${dshType}`;
+  for (const [route, model, expected] of [
+    ['/v1/responses', 'original', ['current /v1/responses original', 'queued /v1/responses original']],
+    ['/v1/chat/completions', 'alias', ['queued /v1/chat/completions gpt-target']],
+    ['/v1beta/models/alias:countTokens?key=ignored', '', ['native /v1beta/models/gemini-target:countTokens ']],
+  ] as const) {
+    const reply = await post(prefix + route, model ? { model } : { contents: [] }); await reply.text();
+    assert.equal(reply.status, 200); assert.deepEqual(calls.splice(0), expected);
+    const log = (await api('proxy/logs?limit=1')).items[0]; assert.equal(log.appType, dshType);
+    assert.equal(log.providerId, model ? queued.id : native.id); assert.equal(log.failoverCount, expected.length - 1);
+  }
+  const status = await api('proxy/status'); await api('proxy/settings', 'PUT', { ...status.settings, failoverEnabled: false });
+  const busy = await post(prefix + '/v1/responses', { model: 'original' }); await busy.text();
+  assert.equal(busy.status, 503); assert.deepEqual(calls, ['current /v1/responses original']);
+});
+
+test('DeepSeek config fails closed on unexpected structures and aliases; safe token budgets stay visible', async () => {
+  const f = cliPaths(), p = await create(dshType), original = 'refs: {EXISTING: original}\n'; file(f.dshCredentials, original);
+  for (const patch of ['null', 'unexpected: root', '- id: llm-pi-ai\n  config: {providers: []}', '- &cycle [*cycle]', '- !!unknown private-value']) {
+    file(f.dshDesktopPatch, patch); const error = await api(`providers/${p.id}/activate`, 'POST', {}, 409);
+    assert.ok(!JSON.stringify(error).includes('private-value')); assert.equal(read(f.dshCredentials), original); assert.equal(read(f.dshDesktopPatch), patch);
+  }
+  assert.deepEqual(await api('backups'), []); assert.equal(runtime.db.current(dshType), null);
+  const redacted = redactDshYaml(dumpDshYaml([{ env: { ASTRA_API_KEY: 'opaque', ASTRA_MAX_CONTEXT_TOKENS: '272000', ASTRA_COMPACT_TRIGGER_TOKENS: 64000 }, headers: { custom: 'opaque' }, description: 'Bearer unlisted' }]), 'patch');
+  assert.ok(redacted.includes('272000') && redacted.includes('64000')); assert.doesNotMatch(redacted, /opaque|unlisted/);
+});
+
 test('Gemini CLI direct sync preserves .env lines and nested settings; diff and live detection protect secrets', async () => {
   const f = cliPaths(), originalKey = 'old-env-secret', newKey = 'AIzaNewGoogleFixture0123456', annotation = 'AIzaUnstoredFixture012345';
   const env = `# ${annotation}\r\nKEEP="unchanged # value"\r\n\r\nexport GEMINI_API_KEY = '${originalKey}'  # rotate\r\nOTHER_TOKEN=unrelated-private-token\r\nGOOGLE_GEMINI_BASE_URL=http://127.0.0.1:15721/gemini\r\nGEMINI_MODEL=old\r\n`;
@@ -943,10 +1084,40 @@ test('agy sync preserves user models, refreshes only owned entries and restores 
   await api(`backups/${system.backupId}/restore`, 'POST'); assert.equal(read(f.antigravitySettings), JSON.stringify(original)); assert.equal((await nativeLive('antigravity')).providerId, null);
 });
 
+for (const hasCurrent of [true, false]) test(`legacy Claude migration is idempotent with existing CLI current=${hasCurrent}`, async () => {
+  const cli = await create('claude'), desktop = await create('claude-desktop'), db = runtime.db;
+  if (hasCurrent) await activate(cli.id);
+  const sql = new DatabaseSync(path.join(data, 'phuket-switch.db'));
+  const base = { ...routed('claude', 'same', cli.id), id: 'cli', enabled: false }, legacy = { ...base, sourceClient: 'claude-desktop', targetProviderId: desktop.id, id: 'desktop' };
+  const original = { providerId: desktop.id, backupId: 'old-undo' };
+  try {
+    sql.prepare("UPDATE providers SET appType='claude-desktop',isCurrent=1 WHERE id=?").run(desktop.id);
+    sql.exec("INSERT INTO prompts VALUES('old-prompt','desktop preset','claude-desktop','user notes',1)");
+    const set = (key: string, val: unknown) => sql.prepare('UPDATE kv_state SET value=? WHERE key=?').run(JSON.stringify(val), key);
+    set('modelRoutes', [legacy, base, { ...legacy, sourceModel: '*' }, { ...legacy, sourceModel: '*', id: 'duplicate' }]);
+    set('proxyTakeover', { 'claude-desktop': true, claude: false, gemini: true }); set('proxyOriginalConfigs', { 'claude-desktop': original });
+    set('subagent', { ...db.state('subagent'), targets: { 'claude-code': false, 'claude-desktop': true, cursor: true } });
+    set('directDownload', { ...db.state('directDownload'), targets: { codex: true } });
+  } finally { sql.close(); }
+  for (let i = 0; i < 2; ++i) {
+    new SwitchDb().close();
+    assert.equal(db.provider(desktop.id).appType, 'claude'); assert.equal(db.current('claude')?.id, hasCurrent ? cli.id : desktop.id);
+    assert.equal(db.providers().filter(p => p.isCurrent).length, 1); assert.equal(db.current('claude-desktop'), null);
+    assert.deepEqual(db.state('modelRoutes'), [base, { ...legacy, sourceClient: 'claude', sourceModel: '*' }]);
+    assert.equal(db.prompt('old-prompt').appType, 'claude'); assert.deepEqual(db.state('proxyOriginalConfigs'), { claude: original });
+    const t = db.state('proxyTakeover'), a = db.state('subagent').targets, d = db.state('directDownload').targets;
+    assert.ok(t.claude && t.gemini && !t['claude-desktop'] && !t['deepseek-harness']);
+    assert.ok(a['claude-code'] && a.cursor && !('claude-desktop' in a)); assert.equal(a['deepseek-harness'], false);
+    assert.ok(d.codex); assert.equal(d['deepseek-harness'], false);
+  }
+  assert.deepEqual(await api('providers?appType=claude-desktop'), await api('providers?appType=claude'));
+});
+
 test('legacy proxyTakeover state merges new false flags without losing active takeovers', async () => {
   const sql = new DatabaseSync(path.join(data, 'phuket-switch.db'));
   try { sql.prepare('UPDATE kv_state SET value=? WHERE key=?').run(JSON.stringify({ claude: true, codex: false, 'gpt-native': false, 'claude-desktop': true }), 'proxyTakeover'); } finally { sql.close(); }
-  assert.deepEqual((await api('proxy/status')).takeover, { claude: true, codex: false, 'gpt-native': false, 'claude-desktop': true, gemini: false, antigravity: false });
+  new SwitchDb().close();
+  assert.deepEqual((await api('proxy/status')).takeover, { claude: true, codex: false, 'gpt-native': false, 'claude-desktop': false, gemini: false, antigravity: false, 'deepseek-harness': false });
 });
 
 test('native Gemini and agy takeovers isolate endpoints and keys, stream immediately, and restore each client independently', async () => {

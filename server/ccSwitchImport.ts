@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { AppType, CcSwitchDetectResult, CcSwitchImportResult, CreateProviderRequest } from '../shared/types.js';
 import { getDataDir, getUserHome, httpBase, own, conflict } from './common.js';
 import { protocolForApp } from '../shared/constants.js';
-import { toProviderView, type SwitchDb } from './db.js';
+import { canonicalApp, toProviderView, type SwitchDb } from './db.js';
 import { parseJson } from './configFiles.js';
 import { parseToml } from './surgicalToml.js';
 
@@ -38,7 +38,7 @@ function selection(sql: DatabaseSync, configs: boolean) {
   const extra = configs ? ['settings_config','settingsConfig','config','base_url','baseUrl','api_key','apiKey','model'].filter(k => cols.has(k)).map(k => `,${k}`).join('') : '';
   const raw = sql.prepare(`SELECT id,name,${type} AS app${extra} FROM providers WHERE ${type} IN ('claude','codex','grokbuild','claude-desktop','gpt-native','gemini') ORDER BY ${type},name,id`).all();
   const counts = new Map<string, number>(); for (const r of raw) counts.set(String(r.id), (counts.get(String(r.id)) ?? 0) + 1);
-  return raw.map(r => ({ raw: r, sourceId: counts.get(String(r.id)) === 1 ? String(r.id) : `${r.app}:${r.id}`, name: String(r.name), appType: (r.app === 'grokbuild' ? 'gpt-native' : r.app) as AppType }));
+  return raw.map(r => ({ raw: r, sourceId: counts.get(String(r.id)) === 1 ? String(r.id) : `${r.app}:${r.id}`, name: String(r.name), appType: canonicalApp((r.app === 'grokbuild' ? 'gpt-native' : r.app) as AppType) }));
 }
 export function detectCcSwitch(): CcSwitchDetectResult {
   if (!fs.existsSync(source())) return { detected: false, sourcePath: null, providers: [], warnings: [] };
@@ -46,7 +46,7 @@ export function detectCcSwitch(): CcSwitchDetectResult {
   catch { return { detected: true, sourcePath: source(), providers: [], warnings: ['Cannot read this CC-Switch provider database.'] }; }
 }
 function convert(item: ReturnType<typeof selection>[number]): CreateProviderRequest & { apiKey: string } {
-  const { appType, name, raw } = item, anthropic = appType === 'claude' || appType === 'claude-desktop';
+  const { appType, name, raw } = item, anthropic = appType === 'claude';
   const s = parseJson(String(raw.settings_config ?? raw.settingsConfig ?? raw.config ?? '{}'));
   if (appType === 'gemini') {
     const env = typeof s.env === 'string' ? parseEnv(s.env) : own(s.env);

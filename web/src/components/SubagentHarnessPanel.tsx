@@ -5,6 +5,11 @@ import { harnessName, protocols, safePreview, warningText, type Draft } from '..
 import { DiffPane } from './DiffPreviewModal';
 import { Badge, Btn, Empty, Modal, Notice, Section } from './ui';
 
+function mcpPathLabel(id: Id, file: string) {
+  if (id !== 'claude-code') return '配置';
+  return /(?:^|[\\/])\.claude\.json$/i.test(file) ? 'Claude Code CLI 配置' : 'Claude Desktop 配置';
+}
+
 export function HarnessPanel({ status, draft, select, snippet, remove, busy }: {
   status: SubagentStatus; draft: Draft; select: (ids: Id[]) => void; snippet: (h: SubagentHarnessState) => void; remove: (ids: Id[]) => void; busy: boolean;
 }) {
@@ -29,10 +34,17 @@ export function HarnessPanel({ status, draft, select, snippet, remove, busy }: {
         <div className="actions subagent-row-actions"><Btn kind="ghost" icon={Braces} aria-label={`${name} 配置片段`} disabled={busy} onClick={() => snippet(h)}>配置片段</Btn>
           {(h.installed || h.rulesInstalled) && <Btn kind="ghost" className="danger-hover" icon={Trash2} aria-label={`移除 ${name}`} disabled={busy} onClick={() => remove([h.id])}>移除</Btn>}
         </div>
-        <div className="subagent-paths"><div><span>配置</span><code>{h.mcpPath}</code></div>
+        <div className="subagent-paths"><div><span>{mcpPathLabel(h.id, h.mcpPath)}</span><code>{h.mcpPath}</code></div>
           {h.rulesPath && <div><span>规则</span><code>{h.rulesPath}</code></div>}
           {!h.supportsRules && <small>{h.id === 'cursor' ? '无全局规则文件，可复制规则到项目的 .cursor/rules/phuket-subagent.mdc。' : '不支持全局规则文件，可将规则片段粘贴到项目指令。'}</small>}
-          {h.notes.map((n,i) => n.startsWith('Also manages: ') ? <div key={i}><span>附加配置</span><code>{n.slice('Also manages: '.length)}</code></div> : n.includes('invalid or is not') ? <small key={i} className="amber">配置文件格式或路径异常，请检查后重试。</small> : null)}
+          {h.notes.map((note, i) => {
+            if (note.startsWith('Also manages: ')) return note.slice('Also manages: '.length).split(/, (?=(?:[A-Z]:[\\/]|\/|\\\\))/i).map(file => (
+              <div key={file}><span>同步写入 · {mcpPathLabel(h.id, file)}</span><code>{file}</code></div>
+            ));
+            if (note.includes('invalid or is not')) return <small key={i} className="amber">配置文件格式或路径异常，请检查后重试。</small>;
+            if (note.includes('profile catalog could not be read')) return <small key={i} className="amber">无法读取已部署的分组目录。</small>;
+            return null;
+          })}
         </div>
       </li>;
     })}</ul>

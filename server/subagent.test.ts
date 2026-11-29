@@ -17,6 +17,7 @@ import { IMAGE_PROMPT_END, IMAGE_PROMPT_START } from './imagePrompt.js';
 import { readAstraUserEnvKey, writeAstraUserEnvKey } from './subagentEnvironment.js';
 import { bundledScript } from './subagentPython.js';
 import { SUBAGENT_END, SUBAGENT_START, subagentBlock } from './subagentRules.js';
+import { dshPatch, isDshMap } from './dshYaml.js';
 import { parseToml } from './surgicalToml.js';
 
 const name = 'gpt-astra-subagent', secret = 'opaque-unit-test-credential', previous = 'other-unrecognizable-secret';
@@ -52,12 +53,19 @@ async function api(route: string, body?: unknown, status = 200) {
 }
 const req = { apiKey: secret, targets: [...ids], model: 'local-model:8b', protocol: 'openai-chat', baseUrl: 'https://offline.invalid/relay/v1', reasoningEffort: 'none', defaultMode: 'readonly', allowModelOverride: false, enableChunkCompaction: true, compactTriggerPct: 75, compactKeepRecentGroups: 4, maxContextTokens: 64000, keyStorage: 'mcp-env', writeRules: true };
 
+function serversIn(id: typeof ids[number], file: string): Record<string, any> {
+  if (id === 'deepseek-harness') return Object.fromEntries(dshPatch(read(file)).filter(isDshMap).flatMap(item => Array.isArray(item.insert) ? item.insert : []).map(plugin => [plugin.id, plugin.config]));
+  const cfg = id === 'codex' ? parseToml(read(file)) : doc(file);
+  return cfg.mcp_servers ?? cfg.mcp ?? cfg.mcpServers;
+}
+
 function seedFiles() {
   const p = subagentPaths(); const before = new Map<string, string>();
   for (const file of [p.claudeMcp, p.desktopMcp, p.desktop3pMcp, p.clineVsMcp, p.cursorMcp, p.windsurfMcp, p.geminiMcp, p.opencodeMcp]) {
     const key = file === p.opencodeMcp ? 'mcp' : 'mcpServers';
     before.set(file, JSON.stringify({ keep: [1, 2], [key]: { other: { command: 'untouched', env: { API_KEY: previous } } } }, null, 4));
   }
+  before.set(p.dshMcp, `- insert:\r\n    - id: rea-mcp\r\n      name: '@deepseek-ai/dsh-mcp-client'\r\n      config: { command: untouched, env: { API_KEY: ${previous} } }\r\n`);
   before.set(p.codexMcp, `# keep this comment\r\nmodel = "user-default"\r\n[mcp_servers.other]\r\ncommand = "untouched"\r\n[mcp_servers.other.env]\r\nAPI_KEY = "${previous}"\r\n`);
   for (const file of [p.claudeRules, p.codexRules, p.geminiRules, p.windsurfRules, p.opencodeRules]) before.set(file, '# User guidelines\r\nKeep this.\r\n');
   fs.mkdirSync(path.dirname(p.pluginManifest), { recursive: true });
@@ -142,7 +150,7 @@ test('install writes native shapes, private credentials, bounded Windsurf rules 
   assert.deepEqual([status.config.enableChunkCompaction, status.config.compactTriggerPct, status.config.compactKeepRecentGroups], [true, 75, 4]);
   assert.ok(status.python.meetsMinimum); assert.ok(status.harnesses.every(h => h.installed && h.installedModel === req.model && h.installedProtocol === req.protocol));
   for (const h of status.harnesses) {
-    const id = h.id, cfg = id === 'codex' ? parseToml(read(h.mcpPath)) : doc(h.mcpPath), servers = cfg[id === 'codex' ? 'mcp_servers' : id === 'opencode' ? 'mcp' : 'mcpServers'];
+    const id = h.id, servers = serversIn(id, h.mcpPath);
     const v = servers[name], e = v.env ?? v.environment, script = id === 'antigravity' ? f.pluginServer : f.runtime;
     assert.equal(e.ASTRA_BASE_URL, req.baseUrl); assert.equal(e.ASTRA_API_KEY, secret); assert.equal(e.ASTRA_PROTOCOL, req.protocol); assert.equal(e.ASTRA_MODEL, req.model);
     assert.equal(e.ASTRA_DEFAULT_MODE, req.defaultMode); assert.equal(e.ASTRA_ALLOW_MODEL_OVERRIDE, '0'); assert.equal(e.ASTRA_REASONING_EFFORT, 'none'); assert.equal(e.ASTRA_MAX_CONTEXT_TOKENS, '64000');
@@ -152,7 +160,9 @@ test('install writes native shapes, private credentials, bounded Windsurf rules 
     assert.deepEqual([e.PYTHONUTF8, e.PYTHONIOENCODING, e.PYTHONUNBUFFERED], ['1','utf-8','1']);
     if (id === 'opencode') { assert.deepEqual(v.command, [status.python.executable, '-u', script]); assert.equal(v.type, 'local'); assert.equal(v.enabled, true); }
     else { assert.deepEqual(v.args, ['-u', script]); assert.equal(v.command, status.python.executable); }
-    if (id !== 'antigravity') assert.equal(servers.other.command, 'untouched');
+    if (id === 'deepseek-harness') {
+      assert.equal(servers['rea-mcp'].command, 'untouched'); assert.equal(v.serverName, name); assert.equal(v.transport, 'stdio'); assert.equal(v.toolCallTimeoutMs, 300000);
+    } else if (id !== 'antigravity') assert.equal(servers.other.command, 'untouched');
     if (id === 'claude-code') assert.equal(v.type, 'stdio');
     if (id === 'codex') { assert.equal(v.startup_timeout_sec, 30); assert.equal(v.tool_timeout_sec, 300); assert.match(read(f.codexMcp), /# keep this comment/); }
     if (id === 'gemini-cli') assert.equal(v.timeout, 300000);
@@ -161,7 +171,10 @@ test('install writes native shapes, private credentials, bounded Windsurf rules 
     else { assert.equal(h.rulesPath, null); assert.match(h.rulesSnippet, /astra_run_task/); }
     assert.ok(h.snippet.includes('[REDACTED]'));
   }
-  assert.ok(subagentBlock(read(f.windsurfRules))!.length <= 1400); assert.equal(doc(f.desktop3pMcp).mcpServers[name].env.ASTRA_MODEL, req.model);
+  assert.ok(subagentBlock(read(f.windsurfRules))!.length <= 1400);
+  for (const file of [f.desktopMcp, f.desktop3pMcp]) {
+    const entry = doc(file).mcpServers[name]; assert.equal(entry.env.ASTRA_MODEL, req.model); assert.ok(!('type' in entry));
+  }
   assert.equal(fs.existsSync(f.clineMcp), false); assert.equal(read(f.pluginServer), read(bundledScript())); assert.equal(read(f.runtime), read(bundledScript()));
   const manifest = doc(f.pluginManifest);
   assert.equal(manifest.version, '1.7.0'); assert.equal(manifest.name, name); assert.equal(manifest.mcpConfig, './mcp_config.json');
@@ -200,7 +213,11 @@ test('switch and remove selected harnesses without modifying other servers, pres
   const all = await api('subagent/remove', { targets: [...ids] }); assert.ok(all.status.harnesses.every((h: any) => !h.installed && !h.rulesInstalled));
   for (const file of [f.pluginMcp, f.pluginManifest, f.pluginRules, f.pluginSkill, f.pluginServer, f.clineRules, f.runtime]) assert.equal(fs.existsSync(file), false);
   for (const file of [f.claudeRules, f.codexRules, f.geminiRules, f.windsurfRules, f.opencodeRules]) assert.equal(read(file), before.get(file));
-  assert.equal(doc(f.desktop3pMcp).mcpServers.other.command, 'untouched'); assert.equal(doc(f.opencodeMcp).mcp.other.command, 'untouched');
+  for (const file of [f.claudeMcp, f.desktopMcp, f.desktop3pMcp]) {
+    assert.equal(doc(file).mcpServers.other.command, 'untouched'); assert.ok(!(name in doc(file).mcpServers));
+  }
+  assert.deepEqual(Object.keys(serversIn('deepseek-harness', f.dshMcp)), ['rea-mcp']);
+  assert.equal(doc(f.opencodeMcp).mcp.other.command, 'untouched');
   await api(`backups/${all.system.backupId}/restore`, {}); assert.equal(read(f.claudeMcp), third); assert.equal(read(f.runtime), read(bundledScript()));
 });
 
@@ -216,8 +233,7 @@ test('legacy subagent rows receive compaction defaults; partial applies keep pol
   const c = runtime.db.state('subagent');
   assert.deepEqual([c.enableChunkCompaction, c.compactTriggerPct, c.compactKeepRecentGroups], [false, 40, 0]);
   for (const h of status.harnesses) {
-    const cfg = h.id === 'codex' ? parseToml(read(h.mcpPath)) : doc(h.mcpPath);
-    const entry = (cfg.mcp_servers ?? cfg.mcp ?? cfg.mcpServers)[name], e = entry.env ?? entry.environment;
+    const entry = serversIn(h.id, h.mcpPath)[name], e = entry.env ?? entry.environment;
     assert.deepEqual([e.ASTRA_ALLOW_MODEL_COMPACTION, e.ASTRA_COMPACT_TRIGGER_TOKENS, e.ASTRA_COMPACT_KEEP_RECENT_GROUPS], ['0', '5584', '0']);
     assert.doesNotMatch(h.rulesSnippet, /compact_context/); assert.match(h.rulesSnippet, /40%/);
   }
@@ -239,10 +255,58 @@ test('native plugin upgrade replaces the obsolete manifest key, preserves user n
 test('Claude-3p only and standalone Cline do not create unused standard or VS Code profiles', async () => {
   const f = subagentPaths(); fs.mkdirSync(path.dirname(f.desktop3pMcp), { recursive: true });
   const result = await api('subagent/apply', { ...req, targets: ['claude-desktop','cline'] });
-  assert.equal(result.status.harnesses.find((h: any) => h.id === 'claude-desktop').mcpPath, f.desktop3pMcp); assert.ok(fs.existsSync(f.desktop3pMcp));
-  assert.ok(fs.existsSync(f.clineMcp)); assert.ok(!fs.existsSync(f.desktopMcp)); assert.ok(!fs.existsSync(f.clineVsMcp));
+  assert.equal(result.status.harnesses.find((h: any) => h.id === 'claude-code').mcpPath, f.desktop3pMcp); assert.ok(fs.existsSync(f.desktop3pMcp));
+  assert.ok(fs.existsSync(f.clineMcp)); assert.ok(!fs.existsSync(f.claudeMcp) && !fs.existsSync(f.claudeRules));
+  assert.ok(!fs.existsSync(f.desktopMcp)); assert.ok(!fs.existsSync(f.clineVsMcp));
   fs.mkdirSync(path.dirname(f.clineVsMcp), { recursive: true }); await api('subagent/remove', { targets: ['cline'] });
   assert.equal(doc(f.clineMcp).mcpServers[name], undefined); assert.ok(!fs.existsSync(f.clineVsMcp)); assert.ok(!fs.existsSync(f.clineRules));
+});
+
+for (const mode of ['cli', 'standard', '3p', 'all'] as const) test(`unified Claude subagent installs only detected ${mode} MCP files and cleans up all candidates`, async () => {
+  const f = subagentPaths(), files = [f.claudeMcp, f.desktopMcp, f.desktop3pMcp];
+  const selected = mode === 'all' ? files : [files[['cli','standard','3p'].indexOf(mode)]];
+  const foreign = { mcpServers: { foreign: { command: 'keep' } } };
+  for (const file of selected) write(file, JSON.stringify(foreign));
+  const applied = await api('subagent/apply', { ...req, targets: ['claude-desktop','claude-code'] });
+  const state = applied.status.harnesses.find((h: { id: string }) => h.id === 'claude-code');
+  assert.equal(state.name, 'Claude'); assert.ok(state.detected && state.installed);
+  assert.equal(fs.existsSync(f.claudeRules), selected.includes(f.claudeMcp));
+  assert.ok(!('claude-desktop' in applied.status.config.targets));
+  for (const file of files) {
+    assert.equal(fs.existsSync(file), selected.includes(file));
+    if (selected.includes(file)) assert.equal(doc(file).mcpServers[name].type, file === f.claudeMcp ? 'stdio' : undefined);
+  }
+  await api('subagent/remove', { targets: ['claude-desktop'] });
+  for (const file of selected) assert.deepEqual(doc(file), foreign);
+  assert.ok(!fs.existsSync(f.runtime));
+  if (mode !== 'all') return;
+  // Restore an older subagent snapshot: state is canonical even before the next app restart.
+  const snapshot = path.join(process.env.PHUKET_SWITCH_HOME!, 'backups', applied.system.backupId, 'subagent.json');
+  const old = doc(snapshot); delete old.config.targets['deepseek-harness']; old.config.targets['claude-desktop'] = true; write(snapshot, JSON.stringify(old));
+  await api(`backups/${applied.system.backupId}/restore`, {});
+  const flags = runtime.db.state('subagent').targets; assert.ok(flags['claude-code'] && !('claude-desktop' in flags)); assert.equal(flags['deepseek-harness'], false);
+});
+
+test('DeepSeek Harness rejects invalid patches without touching siblings, rules or shared runtime', async () => {
+  const f = subagentPaths(), targets = ['deepseek-harness'];
+  for (const src of ['bad: shape', '- !!unknown opaque', '- &cycle [*cycle]']) {
+    write(f.dshMcp, src);
+    for (const route of ['preview-diff', 'apply']) {
+      const result = await api('subagent/' + route, { ...req, targets }, 409); noSecrets(result, 'opaque', secret);
+    }
+    assert.equal(read(f.dshMcp), src); assert.ok(!fs.existsSync(f.dshRules) && !fs.existsSync(f.runtime));
+  }
+  fs.unlinkSync(f.dshMcp); await api('subagent/apply', { ...req, targets });
+  await api('subagent/remove', { targets }); assert.ok(!fs.existsSync(f.dshMcp));
+});
+
+test('DeepSeek Harness participates in Windows user-key destination checks', { skip: process.platform !== 'win32' }, async () => {
+  const f = subagentPaths(), targets = ['deepseek-harness'];
+  await api('subagent/apply', { ...req, targets, keyStorage: 'user-env' });
+  const config = read(f.dshMcp); assert.ok(!config.includes('ASTRA_API_KEY'));
+  const next = { ...req, keyStorage: 'user-env', baseUrl: 'https://new.invalid', targets: ['claude-code'] };
+  await api('subagent/apply', next, 409); assert.ok(!fs.existsSync(f.claudeMcp)); assert.equal(read(f.dshMcp), config);
+  await api('subagent/apply', { ...next, targets: [...targets, 'claude-code'] });
 });
 
 test('user-env mode accepts an existing key and the override prevents registry writes; switching to mcp-env is explicit', async () => {

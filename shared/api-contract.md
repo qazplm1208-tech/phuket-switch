@@ -6,6 +6,12 @@ The loopback management listener serves the UI and the `/api` endpoints below. T
 
 Gemini native inference accepts `/v1beta/models` and the model actions below. `/gemini` and `/antigravity` prefixes pin the client selection. Caller `key` query parameters are removed; only the selected provider's credentials are sent upstream. Model routes do not translate Gemini-native requests. PhuketAI Gemini groups also support Claude Code and Claude Desktop via `anthropic-messages` at `https://ai.pukitcore.com` (upstream `/v1/messages`), and Codex via `openai-responses` at `https://ai.pukitcore.com/v1`. Routing uses the selected provider's protocol, not the group's native protocol.
 
+Claude Code CLI and Claude Desktop share the `claude` provider, route source and takeover setting. A sync writes the installed client(s) in one backed-up plan (CLI by default). `/claude-desktop/v1/*` still identifies Desktop traffic in logs. Legacy `claude-desktop` provider/takeover inputs and subagent targets are accepted as `claude` and `claude-code`, respectively.
+
+`deepseek-harness` uses the selected group's native protocol by default. `/deepseek-harness/v1/*` and `/deepseek-harness/v1beta/*` use its current provider, explicit model routes on compatible inference requests, and same-protocol queued failover. The harness stores its managed credential reference in `~/.dsh/.credentials.yaml` and its default model/provider in the desktop profile patch. Diffs redact credentials and headers. Its subagent uses `@deepseek-ai/dsh-mcp-client` in the global Cordis patch; subagent and direct-download rules own separate marked blocks in `~/.dsh/AGENTS.md`.
+
+A Claude CLI `/v1/models` request with `anthropic-version` uses the same Claude catalog as Desktop. DeepSeek Harness `/v1/models` returns the selected provider's catalog, including Gemini-native model IDs.
+
 `PUT /api/routes` replaces the complete rule list and assigns IDs to new rules. Auto-populate preserves existing rules (including disabled ones). Catalog sync backs up changed files and updates only the Codex catalog; takeover is configured separately.
 
 GET inputs are decoded query parameters; other inputs are JSON bodies. `NoBody` means absent, including on a 204 response. Responses are bare JSON, not upstream envelopes. Errors use `ApiErrorResponse`. Phuket key and monitor path IDs are numeric; local IDs are opaque strings. Encode path segments separately.
@@ -126,6 +132,16 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 
 | Method and path | Input | Status | Response |
 | --- | --- | --- | --- |
+| `POST /deepseek-harness/v1/messages` | `InferenceJson` | 200 | `InferenceOutput` |
+| `POST /deepseek-harness/v1/messages/count_tokens` | `InferenceJson` | 200 | `{ input_tokens: number }` |
+| `POST /deepseek-harness/v1/responses` | `InferenceJson` | 200 | `InferenceOutput` |
+| `POST /deepseek-harness/v1/chat/completions` | `InferenceJson` | 200 | `InferenceOutput` |
+| `GET /deepseek-harness/v1/models` | `NoBody` | 200 | `InferenceJson` |
+| `GET /deepseek-harness/v1beta/models` | `NoBody` | 200 | `InferenceJson` |
+| `GET /deepseek-harness/v1beta/models/:model` | `NoBody` | 200 | `InferenceJson` |
+| `POST /deepseek-harness/v1beta/models/:model:generateContent` | `InferenceJson` | 200 | `InferenceJson` |
+| `POST /deepseek-harness/v1beta/models/:model:streamGenerateContent` | `InferenceJson` | 200 | `InferenceOutput` |
+| `POST /deepseek-harness/v1beta/models/:model:countTokens` | `InferenceJson` | 200 | `{ totalTokens: number }` |
 | `POST /claude-desktop/v1/messages` | `InferenceJson` | 200 | `InferenceOutput` |
 | `POST /claude-desktop/v1/messages/count_tokens` | `InferenceJson` | 200 | `{ input_tokens: number }` |
 | `GET /claude-desktop/v1/models` | `NoBody` | 200 | `InferenceJson` |

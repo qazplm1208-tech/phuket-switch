@@ -1,11 +1,11 @@
 import { z } from 'zod';
 import { isIP } from 'node:net';
 import { directBypassModes, directDownloadModes, directDownloadTargets, paymentStatuses, subagentHarnessIds, subagentProtocols } from '../shared/types.js';
-import { apps } from './db.js';
+import { apps, canonicalApp } from './db.js';
 import { MODEL_SLUG, MAX_SUBAGENT_CONTEXT_TOKENS, MIN_SUBAGENT_CONTEXT_TOKENS } from '../shared/constants.js';
 import { httpBase, normalizeLoginEmail, normalizeLoginPassword, normalizeLoginToken } from './common.js';
 
-export const appType = z.enum(apps), target = z.enum(['claude','codex']);
+export const appType = z.enum(apps).transform(canonicalApp), target = z.enum(['claude','codex']);
 const text = z.string().trim().min(1).max(512).regex(/^[^\r\n\0]+$/);
 const model = text.max(256), protocol = z.enum(['anthropic-messages','openai-responses','gemini-native']);
 const safeKey = z.string().min(1).max(256).refine(k => !['__proto__','constructor','prototype'].includes(k) && !/[\r\n\0]/.test(k));
@@ -65,7 +65,8 @@ export const removeDirectDownload = z.strictObject({ targets: downloadTargets, r
 export const testDirectDownload = directBypassProbe;
 export const directDownloadConfig = downloadOptions.extend({ enabled: z.boolean(), targets: z.record(z.enum(directDownloadTargets), z.boolean()), updatedAt: z.iso.datetime().optional() });
 
-const subagentTargets = z.array(z.enum(subagentHarnessIds)).min(1).max(9).transform(a => [...new Set(a)]);
+const subagentTargets = z.array(z.enum([...subagentHarnessIds, 'claude-desktop'])).min(1).max(subagentHarnessIds.length + 1)
+  .transform(ids => [...new Set(ids.map(id => id === 'claude-desktop' ? 'claude-code' as const : id))]);
 const subagentFields = {
   pythonPath: z.string().trim().max(4096).regex(/^[^\r\n\0]*$/).optional(), model: model.regex(MODEL_SLUG).optional(),
   protocol: z.enum(subagentProtocols).optional(), baseUrl: provider.shape.baseUrl.optional(), providerId: text.optional(), apiKey: provider.shape.apiKey,
@@ -143,7 +144,7 @@ export const importKey = z.strictObject({ appType: appType.optional(), name: tex
 const date = z.union([z.iso.date(), z.iso.datetime({ offset: true })]);
 export const usageQuery = z.strictObject({ from: date.optional(), to: date.optional() }).refine(q => !q.from || !q.to || Date.parse(q.from) <= Date.parse(q.to));
 export const updateModelRoutes = z.strictObject({ rules: z.array(z.strictObject({
-  id: text.optional(), enabled: z.boolean(), sourceClient: target,
+  id: text.optional(), enabled: z.boolean(), sourceClient: z.enum(['claude', 'codex', 'deepseek-harness', 'claude-desktop']).transform(id => id === 'claude-desktop' ? 'claude' as const : id),
   sourceModel: z.union([z.literal('*'), z.string().regex(MODEL_SLUG)]),
   targetProviderId: text, targetModel: model, note: z.string().max(8192).optional(),
 })) });

@@ -20,7 +20,14 @@ export const fallbacks: Record<SubagentProtocol, string[]> = {
   'anthropic-messages': ['claude-opus-4-6', 'claude-sonnet-4-6'], 'gemini-native': ['gemini-2.5-pro', 'gemini-2.5-flash'],
 };
 export const sourceNames = { provider: '已有供应商', 'phuket-group': 'PhuketAI 分组', manual: '手动密钥', 'user-env': '用户环境变量' };
-export const harnessName = (id: SubagentHarnessId, name: string) => id === 'antigravity' ? 'Antigravity（反重力）' : name;
+export const harnessName = (id: SubagentHarnessId, name: string) => {
+  switch (id) {
+    case 'claude-code': return 'Claude（CLI / 桌面端）';
+    case 'deepseek-harness': return 'DeepSeek Harness';
+    case 'antigravity': return 'Antigravity（反重力）';
+    default: return name;
+  }
+};
 export const MAX_PROFILES = 20;
 export const MAX_PROFILE_MODELS = 100;
 export type KeyChoice = 'auto' | 'create' | `key:${number}`;
@@ -234,7 +241,7 @@ export const maskOnly = (s?: string) => !s ? '' : /\*{2,}|•{2,}|\.{3}|…|\[RE
 export function safePreview(text: string, secret: string, extraSecrets: string[] = []) {
   // Render and copy the same redacted text. Never serialize a write request as a preview.
   text = text.replace(/("(?:ASTRA_API_KEY|api_?key)"\s*:\s*)"(?:\\.|[^"\\])*"/gi, '$1"[REDACTED]"')
-    .replace(/^(\s*ASTRA_API_KEY\s*=\s*).*$/gim, '$1"[REDACTED]"');
+    .replace(/^([ \t]*ASTRA_API_KEY[ \t]*[=:][ \t]*).*$/gim, '$1"[REDACTED]"');
   const literals = [secret, ...extraSecrets].map(s => s.trim()).filter(Boolean).flatMap(s => [s, JSON.stringify(s).slice(1, -1)]);
   for (const literal of [...new Set(literals)].sort((a, b) => b.length - a.length)) text = text.replaceAll(literal, '[REDACTED]');
   return text;

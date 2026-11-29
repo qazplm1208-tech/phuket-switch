@@ -29,7 +29,7 @@ export const NAV = [
   { path: '/extensions', name: '扩展与设置', icon: Settings2 },
 ] as const;
 export type PagePath = (typeof NAV)[number]['path'];
-export const APPS: AppType[] = ['claude', 'codex', 'gemini', 'antigravity', 'gpt-native', 'claude-desktop'];
+export const APPS: AppType[] = ['claude', 'codex', 'gemini', 'antigravity', 'deepseek-harness', 'gpt-native'];
 export const appName: Record<AppType, string> = {
   claude: 'Claude',
   codex: 'Codex',
@@ -37,7 +37,9 @@ export const appName: Record<AppType, string> = {
   'claude-desktop': 'Claude Desktop',
   gemini: 'Gemini',
   antigravity: '反重力',
+  'deepseek-harness': 'DeepSeek Harness',
 };
+export const appTabName = (app: AppType) => app === 'deepseek-harness' ? 'DeepSeek' : appName[app];
 export const isClaude = (app: AppType) => app === 'claude' || app === 'claude-desktop';
 export const hasCliConfig = (app: AppType) => app !== 'gpt-native';
 export const protocolName = (p?: ProtocolType | null) =>
@@ -46,7 +48,8 @@ export const protocolPath = (p?: ProtocolType | null) =>
   p === 'anthropic-messages' ? '/v1/messages' : p === 'openai-responses' ? '/v1/responses' : p === 'gemini-native' ? '/v1beta/models' : '—';
 export const supportedGroup = (g: PhuketGroup) => !!g.protocol && !!g.supportedAppTypes.length;
 export const groupApp = (g: PhuketGroup): AppType =>
-  g.adapterCategory === 'gemini' || g.adapterCategory === 'antigravity' ? g.adapterCategory : g.adapterCategory === 'claude' ? 'claude' : g.adapterCategory === 'gpt' ? 'codex' : 'gpt-native';
+  /deepseek/i.test(`${g.platform} ${g.name}`) ? 'deepseek-harness'
+    : g.adapterCategory === 'gemini' || g.adapterCategory === 'antigravity' ? g.adapterCategory : g.adapterCategory === 'claude' ? 'claude' : g.adapterCategory === 'gpt' ? 'codex' : 'gpt-native';
 export function saleRate(g: PhuketGroup) {
   const o = g.pricing_offer;
   if (!o?.enabled) return null;

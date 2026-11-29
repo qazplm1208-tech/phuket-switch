@@ -65,7 +65,7 @@ export function createManagementApp(webRoot = defaultWebRoot, runtime = createRu
   const session = () => db.state('phuketSession');
   const token = () => { const t = session()?.token; if (!t) throw new ApiError(401, 'LOGIN_REQUIRED', 'Sign in to a Phuket account first.'); return t; };
   const authStatus = (): PhuketAuthStatus => { const s = session(); return { authenticated: !!s, account: s?.account ?? null, baseUrl: PHUKET_BASE_URL }; };
-  const protocolCheck = (app: AppType, protocol: Provider['protocol']) => { if (protocolForApp(app) !== protocol) throw bad('The selected protocol is not supported by this application.'); };
+  const protocolCheck = (app: AppType, protocol: Provider['protocol']) => { if (app !== 'deepseek-harness' && protocolForApp(app) !== protocol) throw bad('The selected protocol is not supported by this application.'); };
   const num = v.numericId.parse.bind(v.numericId);
 
   route('GET /api/health', 200, null, () => ({ ok: true, app: 'phuket-switch', apiVersion: 1 }));
@@ -293,7 +293,7 @@ export function createManagementApp(webRoot = defaultWebRoot, runtime = createRu
     if (!group?.protocol) throw conflict('This key has no supported inference group.');
     const appType = req.appType ?? group.supportedAppTypes[0];
     if (!group.supportedAppTypes.includes(appType)) throw bad('This application is incompatible with the key group.');
-    const models = allowedGroupModels(group), protocol = protocolForApp(appType);
+    const models = allowedGroupModels(group), protocol = appType === 'deepseek-harness' ? group.protocol : protocolForApp(appType);
     return toProviderView(db.createProvider({
       name: req.name || item.name || group.name, appType, protocol,
       baseUrl: defaultBaseUrlForApp(appType, group),
@@ -303,7 +303,7 @@ export function createManagementApp(webRoot = defaultWebRoot, runtime = createRu
       ...(protocol === 'anthropic-messages' ? { claudeModelMap: buildSuggestedClaudeMap(models) } : {}),
     }));
   });
-  route('GET /api/phuket/usage', 200, v.usageQuery, q => phuket.getUsage(session()?.token ?? null, db.current('codex') ?? db.current('claude') ?? db.current('gpt-native') ?? db.current('claude-desktop') ?? db.current('gemini') ?? db.current('antigravity'), q.from, q.to));
+  route('GET /api/phuket/usage', 200, v.usageQuery, q => phuket.getUsage(session()?.token ?? null, db.current('codex') ?? db.current('claude') ?? db.current('gpt-native') ?? db.current('deepseek-harness') ?? db.current('gemini') ?? db.current('antigravity'), q.from, q.to));
   route('GET /api/monitors', 200, null, () => phuket.getChannelMonitors(session()?.token ?? null));
   route('GET /api/monitors/:id/status', 200, null, (_, { id }) => phuket.getChannelMonitorStatus(session()?.token ?? null, num(id)));
   route('POST /api/monitors/probe-local', 200, v.probe, req => runLocalProbe(db, req));
@@ -311,7 +311,8 @@ export function createManagementApp(webRoot = defaultWebRoot, runtime = createRu
   route('PUT /api/routes', 200, v.updateModelRoutes, ({ rules }) => db.transaction(() => {
     const providers = new Map(db.providers().map(p => [p.id, p.protocol]));
     if (rules.some(r => !providers.has(r.targetProviderId))) throw bad('Unknown target provider.');
-    if (rules.some(r => providers.get(r.targetProviderId) === 'gemini-native')) throw bad('Gemini 原生供应商不支持跨协议翻译，请使用原生客户端，或选择兼容 Anthropic Messages 或 OpenAI Responses 的供应商。');
+    if (rules.some(r => r.sourceClient !== 'deepseek-harness' && providers.get(r.targetProviderId) === 'gemini-native')) throw bad('Gemini 原生供应商不支持跨协议翻译，请使用原生客户端，或选择兼容 Anthropic Messages 或 OpenAI Responses 的供应商。');
+    if (rules.some(r => providers.get(r.targetProviderId) === 'gemini-native' && !MODEL_SLUG.test(r.targetModel))) throw bad('Expected a Gemini model slug.');
     const saved = rules.map(r => ({ ...r, id: r.id ?? randomUUID() }));
     if (new Set(saved.map(r => r.id)).size !== saved.length) throw bad('Duplicate route ID.');
     db.setState('modelRoutes', saved);

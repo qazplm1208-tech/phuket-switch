@@ -5,7 +5,7 @@ import type { AppType, DirectDownloadConfig, SystemApplyResult } from '../shared
 import { directDownloadConfig, storedSubagentProfiles } from './validation.js';
 import { readAstraUserEnvKey, writeAstraUserEnvKey } from './subagentEnvironment.js';
 import { agyEnvNote, readAgyEnv, validAgyEnv, writeAgyEnv, type AgyEnv } from './agyEnvironment.js';
-import type { StoredSubagentConfig, SwitchDb } from './db.js';
+import { normalizeSubagentTargets, type StoredSubagentConfig, type SwitchDb } from './db.js';
 import { assertNotCcSwitch, conflict, getDataDir, getUserHome, isRecord, missing, now, notApplied } from './common.js';
 
 export const CLAUDE_DESKTOP_PROFILE_ID = '00000000-0000-4000-8000-000000157220';
@@ -18,7 +18,10 @@ export function claudeDesktopConfigDir() {
 }
 export function cliPaths() {
   const home = getUserHome(), claude = path.join(home, '.claude'), codex = path.join(home, '.codex'), desktop = claudeDesktopConfigDir();
-  return { geminiEnv: path.join(home, '.gemini', '.env'), geminiSettings: path.join(home, '.gemini', 'settings.json'), antigravitySettings: path.join(home, '.gemini', 'antigravity-cli', 'settings.json'),
+  const dsh = path.join(home, '.dsh');
+  return { dshCredentials: path.join(dsh, '.credentials.yaml'), dshDesktopPatch: path.join(dsh, 'profiles', 'desktop', 'cordis.patch.yml'),
+    dshGlobalPatch: path.join(dsh, 'cordis.patch.yml'), dshRules: path.join(dsh, 'AGENTS.md'),
+    geminiEnv: path.join(home, '.gemini', '.env'), geminiSettings: path.join(home, '.gemini', 'settings.json'), antigravitySettings: path.join(home, '.gemini', 'antigravity-cli', 'settings.json'),
     claudeDesktopMeta: path.join(desktop, '_meta.json'), claudeDesktopProfile: path.join(desktop, `${CLAUDE_DESKTOP_PROFILE_ID}.json`),
     claude: path.join(claude, 'settings.json'), codex: path.join(codex, 'config.toml'), auth: path.join(codex, 'auth.json'), catalog: path.join(codex, 'phuket-switch-model-catalog.json'), claudeMcp: path.join(home, '.claude.json'), claudePrompt: path.join(claude, 'CLAUDE.md'), codexPrompt: path.join(codex, 'AGENTS.md') };
 }
@@ -35,6 +38,7 @@ export function subagentPaths() {
     pluginDirectDns: plugin('server', 'direct_dns.py'), pluginDirectNet: plugin('server', 'direct_net.py'),
     pluginManifest: plugin('plugin.json'), pluginMcp: plugin('mcp_config.json'), pluginRules: plugin('rules', 'AGENTS.md'),
     pluginSkill: plugin('skills', 'gpt-astra-orchestrator', 'SKILL.md'), pluginServer: plugin('server', 'astra_mcp_server.py'),
+    dshMcp: cli.dshGlobalPatch, dshRules: cli.dshRules,
     claudeMcp: cli.claudeMcp, claudeRules: cli.claudePrompt, codexMcp: cli.codex, codexRules: cli.codexPrompt,
     geminiMcp: cli.geminiSettings, geminiRules: at('.gemini', 'GEMINI.md'),
     desktopMcp: path.join(roaming, 'Claude', 'claude_desktop_config.json'), desktop3pMcp: path.join(path.dirname(claudeDesktopConfigDir()), 'claude_desktop_config.json'),
@@ -176,11 +180,15 @@ export function readBackupPlan(db: SwitchDb, id: string) {
     if (!isRecord(sub.config) || typeof sub.config.apiKey !== 'string' || !isRecord(sub.config.targets) || !(sub.userKey == null || typeof sub.userKey === 'string')) throw conflict('Incomplete subagent backup.');
     if (sub.config.profiles === undefined) sub.config.profiles = []; // Legacy snapshot.
     if (!storedSubagentProfiles.safeParse(sub.config.profiles).success) throw conflict('Invalid subagent profiles in backup.');
+    sub.config.targets = normalizeSubagentTargets(sub.config.targets);
     plan.subagent = sub as SubagentSnapshot;
   }
   const downloadFile = path.join(dir, 'direct-download.json');
   if (fs.existsSync(downloadFile)) {
-    const parsed = directDownloadConfig.safeParse(parseJson(textFile(downloadFile)).config);
+    const config = parseJson(textFile(downloadFile)).config;
+    // v1.2.0 snapshots have the other required targets but predate the .dsh rules target.
+    if (isRecord(config?.targets) && !Object.hasOwn(config.targets, 'deepseek-harness')) config.targets['deepseek-harness'] = false;
+    const parsed = directDownloadConfig.safeParse(config);
     if (!parsed.success) throw conflict('Incomplete direct downloader backup.');
     plan.directDownload = { config: parsed.data };
   }

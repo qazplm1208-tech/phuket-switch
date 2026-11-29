@@ -128,7 +128,7 @@ export default function KeyManager({
     if (!issued?.group.protocol) return;
     const { group: g, result: r } = issued;
     const appType = g.supportedAppTypes.includes(s.client) ? s.client : groupApp(g);
-    const protocol = protocolForApp(appType);
+    const protocol = appType === 'deepseek-harness' && g.protocol ? g.protocol : protocolForApp(appType);
     const available = allowedGroupModels(g);
     // Some upstream lists only return masked keys; the issue response is the one usable copy.
     const p = await api.createProvider({

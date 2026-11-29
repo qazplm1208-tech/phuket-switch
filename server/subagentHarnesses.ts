@@ -7,6 +7,7 @@ import { subagentHarnessIds, subagentProtocols, type SubagentConfig, type Subage
 import { parseSubagentBase } from '../shared/subagentEndpoint.js';
 import { conflict, getUserHome, isRecord, own } from './common.js';
 import { directDownloadPaths, jsonText, managedText, parseJson, subagentPaths, type Plan } from './configFiles.js';
+import { dshPatch, dumpDshYaml, isDshMap } from './dshYaml.js';
 import { parseToml, replaceTomlSubtree } from './surgicalToml.js';
 import { editSubagentBlock, subagentBlock } from './subagentRules.js';
 import { renderSubagentRules as ruleText, renderSubagentSkill, withoutLegacyNativeRules } from './subagentTemplates.js';
@@ -14,24 +15,28 @@ import { renderSubagentRules as ruleText, renderSubagentSkill, withoutLegacyNati
 import type { StoredSubagentConfig as StoredConfig } from './db.js';
 import { configKeys, publicConfig, publicStrings, scrub } from './subagentRedaction.js';
 export const serverName = 'gpt-astra-subagent';
-const names: Record<Id, string> = { antigravity: 'Antigravity', 'claude-code': 'Claude Code', codex: 'Codex', 'gemini-cli': 'Gemini CLI', 'claude-desktop': 'Claude Desktop', cursor: 'Cursor', windsurf: 'Windsurf', opencode: 'OpenCode', cline: 'Cline' };
+const names: Record<Id, string> = { antigravity: 'Antigravity', 'claude-code': 'Claude', codex: 'Codex', 'gemini-cli': 'Gemini CLI', 'deepseek-harness': 'DeepSeek Harness', cursor: 'Cursor', windsurf: 'Windsurf', opencode: 'OpenCode', cline: 'Cline' };
 const dirExists = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false })?.isDirectory() === true;
 export const useUserEnv = (c: SubagentConfig) => c.keyStorage === 'user-env' && process.platform === 'win32';
 function paths(id: Id) {
   const f = subagentPaths();
-  const files: Record<Id, [string[], string | null, string]> = {
+  if (id === 'claude-code') {
+    const hasCli = fs.existsSync(f.claudeMcp) || dirExists(path.dirname(f.claudeRules));
+    const hasDesktopStd = fs.existsSync(f.desktopMcp) || dirExists(path.dirname(f.desktopMcp));
+    const hasDesktop3p = fs.existsSync(f.desktop3pMcp) || dirExists(path.dirname(f.desktop3pMcp));
+    const mcp = [...(hasCli ? [f.claudeMcp] : []), ...(hasDesktopStd ? [f.desktopMcp] : []), ...(hasDesktop3p ? [f.desktop3pMcp] : [])];
+    return { mcp: mcp.length ? mcp : [f.claudeMcp], rules: hasCli || (!hasDesktopStd && !hasDesktop3p) ? f.claudeRules : null,
+      root: path.dirname(!hasCli && mcp.length ? mcp[0] : f.claudeRules) };
+  }
+  const files: Record<Exclude<Id, 'claude-code'>, [string[], string | null, string]> = {
     antigravity: [[f.pluginMcp], f.pluginRules, path.join(getUserHome(), '.gemini', 'config')],
-    'claude-code': [[f.claudeMcp], f.claudeRules, path.dirname(f.claudeRules)], codex: [[f.codexMcp], f.codexRules, path.dirname(f.codexMcp)],
+    'deepseek-harness': [[f.dshMcp], f.dshRules, path.dirname(f.dshMcp)], codex: [[f.codexMcp], f.codexRules, path.dirname(f.codexMcp)],
     'gemini-cli': [[f.geminiMcp], f.geminiRules, path.dirname(f.geminiMcp)],
-    'claude-desktop': [[f.desktopMcp], null, path.dirname(f.desktopMcp)], cursor: [[f.cursorMcp], null, path.dirname(f.cursorMcp)],
+    cursor: [[f.cursorMcp], null, path.dirname(f.cursorMcp)],
     windsurf: [[f.windsurfMcp], f.windsurfRules, path.dirname(f.windsurfMcp)], opencode: [[f.opencodeMcp], f.opencodeRules, path.dirname(f.opencodeMcp)],
     cline: [[f.clineMcp], f.clineRules, path.join(getUserHome(), '.cline')],
   };
   const [mcp, rules, root] = files[id];
-  if (id === 'claude-desktop' && dirExists(path.dirname(f.desktop3pMcp))) {
-    if (!dirExists(root)) mcp.length = 0;
-    mcp.push(f.desktop3pMcp);
-  }
   if (id === 'cline' && dirExists(path.dirname(f.clineVsMcp))) mcp.splice(0, 1, f.clineVsMcp);
   return { mcp, rules, root };
 }
@@ -46,7 +51,7 @@ export function renderProfilesFile(c: StoredConfig, masked = false, keys = confi
   });
   return jsonText({ version: 1, default: defaults, profiles });
 }
-function entry(id: Id, c: StoredConfig, command: string, direct: DirectBypassConfig, download: DirectDownloadConfig, masked = false) {
+function entry(id: Id, c: StoredConfig, command: string, direct: DirectBypassConfig, download: DirectDownloadConfig, file: string, masked = false) {
   const f = subagentPaths(), args = ['-u', id === 'antigravity' ? f.pluginServer : f.runtime];
   const env = { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1',
     ASTRA_PROFILES_FILE: profilePath(id, f), ASTRA_BASE_URL: c.baseUrl, ASTRA_MODEL: c.model, ASTRA_PROTOCOL: c.protocol, ASTRA_DEFAULT_REASONING_EFFORT: c.reasoningEffort, ASTRA_REASONING_EFFORT: c.reasoningEffort,
@@ -62,7 +67,7 @@ function entry(id: Id, c: StoredConfig, command: string, direct: DirectBypassCon
     ...(process.env.PHUKET_SWITCH_USER_HOME !== undefined ? { PHUKET_SWITCH_USER_HOME: getUserHome() } : {}),
     ...(!useUserEnv(c) && c.apiKey ? { ASTRA_API_KEY: masked ? '[REDACTED]' : c.apiKey } : {}) };
   if (id === 'opencode') return { type: 'local', command: [command, ...args], environment: env, enabled: true };
-  return { command, args, env, ...(id === 'claude-code' ? { type: 'stdio' } : id === 'codex' ? { enabled: true, startup_timeout_sec: 30, tool_timeout_sec: 300 } :
+  return { command, args, env, ...(id === 'claude-code' && file === f.claudeMcp ? { type: 'stdio' } : id === 'codex' ? { enabled: true, startup_timeout_sec: 30, tool_timeout_sec: 300 } :
     id === 'gemini-cli' ? { timeout: 300000 } : id === 'cline' ? { disabled: false, autoApprove: [] } : {}) };
 }
 function configNode(id: Id, src: string | null) {
@@ -70,7 +75,39 @@ function configNode(id: Id, src: string | null) {
   if (doc[key] !== undefined && !isRecord(doc[key])) throw conflict('MCP servers must be a table.');
   return { doc, key, servers: own(doc[key]) };
 }
+const isOurPlugin = (value: unknown): value is Record<string, unknown> => isDshMap(value) && value.id === serverName;
+function dshInserts(item: unknown): unknown[] {
+  return isDshMap(item) && Array.isArray(item.insert) ? item.insert : [];
+}
+function installedEntries(id: Id, src: string | null) {
+  if (id === 'deepseek-harness') return dshPatch(src).flatMap(dshInserts).filter(isOurPlugin).map(item => own(item.config));
+  return [configNode(id, src).servers[serverName]].filter(isRecord);
+}
+function renderDshMcp(src: string | null, value: ReturnType<typeof entry> | null) {
+  const patch = dshPatch(src);
+  const plugin = value && { id: serverName, name: '@deepseek-ai/dsh-mcp-client',
+    config: { serverName, transport: 'stdio', toolCallTimeoutMs: 300000, ...value } };
+  let found = false;
+  const next = patch.flatMap(item => {
+    const items = dshInserts(item);
+    if (!isDshMap(item) || !items.some(isOurPlugin)) return [item];
+    const insert = items.flatMap(child => {
+      if (!isOurPlugin(child)) return [child];
+      const replacement = plugin && !found ? [plugin] : []; found = true; return replacement;
+    });
+    return insert.length || Object.keys(item).length > 1 ? [{ ...item, insert }] : [];
+  });
+  if (!found) {
+    if (!plugin) return src;
+    // Join a plain insertion when available, but never inherit a foreign selector or anchor.
+    const index = next.findIndex(item => isDshMap(item) && Object.keys(item).length === 1 && Array.isArray(item.insert));
+    if (index < 0) next.push({ insert: [plugin] });
+    else next[index] = { insert: [...dshInserts(next[index]), plugin] };
+  }
+  return next.length ? dumpDshYaml(next) : null;
+}
 function renderMcp(id: Id, src: string | null, value: ReturnType<typeof entry> | null) {
+  if (id === 'deepseek-harness') return renderDshMcp(src, value);
   const { doc, key, servers } = configNode(id, src);
   if (!value && !Object.hasOwn(servers, serverName)) return src;
   if (id === 'codex') return replaceTomlSubtree(src ?? '', [key, serverName], value);
@@ -89,7 +126,7 @@ export function harnessStates(c: StoredConfig, exe: string, direct: DirectBypass
     return counts.get(file)!;
   };
   return subagentHarnessIds.map(id => {
-    const p = paths(id), value = entry(id, c, exe, direct, download, true), notes: string[] = [];
+    const p = paths(id), value = entry(id, c, exe, direct, download, p.mcp[0], true), notes: string[] = [];
     const rulesSnippet = (id === 'cursor' ? '---\ndescription: Phuket subagent\nalwaysApply: true\n---\n' : '') + ruleText(display, id);
     const state: SubagentHarnessState = { id, name: names[id], detected: dirExists(p.root), installed: false, rulesInstalled: false, supportsRules: !!p.rules,
       installedModel: null, installedProtocol: null, installedProfileCount: 0, mcpPath: p.mcp[0], rulesPath: p.rules, snippet: renderMcp(id, null, value)!, rulesSnippet, notes };
@@ -98,8 +135,7 @@ export function harnessStates(c: StoredConfig, exe: string, direct: DirectBypass
     try {
       for (const file of p.mcp) {
         const src = managedText(file); state.detected ||= src !== null || (id !== 'claude-code' && dirExists(path.dirname(file)));
-        const server = configNode(id, src).servers[serverName];
-        if (isRecord(server)) {
+        for (const server of installedEntries(id, src)) {
           state.installed = true;
           const env = own(server.env ?? server.environment);
           state.installedModel = typeof env.ASTRA_MODEL === 'string' ? env.ASTRA_MODEL : null;
@@ -117,12 +153,12 @@ export function harnessStates(c: StoredConfig, exe: string, direct: DirectBypass
     return state;
   });
 }
-function* mcpLocations() {
+function allMcpFiles(id: Id) {
   const f = subagentPaths();
-  for (const id of subagentHarnessIds) {
-    const candidates = id === 'cline' ? [f.clineMcp, f.clineVsMcp] : id === 'claude-desktop' ? [f.desktopMcp, f.desktop3pMcp] : paths(id).mcp;
-    for (const file of candidates) yield { id, file };
-  }
+  return id === 'claude-code' ? [f.claudeMcp, f.desktopMcp, f.desktop3pMcp] : id === 'cline' ? [f.clineMcp, f.clineVsMcp] : paths(id).mcp;
+}
+function* mcpLocations() {
+  for (const id of subagentHarnessIds) for (const file of allMcpFiles(id)) yield { id, file };
 }
 export const planTouchesMcp = (plan: Plan) => [...mcpLocations()].some(({ file }) => plan.has(file));
 // A user-key write affects untouched entries too; a file-only restore changes just the entries in the plan.
@@ -132,11 +168,11 @@ export function checkUserKeyDestinations(baseUrl: string | null, plan: Plan, inc
     if (!includeUntouched && !plan.has(file)) continue;
     const src = plan.has(file) ? plan.get(file)?.toString() : managedText(file);
     if (src == null) continue;
-    const server = configNode(id, src).servers[serverName];
-    if (!isRecord(server)) continue;
-    const env = own(id === 'opencode' ? server.environment : server.env);
-    if (!env.ASTRA_API_KEY && (!origin || typeof env.ASTRA_BASE_URL !== 'string' || parseSubagentBase(env.ASTRA_BASE_URL)?.origin !== origin)) {
-      throw conflict('Another harness uses the Windows user key at a different or unknown origin. Update it too, or select MCP key storage.');
+    for (const server of installedEntries(id, src)) {
+      const env = own(id === 'opencode' ? server.environment : server.env);
+      if (!(typeof env.ASTRA_API_KEY === 'string' && env.ASTRA_API_KEY) && (!origin || typeof env.ASTRA_BASE_URL !== 'string' || parseSubagentBase(env.ASTRA_BASE_URL)?.origin !== origin)) {
+        throw conflict('Another harness uses the Windows user key at a different or unknown origin. Update it too, or select MCP key storage.');
+      }
     }
   }
 }
@@ -151,7 +187,7 @@ export function installPlan(ids: Id[], c: StoredConfig, exe: string, script: str
   if (ids.some(id => id !== 'antigravity')) { plan.set(f.runtimeProfiles, catalog); plan.set(f.runtime, script); helpers(f.runtimeDirectDns, f.runtimeDirectNet); }
   for (const id of ids) {
     const p = paths(id), block = ruleText(display, id);
-    for (const file of p.mcp) plan.set(file, renderMcp(id, managedText(file), entry(id, c, exe, direct, download)));
+    for (const file of p.mcp) plan.set(file, renderMcp(id, managedText(file), entry(id, c, exe, direct, download, file)));
     if (p.rules) {
       const before = managedText(p.rules);
       const src = id === 'antigravity' ? withoutLegacyNativeRules(before ?? '') : before ?? '';
@@ -176,8 +212,7 @@ export function uninstallPlan(ids: Id[], removeRules: boolean, c: StoredConfig):
   const plan: Plan = new Map(), f = subagentPaths();
   for (const id of ids) {
     const p = paths(id);
-    const candidates = id === 'cline' ? [f.clineMcp, f.clineVsMcp] : p.mcp;
-    for (const file of candidates) {
+    for (const file of allMcpFiles(id)) {
       const src = managedText(file);
       if (src !== null) plan.set(file, renderMcp(id, src, null));
     }
@@ -194,8 +229,8 @@ export function uninstallPlan(ids: Id[], removeRules: boolean, c: StoredConfig):
   }
   // Unselected harnesses (including a second Cline installation) may still use this script.
   const stillUsed = subagentHarnessIds.some(id => id !== 'antigravity' && !ids.includes(id) &&
-    (id === 'cline' ? [f.clineMcp, f.clineVsMcp] : paths(id).mcp).some(file => {
-      try { return !!configNode(id, managedText(file)).servers[serverName]; } catch { return true; }
+    allMcpFiles(id).some(file => {
+      try { return installedEntries(id, managedText(file)).length > 0; } catch { return true; }
     }));
   if (!stillUsed) plan.set(f.runtimeProfiles, null);
   if (!stillUsed && ids.some(id => id !== 'antigravity') && Object.values(c.targets).some(Boolean)) {

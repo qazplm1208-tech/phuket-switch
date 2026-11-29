@@ -1,6 +1,6 @@
 {
   "name": "phuket-switch",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "repository": {
     "type": "git",
     "url": "https://github.com/qazplm1208-tech/phuket-switch.git"
@@ -116,6 +116,7 @@
     "cors": "^2.8.5",
     "electron-updater": "^6.8.11",
     "express": "^5.1.0",
+    "js-yaml": "^4.1.0",
     "lucide-react": "^0.577.0",
     "qrcode": "^1.5.4",
     "react": "^19.2.0",

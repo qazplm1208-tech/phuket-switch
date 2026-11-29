@@ -88,6 +88,7 @@ function GroupCard({
         ) : (
           <Badge>{g.adapterCategory === 'antigravity' ? '反重力 · 多协议' : g.adapterCategory === 'gemini' ? 'Gemini · 多协议' : g.protocol === 'anthropic-messages' ? 'Anthropic' : 'GPT 原生'}</Badge>
         )}
+        {groupApp(g) === 'deepseek-harness' && supportedGroup(g) && <Badge tone="blue">DeepSeek Harness</Badge>}
         {ultraFast && <Badge tone="amber">UltraFast 专属</Badge>}
         {isOnlyAstraGroup(g) && <Badge tone="blue">仅 Astra</Badge>}
         {g.is_exclusive && <Badge tone="blue">专属</Badge>}

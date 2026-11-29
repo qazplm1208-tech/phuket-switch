@@ -10,6 +10,7 @@ import type { PhuketClient } from './phuketClient.js';
 import { readAstraUserEnvKey } from './subagentEnvironment.js';
 import { checkUserKeyDestinations, harnessStates, installPlan, uninstallPlan, useUserEnv } from './subagentHarnesses.js';
 import { bundledScript, detectPython, handshake } from './subagentPython.js';
+import { redactDshYaml } from './dshYaml.js';
 import { redactToml } from './surgicalToml.js';
 import { adaptiveFetch, readBodyBytes } from './upstreamTransport.js';
 import { configKeys, publicConfig, publicStrings, scrub, secrets } from './subagentRedaction.js';
@@ -25,7 +26,7 @@ function safeJson(value: unknown): unknown {
 function safeFile(file: string, text: string | null, keys: string[]) {
   if (text === null) return null;
   if (file.endsWith('.py')) return `# Python script; ${Buffer.byteLength(text)} bytes; SHA-256 ${createHash('sha256').update(text).digest('hex')}`;
-  const sanitized = file.endsWith('.toml') ? redactToml(text) : file.endsWith('.json') ? jsonText(publicStrings(safeJson(parseJson(text)), keys)) : text;
+  const sanitized = /\.ya?ml$/i.test(file) ? redactDshYaml(text, 'patch') : file.endsWith('.toml') ? redactToml(text) : file.endsWith('.json') ? jsonText(publicStrings(safeJson(parseJson(text)), keys)) : text;
   return scrub(sanitized, keys);
 }
 export function getSubagentStatus(db: SwitchDb): SubagentStatus {

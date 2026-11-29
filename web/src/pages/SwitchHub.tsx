@@ -11,7 +11,7 @@ import {
   Plus,
   Trash2,
 } from 'lucide-react';
-import type { ProviderView } from '@shared/types';
+import type { AppType, LiveCliState, ProviderView } from '@shared/types';
 import { isUltraFastGroup } from '@shared/constants';
 import { api } from '../api/client';
 import { appName, hasCliConfig, isClaude, isMacPlatform, ms, num, protocolName, systemNote, time } from '../lib/display';
@@ -22,21 +22,32 @@ import FastModeBar from '../components/FastModeBar';
 import DiffPreviewModal from '../components/DiffPreviewModal';
 import ProviderFormModal from '../components/ProviderFormModal';
 
-function ProviderCard({ p }: { p: ProviderView }) {
+function writeHint(app: AppType, live?: LiveCliState) {
+  if (app === 'claude' && live) {
+    // An undetected installation still has a proposed CLI settings path.
+    if (!live.detected) return '默认写入 Claude Code CLI，检测到 Claude Desktop 后自动同步两者。';
+    const cli = live.configPaths.some(p => /(?:^|[\\/])\.claude[\\/]settings\.json$/i.test(p));
+    const desktop = live.configPaths.some(p => /(?:^|[\\/])_meta\.json$/i.test(p));
+    if (cli && desktop) return '已检测 Claude Code CLI + Claude Desktop（同步将同时更新两者）。请重启 Claude Desktop 生效。';
+    if (desktop) return '已检测 Claude Desktop（同步后请重启桌面端）。';
+    if (cli) return '已检测 Claude Code CLI。';
+  }
+  if (app === 'deepseek-harness') return '写入 ~/.dsh/profiles/desktop/cordis.patch.yml 与 ~/.dsh/.credentials.yaml，保留现有登录与其他模型，重启 DeepSeek Harness 生效。';
+  if (app === 'gemini') return '同步 ~/.gemini/.env 和 ~/.gemini/settings.json。';
+  if (app === 'antigravity') return isMacPlatform()
+    ? '同步 ~/.gemini/antigravity-cli/settings.json。请在启动 agy 的终端设置 GEMINI_API_KEY 和 GOOGLE_GEMINI_BASE_URL。'
+    : '同步 ~/.gemini/antigravity-cli/settings.json。在 Windows 上还会更新用户环境变量 GEMINI_API_KEY 和 GOOGLE_GEMINI_BASE_URL，请重新打开终端运行 agy。';
+  return '';
+}
+
+function ProviderCard({ p, syncHint }: { p: ProviderView; syncHint: string }) {
   const s = useStudio(),
     { notify, confirm } = useFeedback(),
     { pending, run } = useAction();
   const [dialog, setDialog] = useState<'edit' | 'diff' | 'activate' | null>(null);
   const writable = hasCliConfig(p.appType),
     [write, setWrite] = useState(writable);
-  const mac = isMacPlatform();
-  const syncHint = p.appType === 'gemini' ? '同步 ~/.gemini/.env 和 ~/.gemini/settings.json。'
-    : p.appType === 'antigravity' ? (mac
-      ? '同步 ~/.gemini/antigravity-cli/settings.json。请在启动 agy 的终端设置 GEMINI_API_KEY 和 GOOGLE_GEMINI_BASE_URL。'
-      : '同步 ~/.gemini/antigravity-cli/settings.json。在 Windows 上还会更新用户环境变量 GEMINI_API_KEY 和 GOOGLE_GEMINI_BASE_URL，请重新打开终端运行 agy。')
-    : p.appType === 'claude-desktop' ? (mac
-      ? '写入 ~/Library/Application Support/Claude-3p/configLibrary 后，请重启 Claude Desktop。'
-      : '写入 configLibrary 后，请重启 Claude Desktop。') : '';
+  const model = p.model || (p.appType === 'deepseek-harness' ? p.availableModels?.[0] || '未指定模型' : '');
   const activate = (apply: boolean) =>
     void run('switch', async () => {
       const r = await api.activateProvider(p.id, { applyToSystem: apply });
@@ -142,7 +153,7 @@ function ProviderCard({ p }: { p: ProviderView }) {
             {p.rateMultiplier != null && ` · ${num(p.rateMultiplier)}×`}
           </span>
         )}
-        {p.model && <code title={p.model}>{p.model}</code>}
+        {model && <code title={model}>{model}</code>}
         <code>
           <KeyRound size={11} />
           {p.maskedKey || '••••••••'}
@@ -154,7 +165,7 @@ function ProviderCard({ p }: { p: ProviderView }) {
           </code>
         )}
       </div>
-      {models.length > 0 && (
+      {isClaude(p.appType) && models.length > 0 && (
         <div className="model-summary">
           {models.map((k) => (
             <span key={k}>
@@ -210,6 +221,7 @@ export default function SwitchHub() {
     [add, setAdd] = useState(false),
     a = s.client;
   const live = s.overview.data?.liveCliStates.find((v) => v.appType === a);
+  const syncHint = writeHint(a, live);
   const items = (s.providers.data ?? [])
     .filter((p) => p.appType === a)
     .sort((x, y) => Number(y.isCurrent) - Number(x.isCurrent) || x.priority - y.priority);
@@ -251,6 +263,7 @@ export default function SwitchHub() {
           </Btn>
         </div>
       </div>
+      {(a === 'claude' || a === 'deepseek-harness') && syncHint && <p className="footnote">{syncHint}</p>}
       {!!live?.warnings.length && <Notice tone="amber">{live.warnings.join(' ')}</Notice>}
       {a === 'codex' && <FastModeBar />}
       {s.providers.error && <Notice retry={s.providers.reload}>{s.providers.error}</Notice>}
@@ -262,7 +275,7 @@ export default function SwitchHub() {
       ) : items.length ? (
         <div className="provider-list">
           {items.map((p) => (
-            <ProviderCard key={p.id} p={p} />
+            <ProviderCard key={p.id} p={p} syncHint={syncHint} />
           ))}
         </div>
       ) : (

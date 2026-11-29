@@ -9,8 +9,7 @@ import { useStudio } from '../../lib/studio';
 const limit = 1000;
 const successful = (l: ProxyRequestLog) => l.statusCode >= 200 && l.statusCode < 300;
 const modelOf = (l: ProxyRequestLog) => l.effectiveModel || l.model || '—';
-const clientOf = (l: ProxyRequestLog) => l.appType !== 'claude-desktop' && (l.appType === 'claude' || l.translatedFrom === 'anthropic-messages')
-  ? 'Claude Code' : appName[l.appType];
+const clientOf = (l: ProxyRequestLog) => appName[l.appType];
 const totalOf = (l: ProxyRequestLog) => l.totalTokens ?? (l.inputTokens != null && l.outputTokens != null ? l.inputTokens + l.outputTokens : null);
 type Reading = number | undefined | null;
 function sum(values: Reading[]) {
