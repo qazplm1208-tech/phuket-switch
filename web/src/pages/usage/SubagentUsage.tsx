@@ -11,6 +11,10 @@ const workerStates = {
   running: ['运行中', 'blue'], completed: ['已完成', 'good'], failed: ['失败', 'bad'], unknown: ['未知', 'muted'],
 } as const;
 
+function ProfileTag({ profile }: { profile?: string | null }) {
+  return profile ? <Badge tone={profile === 'default' ? 'muted' : 'blue'}><code title={`分组：${profile}`}>profile="{profile}"</code></Badge> : null;
+}
+
 function SubagentReport({ totals, byModel, sessions, workers }: SubagentUsageResponse) {
   return (
     <>
@@ -39,7 +43,7 @@ function SubagentReport({ totals, byModel, sessions, workers }: SubagentUsageRes
         {sessions.length ? (
           <Table heads={['会话 ID', '模型', '工作目录', '模式 / 强度', '轮次', '上下文', '输入 Token', '缓存命中率', '输出 Token', '压缩（全量 / 分块）', '最近更新']}>
             {sessions.map(row => <tr key={row.sessionId}>
-              <td><code title={row.sessionId}>{row.sessionId}</code></td><td><code title={row.model}>{row.model}</code></td>
+              <td><code title={row.sessionId}>{row.sessionId}</code></td><td><code title={row.model}>{row.model}</code><ProfileTag profile={row.profile}/></td>
               <td><code title={row.cwd}>{row.cwd || '—'}</code></td><td>{row.mode ?? '—'} / {row.reasoningEffort ?? '—'}</td><td>{num(row.turns)}</td>
               <td>{num(row.lastInputTokens)} / {num(row.maxContextTokens)}<small>{pct(row.maxContextTokens > 0 ? 100 * row.lastInputTokens / row.maxContextTokens : null)}</small></td>
               <td>{num(row.inputTokens)}</td><td>{pct(row.cacheHitRatePct)}</td><td>{num(row.outputTokens)}</td>
@@ -56,7 +60,7 @@ function SubagentReport({ totals, byModel, sessions, workers }: SubagentUsageRes
             {workers.map(w => <tr key={w.workerId}>
               <td><code title={w.workerId}>{w.workerName || w.workerId}</code></td>
               <td title={w.status}><Badge dot tone={workerStates[w.status][1]}>{workerStates[w.status][0]}</Badge></td>
-              <td><code title={w.model}>{w.model}</code></td><td>{num(w.stepsUsed)}</td>
+              <td><code title={w.model}>{w.model}</code><ProfileTag profile={w.profile}/></td><td>{num(w.stepsUsed)}</td>
               <td>{w.elapsedSeconds == null ? '—' : `${num(w.elapsedSeconds)} s`}</td>
               <td>{num(w.usage?.totalTokens)}</td><td>{pct(w.usage?.cacheHitRatePct)}</td><td className="mono">{time(w.startedAt, true)}</td>
             </tr>)}

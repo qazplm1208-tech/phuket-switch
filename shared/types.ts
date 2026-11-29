@@ -782,7 +782,18 @@ export type SubagentReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhig
 export type SubagentMode = 'edit' | 'readonly';
 export type SubagentKeyStorage = 'user-env' | 'mcp-env';
 export type SubagentKeySource = 'provider' | 'phuket-group' | 'manual' | 'user-env';
+export interface SubagentProfile {
+  id: string; name: string; enabled: boolean; keySource: Exclude<SubagentKeySource, 'user-env'>;
+  providerId: string | null; groupId: number | null; groupName: string; keyId: number | null; keyName: string; maskedKey: string;
+  protocol: SubagentProtocol; baseUrl: string; model: string; models: string[]; reasoningEffort: SubagentReasoningEffort; maxContextTokens: number; notes?: string;
+}
+export interface SubagentProfileInput {
+  id: string; name: string; enabled?: boolean; protocol: SubagentProtocol; baseUrl: string; model: string; models?: string[];
+  reasoningEffort?: SubagentReasoningEffort; maxContextTokens?: number; notes?: string;
+  providerId?: string; groupId?: number; phuketKeyId?: number; autoCreatePhuketKey?: boolean; apiKey?: string; keepExistingKey?: boolean;
+}
 export interface SubagentConfig {
+  profiles: SubagentProfile[];
   keySource: SubagentKeySource; providerId: string | null; groupId: number | null; groupName: string;
   keyId: number | null; keyName: string; maskedKey: string;
   protocol: SubagentProtocol; baseUrl: string; model: string; reasoningEffort: SubagentReasoningEffort;
@@ -793,7 +804,7 @@ export interface SubagentConfig {
 export interface SubagentPythonInfo { available: boolean; executable: string | null; version: string | null; meetsMinimum: boolean; error?: string }
 export interface SubagentHarnessState {
   id: SubagentHarnessId; name: string; detected: boolean; installed: boolean; rulesInstalled: boolean; supportsRules: boolean;
-  installedModel: string | null; installedProtocol: SubagentProtocol | null; mcpPath: string; rulesPath: string | null;
+  installedModel: string | null; installedProtocol: SubagentProtocol | null; installedProfileCount?: number; mcpPath: string; rulesPath: string | null;
   snippet: string; rulesSnippet: string; notes: string[];
 }
 export interface SubagentStatus { config: SubagentConfig; python: SubagentPythonInfo; userEnvHasKey: boolean; runtimeScriptPath: string; harnesses: SubagentHarnessState[]; updatedAt: string }
@@ -801,10 +812,12 @@ export interface SubagentTokenUsage {
   inputTokens: number; cachedTokens: number; outputTokens: number; reasoningTokens: number; totalTokens: number; cacheHitRatePct: number;
 }
 export interface SubagentSessionUsage extends SubagentTokenUsage {
+  profile?: string | null;
   sessionId: string; cwd: string; mode: SubagentMode | null; reasoningEffort: SubagentReasoningEffort | null; model: string; protocol: SubagentProtocol | null;
   turns: number; lastInputTokens: number; maxContextTokens: number; compactions: number; chunkCompactions: number; filesChangedCount: number; updatedAt: string | null;
 }
 export interface SubagentWorkerUsage {
+  profile?: string | null;
   workerId: string; workerName: string; sessionId: string; status: 'running' | 'completed' | 'failed' | 'unknown'; model: string; protocol: SubagentProtocol | null;
   stepsUsed: number; elapsedSeconds: number | null; startedAt: string | null; finishedAt: string | null; usage: SubagentTokenUsage | null;
 }
@@ -815,12 +828,13 @@ export interface SubagentUsageResponse {
   totals: SubagentUsageTotals; byModel: SubagentUsageByModel[]; sessions: SubagentSessionUsage[]; workers: SubagentWorkerUsage[]; updatedAt: string;
 }
 export interface ApplySubagentRequest extends Partial<Pick<SubagentConfig, 'protocol' | 'baseUrl' | 'model' | 'reasoningEffort' | 'defaultMode' | 'maxContextTokens' | 'enableChunkCompaction' | 'compactTriggerPct' | 'compactKeepRecentGroups' | 'allowModelOverride' | 'keyStorage' | 'writeRules' | 'pythonPath' | 'customInstructions'>> {
+  profiles?: SubagentProfileInput[];
   providerId?: string; groupId?: number; phuketKeyId?: number; autoCreatePhuketKey?: boolean; apiKey?: string; keepExistingKey?: boolean; targets: SubagentHarnessId[];
 }
 export interface ApplySubagentResult { status: SubagentStatus; system: SystemApplyResult }
 export interface RemoveSubagentRequest { targets: SubagentHarnessId[]; removeRules?: boolean }
 export interface SubagentDiffPreview { files: ConfigDiffFile[]; warnings: string[] }
-export interface SubagentTestRequest { pythonPath?: string; model?: string; protocol?: SubagentProtocol; baseUrl?: string; providerId?: string; apiKey?: string; testUpstream?: boolean }
+export interface SubagentTestRequest { profileId?: string; pythonPath?: string; model?: string; protocol?: SubagentProtocol; baseUrl?: string; providerId?: string; apiKey?: string; testUpstream?: boolean }
 export interface SubagentTestResult {
   ok: boolean; latencyMs: number; handshakeLatencyMs?: number; pythonExecutable: string | null; pythonVersion: string | null; serverVersion: string | null;
   toolsCount: number; tools: string[]; effectiveModel: string; effectiveProtocol: SubagentProtocol;

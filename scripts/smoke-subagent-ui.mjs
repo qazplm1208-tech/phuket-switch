@@ -6,10 +6,12 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const root = path.resolve(import.meta.dirname, '..'), secret = 'opaque-ui-only-credential-93', customBase = 'https://api.deepseek.com/v1';
-const fixtureProxyPort = 31847;
+const fixtureProxyPort = 31847, profileSecret = process.env.PHUKET_UI_FIXTURE_ID || randomUUID();
 function seedAstraUsage(data, home) {
   const stamp = Date.now() / 1000, model = 'fixture-astra', sessionId = 'fixture-session';
   const snapshot = (dir, id, value) => {
@@ -17,10 +19,10 @@ function seedAstraUsage(data, home) {
     fs.writeFileSync(path.join(data, dir, `${id}.json`), JSON.stringify(value));
   };
   snapshot('sessions', sessionId, { session_id: sessionId, cwd: home, mode: 'readonly', reasoning_effort: 'high', model,
-    protocol: 'openai-responses', turns: 4, last_input_tokens: 125000, max_context_tokens: 1000000, compactions: 1, chunk_compactions: 2,
+    protocol: 'openai-responses', profile: 'audit', turns: 4, last_input_tokens: 125000, max_context_tokens: 1000000, compactions: 1, chunk_compactions: 2,
     total_input_tokens: 200000, total_cached_tokens: 50000, total_output_tokens: 3500, total_reasoning_tokens: 350, updated_at: stamp });
   snapshot('workers', 'fixture-worker', { worker_id: 'fixture-worker', worker_name: 'fixture-review', session_id: sessionId,
-    status: 'completed', model, api_format: 'openai-responses', steps_used: 3, elapsed_s: 2.5, started_at: stamp - 2.5, finished_at: stamp,
+    status: 'completed', profile: 'relay', model, api_format: 'openai-responses', steps_used: 3, elapsed_s: 2.5, started_at: stamp - 2.5, finished_at: stamp,
     usage: { input_tokens: 900, cached_tokens: 450, output_tokens: 100, reasoning_tokens: 20 } });
 }
 function seedProxyUsage(db) {
@@ -55,6 +57,7 @@ async function host() {
 }
 async function exercise(temp) {
   const home = path.join(temp, 'user'), data = path.join(temp, 'plugin-data');
+  for (const key of Object.keys(process.env)) if (key.startsWith('ASTRA_')) delete process.env[key];
   Object.assign(process.env, { PHUKET_SWITCH_USER_HOME: home, PHUKET_SWITCH_HOME: path.join(temp, 'db'), PLUGIN_DATA: data,
     TMP: temp, TEMP: temp, TMPDIR: temp, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1', ASTRA_API_KEY: 'fixture-env-token' });
   fs.mkdirSync(path.join(home, '.cursor'), { recursive: true });
@@ -97,16 +100,23 @@ async function exercise(temp) {
     seedProxyUsage(runtime.db);
     await runtime.directBypass.updateConfig({ interfaceName: 'Fixture Ethernet' }); // Saved adapter is offline in this fixture.
     server.listen(0, '127.0.0.1'); await once(server, 'listening');
-    const env = { ...process.env, PHUKET_UI_TEST_ORIGIN: `http://127.0.0.1:${server.address().port}` }; delete env.ELECTRON_RUN_AS_NODE;
+    const env = { ...process.env, PHUKET_UI_FIXTURE_ID: profileSecret, PHUKET_UI_TEST_ORIGIN: `http://127.0.0.1:${server.address().port}` }; delete env.ELECTRON_RUN_AS_NODE;
     child = spawn(createRequire(import.meta.url)('electron'), [`--user-data-dir=${path.join(temp, 'chromium')}`, '--no-proxy-server', '--disable-background-networking', import.meta.filename], { env, stdio: 'inherit', windowsHide: true });
     const timer = setTimeout(() => { console.error('UI smoke timed out; last request:', lastPath); child.kill(); }, 90000);
     try { assert.equal((await once(child, 'exit'))[0], 0); } finally { clearTimeout(timer); }
     assert.ok(usageReads.get(1) >= 1 && usageReads.get(7) >= 1 && usageReads.get(30) >= 2, 'dated dashboards and manual refresh reached the upstream');
-    assert.deepEqual(requests['/api/subagent/apply'], requests['/api/subagent/preview-diff']);
+    assert.ok(isDeepStrictEqual(requests['/api/subagent/apply'], requests['/api/subagent/preview-diff']), 'preview and apply use identical snapshots');
     assert.equal(requests['/api/subagent/apply'].enableChunkCompaction, false);
     assert.equal(requests['/api/subagent/apply'].compactTriggerPct, 75); assert.equal(requests['/api/subagent/apply'].compactKeepRecentGroups, 0);
     const applied = requests['/api/subagent/apply'], customTests = tests.filter(t => t.baseUrl === customBase);
-    assert.equal(applied.apiKey, secret); assert.equal(applied.model, 'my-custom:8b'); assert.equal(applied.baseUrl, customBase);
+    assert.ok(applied.apiKey === secret); assert.equal(applied.model, 'my-custom:8b'); assert.equal(applied.baseUrl, customBase);
+    assert.deepEqual(applied.profiles.map(p => p.id), ['gemini','relay','audit']);
+    const [team, relay, audit] = applied.profiles;
+    assert.equal(team.groupId, group.id); assert.ok(!('apiKey' in team) && !('phuketKeyId' in team) && !('autoCreatePhuketKey' in team));
+    assert.deepEqual(team.models, group.models.map(m => m.name)); assert.ok(relay.providerId && !('apiKey' in relay));
+    assert.deepEqual(relay.models, ['provider-model','provider-other']);
+    assert.ok(audit.apiKey === profileSecret && !('providerId' in audit) && !('groupId' in audit)); assert.deepEqual(audit.models, ['audit-main','audit-alt','audit-qa']);
+    assert.ok(isDeepStrictEqual(tests.filter(t => t.profileId), [{ profileId: 'relay', testUpstream: true }]));
     assert.deepEqual(customTests.map(t => t.testUpstream), [false, true, true]);
     assert.ok(!Object.hasOwn(customTests[0], 'apiKey')); assert.ok(customTests.slice(1).every(t => t.apiKey === secret));
     for (const r of [applied, ...customTests]) for (const field of ['providerId','groupId','phuketKeyId','autoCreatePhuketKey','keepExistingKey']) assert.ok(!Object.hasOwn(r, field));
@@ -141,13 +151,42 @@ async function renderer({ app, BrowserWindow, session }) {
     await js(`addEventListener('error', e => console.error('Page error:', e.message));
       addEventListener('unhandledrejection', e => console.error('Unhandled rejection:', e.reason));
       window.btn = (s, parent=document) => [...parent.querySelectorAll('button')].find(x=>x.textContent.trim()===s);
-      window.field = name => [...document.querySelectorAll('.field')].find(l=>l.querySelector('span')?.textContent===name)?.querySelector('input,select,textarea');
+      window.field = (name, parent=document) => [...parent.querySelectorAll('.field')].find(l=>l.querySelector('span')?.textContent===name)?.querySelector('input,select,textarea');
+      window.pfield = name => field(name, document.querySelector('.subagent-profile-body'));
+      window.card = id => [...document.querySelectorAll('.subagent-profile-card')].find(el => el.querySelector('.subagent-profile-info code')?.textContent==='profile="'+id+'"');
       window.setValue = (el,v) => { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value').set.call(el,v);el.dispatchEvent(new Event(el.tagName==='SELECT'?'change':'input',{bubbles:true})); };
       window.setField = (name,v) => setValue(field(name),v);
       Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async s=>{window.copied=s}}});void 0`);
   }
   const click = name => js(`btn(${JSON.stringify(name)}).click()`), set = (name,v) => js(`setField(${JSON.stringify(name)},${JSON.stringify(v)})`);
-  const leaks = async () => { assert.ok(!await js(`[document.documentElement.outerHTML, JSON.stringify(localStorage), JSON.stringify(sessionStorage)].some(s => s.includes(${JSON.stringify(secret)}))`)); };
+  const pset = (name,v) => js(`setValue(pfield(${JSON.stringify(name)}),${JSON.stringify(v)})`);
+  const leaks = async () => { assert.ok(!await js(`[document.documentElement.outerHTML, JSON.stringify(localStorage), JSON.stringify(sessionStorage)].some(s => ${JSON.stringify([secret, profileSecret])}.some(key => s.includes(key)))`), 'credentials stay out of HTML and browser storage'); };
+  async function addProfiles() {
+    const id = '分组标识 (profile ID)', url = '接口 Base URL', footer = "document.querySelector('.subagent-footer-state').textContent";
+    await click('从 PhuketAI 分组添加');
+    assert.ok(await js("pfield('推理分组').value==='124' && pfield('分组密钥').value==='auto' && pfield('默认模型').value==='gemini-2.5-pro' && pfield('可选模型目录').value.includes('gemini-other') && !!card('gemini')"));
+    const groupUrl = await js("pfield('接口 Base URL').value");
+    await pset(url, 'https://changed.invalid/v1'); assert.ok(await js("pfield('分组新密钥')?.type==='password' && btn('预览变更 Diff').disabled"));
+    await pset('分组新密钥', profileSecret); await pset(url, 'https://second.invalid/v1'); assert.ok(await js("pfield('分组新密钥').value===''"));
+    await pset(url, groupUrl); assert.ok(await js("!pfield('分组新密钥')"));
+    await click('从已有供应商添加'); assert.ok(await js("pfield('默认模型').value==='provider-model' && pfield('可选模型目录').value.includes('provider-other')"));
+    await pset(id, 'GEMINI'); assert.ok(await js(`btn('预览变更 Diff').disabled && ${footer}.includes('不能重复')`));
+    await pset(id, 'Default'); assert.ok(await js(`btn('预览变更 Diff').disabled && ${footer}.includes('default')`));
+    await pset(id, 'relay'); await pset(url, 'https://changed.invalid/v1'); assert.ok(await js("pfield('分组新密钥')?.type==='password'"));
+    await pset(url, 'https://catalog.invalid/v1');
+    await click('手动自定义分组'); await pset(id,'audit'); await pset('显示名称','复核组'); await pset(url,'https://review.invalid/v1');
+    await pset('默认模型','audit-main'); await pset('分组 API 密钥', profileSecret);
+    await js(`document.querySelector('.subagent-profile-body [aria-label="显示分组 API 密钥"]').click()`); await leaks();
+    await pset('可选模型目录','invalid model'); assert.ok(await js(`btn('预览变更 Diff').disabled && ${footer}.includes('有效模型标识')`));
+    await pset('可选模型目录',Array.from({ length: 100 }, (_,i) => 'm'+i).join(',')); assert.ok(await js(`btn('预览变更 Diff').disabled && ${footer}.includes('100')`));
+    await pset('可选模型目录','audit-alt, audit-qa\naudit-alt'); await pset('默认推理强度','medium'); await pset('上下文上限（词元）','5711');
+    assert.ok(await js(`btn('预览变更 Diff').disabled && ${footer}.includes('5,712')`)); await js("btn('400K', card('audit')).click()");
+    await pset('用途说明（给主模型参考，可选）','PHUKET_SWITCH_SUBAGENT_TEST'); assert.ok(await js("btn('预览变更 Diff').disabled")); await pset('用途说明（给主模型参考，可选）','代码审查');
+    await js("card('audit').querySelector('[role=switch]').click()"); assert.ok(await js("document.querySelector('.subagent-profiles').textContent.includes('已启用 2 / 3')"));
+    await js("card('audit').querySelector('[role=switch]').click()");
+    await click('手动自定义分组'); await js("document.querySelector('.subagent-profile-card:last-child [aria-label^=删除]').click()");
+    assert.ok(await js("document.querySelectorAll('.subagent-profile-card').length===3 && !btn('预览变更 Diff').disabled")); await leaks();
+  }
   const probe = async () => {
     await js("document.querySelector('.subagent-test-actions input').click()"); await click('验证子代理');
     await wait("document.querySelector('.subagent-result')?.textContent.includes('模型列表可访问')", 'model discovery');
@@ -212,9 +251,9 @@ async function renderer({ app, BrowserWindow, session }) {
     assert.deepEqual(await metrics(), ['1','200,000','25%','3,500','203,500']);
     assert.deepEqual((await cells(0))[0].slice(-2), ['3,500含推理 350','203,500']);
     const [session] = await cells(1), [worker] = await cells(2);
-    assert.deepEqual(session.slice(0,2), ['fixture-session','fixture-astra']);
+    assert.deepEqual(session.slice(0,2), ['fixture-session','fixture-astraprofile="audit"']);
     assert.ok(session[5].includes('125,000 / 1,000,000') && session[5].includes('12.5%'));
-    assert.deepEqual(worker.slice(0,7), ['fixture-review','已完成','fixture-astra','3','2.5 s','1,000','50%']);
+    assert.deepEqual(worker.slice(0,7), ['fixture-review','已完成','fixture-astraprofile="relay"','3','2.5 s','1,000','50%']);
     assert.ok(await js("document.querySelector('main').scrollWidth <= document.querySelector('main').clientWidth+1"), 'usage tables stay inside the page');
     await click('前往子代理配置'); await wait("!!btn('查看用量')", 'subagent config'); await click('查看用量');
     await wait("location.pathname==='/usage' && location.hash==='#subagent' && btn('子代理')?.ariaSelected==='true'", 'subagent usage shortcut');
@@ -270,7 +309,11 @@ async function renderer({ app, BrowserWindow, session }) {
   }
   try {
     await page(); assert.deepEqual(await js(`[...document.querySelectorAll('.sidebar nav a')].slice(-3).map(x=>x.pathname)`), ['/lab','/subagent','/extensions']);
-    await click('验证子代理'); await wait("document.querySelector('.subagent-result')?.textContent.includes('astra_wait_worker')", 'handshake');
+    assert.ok(await js("document.querySelector('.subagent-profiles h2').textContent==='跨分组多模型子代理池' && document.querySelectorAll('[aria-label=允许模型自由选择模型与跨分组调度]').length===1"));
+    const toggle = "document.querySelector('[role=switch][aria-label=允许模型自由选择模型与跨分组调度]')";
+    const before = await js(`${toggle}.ariaChecked`); await js(`${toggle}.click()`); assert.notEqual(await js(`${toggle}.ariaChecked`), before); await js(`${toggle}.click()`);
+    await click('验证子代理'); await wait("document.querySelector('.subagent-result')?.textContent.includes('astra_list_profiles')", 'profile discovery handshake');
+    assert.ok(await js("['MCP 握手成功','7 个','astra_wait_worker'].every(t => document.querySelector('.subagent-result').textContent.includes(t))"));
     const { SUBAGENT_VERSION } = await import('../dist/shared/constants.js');
     assert.ok(await js(`document.querySelector('.subagent-result').textContent.includes(${JSON.stringify(SUBAGENT_VERSION)})`));
     assert.ok(await js("document.querySelector('.subagent-metrics').textContent.includes('已开启 · 88% 兜底') && document.querySelector('.subagent-compaction').textContent.includes('239,360')"));
@@ -316,12 +359,21 @@ async function renderer({ app, BrowserWindow, session }) {
     await click('全选'); assert.equal(await js("document.querySelectorAll('.subagent-harness input:checked').length"),9); await click('清空'); await click('勾选已检测'); await js("document.querySelector('input[aria-label=\"选择 Codex\"]').click()");
     await set('自动兜底触发阈值（%）','96'); assert.ok(await js("btn('预览变更 Diff').disabled && document.querySelector('.subagent-footer-state').textContent.includes('40 至 95')"));
     await click('75%'); await set('分块保留最近交互组','21'); assert.ok(await js("btn('预览变更 Diff').disabled && document.querySelector('.subagent-footer-state').textContent.includes('0 至 20')"));
-    await set('分块保留最近交互组','0');
+    await set('分块保留最近交互组','0'); await addProfiles();
     await click('预览变更 Diff'); await wait("!!document.querySelector('dialog[open] .diff-grid')", 'diff dialog'); await leaks();
+    assert.ok(await js("[...document.querySelectorAll('dialog .notice')].some(el => el.textContent.includes('私有 profiles.json（0o600）'))"));
     await js("document.querySelector('.modal-body').scrollTop=120");
     assert.ok(await js(`(() => { const body=document.querySelector('.modal-body'), foot=body.querySelector('.subagent-modal-foot'), a=body.getBoundingClientRect(), b=foot.getBoundingClientRect();
       return body.scrollTop>0 && Math.abs(a.bottom-b.bottom)<=1 && Math.abs(a.left-b.left)<=1 && Math.abs(body.clientWidth-b.width)<=1 && getComputedStyle(foot).zIndex==='3' && getComputedStyle(foot).backgroundColor!=='rgba(0, 0, 0, 0)'; })()`), 'sticky diff footer seals the scrollport');
     await click('确认并写入'); await wait("!document.querySelector('dialog[open]') && document.querySelectorAll('.subagent-harness .badge.good').length === 2", 'applied snapshot');
+    assert.ok(await js("document.querySelector('.subagent-metrics').textContent.includes('3 个扩展分组') && [...document.querySelectorAll('.subagent-harness-badges')].filter(e=>e.textContent.includes('+3 个跨分组')).length===2"));
+    await js("btn('验证上游',card('relay')).click()"); await wait("card('relay').querySelector('.subagent-result')?.textContent.includes('模型列表可访问')", 'saved profile upstream probe');
+    await js("card('audit').querySelector('[aria-expanded]').click()"); assert.equal(await js("pfield('凭据选择').value"), 'saved');
+    await pset('接口 Base URL','https://REVIEW.invalid:443/relay'); assert.ok(!await js("!!pfield('分组新密钥')"));
+    await pset('接口 Base URL','https://other.invalid'); assert.ok(await js("pfield('分组新密钥')?.type==='password' && btn('预览变更 Diff').disabled"));
+    await pset('接口 Base URL','https://review.invalid/v1'); await pset('分组标识 (profile ID)','renamed');
+    assert.ok(await js("!!pfield('分组新密钥') && btn('预览变更 Diff').disabled && btn('验证上游',card('renamed')).disabled"));
+    await pset('分组标识 (profile ID)','audit');
     assert.ok(await js("document.querySelector('.subagent-metrics').textContent.includes('仅自动压缩 · 75%') && field('分块保留最近交互组').value==='0'"));
     await js("document.querySelector('[aria-label=\"Codex 配置片段\"]').click()"); await wait("!!document.querySelector('.subagent-snippet')", 'snippet dialog'); await leaks();
     await js("document.querySelector('[aria-label=\"复制MCP 配置\"]').click()"); assert.ok(await js(`window.copied.includes('[REDACTED]') && !window.copied.includes(${JSON.stringify(secret)})`));
@@ -339,7 +391,7 @@ async function renderer({ app, BrowserWindow, session }) {
     await set('默认子代理模型','new-model'); await wait("document.querySelector('.subagent-harness .badge.amber')?.textContent.includes('my-custom:8b')", 'drift badge');
     for (const [width,theme] of [[920,'light'],[440,'dark']]) {
       w.setContentSize(width,700); await js(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`); await delay(100);
-      assert.ok(await js("document.querySelector('main').scrollWidth <= document.querySelector('main').clientWidth+1"), 'layout overflow at '+width);
+      assert.ok(await js("[...document.querySelectorAll('main,.subagent-profiles,.subagent-profile-head,.subagent-profile-body')].every(el=>el.scrollWidth<=el.clientWidth+1)"), 'profile layout overflow at '+width);
     }
     await js("document.querySelector('[aria-label=\"移除 Cursor\"]').click()"); await wait("!!btn('确认移除')", 'confirm remove'); await click('取消'); assert.equal(await js("document.querySelectorAll('.subagent-harness .badge.good').length"), 2);
     await js("document.querySelector('input[aria-label=\"选择 Windsurf\"]').click()");
@@ -390,8 +442,8 @@ async function renderer({ app, BrowserWindow, session }) {
     await geminiGroupFlows();
     await w.loadURL(origin+'/extensions#backups'); await wait("document.querySelector('.backup-list')?.textContent.includes('部署子代理插件与配置') && document.querySelector('.backup-list')?.textContent.includes('移除子代理配置')", 'backups');
     assert.ok(await js("['部署 AI 直连下载脚本与规则','移除 AI 直连下载规则'].every(s=>document.querySelector('.backup-list').textContent.includes(s)) && [...document.querySelectorAll('.backup-list .badge')].filter(b=>b.textContent==='AI 直连下载').length===3"));
-    assert.deepEqual(errors, [], 'renderer console and page errors');
-    console.log('Renderer passed: all three usage tabs, account periods and refresh, proxy cache reporting, Astra sessions and workers, 1M context validation, no renderer errors; native group defaults, Gemini group Claude forms and key imports, provider and subagent origin-key guards, configured proxy preset, read-only discovery, redacted diff/apply, MCP handshake, chunk policy, draft-preserving removal, shared bypass settings, downloader apply/probe/selected and all removal, backups, route population without takeover, light/dark widths.');
+    assert.equal(errors.length, 0, 'renderer console and page errors');
+    console.log('Renderer passed: cross-group pool, seven MCP tools, profile credentials and saved probes, redacted diff/apply and session/worker profile tags; all three usage tabs, account periods and refresh, proxy cache reporting, Astra sessions and workers, 1M context validation, no renderer errors; native group defaults, Gemini group Claude forms and key imports, provider and subagent origin-key guards, configured proxy preset, read-only discovery, redacted diff/apply, MCP handshake, chunk policy, draft-preserving removal, shared bypass settings, downloader apply/probe/selected and all removal, backups, route population without takeover, light/dark widths.');
   } finally { w.destroy(); }
 }
 if (process.versions.electron) { const electron = await import('electron'); renderer(electron).then(() => electron.app.exit(0), e => { console.error(e); electron.app.exit(1); }); }

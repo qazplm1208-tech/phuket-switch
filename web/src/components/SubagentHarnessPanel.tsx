@@ -23,6 +23,7 @@ export function HarnessPanel({ status, draft, select, snippet, remove, busy }: {
         <label className="subagent-target-name"><input type="checkbox" aria-label={`选择 ${name}`} checked={checked} disabled={busy} onChange={() => select(checked ? draft.targets.filter(id => id !== h.id) : [...draft.targets, h.id])} /><b>{name}</b></label>
         <div className="tags subagent-harness-badges"><Badge dot tone={h.installed ? 'good' : h.detected ? 'blue' : 'muted'}>{h.installed ? '已部署' : h.detected ? '已检测' : '未检测'}</Badge>
           {stale && <Badge tone="amber">当前：{h.installedModel || '旧配置'}{h.installedProtocol !== draft.protocol && h.installedProtocol ? ` · ${protocols[h.installedProtocol][0]}` : ''}</Badge>}
+          {h.installed && (h.installedProfileCount ?? 0) > 0 && <Badge>+{h.installedProfileCount} 个跨分组</Badge>}
           {h.rulesInstalled && <Badge tone="blue">规则已写入</Badge>}
         </div>
         <div className="actions subagent-row-actions"><Btn kind="ghost" icon={Braces} aria-label={`${name} 配置片段`} disabled={busy} onClick={() => snippet(h)}>配置片段</Btn>
@@ -37,22 +38,22 @@ export function HarnessPanel({ status, draft, select, snippet, remove, busy }: {
     })}</ul>
   </section>;
 }
-export function SnippetDialog({ h, secret, close }: { h: SubagentHarnessState; secret: string; close: () => void }) {
+export function SnippetDialog({ h, secret, extraSecrets, close }: { h: SubagentHarnessState; secret: string; extraSecrets: string[]; close: () => void }) {
   const { notify } = useFeedback();
   return <Modal wide title={`${harnessName(h.id,h.name)} · 配置片段`} close={close}>
     <div className="stack"><div className="tags"><Badge tone="good">密钥已脱敏</Badge><Badge>已保存的配置</Badge></div>
       {([['MCP 配置', h.snippet], ['分工规则', h.rulesSnippet]] as const).map(([label, content]) => {
-        const text = safePreview(content, secret);
+        const text = safePreview(content, secret, extraSecrets);
         return <section key={label} className="subagent-snippet"><div className="spread"><h3>{label}</h3><Btn icon={Copy} aria-label={`复制${label}`} onClick={() => void copyText(text, notify)}>复制</Btn></div><pre tabIndex={0}>{text}</pre></section>;
       })}
     </div>
   </Modal>;
 }
-export function PreviewDialog({ diff, secret, busy, issue, error, apply, close }: { diff: SubagentDiffPreview; secret: string; busy: boolean; issue: string; error: string; apply: () => void; close: () => void }) {
+export function PreviewDialog({ diff, secret, extraSecrets, busy, issue, error, apply, close }: { diff: SubagentDiffPreview; secret: string; extraSecrets: string[]; busy: boolean; issue: string; error: string; apply: () => void; close: () => void }) {
   return <Modal wide title="预览配置变更" close={close} busy={busy}>
     <div className="stack subagent-preview"><div className="spread"><b>{diff.files.length} 个配置文件</b><Badge tone="good">密钥已脱敏</Badge></div>
       {diff.warnings.map((w,i) => <Notice key={i}>{warningText(w)}</Notice>)}
-      {diff.files.map(f => { const before = f.before == null ? null : safePreview(f.before, secret), after = f.after == null ? null : safePreview(f.after, secret);
+      {diff.files.map(f => { const before = f.before == null ? null : safePreview(f.before, secret, extraSecrets), after = f.after == null ? null : safePreview(f.after, secret, extraSecrets);
         return <section key={f.path} className="diff-file"><h3><code>{f.path}</code></h3><div className="diff-grid"><DiffPane text={before} other={after}/><DiffPane after text={after} other={before}/></div></section>;
       })}
       {!diff.files.length && <Empty title="没有待写入的文件" />}

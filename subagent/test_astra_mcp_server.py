@@ -53,15 +53,15 @@ class AstraTests(unittest.TestCase):
     def test_real_stdio_initialize_and_tools_reflect_environment(self):
         init, tools = self.handshake(ASTRA_MODEL='  custom-8b  ', ASTRA_PROTOCOL='OPENAI-CHAT')
         self.assertEqual(init['protocolVersion'], '2025-11-25')
-        self.assertEqual(init['serverInfo']['version'], '1.6.1')
-        self.assertEqual(len(tools), 6)
-        self.assertEqual(init['_meta'], {'model': 'custom-8b', 'api_format': 'openai-chat'})
-        self.assertEqual({t['name'] for t in tools}, {'astra_run_task', 'astra_spawn_worker', 'astra_worker_status', 'astra_wait_worker', 'astra_list_sessions', 'astra_compact_session'})
+        self.assertEqual(init['serverInfo']['version'], '1.7.0')
+        self.assertEqual(len(tools), 7)
+        self.assertEqual(init['_meta'], {'model': 'custom-8b', 'api_format': 'openai-chat', 'profile_count': 1})
+        self.assertEqual({t['name'] for t in tools}, {'astra_run_task', 'astra_spawn_worker', 'astra_worker_status', 'astra_wait_worker', 'astra_list_sessions', 'astra_compact_session', 'astra_list_profiles'})
         for t in tools:
             self.assertIn('custom-8b (openai-chat)', t['description'])
         for t in tools[:2]:
             props = t['inputSchema']['properties']
-            self.assertIn('model', props)
+            self.assertTrue({'model', 'profile'} <= props.keys())
             cap = props['max_context_tokens']
             self.assertEqual((cap['type'], cap['minimum'], cap['maximum']), ('integer', 5712, 1_000_000))
             self.assertNotIn('default', cap)
@@ -81,6 +81,316 @@ class AstraTests(unittest.TestCase):
         for t in tools[:2]:
             self.assertTrue({'task', 'cwd', 'reasoning_effort', 'mode', 'session_id', 'max_steps', 'allow_outside_cwd', 'model'} <= t['inputSchema']['properties'].keys())
         self.assertIn('worker_name', tools[1]['inputSchema']['properties'])
+
+    def claude_profile(self, **changes):
+        return {'id': 'claude-group', 'name': 'Claude Review', 'groupName': 'Reviewers',
+                'protocol': 'anthropic-messages', 'baseUrl': 'https://claude.invalid/relay',
+                'apiKey': 'fixture-claude-credential', 'model': 'claude-sonnet-4-6',
+                'models': ['claude-opus-4-6', 'claude-opus-4-6'], 'reasoningEffort': 'high',
+                'maxContextTokens': 200_000, 'notes': 'Review code', **changes}
+
+    def test_profile_discovery_hot_reload_precedence_and_public_fields(self):
+        file = self.home / 'profiles.json'
+        extra = self.claude_profile()
+        config = {'version': 1, 'default': {'name': 'Primary', 'group_name': 'Code', 'models': ['alt'], 'notes': 'Implement'},
+                  'profiles': [extra, {**extra, 'id': 'hidden', 'enabled': False}]}
+        astra._write_json_atomic(file, config)
+        file.chmod(0o600)
+        inline = json.dumps({'profiles': [{**extra, 'id': 'inline'}]})
+        env = {'ASTRA_PROFILES_FILE': str(file), 'ASTRA_PROFILES_JSON': inline, 'ASTRA_DEFAULT_PROFILE_NAME': 'env only'}
+        with patch.dict(os.environ, env), patch.object(astra, 'resolve_api_key', side_effect=AssertionError('discovery needs no key')):
+            init, tools = self.handshake()
+            self.assertEqual(init['_meta']['profile_count'], 2)
+            self.assertFalse(next(t for t in tools if t['name'] == 'astra_list_profiles')['inputSchema']['required'])
+            with patch.object(astra, '_open_profiles_leaf', wraps=astra._open_profiles_leaf) as opener:
+                rows = self.tool('astra_list_profiles')['profiles']
+                self.assertEqual([p['id'] for p in rows], ['default', 'claude-group'])
+                self.assertEqual(rows[0], {'id': 'default', 'name': 'Primary', 'group_name': 'Code', 'default_model': astra._default_model(),
+                                          'models': ['alt', astra._default_model()], 'base_url': astra.DEFAULT_BASE_URL,
+                                          'protocol': astra.DEFAULT_PROTOCOL, 'reasoning_effort': astra.DEFAULT_EFFORT,
+                                          'max_context_tokens': astra.MAX_CONTEXT_TOKENS, 'notes': 'Implement', 'is_default': True})
+                self.assertEqual(set(rows[0]), set(rows[1]))
+                self.assertEqual((rows[1]['models'], rows[1]['group_name'], rows[1]['max_context_tokens'], rows[1]['is_default']),
+                                 (['claude-opus-4-6', 'claude-sonnet-4-6'], 'Reviewers', 200_000, False))
+                self.assertNotIn(extra['apiKey'], repr(astra._load_profiles()))
+                self.assertNotIn(extra['apiKey'], json.dumps(rows))
+                self.assertEqual(opener.call_count, 1)
+                stamp, size = file.stat().st_mtime_ns, file.stat().st_size
+                extra.update(name='Audit Review', apiKey='rotated-claude-credential')
+                astra._write_json_atomic(file, config)
+                newer = self.tool('astra_list_profiles')['profiles'][1]
+                self.assertNotEqual(file.stat().st_size, size)
+                self.assertEqual(newer['name'], 'Audit Review')
+                extra['name'] = 'Other Review'  # Same size, newer mtime alone invalidates the cache.
+                astra._write_json_atomic(file, config)
+                os.utime(file, ns=(stamp, stamp + 3_000_000_000))
+                self.assertEqual(self.tool('astra_list_profiles')['profiles'][1]['name'], 'Other Review')
+                self.assertEqual(opener.call_count, 3)
+            file.unlink()
+            self.assertEqual([p['id'] for p in self.tool('astra_list_profiles')['profiles']], ['default', 'inline'])
+        for models in ('["first","second","first"]', 'first, second,first'):
+            with patch.dict(os.environ, ASTRA_DEFAULT_PROFILE_NAME='Primary', ASTRA_DEFAULT_GROUP_NAME='Main', ASTRA_DEFAULT_MODELS=models):
+                main, = self.tool('astra_list_profiles')['profiles']
+                self.assertEqual((main['name'], main['group_name'], main['models']), ('Primary', 'Main', ['first', 'second', astra._default_model()]))
+
+    def test_profiles_file_rejects_symlink_and_oversize_without_inline_fallback(self):
+        import stat
+        path = self.home / 'profiles.json'
+        target = self.home / 'private.json'
+        target.write_text('{"profiles":[]}', encoding='utf-8')
+        with patch.dict(os.environ, ASTRA_PROFILES_FILE=str(path), ASTRA_PROFILES_JSON='{}'):
+            try:
+                path.symlink_to(target)
+            except OSError as exc:
+                if os.name != 'nt' or exc.winerror != 1314:
+                    raise
+                # Windows without SeCreateSymbolicLinkPrivilege: assert that a symlink lstat never leads to an open.
+                st = os.stat_result((stat.S_IFLNK, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                with patch.object(Path, 'lstat', return_value=st), patch.object(astra, '_open_profiles_leaf', side_effect=AssertionError), self.assertRaisesRegex(ValueError, 'symlink'):
+                    astra.astra_list_profiles()
+            else:
+                for dangling in (False, True):
+                    if dangling:
+                        target.unlink()
+                    with self.assertRaisesRegex(ValueError, 'symlink'):
+                        astra.astra_list_profiles()
+                path.unlink()
+            with path.open('wb') as f:
+                f.truncate(2 * 1024 * 1024 + 1)
+            with patch.object(astra, '_open_profiles_leaf', side_effect=AssertionError), self.assertRaisesRegex(ValueError, '2 MiB'):
+                astra.astra_list_profiles()
+
+    def test_invalid_profiles_skipped_with_secret_free_warnings(self):
+        good = self.claude_profile()
+        secret = good['apiKey']
+        bad = [{'id': 'default'}, {'id': 'invalid profile'}, {'id': 'a'*65}, {'id': 'CLAUDE-GROUP'},
+               {'apiKey': secret+'\n'}, {'apiKey': ''}, {'apiKey': 'x'*16385}, {'protocol': 'unknown'},
+               {'baseUrl': 'https://provider.invalid:'+secret}, {'model': 'bad model'}, {'models': [None]},
+               {'reasoningEffort': 'invalid'}, {'maxContextTokens': True}, {'enabled': 'false'}]
+        extras = [good, *[{**good, 'id': f'bad-{i}', **fields} for i, fields in enumerate(bad)],
+                  self.claude_profile(id='small', maxContextTokens=0), self.claude_profile(id='large', maxContextTokens=2_000_000)]
+        with patch.dict(os.environ, ASTRA_PROFILES_JSON=json.dumps({'profiles': extras})), patch.object(sys, 'stderr', new_callable=io.StringIO) as warnings:
+            rows = self.tool('astra_list_profiles')['profiles']
+        self.assertEqual([p['id'] for p in rows], ['default', 'claude-group', 'small', 'large'])
+        self.assertEqual([p['max_context_tokens'] for p in rows[-2:]], [astra.MIN_CONTEXT_TOKENS, astra.HARD_CONTEXT_TOKENS])
+        self.assertEqual(warnings.getvalue().count('Skipping'), len(bad))
+        self.assertNotIn(secret, warnings.getvalue()+json.dumps(rows))
+
+    def test_explicit_profile_by_id_or_alias_and_omitted_effort(self):
+        profile = self.claude_profile()
+        with patch.dict(os.environ, ASTRA_PROFILES_JSON=json.dumps({'profiles': [profile]})), patch.object(astra, 'call_subagent_api', return_value={'output_text': 'ok'}) as send:
+            for selector in ('CLAUDE-GROUP', 'Claude Review', 'reviewers'):
+                r = self.tool('astra_run_task', {'task': 'inspect', 'profile': selector})
+                self.assertEqual((r['profile'], r['model'], r['reasoning_effort'], r['context_limit_tokens']),
+                                 (profile['id'], profile['model'], 'high', 200_000))
+                self.assertEqual((send.call_args.kwargs['base_url'], send.call_args.kwargs['api_key']), (profile['baseUrl'], profile['apiKey']))
+            overridden = self.tool('astra_run_task', {'task': 'next', 'profile': 'REVIEWERS', 'model': 'unlisted', 'session_id': r['session_id'], 'reasoning_effort': 'low'})
+            self.assertEqual(overridden['prompt_cache_key'], r['prompt_cache_key'])
+            astra.SESSIONS.clear()
+            resumed = self.tool('astra_run_task', {'task': 'resume', 'session_id': r['session_id']})
+            self.assertEqual((resumed['model'], resumed['reasoning_effort'], resumed['profile']), ('unlisted', 'low', profile['id']))
+            with self.assertRaisesRegex(ValueError, 'Unknown profile.*default.*claude-group'):
+                astra.run_astra_agent_turn(task='bad', cwd=str(self.home), profile='missing')
+            self.assertEqual(self.tool('astra_list_sessions')['sessions'][0]['profile'], profile['id'])
+            with patch.dict(os.environ, ASTRA_PROFILES_JSON=json.dumps({'profiles': [profile, {**profile, 'id': 'second'}]})):
+                with self.assertRaisesRegex(ValueError, 'Ambiguous profile.*claude-group.*second'):
+                    astra._resolve_execution_target(None, 'reviewers', None)
+                self.assertEqual(astra._resolve_execution_target(None, 'second', None)[0].id, 'second')
+
+    def test_model_only_routing_default_preference_and_ambiguity(self):
+        profile = self.claude_profile()
+        sibling = self.claude_profile(id='sibling', models=['shared-nondefault', 'common'])
+        profile['models'] += ['shared-nondefault', 'common']
+        config = {'default': {'models': ['common']}, 'profiles': [profile, sibling]}
+        reply = {'content': [{'type': 'text', 'text': 'reviewed'}]}
+        with patch.dict(os.environ, ASTRA_PROFILES_JSON=json.dumps(config)), patch.object(astra, '_open_api_request', return_value=Response(reply)) as send:
+            r = self.tool('astra_run_task', {'model': 'claude-opus-4-6', 'task': 'review'})
+            req = send.call_args.args[0]
+            headers = dict((k.lower(), v) for k, v in req.header_items())
+            self.assertEqual((r['profile'], r['api_format'], r['model'], r['reasoning_effort']), ('claude-group', 'anthropic-messages', 'claude-opus-4-6', 'high'))
+            self.assertEqual((req.full_url, headers['x-api-key'], json.loads(req.data)['model']), (profile['baseUrl']+'/v1/messages', profile['apiKey'], 'claude-opus-4-6'))
+            self.assertNotIn('authorization', headers)
+            with self.assertRaisesRegex(ValueError, 'specify profile=.*claude-group.*sibling'):
+                astra._resolve_execution_target(None, None, 'shared-nondefault')
+            for model in ('common', 'undeclared-free-model'):
+                self.assertEqual(astra._resolve_execution_target(None, None, model)[0].id, 'default')
+                self.assertEqual(astra._resolve_execution_target(astra._load_session(r['session_id']), None, model)[0].id, profile['id'])
+
+    def test_scope_of_profile_overrides_and_cache_rotation(self):
+        profile = self.claude_profile()
+        with patch.dict(os.environ, ASTRA_PROFILES_JSON=json.dumps({'profiles': [profile]})), patch.object(astra, 'call_subagent_api', return_value={'output_text': 'ok'}) as send:
+            first = self.tool('astra_run_task', {'task': 'start'})
+            args = {'session_id': first['session_id'], 'task': 'continue'}
+            with patch.object(astra, 'ALLOW_MODEL_OVERRIDE', False):
+                for name in ('astra_run_task', 'astra_spawn_worker'):
+                    text, error = astra.handle_tool_call(name, {**args, 'cwd': str(self.home), 'profile': profile['id']})
+                    self.assertTrue(error)
+                    self.assertIn('Model and profile overrides are disabled.', text)
+            second = self.tool('astra_run_task', {**args, 'model': 'claude-opus-4-6'})
+            self.assertNotEqual(second['prompt_cache_key'], first['prompt_cache_key'])
+            with patch.object(astra, 'ALLOW_MODEL_OVERRIDE', False):
+                same = self.tool('astra_run_task', {**args, 'profile': 'reviewers', 'model': 'claude-opus-4-6'})
+                self.assertEqual(second['prompt_cache_key'], same['prompt_cache_key'])
+            astra.SESSIONS.clear()
+            profile['baseUrl'] = 'https://moved.invalid'
+            with patch.dict(os.environ, ASTRA_PROFILES_JSON=json.dumps({'profiles': [profile]})):
+                moved = self.tool('astra_run_task', args)
+                self.assertNotEqual(moved['prompt_cache_key'], same['prompt_cache_key'])
+            with patch.dict(os.environ, ASTRA_PROFILES_JSON=json.dumps({'profiles': [{**profile, 'enabled': False}, {**profile, 'id': 'new', 'name': profile['id']}]})):
+                send.reset_mock()
+                for requested in ({}, {'model': 'claude-opus-4-6'}):
+                    with self.assertRaisesRegex(ValueError, 'removed or disabled'):
+                        astra.run_astra_agent_turn(**args, **requested, cwd=str(self.home))
+                send.assert_not_called()
+                back = self.tool('astra_run_task', {**args, 'profile': 'default'})
+                self.assertEqual(back['model'], first['model'])
+                self.assertNotEqual(back['prompt_cache_key'], moved['prompt_cache_key'])
+
+    def test_spawn_pins_the_registry_before_publishing_the_worker(self):
+        file = self.home / 'profiles.json'
+        original = self.claude_profile()
+        renamed = self.claude_profile(id='replacement', name=original['id'], apiKey='other-credential', baseUrl='https://other.invalid')
+        astra._write_json_atomic(file, {'profiles': [original]})
+        save = astra._save_worker
+        def replace_registry(worker):
+            save(worker)
+            if worker.steps_used == 0:
+                astra._write_json_atomic(file, {'profiles': [renamed]})
+        with patch.dict(os.environ, ASTRA_PROFILES_FILE=str(file)), patch.object(astra, '_save_worker', side_effect=replace_registry), patch.object(astra, 'call_subagent_api', return_value={'output_text': 'ok'}) as send:
+            start = self.tool('astra_spawn_worker', {'task': 'review', 'model': original['model']})
+            done = self.tool('astra_wait_worker', {'worker_id': start['worker_id'], 'timeout_seconds': 5})
+            self.assertEqual((start['profile'], done['result']['profile']), (original['id'], original['id']))
+            self.assertEqual((send.call_args.kwargs['base_url'], send.call_args.kwargs['api_key']), (original['baseUrl'], original['apiKey']))
+            self.assertEqual(self.tool('astra_run_task', {'task': 'review', 'model': original['model']})['profile'], renamed['id'])
+
+    def test_parallel_cross_group_workers_use_distinct_http_servers_and_keys(self):
+        import concurrent.futures
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        together = threading.Barrier(2, timeout=8)
+        def endpoint(reply):
+            received = []
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_POST(self):
+                    received.append((self.path, {k.lower(): v for k, v in self.headers.items()},
+                                     json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
+                    try:
+                        together.wait()  # Both requests must be in flight before either can finish.
+                    except threading.BrokenBarrierError:
+                        self.send_error(500)
+                        return
+                    body = json.dumps(reply).encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+            server = HTTPServer(('127.0.0.1', 0), Handler)
+            thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
+            thread.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(thread.join, 5)
+            self.addCleanup(server.shutdown)
+            return f'http://127.0.0.1:{server.server_port}', received
+
+        gpt_url, gpt_wire = endpoint({'output_text': 'implemented'})
+        claude_url, claude_wire = endpoint({'content': [{'type': 'text', 'text': 'reviewed'}]})
+        gpt = {'id': 'implementation', 'base_url': gpt_url+'/code', 'api_key': 'fixture-code-credential',
+               'model': 'implementation-1', 'protocol': 'openai-responses', 'reasoning_effort': 'low'}
+        claude = self.claude_profile(baseUrl=claude_url+'/review')
+        with patch.dict(os.environ, ASTRA_PROFILES_JSON=json.dumps({'profiles': [gpt, claude]}), ASTRA_DIRECT_BYPASS='skip-proxy'), patch.object(astra, 'resolve_api_key', side_effect=AssertionError('default route used')):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                workers = list(pool.map(lambda opts: self.tool('astra_spawn_worker', opts),
+                                        [{'task': 'implement', 'profile': 'implementation'}, {'task': 'inspect', 'model': 'claude-opus-4-6'}]))
+            done = [self.tool('astra_wait_worker', {'worker_id': w['worker_id'], 'timeout_seconds': 12}) for w in workers]
+        self.assertEqual([w['profile'] for w in workers], [gpt['id'], claude['id']])
+        self.assertEqual([w['reasoning_effort'] for w in workers], ['low', 'high'])
+        for report, start in zip(done, workers):
+            self.assertFalse(report['wait_timed_out'])
+            self.assertEqual((report['status'], report['profile'], report['result']['profile']), ('completed', start['profile'], start['profile']))
+            self.assertEqual(json.loads(Path(start['worker_file']).read_bytes())['result'], report['result'])
+        self.assertEqual([w['result']['final_response'] for w in done], ['implemented', 'reviewed'])
+        (path, headers, body), = gpt_wire
+        self.assertEqual((path, headers['authorization'], body['model'], body['reasoning']['effort']),
+                         ('/code/v1/responses', 'Bearer '+gpt['api_key'], gpt['model'], 'low'))
+        self.assertNotIn('x-api-key', headers)
+        self.assertNotIn('client_metadata', body)
+        self.assertEqual(body['input'][-1]['content'], 'implement')
+        (path, headers, body), = claude_wire
+        self.assertEqual((path, headers['x-api-key'], body['model']), ('/review/v1/messages', claude['apiKey'], 'claude-opus-4-6'))
+        self.assertNotIn('authorization', headers)
+        self.assertEqual(body['messages'][-1]['content'][-1]['text'], 'inspect')
+        persisted = ''.join(p.read_text(encoding='utf-8') for p in (self.home/'data').rglob('*') if p.suffix in ('.json', '.log'))
+        for key in (gpt['api_key'], claude['apiKey'], 'offline-only'):
+            self.assertNotIn(key, persisted + json.dumps(done) + json.dumps(workers))
+
+    def test_profile_compaction_pins_the_turn_and_reloads_for_maintenance(self):
+        path = self.home / 'profiles.json'
+        cfg = self.claude_profile()
+        rotated = {**cfg, 'baseUrl': 'https://new-claude.invalid', 'apiKey': 'replacement-credential'}
+        model = 'claude-opus-4-6'
+        s = astra.AstraSession('profile-compact', str(self.home), 'readonly', 'high', False, last_mode='readonly', profile=cfg['id'],
+                               model=model, protocol=cfg['protocol'], max_context_tokens=200_000, last_input_tokens=200_000,
+                               input_history=[{'role': 'developer', 'content': 'policy'}, *[astra.message('phase '+str(i), 'user') for i in range(8)]],
+                               last_input_history_len=9)
+        astra._save_session(s)
+        astra._write_json_atomic(path, {'profiles': [cfg]})
+        sent = []
+        def upstream(req):
+            data = json.loads(req.data)
+            sent.append((req.full_url, req.get_header('X-api-key'), data['model'], bool(data.get('tools'))))
+            if data.get('tools') and sum(r[3] for r in sent) == 1:
+                astra._write_json_atomic(path, {'profiles': [rotated]})
+                return Response({'content': [{'type': 'tool_use', 'name': 'compact_context', 'id': 'chunk', 'input': {'keep_recent_groups': 0}}]})
+            return Response({'content': [{'type': 'text', 'text': 'ok' if data.get('tools') else 'retained notes'}]})
+        with patch.dict(os.environ, ASTRA_PROFILES_FILE=str(path)), patch.object(astra, '_open_api_request', side_effect=upstream), patch.object(astra, 'resolve_api_key', side_effect=AssertionError):
+            r = self.tool('astra_run_task', {'session_id': s.session_id, 'task': 'continue review', 'mode': 'readonly'})
+            self.assertEqual((r['compactions_this_turn'], r['chunk_compactions_this_turn']), (2, 1))
+            self.assertEqual(sent, [(cfg['baseUrl']+'/v1/messages', cfg['apiKey'], model, tools) for tools in (False, True, False, True)])
+            astra.SESSIONS.clear()
+            sent.clear()
+            for opts in ({'force': True}, {'mode': 'chunk', 'keep_recent_groups': 0}):
+                report, = self.tool('astra_compact_session', {'session_id': s.session_id, **opts})['compacted']
+                self.assertEqual(report['method'], 'llm')
+            self.assertEqual(sent, [(rotated['baseUrl']+'/v1/messages', rotated['apiKey'], model, False)] * 2)
+            for bad in ({'base_url': 'https://wrong.invalid'}, {'api_key': 'forbidden'}):
+                result, error = astra.handle_tool_call('astra_compact_session', {'session_id': s.session_id, **bad})
+                self.assertTrue(error)
+                self.assertIn('Select a configured profile', result)
+        for p in (self.home/'data').rglob('*'):
+            if p.suffix in ('.json', '.log'):
+                data = p.read_text(encoding='utf-8')
+                for key in (cfg['apiKey'], rotated['apiKey']):
+                    self.assertNotIn(key, data)
+
+    def test_profile_transport_metadata_and_error_redaction(self):
+        profile = self.claude_profile()
+        for base, attach in [('https://ai.phuketcore.com', True), ('https://generic.invalid', False)]:
+            with patch.object(astra, 'DEFAULT_BASE_URL', 'https://generic.invalid' if attach else 'https://ai.phuketcore.com'), patch.object(astra, '_api_request', return_value={}) as send:
+                astra.call_subagent_api([], model='wire', protocol='openai-responses', base_url=base, api_key=profile['apiKey'], prompt_cache_key='sticky')
+                self.assertEqual(send.call_args.args[2].get('client_metadata'), {'session_id': 'sticky', 'thread_id': 'sticky'} if attach else None)
+                self.assertEqual(send.call_args.kwargs, {'base_url': base, 'api_key': profile['apiKey']})
+        error = HTTPError(profile['baseUrl'], 401, 'unauthorized', {}, io.BytesIO(json.dumps({'error': {'code': profile['apiKey']}}).encode()))
+        with patch.dict(os.environ, ASTRA_PROFILES_JSON=json.dumps({'profiles': [profile]})), patch.object(astra, '_open_api_request', side_effect=error):
+            w = self.tool('astra_spawn_worker', {'profile': profile['id'], 'task': 'inspect'})
+            self.assertTrue(astra.WORKERS[w['worker_id']].done_event.wait(5))
+            failed = json.loads(Path(w['worker_file']).read_bytes())
+            self.assertEqual((failed['status'], failed['error']), ('failed', 'RuntimeError: HTTP 401 from anthropic-messages endpoint'))
+            self.assertNotIn(profile['apiKey'], json.dumps(failed))
+        echoed = {'content': [{'type': 'text', 'text': 'Unexpected bearer: ' + profile['apiKey']}]}
+        with patch.dict(os.environ, ASTRA_PROFILES_JSON=json.dumps({'profiles': [profile]})), patch.object(astra, '_open_api_request', return_value=Response(echoed)):
+            w = self.tool('astra_spawn_worker', {'profile': profile['id'], 'task': 'inspect'})
+            self.assertTrue(astra.WORKERS[w['worker_id']].done_event.wait(5))
+            failed = json.loads(Path(w['worker_file']).read_bytes())
+            self.assertEqual(failed['status'], 'failed')
+            self.assertIn('response discarded', failed['error'])
+            for p in (self.home/'data').rglob('*'):
+                if p.suffix in ('.log', '.json'):
+                    self.assertNotIn(profile['apiKey'], p.read_text(encoding='utf-8'))
 
     def test_direct_download_script_appears_only_when_configured(self):
         script = str(self.home / 'direct-download' / 'direct_download.py')
@@ -157,7 +467,7 @@ class AstraTests(unittest.TestCase):
 
     def test_default_model_and_protocol_fallback(self):
         init, _ = self.handshake(ASTRA_MODEL='  ', ASTRA_PROTOCOL='invalid')
-        self.assertEqual(init['_meta'], {'model': 'gpt-6.2-astra', 'api_format': 'openai-responses'})
+        self.assertEqual(init['_meta'], {'model': 'gpt-6.2-astra', 'api_format': 'openai-responses', 'profile_count': 1})
         self.assertEqual(astra.LOCKED_MODEL, astra.DEFAULT_MODEL)
 
     def test_effort_precedence_and_mode_fallback(self):
@@ -605,7 +915,7 @@ class AstraTests(unittest.TestCase):
         file.write_text(json.dumps(old), encoding='utf-8')
         session = astra._load_session('legacy')
         self.assertEqual(session.chunk_compactions, 0)
-        self.assertEqual((session.model, session.protocol), (astra.DEFAULT_MODEL, astra.DEFAULT_PROTOCOL))
+        self.assertEqual((session.model, session.protocol, session.profile), (astra.DEFAULT_MODEL, astra.DEFAULT_PROTOCOL, 'default'))
         with patch.object(astra, 'call_subagent_api', return_value={'output': [astra.message('new')]}) as call:
             self.tool('astra_run_task', {'session_id': 'legacy', 'task': 'continue', 'mode': 'readonly'})
         self.assertEqual(call.call_args.kwargs['prompt_cache_key'], 'v12-sticky')
@@ -960,9 +1270,9 @@ def wire(items):
 
 class SessionCacheTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(dir=Path.cwd())
+        temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.cwd = (self.root / "Workspace").resolve()
         self.cwd.mkdir()
         self.data = self.root / "plugin-data"
@@ -1115,7 +1425,7 @@ class SessionCacheTests(unittest.TestCase):
         old = self.snapshot(sid)
         # The fixture represents v1.1, predating both the v1.2 counters and v1.3 routing fields.
         for key in ("last_input_tokens", "last_input_history_len", "compactions", "last_compacted_at", "model", "protocol",
-                    "chunk_compactions", "max_context_tokens"):
+                    "chunk_compactions", "max_context_tokens", "profile", "cache_endpoint"):
             del old[key]
         path.write_text(json.dumps(old), encoding="utf-8")
         astra.SESSIONS.clear()

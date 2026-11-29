@@ -1,6 +1,6 @@
 # Phuket Switch
 
-**v1.1.6 · Windows x64 / macOS arm64（Apple Silicon）与 x64（Intel）**　[下载正式版](https://github.com/qazplm1208-tech/phuket-switch/releases/latest) · [更新日志](CHANGELOG.md) · [本地 API](shared/api-contract.md)
+**v1.2.0 · Windows x64 / macOS arm64（Apple Silicon）与 x64（Intel）**　[下载正式版](https://github.com/qazplm1208-tech/phuket-switch/releases/latest) · [更新日志](CHANGELOG.md) · [本地 API](shared/api-contract.md)
 
 Phuket Switch 是面向 [PhuketAI](https://ai.pukitcore.com) 的 Windows 和 macOS 桌面工作台。在本机管理供应商、切换客户端、接管代理、检查分组额度与渠道状态；也可为不同工具配置自己的兼容端点。桌面应用版本与内置 Astra MCP 服务版本分别维护。
 
@@ -10,12 +10,12 @@ Phuket Switch 是面向 [PhuketAI](https://ai.pukitcore.com) 的 Windows 和 mac
 
 | 发行包 | 首次使用 | 之后怎样更新 |
 | --- | --- | --- |
-| `Phuket.Switch.Setup.1.1.6.exe`（NSIS 安装版） | 运行安装向导，选择目录，使用开始菜单或桌面快捷方式启动 | 在「扩展与设置 → 偏好设置 → 软件更新」检查并下载。下载完成后可确认重启安装，也可留待下次正常退出时安装。 |
-| `Phuket.Switch.1.1.6.exe`（便携版） | 将单文件放到可写目录，直接运行，无需安装 | 同一面板会显示新版说明和下载入口。下载后退出旧程序，再手动替换；不会自动覆盖运行中的文件。 |
-| `Phuket.Switch.1.1.6-arm64.dmg` / `Phuket.Switch.1.1.6-x64.dmg`（macOS） | Apple Silicon 选 `arm64`，Intel 选 `x64`。打开磁盘映像，将 Phuket Switch 拖到「应用程序」。 | 「软件更新」会在浏览器中打开对应架构的新版下载；退出旧版后手动替换应用。 |
-| `Phuket.Switch.1.1.6-arm64.zip` / `Phuket.Switch.1.1.6-x64.zip`（macOS） | 选择同架构的 ZIP，解压后把 `.app` 移到「应用程序」。 | 与 DMG 相同，不会在后台安装。 |
+| `Phuket.Switch.Setup.1.2.0.exe`（NSIS 安装版） | 运行安装向导，选择目录，使用开始菜单或桌面快捷方式启动 | 在「扩展与设置 → 偏好设置 → 软件更新」检查并下载。下载完成后可确认重启安装，也可留待下次正常退出时安装。 |
+| `Phuket.Switch.1.2.0.exe`（便携版） | 将单文件放到可写目录，直接运行，无需安装 | 同一面板会显示新版说明和下载入口。下载后退出旧程序，再手动替换；不会自动覆盖运行中的文件。 |
+| `Phuket.Switch.1.2.0-arm64.dmg` / `Phuket.Switch.1.2.0-x64.dmg`（macOS） | Apple Silicon 选 `arm64`，Intel 选 `x64`。打开磁盘映像，将 Phuket Switch 拖到「应用程序」。 | 「软件更新」会在浏览器中打开对应架构的新版下载；退出旧版后手动替换应用。 |
+| `Phuket.Switch.1.2.0-arm64.zip` / `Phuket.Switch.1.2.0-x64.zip`（macOS） | 选择同架构的 ZIP，解压后把 `.app` 移到「应用程序」。 | 与 DMG 相同，不会在后台安装。 |
 
-macOS 包未做 Developer ID 签名或公证。若 Gatekeeper 阻止首次打开，请先确认应用来自上述官方 Release，再到「系统设置 → 隐私与安全性」允许打开。仍受隔离标记限制时，可仅对已核实来源的应用运行 `xattr -cr "/Applications/Phuket Switch.app"` 后重新打开，无需关闭系统 Gatekeeper。
+macOS 应用包包含完整的 ad-hoc 签名，但未做 Developer ID 签名或公证。若从浏览器下载后因隔离标记无法打开，先核实应用来自上述官方 Release，再运行 `xattr -cr "/Applications/Phuket Switch.app"` 并重新打开即可。无需自行重签名或关闭系统 Gatekeeper。
 
 桌面版自带 Electron 和后端。子代理、物理网卡直连和 AI 下载脚本需要 Python 3.10+；macOS 可用 Homebrew 安装：`brew install python@3.13`。若未自动检测到，在子代理高级选项中填写 `command -v python3.13` 返回的绝对路径。仅让桌面后端跳过系统代理不需要 Python。便携指程序免安装，业务数据默认仍在当前用户的 `~/.phuket-switch/`。首次运行可在「供应商」添加兼容端点，或先登录 PhuketAI 选择分组密钥；预览 Diff 后再决定是否写入客户端。关闭窗口会收起到托盘，**退出 Phuket Switch** 才会关闭自有后台。
 
@@ -32,10 +32,16 @@ macOS 包未做 Developer ID 签名或公证。若 Gatekeeper 阻止首次打开
 | AI 直连下载 | 在「扩展与设置 → AI 直连下载」部署可选脚本，向七种 AI 客户端写入可单独移除的标记规则。支持 HTTP(S) 断点续传、并行分片、批量并发、`.torrent` / `magnet:`、哈希校验、限速、安全解压与元数据探测；可预览变更并从配置备份恢复。 |
 | PhuketAI 账号 | 密码 / Token / 桌面网页登录、双重认证、分组与密钥、余额与用量、充值与订单、兑换、渠道状态及连通性 / 测速诊断。 |
 | 用量 | 左侧「用量」页可按时段查看 PhuketAI 账户消耗与调用明细、查看本地代理请求的 Token 和延迟，或检查子代理会话的上下文占比与后台 Worker 记录。 |
-| 模型子代理 | Astra MCP **v1.6.1**；会话上下文默认 272K，可动态调整至 1M（1,000,000 词元）。OpenAI Responses、OpenAI Chat、Anthropic Messages、Gemini 原生四种协议。支持自定义模型、只读 / 编辑与会话恢复。默认 `max_steps=0`，直到任务完成；显式传正数可限步。后台启动并行 worker 返回的 `watch_command`（`--wait-worker`）后即可结束回合，完成时由宿主自动唤醒，无需主模型轮询。模型可主动分块压缩历史；默认保留最近 2 组交互，88% 阈值触发自动压缩。 |
+| 模型子代理 | Astra MCP **v1.7.0**；会话上下文默认 272K，可动态调整至 1M（1,000,000 词元）。OpenAI Responses、OpenAI Chat、Anthropic Messages、Gemini 原生四种协议。支持自定义模型、只读 / 编辑与会话恢复。默认 `max_steps=0`，直到任务完成；显式传正数可限步。后台启动并行 worker 返回的 `watch_command`（`--wait-worker`）后即可结束回合，完成时由宿主自动唤醒，无需主模型轮询。模型可主动分块压缩历史；默认保留最近 2 组交互，88% 阈值触发自动压缩。 |
 | 九种 Harness | Antigravity、Claude Code、Codex、Gemini CLI、Claude Desktop、Cursor、Windsurf、OpenCode、Cline。可按目标检测、预览、部署、验证握手及移除。 |
 | 扩展与生图 | MCP 服务、提示词预设、Skills 浏览；Codex / Claude 生图提示词适配；配置备份恢复和 CC-Switch 只读导入。 |
 | 软件更新 | 标题栏与托盘展示更新状态；NSIS 支持分块下载、校验及重启安装。便携版、macOS 与 Electron 开发模式在浏览器中下载新版，找不到对应安装包时打开发布页；普通浏览器不调用本机安装接口。 |
+
+## 模型自由选择与跨分组多子代理
+
+在「子代理 → 跨分组多模型子代理池」从 PhuketAI 分组、已有供应商或手动密钥添加扩展分组，分别指定默认模型、可选模型目录和用途。开启「允许模型自由选择模型与跨分组调度」并部署到客户端后，主模型可调用 `astra_list_profiles` 查看目录，再向 `astra_run_task` 或 `astra_spawn_worker` 传入 `profile` 或 `model`。模型只属于一个分组时会自动路由；同名模型请显式指定 `profile`。
+
+可并行启动不同分组的后台 worker，例如用一个分组审查代码，另一个分组分析文档，在「用量 → 子代理」按分组标识核对会话与 worker。启用的扩展分组及密钥保存在支持热加载的私有 `profiles.json`（`0o600`）；即使默认密钥使用 Windows 用户环境变量，也请保护该文件及备份。已有部署须在升级后重新部署到原客户端，以同步 Astra MCP v1.7.0。
 
 ## 架构与数据安全
 
@@ -89,4 +95,4 @@ node scripts/smoke-subagent-ui.mjs
 
 本地打包请在对应系统上运行 `npm run dist:win` 或 `npm run dist:mac`（均为 `--publish never`，无需 `GH_TOKEN`）。Windows 的 `release/` 下应有两个 `.exe`、安装包的 `.blockmap` 和 `latest.yml`；macOS 会生成 `arm64` 和 `x64` 各一份 DMG 与 ZIP。`win-unpacked/resources/app-update.yml` 是内嵌更新源配置，不单独上传。完成测试并退出应用后，可删除临时测试目录；上述 macOS 终端退出时会自动清理。
 
-维护者发版时同步 `package.json`、锁文件、`shared/constants.ts` 中的版本与变更记录，验证后推送对应的稳定标签（如 `v1.1.6`）。[发布工作流](.github/workflows/release.yml) 在 Windows 和 macOS 分别检查标签、运行测试并打包；两端均成功后才将八个文件上传至该标签的同一个 GitHub Release。也可对已有标签手动运行。不要把发布令牌写入应用或配置文件。
+维护者发版时同步 `package.json`、锁文件、`shared/constants.ts` 中的版本与变更记录，验证后推送对应的稳定标签（如 `v1.2.0`）。[发布工作流](.github/workflows/release.yml) 在 Windows 和 macOS 分别检查标签、运行测试并打包；两端均成功后才将八个文件上传至该标签的同一个 GitHub Release。也可对已有标签手动运行。不要把发布令牌写入应用或配置文件。

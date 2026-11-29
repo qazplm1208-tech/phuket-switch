@@ -1,11 +1,26 @@
-# Phuket Switch v1.1.6 · 2026-11-29
+# Phuket Switch v1.2.0 · 2026-11-29
+
+- **模型自由选择与跨分组多子代理（Astra MCP v1.7.0）**：在「子代理」页从 PhuketAI 分组、已有供应商或手动密钥添加扩展分组。启用的分组及密钥写入 `0o600` 私有 `profiles.json`，支持热加载。主模型可用新增的 `astra_list_profiles` 查看目录，按任务传入 `model` 或 `profile`；仅在一个分组出现的模型会自动路由。同一主模型可并行启动使用不同分组、协议与密钥的后台 worker。「用量 → 子代理」显示各会话与 worker 的分组标识。
+- **macOS 打包签名加固**：构建时对整个应用包执行 ad-hoc 重签名；CI 使用 `codesign --verify --deep --strict` 校验两个架构，避免原始签名破损导致的「已损坏」提示。
+
+## 下载与更新
+
+Windows x64 安装版：**`Phuket.Switch.Setup.1.2.0.exe`**；便携版：**`Phuket.Switch.1.2.0.exe`**。安装版可在「软件更新」检查更新；便携版请从[官方发布页](https://github.com/qazplm1208-tech/phuket-switch/releases)下载后手动替换。
+
+macOS：Apple Silicon 选 `Phuket.Switch.1.2.0-arm64.dmg` 或 `Phuket.Switch.1.2.0-arm64.zip`；Intel 选 `Phuket.Switch.1.2.0-x64.dmg` 或 `Phuket.Switch.1.2.0-x64.zip`。退出旧版后将新应用移入「应用程序」。
+
+已有子代理部署请在「子代理」页选中原客户端，点击「部署到所选客户端」，以同步 Astra MCP v1.7.0 和新版分工规则。
+
+---
+
+## Phuket Switch v1.1.6 · 2026-11-29
 
 - **macOS 原生适配（Apple Silicon `arm64` / Intel `x64`）**：标题栏使用原生红绿灯（`hiddenInset`），App / Edit / Window 菜单支持原生快捷键。新增 1024×1024 Dock 图标与 Retina 菜单栏模板图标，左键点击菜单栏图标即可打开菜单。更新检查按架构匹配 DMG 或 ZIP。
   - **物理网卡与代理**：通过 `networksetup`、`netstat`、`ifconfig` 和 `scutil --dns` 识别网卡、路由与 DNS，使用 `IP_BOUND_IF` / `IPV6_BOUND_IF` 绑定物理网卡；通过 `scutil --proxy` 发现系统代理。
   - **Python 与下载器**：自动探测 Homebrew、Python.org 和 pyenv 安装的 Python 3.10+；直连下载器提供 POSIX 启动脚本 `phuket-dl`。
 - **PhuketAI 会话标识修复（Astra MCP v1.6.1）**：内置子代理、本地代理（含协议转换）、连通性诊断与测速实验室调用 PhuketAI 官方域名的 `/v1/responses` 时，在 `client_metadata` 中附带稳定的 `session_id` / `thread_id`，修复 `cyber_session_identity_required`（HTTP 400）。第三方 OpenAI 兼容站点不受影响；同时增强错误码脱敏，改善 macOS 路径与 Shell 兼容性。
 
-## 下载与更新
+### 下载与更新
 
 Windows x64 安装版：**`Phuket.Switch.Setup.1.1.6.exe`**；便携版：**`Phuket.Switch.1.1.6.exe`**。安装版可在「扩展与设置 → 偏好设置 → 软件更新」检查更新；便携版请从[官方发布页](https://github.com/qazplm1208-tech/phuket-switch/releases)下载后手动替换。
 

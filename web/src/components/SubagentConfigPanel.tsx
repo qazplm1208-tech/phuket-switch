@@ -3,11 +3,11 @@ import { ChevronDown, ChevronUp, Eye, EyeOff, KeyRound, LogIn } from 'lucide-rea
 import { allowedGroupModels, DEFAULT_PROXY_PORT, isAstraModel, isOnlyAstraGroup, MAX_SUBAGENT_CONTEXT_TOKENS, MIN_SUBAGENT_CONTEXT_TOKENS, MODEL_SLUG, providerModelNames } from '@shared/constants';
 import { subagentProtocols, type PhuketApiKeyView, type PhuketGroup, type ProviderView, type SubagentStatus } from '@shared/types';
 import { appName, isMacPlatform } from '../lib/display';
-import { endpointPresets, fallbacks, groupDefaults, maskOnly, needsOriginKey, origin, protocols, providerDefaults, resolvedEndpointPreview, triggerTokenHint, type Draft } from '../lib/subagent';
+import { activeGroupKeys, endpointPresets, fallbacks, groupDefaults, maskOnly, needsOriginKey, origin, protocols, providerDefaults, resolvedEndpointPreview, triggerTokenHint, type Draft } from '../lib/subagent';
 import { useStudio } from '../lib/studio';
 import { Btn, Choices, Disclosure, Empty, Field, IconBtn, Notice, Section, Toggle } from './ui';
 
-function SecretField({ label, hint, secret, setSecret }: { label: string; hint?: string; secret: string; setSecret: (v: string) => void }) {
+export function SecretField({ label, hint, secret, setSecret }: { label: string; hint?: string; secret: string; setSecret: (v: string) => void }) {
   const [visible, setVisible] = useState(false), input = useRef<HTMLInputElement>(null), hintId = useId();
   // Sync the live input property without copying the key into a serializable HTML attribute.
   useLayoutEffect(() => { if (input.current && input.current.value !== secret) input.current.value = secret; }, [secret]);
@@ -20,20 +20,58 @@ function SecretField({ label, hint, secret, setSecret }: { label: string; hint?:
 }
 
 const sources = [['provider','已有供应商'], ['phuket-group','PhuketAI 分组'], ['manual','手动 / 环境变量']] as const;
-interface Props {
-  d: Draft; status: SubagentStatus; edit: (patch: Partial<Draft>) => void; busy: boolean;
-  groups: PhuketGroup[]; activeKeys: PhuketApiKeyView[]; groupsLoading: boolean; keysLoading: boolean;
+export interface PickerData {
+  groups: PhuketGroup[]; allKeys: PhuketApiKeyView[]; groupsLoading: boolean; keysLoading: boolean;
   groupsError: boolean; keysError: boolean; reloadGroups: () => void; reloadKeys: () => void;
+}
+interface Props {
+  d: Draft; status: SubagentStatus; edit: (patch: Partial<Draft>) => void; busy: boolean; pickers: PickerData;
   provider?: ProviderView; group?: PhuketGroup; secret: string; setSecret: (key: string) => void; secretEpoch: number;
 }
-export default function SubagentConfigPanel({ d, status, edit, busy, groups, activeKeys, groupsLoading, keysLoading, groupsError, keysError, reloadGroups, reloadKeys, provider, group, secret, setSecret, secretEpoch }: Props) {
+export function ProviderPicker({ id, select }: { id: string; select: (provider: ProviderView) => void }) {
+  const s = useStudio(), providers = s.providers.data ?? [];
+  return <>
+    {s.providers.error && <Notice retry={s.providers.reload}>未能读取供应商列表。</Notice>}
+    {!providers.length && !s.providers.loading ? <Empty title="暂无已保存的供应商" action={<Btn onClick={() => s.navigate('/')}>前往供应商</Btn>} /> : <Field label="已有供应商">
+      <select value={id} onChange={e => { const p = providers.find(v => v.id === e.target.value); if (p) select(p); }}>
+        <option value="" disabled>{s.providers.loading ? '正在读取供应商…' : '请选择供应商'}</option>
+        {id && !providers.some(p => p.id === id) && <option value={id} disabled>原供应商已不可用</option>}
+        {providers.map(p => <option key={p.id} value={p.id}>{p.name} · {appName[p.appType]} · {protocols[p.protocol][0]}{p.model ? ` · ${p.model}` : ''} · {maskOnly(p.maskedKey) || '无密钥'}</option>)}
+      </select></Field>}
+  </>;
+}
+export function GroupPickers({ data, d, select, keyChange }: { data: PickerData; d: Pick<Draft, 'groupId' | 'keyChoice' | 'model'>;
+  select: (g: PhuketGroup) => void; keyChange: (key: Draft['keyChoice']) => void }) {
+  const s = useStudio(), { groups, allKeys } = data, group = groups.find(g => String(g.id) === d.groupId);
+  const activeKeys = activeGroupKeys(allKeys, d.groupId), preferAstra = isAstraModel(d.model);
+  const options = preferAstra ? [...groups].sort((a,b) => Number(isOnlyAstraGroup(b)) - Number(isOnlyAstraGroup(a))) : groups;
+  return <>
+    {!s.session?.authenticated && <Notice>登录后可选择或新建分组密钥。 <Btn icon={LogIn} onClick={() => s.setLogin(true)}>登录 PhuketAI</Btn></Notice>}
+    {data.groupsError && <Notice retry={data.reloadGroups}>未能读取推理分组。</Notice>}
+    {data.keysError && <Notice retry={data.reloadKeys}>未能读取账号密钥。</Notice>}
+    <div className="form-grid">
+      <Field label="推理分组" hint={preferAstra ? 'Astra 模型可选 Only astra 分组；使用本地代理时可自动按模型分流。' : undefined}>
+        <select value={d.groupId} onChange={e => { const g = groups.find(v => String(v.id) === e.target.value); if (g) select(g); }}>
+          <option value="" disabled>{data.groupsLoading ? '正在读取分组…' : groups.length ? '请选择推理分组' : '暂无可用推理分组'}</option>
+          {d.groupId && !group && <option value={d.groupId} disabled>原分组已不可用</option>}
+          {options.map(g => <option key={g.id} value={g.id}>{g.name} · {preferAstra && isOnlyAstraGroup(g) ? `仅 Astra · ${g.rate_multiplier}x` : protocols[g.protocol!][0]}</option>)}
+        </select></Field>
+      <Field label="分组密钥" hint={data.keysLoading ? '正在读取账号密钥…' : '仅列出此分组当前有效的密钥。'}>
+        <select value={d.keyChoice} disabled={!group || !s.session?.authenticated} onChange={e => keyChange(e.target.value as Draft['keyChoice'])}>
+          <option value="auto">自动复用或新建</option><option value="create">新建专用密钥</option>
+          {d.keyChoice.startsWith('key:') && !activeKeys.some(k => `key:${k.id}` === d.keyChoice) && <option value={d.keyChoice} disabled>原密钥不在当前列表</option>}
+          {activeKeys.map(k => <option key={k.id} value={`key:${k.id}`}>{k.name} · {maskOnly(k.key_display)}</option>)}
+        </select></Field>
+    </div>
+  </>;
+}
+export default function SubagentConfigPanel({ d, status, edit, busy, pickers, provider, group, secret, setSecret, secretEpoch }: Props) {
   const s = useStudio(), providers = s.providers.data ?? [], [allModels, setAllModels] = useState(false);
   const mac = isMacPlatform();
   const localProxyUrl = `http://127.0.0.1:${s.proxy?.settings.port ?? DEFAULT_PROXY_PORT}`;
   const originKey = needsOriginKey(d, status, provider), endpoint = resolvedEndpointPreview(d.baseUrl, d.protocol, d.model);
   const picks = [...new Set([...(originKey ? [] : d.source === 'provider' && provider ? providerModelNames(provider) : d.source === 'phuket-group' ? allowedGroupModels(group) : []), ...fallbacks[d.protocol]])].filter(m => MODEL_SLUG.test(m));
-  const preferAstra = d.source === 'phuket-group' && isAstraModel(d.model);
-  const groupOptions = preferAstra ? [...groups].sort((a, b) => Number(isOnlyAstraGroup(b)) - Number(isOnlyAstraGroup(a))) : groups;
+  const groups = pickers.groups;
   const source = (v: Draft['source']) => {
     if (v === d.source) return;
     const p = provider ?? providers.find(p => p.isCurrent) ?? providers[0], g = group ?? groups[0];
@@ -44,32 +82,8 @@ export default function SubagentConfigPanel({ d, status, edit, busy, groups, act
     <Section title="自定义模型与凭据" />
     <fieldset className="subagent-fields" disabled={busy}>
       <div className="subagent-source"><span className="subagent-label">凭据来源</span><Choices label="凭据来源" items={sources} value={d.source} change={source} disabled={busy} /></div>
-      {d.source === 'provider' && <>
-        {s.providers.error && <Notice retry={s.providers.reload}>未能读取供应商列表。</Notice>}
-        {!providers.length && !s.providers.loading ? <Empty title="暂无已保存的供应商" action={<Btn onClick={() => s.navigate('/')}>前往供应商</Btn>} /> : <Field label="已有供应商">
-          <select value={d.providerId} onChange={e => { const p = providers.find(p => p.id === e.target.value); if (p) { edit(providerDefaults(p)); setAllModels(false); } }}>
-            <option value="" disabled>{s.providers.loading ? '正在读取供应商…' : '请选择供应商'}</option>
-            {d.providerId && !provider && <option value={d.providerId} disabled>原供应商已不可用</option>}
-            {providers.map(p => <option key={p.id} value={p.id}>{p.name} · {appName[p.appType]} · {protocols[p.protocol][0]}{p.model ? ` · ${p.model}` : ''} · {maskOnly(p.maskedKey) || '无密钥'}</option>)}
-          </select></Field>}
-      </>}
-      {d.source === 'phuket-group' && <>
-        {!s.session?.authenticated && <Notice>登录后可选择或新建分组密钥。 <Btn icon={LogIn} onClick={() => s.setLogin(true)}>登录 PhuketAI</Btn></Notice>}
-        {groupsError && <Notice retry={reloadGroups}>未能读取推理分组。</Notice>}
-        {keysError && <Notice retry={reloadKeys}>未能读取账号密钥。</Notice>}
-        <div className="form-grid">
-          <Field label="推理分组" hint={preferAstra ? 'Astra 模型可选 Only astra 分组；使用本地代理时可自动按模型分流。' : undefined}><select value={d.groupId} onChange={e => { const g = groups.find(g => String(g.id) === e.target.value); if (g) { edit(groupDefaults(g)); setAllModels(false); } }}>
-            <option value="" disabled>{groupsLoading ? '正在读取分组…' : groups.length ? '请选择推理分组' : '暂无可用推理分组'}</option>
-            {d.groupId && !group && <option value={d.groupId} disabled>原分组已不可用</option>}
-            {groupOptions.map(g => <option key={g.id} value={g.id}>{g.name} · {preferAstra && isOnlyAstraGroup(g) ? `仅 Astra · ${g.rate_multiplier}x` : protocols[g.protocol!][0]}</option>)}
-          </select></Field>
-          <Field label="分组密钥" hint={keysLoading ? '正在读取账号密钥…' : '仅列出此分组当前有效的密钥。'}><select value={d.keyChoice} disabled={!group || !s.session?.authenticated} onChange={e => edit({ keyChoice: e.target.value })}>
-            <option value="auto">自动复用或新建</option><option value="create">新建专用密钥</option>
-            {d.keyChoice.startsWith('key:') && !activeKeys.some(k => `key:${k.id}` === d.keyChoice) && <option value={d.keyChoice} disabled>原密钥不在当前列表</option>}
-            {activeKeys.map(k => <option key={k.id} value={`key:${k.id}`}>{k.name} · {maskOnly(k.key_display)}</option>)}
-          </select></Field>
-        </div>
-      </>}
+      {d.source === 'provider' && <ProviderPicker id={d.providerId} select={p => { edit(providerDefaults(p)); setAllModels(false); }} />}
+      {d.source === 'phuket-group' && <GroupPickers data={pickers} d={d} select={g => { edit(groupDefaults(g)); setAllModels(false); }} keyChange={keyChoice => edit({ keyChoice })} />}
       {d.source === 'manual' && <div className="form-grid">
         <Field label="凭据选择"><select value={d.manual} onChange={e => { const manual = e.target.value as Draft['manual']; edit({ manual, ...(manual === 'env' ? { keyStorage: 'user-env' } : {}) }); }}>
           <option value="saved" disabled={!status.config.maskedKey}>沿用已保存密钥{status.config.maskedKey ? ` · ${maskOnly(status.config.maskedKey)}` : '（未配置）'}</option>
@@ -118,7 +132,6 @@ export default function SubagentConfigPanel({ d, status, edit, busy, groups, act
       </section>
       <Disclosure title="高级选项" meta="规则、存储与解释器">
         <div className="subagent-advanced">
-          <div className="spread"><div><b>允许单次任务覆写模型</b><small className="subagent-path">ASTRA_ALLOW_MODEL_OVERRIDE</small></div><Toggle label="允许单次任务覆写模型" on={d.allowModelOverride} change={() => edit({ allowModelOverride: !d.allowModelOverride })} /></div>
           <div className="spread"><b>同步写入分工规则 / 系统提示词</b><Toggle label="同步写入分工规则 / 系统提示词" on={d.writeRules} change={() => edit({ writeRules: !d.writeRules })} /></div>
           <Field label="密钥存储方式" hint={!mac && d.keyStorage === 'user-env' ? 'Windows 上不向配置文件写入密钥；其他系统将使用客户端 MCP 环境变量。' : '客户端配置将包含密钥，请妥善保管配置和备份。'}><select value={d.keyStorage} onChange={e => { const keyStorage = e.target.value as Draft['keyStorage']; edit({ keyStorage, ...(!originKey && d.source === 'manual' && d.manual === 'env' && keyStorage === 'mcp-env' ? { manual: status.config.maskedKey ? 'saved' : 'new' } : {}) }); }}>
             <option value="user-env">{mac ? '用户环境变量模式（macOS 仍会写入 MCP 配置）' : 'Windows 用户环境变量 ASTRA_API_KEY（推荐）'}</option>

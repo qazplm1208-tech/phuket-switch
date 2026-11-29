@@ -50,7 +50,7 @@ export function detectPython(custom?: string): SubagentPythonInfo {
   if (cache.size > 32) cache.clear();
   cache.set(key, { at: Date.now(), info }); return info;
 }
-const toolNames = ['astra_run_task','astra_spawn_worker','astra_worker_status','astra_wait_worker','astra_list_sessions','astra_compact_session'];
+const toolNames = ['astra_run_task','astra_spawn_worker','astra_worker_status','astra_wait_worker','astra_list_sessions','astra_compact_session','astra_list_profiles'];
 export async function handshake(executable: string, model: string, protocol: SubagentProtocol) {
   const script = bundledScript(), temp = fs.mkdtempSync(path.join(os.tmpdir(), 'phuket-mcp-test-'));
   try {

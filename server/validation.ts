@@ -70,17 +70,39 @@ const subagentFields = {
   pythonPath: z.string().trim().max(4096).regex(/^[^\r\n\0]*$/).optional(), model: model.regex(MODEL_SLUG).optional(),
   protocol: z.enum(subagentProtocols).optional(), baseUrl: provider.shape.baseUrl.optional(), providerId: text.optional(), apiKey: provider.shape.apiKey,
 };
-export const testSubagent = z.strictObject({ ...subagentFields, testUpstream: z.boolean().optional() });
+const subagentProfileId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/).refine(id => id.toLowerCase() !== 'default', 'The default profile ID is reserved.');
+const subagentEffort = z.enum(['none','low','medium','high','xhigh','max']);
+const subagentContext = z.int().min(MIN_SUBAGENT_CONTEXT_TOKENS).max(MAX_SUBAGENT_CONTEXT_TOKENS);
+const profileText = (s: string) => !/[\x00-\x1f\x7f-\x9f]|PHUKET_SWITCH_SUBAGENT_/i.test(s);
+const profileSettings = z.strictObject({
+  id: subagentProfileId, name: z.string().min(1).max(80).refine(s => !!s.trim() && profileText(s)), enabled: z.boolean(),
+  protocol: z.enum(subagentProtocols), baseUrl: provider.shape.baseUrl, model: z.string().regex(MODEL_SLUG),
+  models: z.array(z.string().regex(MODEL_SLUG)), reasoningEffort: subagentEffort, maxContextTokens: subagentContext, notes: z.string().max(200).refine(profileText).optional(),
+});
+const subagentSource = (r: Parameters<typeof sourceCount>[0] & { providerId?: string; groupId?: number }) =>
+  sourceCount(r) + Number(!!r.providerId) <= 1 && (!r.autoCreatePhuketKey || !!r.groupId);
+const sourceMessage = 'Choose one credential source; creating a key requires a group.';
+const profileInput = profileSettings.partial({ enabled: true, reasoningEffort: true, maxContextTokens: true }).extend({
+  models: profileSettings.shape.models.max(100).optional(), ...dedicatedKeyFields, providerId: text.optional(), keepExistingKey: z.boolean().optional(),
+}).refine(subagentSource, sourceMessage);
+const uniqueProfileIds = (rows: { id: string }[]) => new Set(rows.map(p => p.id.toLowerCase())).size === rows.length;
+export const storedSubagentProfiles = z.array(profileSettings.extend({
+  keySource: z.enum(['manual','provider','phuket-group']), apiKey: provider.shape.apiKey.unwrap(), maskedKey: z.string(),
+  providerId: z.string().nullable(), groupId: z.int().positive().nullable(), groupName: z.string(), keyId: z.int().positive().nullable(), keyName: z.string(),
+})).max(20).refine(uniqueProfileIds);
+export const testSubagent = z.strictObject({ ...subagentFields, profileId: subagentProfileId.optional(), testUpstream: z.boolean().optional() }).refine(
+  r => !r.profileId || [r.model, r.protocol, r.baseUrl, r.providerId, r.apiKey].every(v => v === undefined), 'Use either a saved profile or inline connection settings.');
 export const removeSubagent = z.strictObject({ targets: subagentTargets, removeRules: z.boolean().optional() });
 export const applySubagent = z.strictObject({
   ...subagentFields, targets: subagentTargets, groupId: z.int().positive().optional(), phuketKeyId: provider.shape.phuketKeyId,
   autoCreatePhuketKey: z.boolean().optional(), keepExistingKey: z.boolean().optional(),
-  reasoningEffort: z.enum(['none','low','medium','high','xhigh','max']).optional(), defaultMode: z.enum(['edit','readonly']).optional(),
+  profiles: z.array(profileInput).max(20).refine(uniqueProfileIds, 'Duplicate subagent profile ID.').optional(),
+  reasoningEffort: subagentEffort.optional(), defaultMode: z.enum(['edit','readonly']).optional(),
   enableChunkCompaction: z.boolean().optional(), compactTriggerPct: z.number().int().min(40).max(95).optional(), compactKeepRecentGroups: z.number().int().min(0).max(20).optional(),
-  maxContextTokens: z.int().min(MIN_SUBAGENT_CONTEXT_TOKENS).max(MAX_SUBAGENT_CONTEXT_TOKENS).optional(), allowModelOverride: z.boolean().optional(),
+  maxContextTokens: subagentContext.optional(), allowModelOverride: z.boolean().optional(),
   keyStorage: z.enum(['user-env','mcp-env']).optional(), writeRules: z.boolean().optional(),
   customInstructions: z.string().max(8192).refine(s => !s.includes('PHUKET_SWITCH_SUBAGENT_')).optional(),
-}).refine(r => sourceCount(r) + Number(!!r.providerId) <= 1 && (!r.autoCreatePhuketKey || !!r.groupId), { message: 'Choose one credential source; creating a key requires a group.' });
+}).refine(subagentSource, sourceMessage);
 export const createProvider = provider.superRefine((r, ctx) => {
   if (sourceCount(r) !== 1) ctx.addIssue({ code: 'custom', message: '请选择一种密钥来源。' });
   if (r.autoCreatePhuketKey && !r.phuketGroupId) ctx.addIssue({ code: 'custom', path: ['phuketGroupId'], message: '自动新建密钥需要选择 PhuketAI 分组。' });

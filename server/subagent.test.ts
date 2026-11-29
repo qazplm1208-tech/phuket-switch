@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
 import type { AddressInfo } from 'node:net';
-import { subagentHarnessIds as ids, type SubagentStatus, type SubagentUsageResponse } from '../shared/types.js';
+import { subagentHarnessIds as ids, type SubagentProfileInput, type SubagentStatus, type SubagentUsageResponse } from '../shared/types.js';
+import { PHUKET_BASE_URL } from '../shared/constants.js';
+import { maskApiKey, SwitchDb } from './db.js';
 import { createManagementApp, createRuntime } from './app.js';
 import { subagentPaths } from './configFiles.js';
 import { isRecord } from './common.js';
@@ -72,11 +75,11 @@ test('usage is read-only, projects allowlisted metadata and aggregates cumulativ
     max_context_tokens: 1000000, compactions: 1, chunk_compactions: 2, updated_at: 1710000000, total_input_tokens: 90, total_cached_tokens: 45, total_output_tokens: 15, total_reasoning_tokens: 4,
     files_changed: ['private-file-name'], input_history: [{ content: 'private-history' }], commands_run: [{ command: 'private-command' }], prompt_cache_key: 'private-cache-key' };
   const snapshot = (dir: string, id: string, v: object) => write(path.join(data, dir, id + '.json'), JSON.stringify(v));
-  snapshot('sessions', 'first', { ...session, session_id: 'first' });
+  snapshot('sessions', 'first', { ...session, session_id: 'first', profile: 'analysis' });
   snapshot('sessions', 'legacy', { ...session, session_id: 'legacy', max_context_tokens: undefined, total_input_tokens: 10, total_cached_tokens: 0, total_output_tokens: 5, total_reasoning_tokens: 2, turns: 1, updated_at: 1710000001 });
   snapshot('sessions', 'third', { ...session, session_id: 'third', protocol: 'openai-chat', total_input_tokens: 100, total_cached_tokens: 20, total_output_tokens: 20, total_reasoning_tokens: 1, turns: 2, updated_at: 1710000002 });
   const turn = { input_tokens: 90, cached_tokens: 45, output_tokens: 15, reasoning_tokens: 4, cache_hit_rate_pct: 999 };
-  const w = { worker_id: 'done', worker_name: `review-${previous}`, session_id: 'first', status: 'completed', model: 'sample', api_format: 'openai-responses', steps_used: 2,
+  const w = { profile: 'analysis', worker_id: 'done', worker_name: `review-${previous}`, session_id: 'first', status: 'completed', model: 'sample', api_format: 'openai-responses', steps_used: 2,
     elapsed_s: 1.25, started_at: 1710000020, finished_at: 1710000021.25, error: 'private-error', result: { final_response: 'private-result', log_file: 'private-log-path', usage: turn } };
   snapshot('workers', 'done', w);
   snapshot('workers', 'live', { ...w, worker_id: 'live', started_at: 1710000022, finished_at: null, status: 'running', worker_name: 'sk-fixtureBearer', result: null, usage: { ...turn, input_tokens: 0 } });
@@ -89,13 +92,13 @@ test('usage is read-only, projects allowlisted metadata and aggregates cumulativ
   noSecrets(report, secret, previous, 'sk-fixtureBearer', 'private-file-name', 'private-history', 'private-command', 'private-cache-key', 'private-error', 'private-result', 'private-log-path');
   assert.deepEqual(report.totals, { sessionCount: 3, turns: 7, inputTokens: 200, cachedTokens: 65, outputTokens: 40, reasoningTokens: 7, totalTokens: 240, cacheHitRatePct: 32.5 });
   assert.deepEqual(report.sessions.map(s => s.sessionId), ['third', 'legacy', 'first']);
-  const first = report.sessions[2]; assert.equal(first.cwd, '/project/[REDACTED]'); assert.equal(first.updatedAt, new Date(1710000000000).toISOString());
+  const first = report.sessions[2]; assert.equal(first.profile, 'analysis'); assert.equal(report.sessions[1].profile, null); assert.equal(first.cwd, '/project/[REDACTED]'); assert.equal(first.updatedAt, new Date(1710000000000).toISOString());
   assert.deepEqual([first.lastInputTokens, first.maxContextTokens, first.compactions, first.chunkCompactions, first.filesChangedCount], [81, 1000000, 1, 2, 1]);
   assert.equal(report.sessions[1].maxContextTokens, 128000); assert.equal(report.byModel.length, 2);
   const group = report.byModel.find(r => r.protocol === 'openai-responses'); assert.ok(group);
   assert.deepEqual([group.model, group.sessionCount, group.turns, group.inputTokens, group.cachedTokens, group.cacheHitRatePct], ['sample', 2, 5, 100, 45, 45]);
   assert.deepEqual(report.workers.map(r => r.workerId), ['live', 'done']); assert.equal(report.workers[0].usage?.cacheHitRatePct, 0); assert.equal(report.workers[0].finishedAt, null);
-  assert.deepEqual(report.workers[1], { workerId: 'done', workerName: 'review-[REDACTED]', sessionId: 'first', status: 'completed', model: 'sample', protocol: 'openai-responses', stepsUsed: 2,
+  assert.deepEqual(report.workers[1], { profile: 'analysis', workerId: 'done', workerName: 'review-[REDACTED]', sessionId: 'first', status: 'completed', model: 'sample', protocol: 'openai-responses', stepsUsed: 2,
     elapsedSeconds: 1.25, startedAt: new Date(1710000020000).toISOString(), finishedAt: new Date(1710000021250).toISOString(),
     usage: { inputTokens: 90, cachedTokens: 45, outputTokens: 15, reasoningTokens: 4, totalTokens: 105, cacheHitRatePct: 50 } });
   assert.equal(fs.statSync(file).mtimeMs, before); assert.deepEqual(runtime.db.state('subagent'), config); assert.equal(runtime.db.backups().length, 0);
@@ -144,6 +147,7 @@ test('install writes native shapes, private credentials, bounded Windsurf rules 
     assert.equal(e.ASTRA_BASE_URL, req.baseUrl); assert.equal(e.ASTRA_API_KEY, secret); assert.equal(e.ASTRA_PROTOCOL, req.protocol); assert.equal(e.ASTRA_MODEL, req.model);
     assert.equal(e.ASTRA_DEFAULT_MODE, req.defaultMode); assert.equal(e.ASTRA_ALLOW_MODEL_OVERRIDE, '0'); assert.equal(e.ASTRA_REASONING_EFFORT, 'none'); assert.equal(e.ASTRA_MAX_CONTEXT_TOKENS, '64000');
     assert.deepEqual([e.ASTRA_ALLOW_MODEL_COMPACTION, e.ASTRA_COMPACT_TRIGGER_TOKENS, e.ASTRA_COMPACT_KEEP_RECENT_GROUPS], ['1', '48000', '4']);
+    assert.equal(e.ASTRA_PROFILES_FILE, id === 'antigravity' ? f.pluginProfiles : f.runtimeProfiles); assert.equal(h.installedProfileCount, 0);
     assert.equal(e.ASTRA_DEFAULT_REASONING_EFFORT, req.reasoningEffort); assert.equal(e.PLUGIN_DATA, undefined);
     assert.deepEqual([e.PYTHONUTF8, e.PYTHONIOENCODING, e.PYTHONUNBUFFERED], ['1','utf-8','1']);
     if (id === 'opencode') { assert.deepEqual(v.command, [status.python.executable, '-u', script]); assert.equal(v.type, 'local'); assert.equal(v.enabled, true); }
@@ -160,7 +164,7 @@ test('install writes native shapes, private credentials, bounded Windsurf rules 
   assert.ok(subagentBlock(read(f.windsurfRules))!.length <= 1400); assert.equal(doc(f.desktop3pMcp).mcpServers[name].env.ASTRA_MODEL, req.model);
   assert.equal(fs.existsSync(f.clineMcp), false); assert.equal(read(f.pluginServer), read(bundledScript())); assert.equal(read(f.runtime), read(bundledScript()));
   const manifest = doc(f.pluginManifest);
-  assert.equal(manifest.version, '1.6.1'); assert.equal(manifest.name, name); assert.equal(manifest.mcpConfig, './mcp_config.json');
+  assert.equal(manifest.version, '1.7.0'); assert.equal(manifest.name, name); assert.equal(manifest.mcpConfig, './mcp_config.json');
   assert.deepEqual(manifest.rules, ['./rules/AGENTS.md']); assert.deepEqual(manifest.skills, ['./skills']); assert.ok(manifest.author && manifest.keywords.includes(req.protocol));
   assert.ok(manifest.displayName.includes(req.model) && manifest.description.includes(req.protocol));
   for (const text of [read(f.pluginRules), read(f.pluginSkill)]) {
@@ -169,7 +173,7 @@ test('install writes native shapes, private credentials, bounded Windsurf rules 
     assert.match(text, /max_steps=0 is unlimited/); assert.match(text, /watch_command/); assert.match(text, /end your turn immediately/);
   }
   for (const h of status.harnesses) {
-    for (const tool of ['run_task','spawn_worker','wait_worker','worker_status','compact_session','list_sessions']) assert.ok(h.rulesSnippet.includes(`astra_${tool}`));
+    for (const tool of ['run_task','spawn_worker','wait_worker','worker_status','compact_session','list_sessions','list_profiles']) assert.ok(h.rulesSnippet.includes(`astra_${tool}`));
     assert.ok(h.rulesSnippet.includes('disjoint')); assert.ok(h.rulesSnippet.includes('session_id'));
     assert.match(h.rulesSnippet, /max_steps=0 is unlimited/); assert.match(h.rulesSnippet, /watch_command/);
     assert.match(h.rulesSnippet, /end your turn immediately/); assert.doesNotMatch(h.rulesSnippet, /(?:30|60)[ -]step/i);
@@ -202,9 +206,10 @@ test('switch and remove selected harnesses without modifying other servers, pres
 
 test('legacy subagent rows receive compaction defaults; partial applies keep policy and clamp the runtime trigger', async () => {
   const base = runtime.db.state('subagent');
-  const { enableChunkCompaction, compactTriggerPct, compactKeepRecentGroups, ...legacy } = base;
+  const { enableChunkCompaction, compactTriggerPct, compactKeepRecentGroups, profiles, ...legacy } = base;
   runtime.db.setState('subagent', { ...legacy, model: 'legacy-model' } as typeof base);
   const defaults = (await api('subagent')).config;
+  assert.deepEqual(defaults.profiles, []);
   assert.deepEqual([defaults.enableChunkCompaction, defaults.compactTriggerPct, defaults.compactKeepRecentGroups, defaults.model], [true, 88, 2, 'legacy-model']);
   await api('subagent/apply', { ...req, enableChunkCompaction: false, compactTriggerPct: 40, compactKeepRecentGroups: 0, maxContextTokens: 5712 });
   const status: SubagentStatus = (await api('subagent/apply', { targets: ['codex'], keepExistingKey: true })).status;
@@ -315,7 +320,7 @@ test('saved provider inheritance, real MCP handshake and optional read-only upst
   const applied = await api('subagent/apply', { targets: ['gemini-cli'], providerId: p.id, keyStorage: 'mcp-env' });
   assert.equal(applied.status.config.providerId, p.id); assert.equal(applied.status.config.keySource, 'provider'); assert.equal(applied.status.config.protocol, p.protocol);
   let calls = 0; upstream = async (u, init) => { calls++; assert.equal(String(u), 'https://fixture.invalid/relay/v1beta/models'); assert.equal(new Headers(init?.headers).get('x-goog-api-key'), secret); return json({ models: [] }); };
-  const handshake = await api('subagent/test', {}); assert.equal(handshake.ok, true); assert.equal(calls, 0); assert.equal(handshake.serverVersion, '1.6.1'); assert.equal(handshake.toolsCount, 6); assert.equal(new Set(handshake.tools).size, 6);
+  const handshake = await api('subagent/test', {}); assert.equal(handshake.ok, true); assert.equal(calls, 0); assert.equal(handshake.serverVersion, '1.7.0'); assert.equal(handshake.toolsCount, 7); assert.equal(new Set(handshake.tools).size, 7); assert.ok(handshake.tools.includes('astra_list_profiles'));
   assert.equal(handshake.effectiveModel, p.model); assert.equal(handshake.effectiveProtocol, p.protocol); assert.ok(handshake.pythonExecutable && handshake.pythonVersion);
   const check = await api('subagent/test', { providerId: p.id, testUpstream: true }); assert.equal(check.upstreamOk, true); assert.equal(calls, 1);
   upstream = async () => json({ error: secret }, 403); const denied = await api('subagent/test', { testUpstream: true }); assert.equal(denied.ok, false); assert.equal(denied.upstreamOk, false); noSecrets(denied, secret);
@@ -411,6 +416,212 @@ test('compact template length limits include CRLF, longest model name and option
     if (h.id === 'cursor') assert.ok(subagentBlock(h.rulesSnippet)!.replace(/\r?\n/g, '\r\n').length <= 1740);
     assert.match(h.rulesSnippet, /compact_context\(action="set_limit", max_context_tokens=/); assert.match(h.rulesSnippet, /1,000,000/); assert.match(h.rulesSnippet, /watch_command/);
   }
+});
+
+const profileInput = (id: string, fields: Partial<SubagentProfileInput> = {}): SubagentProfileInput => ({
+  id, name: id, model: `${id}-model`, baseUrl: 'https://profile.invalid/v1', protocol: 'openai-chat', ...fields,
+});
+
+test('cross-group profiles resolve in order, deploy private catalogs, survive partial applies and restore byte-for-byte', async () => {
+  const f = subagentPaths(), targets = ['antigravity','codex','cursor'];
+  const providerKey = randomUUID(), reusedKey = randomUUID(), mintedKey = randomUUID(), manualKey = randomUUID(), disabledKey = randomUUID();
+  const keys = [secret, providerKey, reusedKey, mintedKey, manualKey, disabledKey];
+  const p = runtime.db.createProvider({ name: 'Relay', appType: 'gemini', baseUrl: 'https://relay.invalid', protocol: 'gemini-native', model: 'relay-main',
+    availableModels: ['relay-small','relay-main'], apiKey: providerKey, phuketGroupId: 42, phuketGroupName: 'Team' });
+  const groups = [{ id: 61, name: 'GPT', platform: 'openai', status: 'active', models: [{ name: 'gpt-small' }, { name: 'gpt-denied', operating_access: { allowed: false } }] },
+    { id: 62, name: 'Claude', platform: 'anthropic', status: 'active', models: [{ name: 'claude-new' }] }];
+  const active = { id: 15, name: 'Group A key', group_id: 61, status: 'active', key: reusedKey };
+  const creates: string[] = []; let upstreamReads = 0;
+  runtime.phuket.replaceSession({ token: randomUUID(), account: account({ id: 2, email: 'account@test.invalid' }) });
+  upstream = async (u, init) => {
+    const url = new URL(String(u));
+    if (url.pathname.endsWith('/keys') && init?.method === 'POST') {
+      const request = JSON.parse(String(init.body)); creates.push(request.name); assert.equal(request.group_id, 62);
+      return json({ data: { group_id: 62, status: 'active', id: 16, name: request.name, key: mintedKey } });
+    }
+    upstreamReads++;
+    if (url.pathname.endsWith('/keys')) return json({ data: { items: [{ ...active, id: 14, status: 'inactive' }, active], total: 2 } });
+    return json({ data: /\/(groups\/available|model-plaza)$/.test(url.pathname) ? groups : {} });
+  };
+  const profiles = [
+    profileInput('review', { providerId: p.id, baseUrl: p.baseUrl + '/relay', protocol: 'gemini-native' }),
+    profileInput('reuse', { groupId: 61, baseUrl: PHUKET_BASE_URL + '/v1' }),
+    profileInput('mint', { groupId: 62, baseUrl: PHUKET_BASE_URL, autoCreatePhuketKey: true, protocol: 'anthropic-messages' }),
+    profileInput('manual', { apiKey: manualKey, models: ['alternate','alternate'], reasoningEffort: 'low', maxContextTokens: 24000, notes: `QA ${providerKey}` }),
+    profileInput('disabled', { enabled: false, apiKey: disabledKey }),
+  ];
+  const request = { ...req, targets, profiles, allowModelOverride: true, customInstructions: `Do not repeat ${manualKey}.` };
+  const preview = await api('subagent/preview-diff', request);
+  noSecrets(preview, ...keys); assert.ok(preview.warnings.some((w: string) => /profiles\.json.*0o600/.test(w)));
+  assert.deepEqual(creates, []); assert.deepEqual(runtime.db.state('subagent').profiles, []); assert.equal(runtime.db.backups().length, 0);
+  for (const file of [f.pluginProfiles, f.runtimeProfiles]) {
+    const diff = preview.files.find((row: { path: string }) => row.path === file); assert.equal(diff.before, null);
+    const catalog = JSON.parse(diff.after); assert.ok(catalog.profiles.every((row: { api_key: string }) => row.api_key === '[REDACTED]')); assert.ok(!fs.existsSync(file));
+  }
+  const applied = await api('subagent/apply', request); noSecrets(applied, ...keys); assert.deepEqual(creates, ['phuket-switch-subagent-mint']);
+  const status: SubagentStatus = await api('subagent'); noSecrets(status, ...keys);
+  const [provider, reuse, mint, manual] = status.config.profiles;
+  assert.deepEqual(status.config.profiles.map(p => p.id), profiles.map(p => p.id));
+  assert.deepEqual(status.config.profiles.map(p => p.keySource), ['provider','phuket-group','phuket-group','manual','manual']);
+  assert.ok(status.config.profiles.every(p => !('apiKey' in p))); assert.equal(manual.maskedKey, maskApiKey(manualKey));
+  assert.deepEqual([provider.providerId, provider.groupId, provider.groupName, provider.keyName, provider.models], [p.id, 42, 'Team', p.name, ['review-model','relay-main','relay-small']]);
+  assert.deepEqual([reuse.groupId, reuse.keyId, reuse.keyName, reuse.models], [61, 15, active.name, ['reuse-model','gpt-small']]);
+  assert.deepEqual([mint.groupId, mint.keyId, mint.models, manual.models], [62, 16, ['mint-model','claude-new'], ['manual-model','alternate']]);
+  assert.equal(manual.notes, 'QA [REDACTED]'); assert.ok(status.harnesses.every(h => h.installedProfileCount === (targets.includes(h.id) ? 4 : 0)));
+  const stored = runtime.db.state('subagent').profiles, savedFile = read(f.pluginProfiles);
+  assert.ok(read(f.runtimeProfiles) === savedFile); assert.ok(stored.every((p, i) => p.apiKey === keys[i + 1]));
+  const catalog = doc(f.runtimeProfiles); assert.equal(catalog.version, 1); assert.deepEqual(catalog.default, { name: '默认分组', group_name: '', models: [req.model], notes: '' });
+  noSecrets(catalog, secret, disabledKey); assert.equal(catalog.profiles.length, 4);
+  for (const [i, row] of catalog.profiles.entries()) {
+    const s = stored[i]; assert.ok(row.api_key === s.apiKey); assert.equal(row.enabled, true);
+    assert.deepEqual([row.id, row.name, row.group_name, row.protocol, row.base_url, row.model, row.models, row.reasoning_effort, row.max_context_tokens],
+      [s.id, s.name, s.groupName, s.protocol, s.baseUrl, s.model, s.models, s.reasoningEffort, s.maxContextTokens]);
+  }
+  assert.equal(catalog.profiles[3].notes, 'QA [REDACTED]');
+  for (const file of [f.pluginRules, f.pluginSkill, f.codexRules]) noSecrets(read(file), ...keys);
+  const data = path.join(home, 'profile-usage'); process.env.PLUGIN_DATA = data;
+  write(path.join(data, 'sessions', 'one.json'), JSON.stringify({ session_id: 'one', profile: 'manual', cwd: `/projects/${manualKey}` }));
+  write(path.join(data, 'workers', 'two.json'), JSON.stringify({ worker_id: 'two', profile: 'mint', worker_name: mintedKey }));
+  const usage: SubagentUsageResponse = await api('subagent/usage'); noSecrets(usage, ...keys);
+  assert.deepEqual([usage.sessions[0].profile, usage.sessions[0].cwd, usage.workers[0].profile, usage.workers[0].workerName], ['manual', '/projects/[REDACTED]', 'mint', '[REDACTED]']);
+  for (const file of [f.pluginProfiles, f.runtimeProfiles]) if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  const reads = upstreamReads;
+  await api('subagent/apply', { targets: ['cursor'] }); assert.ok(JSON.stringify(runtime.db.state('subagent').profiles) === JSON.stringify(stored)); assert.equal(upstreamReads, reads);
+  const rotateKey = randomUUID(), next = { targets, profiles: [profileInput('manual', { apiKey: rotateKey, notes: `was ${manualKey}` })] };
+  const rotateDiff = await api('subagent/preview-diff', next); noSecrets(rotateDiff, ...keys, rotateKey);
+  const fileDiff = rotateDiff.files.find((row: { path: string }) => row.path === f.runtimeProfiles);
+  assert.equal(JSON.parse(fileDiff.before).profiles.length, 4); assert.equal(JSON.parse(fileDiff.after).profiles.length, 1);
+  const rotated = await api('subagent/apply', next); noSecrets(rotated, ...keys, rotateKey);
+  const backup = rotated.system.backupId; noSecrets(await api('backups'), ...keys, rotateKey);
+  await api(`backups/${backup}/restore`, {});
+  assert.ok(JSON.stringify(runtime.db.state('subagent').profiles) === JSON.stringify(stored));
+  assert.ok([f.pluginProfiles, f.runtimeProfiles].every(file => read(file) === savedFile));
+  const clear = await api('subagent/apply', { targets, profiles: [] }); assert.deepEqual(clear.status.config.profiles, []); assert.deepEqual(doc(f.runtimeProfiles).profiles, []);
+  await api(`backups/${clear.system.backupId}/restore`, {});
+  await api('subagent/remove', { targets: ['antigravity','codex'] }); assert.ok(!fs.existsSync(f.pluginProfiles) && fs.existsSync(f.runtimeProfiles));
+  const removed = await api('subagent/remove', { targets: ['cursor'] }); assert.ok(!fs.existsSync(f.runtimeProfiles));
+  await api(`backups/${removed.system.backupId}/restore`, {}); assert.ok(read(f.runtimeProfiles) === savedFile);
+  assert.equal((await api('subagent')).harnesses.find((h: { id: string }) => h.id === 'cursor').installedProfileCount, 4);
+  assert.deepEqual(creates, ['phuket-switch-subagent-mint']);
+});
+
+test('a stored profile is bound to its origin; preview can omit a credential but apply cannot', async () => {
+  const targets = ['cursor'], p = profileInput('Manual', { apiKey: randomUUID() }), base = { ...req, targets };
+  await api('subagent/apply', { ...base, profiles: [p] });
+  const { apiKey, ...retain } = p, before = read(subagentPaths().runtimeProfiles), backups = runtime.db.backups().length;
+  for (const route of ['preview-diff','apply']) {
+    const denied = await api(`subagent/${route}`, { targets, profiles: [{ ...retain, id: 'MANUAL', baseUrl: 'https://elsewhere.invalid' }] }, 400);
+    noSecrets(denied, apiKey!); assert.match(denied.error.message, /origin/i);
+  }
+  const absent = profileInput('new'); noSecrets(await api('subagent/preview-diff', { targets, profiles: [absent] }), apiKey!);
+  await api('subagent/apply', { targets, profiles: [absent] }, 400);
+  await api('subagent/apply', { targets, profiles: [{ ...retain, keepExistingKey: false }] }, 400);
+  assert.equal(runtime.db.backups().length, backups); assert.ok(read(subagentPaths().runtimeProfiles) === before);
+  const reused = await api('subagent/apply', { targets, profiles: [{ ...retain, id: 'manual', baseUrl: p.baseUrl + '/beta' }] });
+  assert.equal(reused.status.config.profiles[0].keySource, 'manual'); assert.ok(runtime.db.state('subagent').profiles[0].apiKey === apiKey);
+  const provider = runtime.db.createProvider({ appType: 'codex', name: 'Hosted', protocol: 'openai-responses', baseUrl: p.baseUrl, apiKey: randomUUID() });
+  await api('subagent/apply', { targets, profiles: [{ ...retain, providerId: provider.id, baseUrl: 'https://elsewhere.invalid' }] }, 400);
+  await api('subagent/apply', { targets, profiles: [{ ...p, baseUrl: 'https://elsewhere.invalid', apiKey: randomUUID() }] });
+});
+
+test('extra Phuket key creation waits for all credential, file and interpreter checks', async () => {
+  const key = randomUUID(), f = subagentPaths(); let creates = 0;
+  runtime.phuket.replaceSession({ token: randomUUID(), account: account({ id: 2, email: 'preflight@test.invalid' }) });
+  const group = { id: 61, name: 'GPT', platform: 'openai', status: 'active', models: [] };
+  upstream = async (url, init) => {
+    const route = new URL(String(url)).pathname;
+    if (route.endsWith('/keys') && init?.method === 'POST') { creates++; return json({ data: { ...group, id: 7, group_id: 61, key } }); }
+    return json({ data: /\/(groups\/available|model-plaza)$/.test(route) ? [group] : {} });
+  };
+  const mint = profileInput('mint', { groupId: 61, autoCreatePhuketKey: true, baseUrl: PHUKET_BASE_URL });
+  const body = { ...req, targets: ['antigravity','codex'], profiles: [mint] };
+  await api('subagent/apply', { ...body, profiles: [mint, { ...mint, id: 'other', baseUrl: 'https://elsewhere.invalid' }] }, 400);
+  await api('subagent/apply', { ...body, profiles: [mint, profileInput('needs-key')] }, 400);
+  await api('subagent/apply', { ...body, pythonPath: path.join(home, 'missing', 'python') }, 400);
+  write(f.runtimeProfiles, 'invalid'); await api('subagent/apply', body, 409); fs.unlinkSync(f.runtimeProfiles);
+  const other = path.join(home, 'untouched'); fs.mkdirSync(other); fs.symlinkSync(other, f.runtimeProfiles, process.platform === 'win32' ? 'junction' : 'dir');
+  for (const route of ['preview-diff','apply']) await api('subagent/' + route, body, 409);
+  assert.deepEqual(fs.readdirSync(other), []); assert.ok(!fs.existsSync(f.pluginProfiles)); assert.equal(creates, 0); assert.equal(runtime.db.backups().length, 0);
+});
+
+test('user-env catalogs have no credentials when no extras are enabled; status never reads an untrusted catalog path', async () => {
+  const f = subagentPaths(), targets = ['antigravity','cursor'], disabled = profileInput('off', { enabled: false, apiKey: randomUUID() });
+  process.env.ASTRA_API_KEY = randomUUID();
+  for (const profiles of [[], [disabled]]) {
+    const body = { targets, profiles, keyStorage: 'user-env' };
+    const diff = await api('subagent/preview-diff', body); assert.ok(!diff.warnings.some((w: string) => w.includes('profiles.json')));
+    if (process.platform === 'win32') assert.ok(diff.warnings.some((w: string) => /not written to MCP/.test(w)));
+    await api('subagent/apply', body);
+    for (const file of [f.pluginProfiles, f.runtimeProfiles]) {
+      noSecrets(doc(file), process.env.ASTRA_API_KEY, disabled.apiKey!); assert.doesNotMatch(read(file), /api_key/i); assert.deepEqual(doc(file).profiles, []);
+    }
+  }
+  const enabled = { targets, profiles: [{ ...disabled, enabled: true }] };
+  const preview = await api('subagent/preview-diff', enabled); assert.ok(preview.warnings.some((w: string) => w.includes('profiles.json')));
+  await api('subagent/apply', enabled);
+  const entry = doc(f.cursorMcp); entry.mcpServers[name].env.ASTRA_PROFILES_FILE = path.join(home, 'not-managed.json');
+  write(entry.mcpServers[name].env.ASTRA_PROFILES_FILE, JSON.stringify({ profiles: [{ enabled: true }] })); write(f.cursorMcp, JSON.stringify(entry));
+  const status: SubagentStatus = await api('subagent'); noSecrets(status, disabled.apiKey!, process.env.ASTRA_API_KEY);
+  assert.equal(status.harnesses.find(h => h.id === 'cursor')?.installedProfileCount, 0); assert.equal(status.harnesses.find(h => h.id === 'antigravity')?.installedProfileCount, 1);
+});
+
+test('rules and skill describe free cross-group dispatch and include a bounded, credential-free catalog', async () => {
+  const f = subagentPaths(), audit = profileInput('audit', { name: 'Review team', model: 'lite', models: ['plus'], notes: 'Read only', apiKey: randomUUID() });
+  const build = profileInput('build', { name: 'Build team', protocol: 'anthropic-messages', model: 'build-xl', apiKey: randomUUID() });
+  const hidden = profileInput('unlisted', { enabled: false, apiKey: randomUUID() });
+  const body = { ...req, targets: [...ids], allowModelOverride: true, customInstructions: 'long guidance\r\n'.repeat(200), profiles: [audit, build, hidden] };
+  const status: SubagentStatus = (await api('subagent/apply', body)).status;
+  for (const text of [read(f.pluginRules), read(f.pluginSkill), read(f.codexRules), ...status.harnesses.map(h => h.rulesSnippet)]) {
+    for (const term of ['astra_list_profiles','Free model selection','profile="<id>"','model="<slug>"','astra_run_task','astra_spawn_worker','unique model',
+      'disjoint','--wait-worker','audit','Review team','lite','plus','Read only','build','Build team','build-xl','anthropic-messages']) assert.ok(text.includes(term), term);
+    noSecrets(text, audit.apiKey!, build.apiKey!, hidden.apiKey!, 'unlisted');
+  }
+  for (const h of status.harnesses.filter(h => h.id !== 'antigravity')) {
+    const text = subagentBlock(h.rulesSnippet)!; assert.ok(text.replace(/\r?\n/g, '\r\n').length <= (h.id === 'windsurf' ? 1400 : h.id === 'cursor' ? 1740 : 1800));
+  }
+  const many = Array.from({ length: 20 }, (_, i) => profileInput(`long-${i}`, { apiKey: randomUUID(), models: ['m'.repeat(256)], notes: 'n'.repeat(200) }));
+  const diff = await api('subagent/preview-diff', { ...body, targets: ['windsurf'], profiles: many });
+  const limited = subagentBlock(diff.files.find((r: { path: string }) => r.path === f.windsurfRules).after)!;
+  assert.ok(limited.replace(/\r?\n/g, '\r\n').length <= 1400); assert.match(limited, /Full catalog: astra_list_profiles/);
+});
+
+test('saved profile probes use their own protocol, model, upstream origin and key', async () => {
+  const p = profileInput('Review', { protocol: 'anthropic-messages', baseUrl: 'https://review.invalid/relay', apiKey: randomUUID() });
+  await api('subagent/apply', { ...req, targets: ['codex'], profiles: [p] });
+  let calls = 0; upstream = async (url, init) => {
+    calls++; assert.equal(String(url), 'https://review.invalid/relay/v1/models'); const headers = new Headers(init?.headers);
+    assert.ok(headers.get('x-api-key') === p.apiKey && !headers.has('authorization')); assert.equal(init?.redirect, 'error'); return json({ data: [] });
+  };
+  await api('subagent/test', { profileId: 'missing', testUpstream: true }, 404);
+  await api('subagent/test', { profileId: 'Review', baseUrl: 'https://elsewhere.invalid', testUpstream: true }, 400); assert.equal(calls, 0);
+  const report = await api('subagent/test', { profileId: 'review', testUpstream: true }); noSecrets(report, p.apiKey!, secret);
+  assert.deepEqual([report.ok, report.effectiveProtocol, report.effectiveModel, report.toolsCount, report.upstreamOk, calls], [true, p.protocol, p.model, 7, true, 1]);
+});
+
+test('profile validation rejects ambiguous IDs, oversized input and unsafe per-profile settings before writing', async () => {
+  const p = profileInput('valid', { apiKey: randomUUID() }), patches = [{ id: 'Default' }, { id: 'two/parts' }, { id: 'p'.repeat(65) }, { name: '' }, { name: 'x'.repeat(81) },
+    { notes: 'end\nnext' }, { notes: SUBAGENT_START }, { notes: 'n'.repeat(201) }, { baseUrl: '' }, { baseUrl: 'a'.repeat(4097) }, { protocol: 'shell' }, { model: 'a b' },
+    { models: ['a b'] }, { models: Array(101).fill('valid') }, { maxContextTokens: 5711 }, { maxContextTokens: 1_000_001 }, { reasoningEffort: 'unknown' },
+    { apiKey: 'not printable' }, { providerId: 'same time as apiKey' }, { autoCreatePhuketKey: true, apiKey: undefined }, { unknownSetting: true }];
+  for (const profiles of [...patches.map(patch => [{ ...p, ...patch }]), [p, { ...p, id: 'VALID' }], Array.from({ length: 21 }, (_, i) => ({ ...p, id: `p-${i}` }))]) {
+    noSecrets(await api('subagent/apply', { ...req, targets: ['codex'], profiles }, 400), p.apiKey!);
+  }
+  assert.equal(runtime.db.backups().length, 0); assert.ok(!fs.existsSync(subagentPaths().runtimeProfiles));
+});
+
+test('legacy URLs migrate only within profile base URLs; old backups without profiles still restore', async () => {
+  const legacy = 'https://ai.phuketcore.com', apiKey = randomUUID();
+  const result = await api('subagent/apply', { ...req, targets: ['cursor'], profiles: [profileInput('a', { apiKey, baseUrl: legacy + '/v1', notes: legacy }),
+    profileInput('b', { apiKey, baseUrl: legacy + '.invalid/v2' })] });
+  const other = new SwitchDb();
+  try {
+    const [a,b] = other.state('subagent').profiles;
+    assert.deepEqual([a.baseUrl, a.notes, b.baseUrl], [PHUKET_BASE_URL + '/v1', legacy, legacy + '.invalid/v2']); assert.ok(a.apiKey === apiKey);
+  } finally { other.close(); }
+  const file = path.join(process.env.PHUKET_SWITCH_HOME!, 'backups', result.system.backupId, 'subagent.json'), snapshot = doc(file);
+  snapshot.config.profiles = [{}]; write(file, JSON.stringify(snapshot)); await api(`backups/${result.system.backupId}/restore`, {}, 409);
+  delete snapshot.config.profiles; write(file, JSON.stringify(snapshot)); await api(`backups/${result.system.backupId}/restore`, {});
+  assert.deepEqual(runtime.db.state('subagent').profiles, []); assert.ok(!fs.existsSync(subagentPaths().runtimeProfiles));
 });
 
 test('invalid payloads, malformed JSON and symlinks fail without partial writes or backups', async () => {

@@ -1,30 +1,25 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { allowedGroupModels, canCreateGroupKey, defaultBaseUrlForApp, MAX_SUBAGENT_CONTEXT_TOKENS, MIN_SUBAGENT_CONTEXT_TOKENS, PHUKET_BASE_URL, pickRecommendedModel } from '../shared/constants.js';
-import { type ApplySubagentRequest, type ApplySubagentResult, type RemoveSubagentRequest, type SubagentDiffPreview, type SubagentStatus, type SubagentTestRequest, type SubagentTestResult } from '../shared/types.js';
+import { allowedGroupModels, canCreateGroupKey, defaultBaseUrlForApp, MAX_SUBAGENT_CONTEXT_TOKENS, MIN_SUBAGENT_CONTEXT_TOKENS, MODEL_SLUG, PHUKET_BASE_URL, pickRecommendedModel, providerModelNames } from '../shared/constants.js';
+import type { ApplySubagentRequest, ApplySubagentResult, PhuketGroup, RemoveSubagentRequest, SubagentDiffPreview, SubagentStatus, SubagentTestRequest, SubagentTestResult } from '../shared/types.js';
 import { parseSubagentBase, subagentApiRoot } from '../shared/subagentEndpoint.js';
-import { ApiError, bad, conflict, elapsed, isRecord, now, secretField } from './common.js';
+import { ApiError, bad, elapsed, isRecord, missing, now, secretField } from './common.js';
 import { commitFiles, jsonText, managedText, parseJson, subagentPaths, type Plan } from './configFiles.js';
-import { maskApiKey, type SwitchDb } from './db.js';
+import { maskApiKey, type StoredSubagentConfig as StoredConfig, type StoredSubagentProfile as StoredProfile, type SwitchDb } from './db.js';
 import type { PhuketClient } from './phuketClient.js';
-import { hasAstraUserEnvKey, readAstraUserEnvKey } from './subagentEnvironment.js';
-import { checkUserKeyDestinations, harnessStates, installPlan, uninstallPlan, useUserEnv, type StoredConfig } from './subagentHarnesses.js';
+import { readAstraUserEnvKey } from './subagentEnvironment.js';
+import { checkUserKeyDestinations, harnessStates, installPlan, uninstallPlan, useUserEnv } from './subagentHarnesses.js';
 import { bundledScript, detectPython, handshake } from './subagentPython.js';
 import { redactToml } from './surgicalToml.js';
 import { adaptiveFetch, readBodyBytes } from './upstreamTransport.js';
-import { scrub, secrets } from './subagentRedaction.js';
+import { configKeys, publicConfig, publicStrings, scrub, secrets } from './subagentRedaction.js';
 
+export type { StoredConfig, StoredProfile };
 const mask = '[REDACTED]';
-function publicStrings<T>(value: T, keys: string[]): T {
-  if (typeof value === 'string') return scrub(value, keys) as T;
-  if (Array.isArray(value)) return value.map(v => publicStrings(v, keys)) as T;
-  if (isRecord(value)) return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, publicStrings(v, keys)])) as T;
-  return value;
-}
 function safeJson(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(safeJson);
   if (!isRecord(value)) return value;
-  const publicField = (k: string, v: unknown) => ['ASTRA_KEY_STORAGE', 'keywords'].includes(k) || (['ASTRA_MAX_CONTEXT_TOKENS', 'ASTRA_COMPACT_TRIGGER_TOKENS'].includes(k) && typeof v === 'string' && /^\d{1,7}$/.test(v));
+  const publicField = (k: string, v: unknown) => ['ASTRA_KEY_STORAGE', 'keywords'].includes(k) || (['ASTRA_MAX_CONTEXT_TOKENS', 'ASTRA_COMPACT_TRIGGER_TOKENS'].includes(k) && typeof v === 'string' && /^\d{1,7}$/.test(v)) || (k === 'max_context_tokens' && typeof v === 'number' && Number.isSafeInteger(v));
   return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, (secretField(k) && !publicField(k, v)) || /headers/i.test(k) ? mask : safeJson(v)]));
 }
 function safeFile(file: string, text: string | null, keys: string[]) {
@@ -34,33 +29,41 @@ function safeFile(file: string, text: string | null, keys: string[]) {
   return scrub(sanitized, keys);
 }
 export function getSubagentStatus(db: SwitchDb): SubagentStatus {
-  const c = db.state('subagent'), { apiKey, ...config } = c, python = detectPython(config.pythonPath);
-  const userKey = readAstraUserEnvKey(), keys = secrets(db, userKey ?? '');
-  const status = publicStrings({ config, python, userEnvHasKey: !!userKey, runtimeScriptPath: subagentPaths().runtime, harnesses: harnessStates(c, python.executable ?? 'python', db.state('directBypass'), db.state('directDownload')), updatedAt: now() }, keys);
-  status.config.maskedKey = maskApiKey(apiKey);
-  return status;
+  const c = db.state('subagent'), python = detectPython(c.pythonPath), userKey = readAstraUserEnvKey();
+  const keys = secrets(db, userKey ?? ''), config = publicConfig(c, keys);
+  const harnesses = harnessStates(c, python.executable ?? 'python', db.state('directBypass'), db.state('directDownload'), config);
+  return { config, ...publicStrings({ python, userEnvHasKey: !!userKey, runtimeScriptPath: subagentPaths().runtime, harnesses, updatedAt: now() }, keys) };
 }
 function sameOrigin(base: string, credentialBase: string) {
   const origin = parseSubagentBase(base)?.origin;
   if (!origin || origin !== parseSubagentBase(credentialBase)?.origin) throw bad('Supply a new manual key when changing the provider origin.');
 }
 const resetSource = { keyId: null, keyName: '', providerId: null, groupId: null, groupName: '' };
-async function groupCredential(db: SwitchDb, phuket: PhuketClient, req: ApplySubagentRequest, c: StoredConfig, preview: boolean) {
-  const s = db.state('phuketSession'); if (!s) throw new ApiError(401, 'LOGIN_REQUIRED', 'Sign in to select a Phuket group key.');
+const clampContext = (n: number) => Math.max(MIN_SUBAGENT_CONTEXT_TOKENS, Math.min(MAX_SUBAGENT_CONTEXT_TOKENS, n));
+const validKey = (s: string) => /^[\x21-\x7e]{1,16384}$/.test(s);
+type Connection = StoredConfig | StoredProfile;
+type Selection = Omit<ApplySubagentRequest, 'profiles' | 'targets'>;
+type Resolution = { db: SwitchDb; phuket: PhuketClient; groups?: PhuketGroup[]; keys: string[]; userKey: string | null; pending: (() => Promise<void>)[] | null };
+async function groupCredential(r: Resolution, req: Selection, c: Connection) {
+  const { db, phuket, pending } = r, s = db.state('phuketSession');
+  if (!s) throw new ApiError(401, 'LOGIN_REQUIRED', 'Sign in to select a Phuket group key.');
+  if (req.baseUrl) sameOrigin(req.baseUrl, PHUKET_BASE_URL);
   const keyById = async (id: number) => {
     const k = await phuket.getRawKeyById(s.token, id);
+    r.keys.push(k.key);
     if (k.item.status !== 'active' || (req.groupId !== undefined && req.groupId !== k.item.group_id)) throw bad('The key is not active in the selected group.');
     return k;
   };
   let found = req.phuketKeyId !== undefined ? await keyById(req.phuketKeyId) : null;
   const id = req.groupId ?? found?.item.group_id;
-  const group = (await phuket.getMergedGroups(s.token)).find(g => g.id === id);
+  const group = (r.groups ??= await phuket.getMergedGroups(s.token)).find(g => g.id === id);
   if (!group?.protocol || !group.supportedAppTypes.length) throw bad('Choose an inference group.');
+  const models = allowedGroupModels(group);
   c.protocol = req.protocol ?? group.protocol;
-  c.model = req.model ?? pickRecommendedModel(allowedGroupModels(group), group.protocol) ?? c.model;
+  c.model = req.model ?? pickRecommendedModel(models, group.protocol) ?? c.model;
   c.baseUrl = req.baseUrl ?? defaultBaseUrlForApp(group.supportedAppTypes[0], group);
   sameOrigin(c.baseUrl, PHUKET_BASE_URL);
-  if (!found && !preview && !req.autoCreatePhuketKey) {
+  if (!found && pending && !req.autoCreatePhuketKey) {
     for (let page = 1; page <= 10000; page++) {
       const batch = await phuket.listKeys(s.token, page, 100);
       for (const k of batch.items.filter(k => k.status === 'active' && k.group_id === id)) {
@@ -70,46 +73,108 @@ async function groupCredential(db: SwitchDb, phuket: PhuketClient, req: ApplySub
       if (found || batch.items.length < 100 || page * 100 >= batch.total) break;
     }
   }
-  if (!found && !preview) {
-    if (!canCreateGroupKey(group, s.account.allowed_groups)) throw bad('The account cannot create a key for this group.');
-    found = await phuket.createKey(s.token, { name: 'phuket-switch-subagent', group_id: group.id });
-  }
   Object.assign(c, resetSource, { groupId: group.id, groupName: group.name, keyId: found?.item.id ?? null, keyName: found?.item.name ?? '', keySource: 'phuket-group', apiKey: found?.key ?? mask });
+  if (!found && pending) {
+    if (!canCreateGroupKey(group, s.account.allowed_groups)) throw bad('The account cannot create a key for this group.');
+    pending.push(async () => {
+      const name = 'id' in c ? `phuket-switch-subagent-${c.id}` : 'phuket-switch-subagent';
+      const k = await phuket.createKey(s.token, { name, group_id: group.id });
+      r.keys.push(k.key);
+      if (!validKey(k.key) || k.item.group_id !== group.id || k.item.status !== 'active') throw bad('The new group key is not usable.');
+      Object.assign(c, { keyId: k.item.id, keyName: k.item.name, apiKey: k.key, maskedKey: maskApiKey(k.key) });
+    });
+  }
+  return models;
 }
-async function resolveConfig(db: SwitchDb, phuket: PhuketClient, req: ApplySubagentRequest, preview: boolean) {
-  const old = db.state('subagent');
-  const { targets, providerId, groupId, apiKey, phuketKeyId, autoCreatePhuketKey, keepExistingKey, ...options } = req;
-  const c: StoredConfig = { ...old, ...options, targets: { ...old.targets } };
-  if (req.pythonPath === '') delete c.pythonPath; // Explicitly reset a saved interpreter to automatic detection.
-  if (providerId) {
-    const p = db.provider(providerId);
-    Object.assign(c, resetSource, { providerId, keySource: 'provider', keyName: p.name, apiKey: p.apiKey, groupId: p.phuketGroupId ?? null, groupName: p.phuketGroupName ?? '',
-      baseUrl: req.baseUrl ?? p.baseUrl, model: req.model ?? p.model ?? c.model, protocol: req.protocol ?? p.protocol });
-    sameOrigin(c.baseUrl, p.baseUrl);
-  } else if (apiKey) Object.assign(c, resetSource, { keySource: 'manual', apiKey });
-  else if (phuketKeyId || groupId || autoCreatePhuketKey) await groupCredential(db, phuket, req, c, preview);
-  else if (keepExistingKey !== false && old.apiKey) sameOrigin(c.baseUrl, old.baseUrl);
-  else if (c.keyStorage === 'user-env' && hasAstraUserEnvKey()) {
-    sameOrigin(c.baseUrl, old.baseUrl);
-    Object.assign(c, resetSource, { keySource: 'user-env', apiKey: useUserEnv(c) ? '' : readAstraUserEnvKey()! });
-  } else if (preview) c.apiKey = mask;
-  else throw bad('Choose a provider or supply an API key.');
-  // Old saved configurations could exceed the Python runtime's hard context bounds.
-  c.maxContextTokens = Math.max(MIN_SUBAGENT_CONTEXT_TOKENS, Math.min(MAX_SUBAGENT_CONTEXT_TOKENS, c.maxContextTokens));
-  if (!parseSubagentBase(c.baseUrl) || (c.apiKey && !/^[\x21-\x7e]{1,16384}$/.test(c.apiKey))) throw bad('Invalid subagent connection settings.');
-  c.maskedKey = maskApiKey(c.apiKey); for (const id of targets) c.targets[id] = true;
+async function resolveConnection(r: Resolution, req: Selection, c: Connection, prev?: Connection) {
+  let models: string[] = [];
+  if (req.providerId) {
+    const p = r.db.provider(req.providerId);
+    c.baseUrl = req.baseUrl ?? p.baseUrl; sameOrigin(c.baseUrl, p.baseUrl);
+    Object.assign(c, resetSource, { providerId: p.id, keySource: 'provider', keyName: p.name, apiKey: p.apiKey, groupId: p.phuketGroupId ?? null, groupName: p.phuketGroupName ?? '',
+      model: req.model ?? p.model ?? c.model, protocol: req.protocol ?? p.protocol });
+    models = providerModelNames(p);
+  } else if (req.apiKey !== undefined) Object.assign(c, resetSource, { keySource: 'manual', apiKey: req.apiKey });
+  else if (req.phuketKeyId || req.groupId || req.autoCreatePhuketKey) models = await groupCredential(r, req, c);
+  else if (req.keepExistingKey !== false && prev?.apiKey) {
+    sameOrigin(c.baseUrl, prev.baseUrl);
+    const { keyId, keyName, providerId, groupId, groupName, keySource, apiKey } = prev;
+    Object.assign(c, { keyId, keyName, providerId, groupId, groupName, keySource, apiKey });
+    if ('models' in prev) models = prev.models;
+  } else if ('keyStorage' in c && c.keyStorage === 'user-env' && r.userKey && prev) {
+    sameOrigin(c.baseUrl, prev.baseUrl);
+    Object.assign(c, resetSource, { keySource: 'user-env', apiKey: useUserEnv(c) ? '' : r.userKey });
+  } else if (!r.pending) Object.assign(c, resetSource, { keySource: 'manual', apiKey: mask });
+  else throw bad('Choose a provider or supply an API key for each subagent connection.');
+  if (!parseSubagentBase(c.baseUrl) || (!validKey(c.apiKey) && !(c.keySource === 'user-env' && !c.apiKey))) throw bad('Invalid subagent connection settings.');
+  c.maskedKey = maskApiKey(c.apiKey);
+  return models;
+}
+async function resolveConfig(r: Resolution, req: ApplySubagentRequest) {
+  const old = r.db.state('subagent');
+  const { targets, profiles, providerId, groupId, apiKey, phuketKeyId, autoCreatePhuketKey, keepExistingKey, ...options } = req;
+  const c: StoredConfig = { ...old, ...options, targets: { ...old.targets }, profiles: old.profiles ?? [] };
+  if (req.pythonPath === '') delete c.pythonPath;
+  c.maxContextTokens = clampContext(c.maxContextTokens);
+  await resolveConnection(r, req, c, old);
+  if (profiles !== undefined) {
+    c.profiles = [];
+    for (const input of profiles) {
+      const { id, name, protocol, baseUrl, model, notes } = input, prev = old.profiles.find(p => p.id.toLowerCase() === id.toLowerCase());
+      const p: StoredProfile = { ...resetSource, id, name, enabled: input.enabled ?? true, protocol, baseUrl, model, models: [], keySource: 'manual', apiKey: '', maskedKey: '',
+        reasoningEffort: input.reasoningEffort ?? c.reasoningEffort, maxContextTokens: clampContext(input.maxContextTokens ?? c.maxContextTokens), ...(notes !== undefined ? { notes } : {}) };
+      const models = await resolveConnection(r, input, p, prev);
+      p.models = [...new Set([p.model, ...(input.models ?? models).filter(m => MODEL_SLUG.test(m))])];
+      c.profiles.push(p);
+    }
+  }
+  for (const id of targets) c.targets[id] = true;
   return c;
 }
-function planFor(db: SwitchDb, req: ApplySubagentRequest, c: StoredConfig, preview: boolean) {
+function planFor(db: SwitchDb, req: ApplySubagentRequest, c: StoredConfig, preview: boolean, keys: string[]) {
   const python = detectPython(c.pythonPath);
   if (!preview && !python.meetsMinimum) throw bad(python.error!);
-  const plan = installPlan(req.targets, c, python.executable ?? 'python', fs.readFileSync(bundledScript(), 'utf8'), db.state('directBypass'), db.state('directDownload'));
+  const plan = installPlan(req.targets, c, python.executable ?? 'python', fs.readFileSync(bundledScript(), 'utf8'), db.state('directBypass'), db.state('directDownload'), keys);
   if (useUserEnv(c)) checkUserKeyDestinations(c.baseUrl, plan, !!c.apiKey);
   return plan;
 }
+async function prepare(db: SwitchDb, phuket: PhuketClient, req: ApplySubagentRequest, preview: boolean) {
+  const userKey = readAstraUserEnvKey(), keys = secrets(db, [userKey ?? '', req.apiKey ?? '', ...(req.profiles ?? []).map(p => p.apiKey ?? '')]);
+  const r: Resolution = { db, phuket, userKey, keys, pending: preview ? null : [] };
+  try {
+    const c = await resolveConfig(r, req);
+    const displaySafePlan = () => {
+      const all = secrets(db, [...keys, ...configKeys(c)]);
+      // Do not retain credentials quoted in display text: after a rotation a later GET no longer knows the old key.
+      c.keyName = scrub(c.keyName, all); c.groupName = scrub(c.groupName, all);
+      if (c.customInstructions) c.customInstructions = scrub(c.customInstructions, all);
+      if (req.profiles !== undefined) for (const p of c.profiles) {
+        p.name = scrub(p.name, all).slice(0, 80); p.keyName = scrub(p.keyName, all); p.groupName = scrub(p.groupName, all);
+        if (p.notes) p.notes = scrub(p.notes, all).slice(0, 200);
+      }
+      return { c, plan: planFor(db, req, c, preview, all), keys: all };
+    };
+    const prepared = displaySafePlan();
+    if (r.pending?.length) {
+      // Validate every destination (including output-only files) and the interpreter before minting even the first key.
+      const f = subagentPaths();
+      for (const file of prepared.plan.keys()) {
+        const before = managedText(file);
+        if (file === f.pluginProfiles || file === f.runtimeProfiles) parseJson(before);
+      }
+      for (const create of r.pending) await create();
+      return displaySafePlan();
+    }
+    return prepared;
+  } catch (e) {
+    if (e instanceof ApiError) { const all = secrets(db, keys); throw new ApiError(e.status, scrub(e.code, all), scrub(e.message, all)); }
+    throw e;
+  }
+}
 export async function previewSubagent(db: SwitchDb, phuket: PhuketClient, req: ApplySubagentRequest): Promise<SubagentDiffPreview> {
-  const c = await resolveConfig(db, phuket, req, true), plan = planFor(db, req, c, true), keys = secrets(db, c.apiKey);
-  const warnings = useUserEnv(c) ? ['ASTRA_API_KEY is not written to MCP files. Restart the harness after changing Windows user environment variables.'] : ['Selected MCP configurations will contain an API key.'];
+  const { c, plan, keys } = await prepare(db, phuket, req, true);
+  const warnings = useUserEnv(c) ? ['The default ASTRA_API_KEY is not written to MCP files. Restart the harness after changing Windows user environment variables.'] : ['Selected MCP configurations will contain the default API key.'];
+  if (c.profiles.some(p => p.enabled)) warnings.push('Enabled extra profiles store their API keys in profiles.json (mode 0o600), including in user-env mode.');
   if (!detectPython(c.pythonPath).meetsMinimum) warnings.push('Python 3.10 or later is required to apply.');
   return { files: [...plan].map(([file, after]) => ({ path: file, before: safeFile(file, managedText(file), keys), after: safeFile(file, after?.toString() ?? null, keys) })), warnings };
 }
@@ -121,13 +186,8 @@ function commit(db: SwitchDb, c: StoredConfig, plan: Plan, reason: string, write
   return { system, status: getSubagentStatus(db) };
 }
 export async function applySubagent(db: SwitchDb, phuket: PhuketClient, req: ApplySubagentRequest): Promise<ApplySubagentResult> {
-  // Validate files and interpreter before a potentially irreversible remote key creation.
-  if ((req.groupId || req.autoCreatePhuketKey) && !req.phuketKeyId && !req.apiKey && !req.providerId) {
-    const preflight = planFor(db, req, { ...db.state('subagent'), pythonPath: req.pythonPath ?? db.state('subagent').pythonPath }, false);
-    for (const file of preflight.keys()) managedText(file);
-  }
-  const c = await resolveConfig(db, phuket, req, false);
-  return commit(db, c, planFor(db, req, c, false), 'Apply subagent', true);
+  const { c, plan } = await prepare(db, phuket, req, false);
+  return commit(db, c, plan, 'Apply subagent', true);
 }
 export function removeSubagent(db: SwitchDb, req: RemoveSubagentRequest): ApplySubagentResult {
   const c = db.state('subagent'), plan = uninstallPlan(req.targets, req.removeRules !== false, c);
@@ -135,9 +195,12 @@ export function removeSubagent(db: SwitchDb, req: RemoveSubagentRequest): ApplyS
   return commit(db, c, plan, 'Remove subagent');
 }
 export async function testSubagent(db: SwitchDb, req: SubagentTestRequest, send: typeof fetch = fetch): Promise<SubagentTestResult> {
-  const start = performance.now(), c = db.state('subagent'), p = req.providerId ? db.provider(req.providerId) : null;
-  const model = req.model ?? p?.model ?? c.model, protocol = req.protocol ?? p?.protocol ?? c.protocol;
-  const python = detectPython(req.pythonPath ?? c.pythonPath), base = req.baseUrl ?? p?.baseUrl ?? c.baseUrl;
+  const start = performance.now(), c = db.state('subagent');
+  const profile = req.profileId ? c.profiles.find(p => p.id.toLowerCase() === req.profileId!.toLowerCase()) : null;
+  if (req.profileId && !profile) throw missing('Subagent profile');
+  const selected = profile ?? (req.providerId ? db.provider(req.providerId) : c);
+  const model = profile?.model ?? req.model ?? selected.model ?? c.model, protocol = profile?.protocol ?? req.protocol ?? selected.protocol;
+  const python = detectPython(req.pythonPath ?? c.pythonPath), base = profile?.baseUrl ?? req.baseUrl ?? selected.baseUrl;
   const parsedBase = parseSubagentBase(base);
   if (!parsedBase) throw bad('Invalid subagent API base URL.');
   const result: SubagentTestResult = { ok: false, latencyMs: 0, pythonExecutable: python.executable, pythonVersion: python.version, serverVersion: null, toolsCount: 0, tools: [], effectiveModel: model, effectiveProtocol: protocol, testedAt: now() };
@@ -148,10 +211,10 @@ export async function testSubagent(db: SwitchDb, req: SubagentTestRequest, send:
     Object.assign(result, { tools, toolsCount: tools.length, serverVersion: version, handshakeLatencyMs: elapsed(handshakeStart), ok: true });
   } catch { result.error = 'The bundled Python server did not complete its MCP handshake.'; }
   if (req.testUpstream) {
-    const key = req.apiKey ?? p?.apiKey ?? (c.apiKey || (c.keyStorage === 'user-env' ? readAstraUserEnvKey() : null));
+    const key = profile?.apiKey ?? req.apiKey ?? (selected.apiKey || (selected === c && c.keyStorage === 'user-env' ? readAstraUserEnvKey() : null));
     result.upstreamOk = null;
     if (key) {
-      if (!req.apiKey) sameOrigin(base, p?.baseUrl ?? c.baseUrl);
+      if (!req.apiKey) sameOrigin(base, selected.baseUrl);
       const modelsUrl = subagentApiRoot(parsedBase, protocol) + '/models';
       const headers = new Headers(protocol === 'gemini-native' ? { 'x-goog-api-key': key } : protocol === 'anthropic-messages' ? { 'x-api-key': key, 'anthropic-version': '2023-06-01' } : { authorization: `Bearer ${key}` });
       try {

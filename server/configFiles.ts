@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { AppType, DirectDownloadConfig, SubagentConfig, SystemApplyResult } from '../shared/types.js';
-import { directDownloadConfig } from './validation.js';
+import type { AppType, DirectDownloadConfig, SystemApplyResult } from '../shared/types.js';
+import { directDownloadConfig, storedSubagentProfiles } from './validation.js';
 import { readAstraUserEnvKey, writeAstraUserEnvKey } from './subagentEnvironment.js';
 import { agyEnvNote, readAgyEnv, validAgyEnv, writeAgyEnv, type AgyEnv } from './agyEnvironment.js';
-import type { SwitchDb } from './db.js';
+import type { StoredSubagentConfig, SwitchDb } from './db.js';
 import { assertNotCcSwitch, conflict, getDataDir, getUserHome, isRecord, missing, now, notApplied } from './common.js';
 
 export const CLAUDE_DESKTOP_PROFILE_ID = '00000000-0000-4000-8000-000000157220';
@@ -30,6 +30,7 @@ export function subagentPaths() {
   const plugin = (...p: string[]) => at('.gemini', 'config', 'plugins', 'gpt-astra-subagent', ...p);
   const runtime = (name: string) => at('.phuket-switch', 'subagent', 'server', name);
   return {
+    runtimeProfiles: runtime('profiles.json'), pluginProfiles: plugin('server', 'profiles.json'),
     runtime: runtime('astra_mcp_server.py'), runtimeDirectDns: runtime('direct_dns.py'), runtimeDirectNet: runtime('direct_net.py'),
     pluginDirectDns: plugin('server', 'direct_dns.py'), pluginDirectNet: plugin('server', 'direct_net.py'),
     pluginManifest: plugin('plugin.json'), pluginMcp: plugin('mcp_config.json'), pluginRules: plugin('rules', 'AGENTS.md'),
@@ -94,7 +95,7 @@ function atomicWrite(file: string, content: Buffer | null) {
   finally { fs.rmSync(tmp, { force: true }); }
 }
 type AgySnapshot = { bindings: Record<string, string>; env?: AgyEnv };
-type SubagentSnapshot = { config: SubagentConfig & { apiKey: string }; userKey?: string | null };
+type SubagentSnapshot = { config: StoredSubagentConfig; userKey?: string | null };
 type DownloadSnapshot = { config: DirectDownloadConfig };
 export type Plan = Map<string, string | Buffer | null> & { antigravity?: AgySnapshot; subagent?: SubagentSnapshot; directDownload?: DownloadSnapshot };
 type Original = { file: string; content: Buffer | null };
@@ -173,6 +174,8 @@ export function readBackupPlan(db: SwitchDb, id: string) {
   if (fs.existsSync(subFile)) {
     const sub = parseJson(textFile(subFile));
     if (!isRecord(sub.config) || typeof sub.config.apiKey !== 'string' || !isRecord(sub.config.targets) || !(sub.userKey == null || typeof sub.userKey === 'string')) throw conflict('Incomplete subagent backup.');
+    if (sub.config.profiles === undefined) sub.config.profiles = []; // Legacy snapshot.
+    if (!storedSubagentProfiles.safeParse(sub.config.profiles).success) throw conflict('Invalid subagent profiles in backup.');
     plan.subagent = sub as SubagentSnapshot;
   }
   const downloadFile = path.join(dir, 'direct-download.json');

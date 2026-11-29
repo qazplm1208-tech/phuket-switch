@@ -2,8 +2,15 @@
   .subagent-footer { flex-wrap: wrap; }
   .subagent-footer .actions { margin-left: auto; }
 }
+@media (max-width: 920px) {
+  .subagent-profile-head { grid-template-columns: auto minmax(0,1fr); align-items: baseline; }
+  .subagent-profile-actions { grid-column: 2; }
+  .subagent-profiles .section-head { flex-wrap: wrap; }
+}
 @media (max-width: 760px) {
   .subagent-panel { padding: 12px; }
+  .subagent-profile-body .form-grid { grid-template-columns: minmax(0,1fr); }
+  .subagent-pool-mode .spread { align-items: flex-start; }
   .subagent-panel .section-head { flex-wrap: wrap; }
   .subagent-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .subagent-harness { grid-template-columns: minmax(0,1fr) auto; gap: 5px; }

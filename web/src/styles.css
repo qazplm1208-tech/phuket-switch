@@ -39,6 +39,23 @@
 .subagent-advanced { display: grid; gap: 12px; }
 .subagent-path { display: block; font-family: var(--mono); }
 .subagent-target-count { margin-top: -8px; }
+.subagent-profiles { min-width: 0; }
+.subagent-pool-mode { display: grid; gap: 6px; padding: 10px 12px; border-inline-start: 2px solid var(--accent); background: var(--soft); border-radius: 4px; }
+.subagent-pool-mode b { font-weight: 600; }
+.subagent-pool-mode small, .subagent-profile-info small { color: var(--muted); }
+.subagent-profiles .actions { flex-wrap: wrap; }
+.subagent-profile-list { display: grid; list-style: none; margin: 0; padding: 0; }
+.subagent-profile-card { min-width: 0; padding-block: 10px; border-top: 1px solid var(--divider); }
+.subagent-profile-card:last-child { padding-bottom: 0; }
+.subagent-profile-head { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: 8px 10px; }
+.subagent-profile-info { display: grid; min-width: 0; gap: 3px; overflow-wrap: anywhere; }
+.subagent-profile-info .badge { min-width: 0; max-width: 100%; white-space: normal; }
+.subagent-profile-info .badge code { min-width: 0; overflow-wrap: anywhere; }
+.subagent-profile-key { display: inline-flex; align-items: center; gap: 4px; }
+.subagent-profile-body { margin-top: 12px; padding: 12px 0 2px; border-top: 1px dashed var(--divider); }
+.subagent-profile-body .form-grid { align-items: start; }
+.subagent-profile-body .form-grid > div { min-width: 0; }
+.subagent-profile-card .subagent-result { margin-top: 10px; }
 .subagent-harnesses { list-style: none; margin: 0; padding: 0; }
 .subagent-harness { display: grid; grid-template-columns: minmax(145px,auto) minmax(0,1fr) auto; align-items: center; gap: 3px 12px; padding: 9px 0; border-top: 1px solid var(--divider); }
 .subagent-target-name { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }

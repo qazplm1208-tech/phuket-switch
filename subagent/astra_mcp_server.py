@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -33,7 +34,7 @@ import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from urllib.parse import quote, urlsplit, urlunsplit
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +43,7 @@ from typing import Any
 # ---------------------------------------------------------------------------
 
 SERVER_NAME = "gpt-astra-subagent"
-SERVER_VERSION = "1.6.1"
+SERVER_VERSION = "1.7.0"
 DEFAULT_MODEL = os.environ.get("ASTRA_MODEL", "gpt-6.2-astra").strip() or "gpt-6.2-astra"
 LOCKED_MODEL = DEFAULT_MODEL  # v1.2 import/patch compatibility
 _STARTUP_MODEL = DEFAULT_MODEL
@@ -125,9 +126,9 @@ def _validate_model(value: str) -> str:
     return value
 
 
-def _requested_model(value: str) -> str:
+def _requested_model(value: str, current: str | None = None) -> str:
     model = _validate_model(value)
-    if not ALLOW_MODEL_OVERRIDE and model != _default_model():
+    if not ALLOW_MODEL_OVERRIDE and model != (_default_model() if current is None else current):
         raise ValueError("Model overrides are disabled.")
     return model
 
@@ -196,6 +197,199 @@ def resolve_api_key() -> str:
         "ASTRA_API_KEY is not configured. Set ASTRA_API_KEY in the server environment "
         "or in mcp_config.json env."
     )
+
+
+# ---------------------------------------------------------------------------
+# Named subagent profiles
+# ---------------------------------------------------------------------------
+
+_PROFILE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_MAX_PROFILES_BYTES = 2 * 1024 * 1024
+_profiles_lock = threading.Lock()
+_profiles_cache = None  # Only the current file generation; don't retain obsolete credentials.
+
+
+def _validate_api_key(value: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[\x21-\x7e]{1,16384}", value):
+        raise ValueError("Invalid API key format.")
+    return value
+
+
+@dataclass(frozen=True)
+class SubagentProfile:
+    id: str
+    name: str
+    group_name: str
+    protocol: str
+    base_url: str
+    default_model: str
+    models: tuple[str, ...]
+    reasoning_effort: str
+    max_context_tokens: int
+    notes: str
+    _api_key: str | None = field(default=None, repr=False)
+
+    @property
+    def api_key(self) -> str:
+        # Discovery, offline maintenance and other groups don't need a default key.
+        return _validate_api_key(resolve_api_key() if self.is_default else self._api_key)
+
+    @property
+    def is_default(self) -> bool:
+        return self.id == "default"
+
+
+def _public_profile(p: SubagentProfile) -> dict:
+    return {"id": p.id, "name": p.name, "group_name": p.group_name, "protocol": p.protocol,
+            "base_url": p.base_url, "default_model": p.default_model, "models": list(p.models),
+            "reasoning_effort": p.reasoning_effort, "max_context_tokens": p.max_context_tokens,
+            "notes": p.notes, "is_default": p.is_default}
+
+
+def _profile_models(models, model: str) -> tuple[str, ...]:
+    if not isinstance(models, list):
+        raise ValueError("Expected a models array.")
+    return tuple(dict.fromkeys([*map(_validate_model, models), model]))
+
+
+def _profile_text(value) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Expected profile metadata to be text.")
+    return value.strip()
+
+
+def _extra_profile(entry: dict) -> SubagentProfile:
+    pid = entry["id"]
+    if not isinstance(pid, str) or not _PROFILE_ID.fullmatch(pid) or pid.casefold() == "default":
+        raise ValueError("Invalid profile ID.")
+    model = _validate_model(entry["model"])
+    protocol = entry["protocol"]
+    base = entry.get("base_url", entry.get("baseUrl"))
+    build_api_url(base, protocol, model)
+    key = _validate_api_key(entry.get("api_key", entry.get("apiKey")))
+    effort = entry.get("reasoning_effort", entry.get("reasoningEffort", DEFAULT_EFFORT))
+    cap = entry.get("max_context_tokens", entry.get("maxContextTokens", MAX_CONTEXT_TOKENS))
+    if effort not in VALID_EFFORTS or type(cap) is not int:
+        raise ValueError("Invalid profile effort or context limit.")
+    name = _profile_text(entry.get("name", pid)) or pid
+    group = _profile_text(entry.get("group_name", entry.get("groupName", name))) or name
+    return SubagentProfile(pid, name, group, protocol, base.rstrip("/"), model, _profile_models(entry.get("models", []), model),
+                           effort, max(MIN_CONTEXT_TOKENS, min(cap, HARD_CONTEXT_TOKENS)), _profile_text(entry.get("notes", "")), key)
+
+
+def _parse_profile_config(data: bytes | str) -> tuple[dict, tuple[SubagentProfile, ...]]:
+    try:
+        obj = json.loads(data)
+    except (ValueError, RecursionError):
+        raise ValueError("Invalid profiles JSON.") from None
+    if not isinstance(obj, dict) or obj.get("version", 1) != 1 or not isinstance(obj.get("profiles", []), list):
+        raise ValueError("Expected a version 1 profiles object with a profiles array.")
+    defaults = obj.get("default", {})
+    if not isinstance(defaults, dict):
+        raise ValueError("Expected an object for default profile metadata.")
+    extras = {}
+    for i, entry in enumerate(obj.get("profiles", [])):
+        try:
+            if not isinstance(entry, dict) or type(entry.get("enabled", True)) is not bool:
+                raise ValueError("Invalid profile entry.")
+            if not entry.get("enabled", True):
+                continue
+            profile = _extra_profile(entry)
+            pid = profile.id.casefold()
+            if pid in extras:
+                raise ValueError("Duplicate profile ID.")
+            extras[pid] = profile
+        except (KeyError, TypeError, ValueError):
+            # Neither fields nor exception text are safe: malformed values can contain credentials.
+            _log_stderr(f"Skipping invalid or duplicate profiles[{i}].")
+    return {k: defaults[k] for k in ("name", "group_name", "groupName", "models", "notes") if k in defaults}, tuple(extras.values())
+
+
+def _open_profiles_leaf(path: str, flags: int) -> int:
+    if os.name != "nt":
+        return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+    # O_NOFOLLOW isn't available on Windows. Open the reparse point itself if the
+    # leaf was swapped after lstat, allowing Phuket Switch to atomically replace it.
+    import _winapi
+    import msvcrt
+    handle = _winapi.CreateFile(path, _winapi.GENERIC_READ, 7, 0, _winapi.OPEN_EXISTING, 0x00200000, 0)
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        _winapi.CloseHandle(handle)
+        raise
+
+
+def _check_profiles_stat(st) -> None:
+    if not stat.S_ISREG(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("ASTRA_PROFILES_FILE must be a regular file, not a symlink.")
+    if st.st_size > _MAX_PROFILES_BYTES:
+        raise ValueError("ASTRA_PROFILES_FILE exceeds the 2 MiB limit.")
+
+
+def _file_profile_config(raw_path: str):
+    global _profiles_cache
+    path = Path(raw_path).expanduser()
+    path = path.parent.resolve() / path.name  # Canonical cache key without resolving the leaf.
+    with _profiles_lock:
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            return None
+        _check_profiles_stat(st)  # Check even on a cache hit (including dangling links).
+        stamp = (path, st.st_mtime_ns, st.st_size)
+        if _profiles_cache is not None and _profiles_cache[0] == stamp:
+            return _profiles_cache[1]
+        with open(path, "rb", opener=_open_profiles_leaf) as f:
+            st = os.fstat(f.fileno())
+            _check_profiles_stat(st)
+            data = f.read(st.st_size)
+            after = os.fstat(f.fileno())
+            if after.st_mtime_ns != st.st_mtime_ns or after.st_size != len(data):
+                raise ValueError("ASTRA_PROFILES_FILE changed during the read; retry.")
+        config = _parse_profile_config(data)
+        _profiles_cache = ((path, st.st_mtime_ns, st.st_size), config)
+        return config
+
+
+def _profile_config():
+    """Prefer the file if present. Only a missing/unset file falls back to inline JSON."""
+    path = os.environ.get("ASTRA_PROFILES_FILE")
+    if path:
+        try:
+            config = _file_profile_config(path)
+        except (OSError, RuntimeError):
+            raise ValueError("Cannot read ASTRA_PROFILES_FILE.") from None
+        if config is not None:
+            return config
+    inline = os.environ.get("ASTRA_PROFILES_JSON")
+    if inline:
+        if len(inline.encode("utf-8")) > _MAX_PROFILES_BYTES:
+            raise ValueError("ASTRA_PROFILES_JSON exceeds the 2 MiB limit.")
+        return _parse_profile_config(inline)
+    return {}, ()
+
+
+def _load_profiles() -> dict[str, SubagentProfile]:
+    meta, extras = _profile_config()
+    model = _validate_model(_default_model())
+    build_api_url(DEFAULT_BASE_URL, DEFAULT_PROTOCOL, model)
+    # File/inline default metadata takes precedence over the corresponding env hints.
+    name = _profile_text(meta.get("name", os.environ.get("ASTRA_DEFAULT_PROFILE_NAME", ""))) or "default"
+    group = _profile_text(meta.get("group_name", meta.get("groupName", os.environ.get("ASTRA_DEFAULT_GROUP_NAME", "")))) or name
+    models = meta.get("models", [])
+    if "models" not in meta and (raw := os.environ.get("ASTRA_DEFAULT_MODELS", "").strip()):
+        try:
+            models = json.loads(raw) if raw.startswith("[") else [s.strip() for s in raw.split(",") if s.strip()]
+        except (ValueError, RecursionError):
+            raise ValueError("Invalid ASTRA_DEFAULT_MODELS.") from None
+    default = SubagentProfile("default", name, group, DEFAULT_PROTOCOL, DEFAULT_BASE_URL, model,
+                              _profile_models(models, model), DEFAULT_EFFORT, MAX_CONTEXT_TOKENS, _profile_text(meta.get("notes", "")))
+    return {p.id.casefold(): p for p in (default, *extras)}
+
+
+def astra_list_profiles() -> dict:
+    return {"profiles": [_public_profile(p) for p in _load_profiles().values()]}
 
 
 def _find_shell() -> list[str]:
@@ -413,6 +607,9 @@ class ToolExecutor:
     def _resolve_path(self, raw_path: str) -> Path:
         p = Path(raw_path)
         target = p.resolve() if p.is_absolute() else (self.root / p).resolve()
+        profile_file = os.environ.get("ASTRA_PROFILES_FILE")
+        if profile_file and target == Path(profile_file).expanduser().resolve():
+            raise PermissionError("Access denied to private profile configuration.")
         if target.is_relative_to(self.root):
             if any(part.lower() in PROTECTED_NAMES for part in target.relative_to(self.root).parts):
                 raise PermissionError("Access denied to protected workspace data.")
@@ -715,7 +912,7 @@ class ToolExecutor:
         t0 = time.time()
         popen_kwargs: dict[str, Any] = {
             "cwd": str(work_dir),
-            "env": {k: v for k, v in os.environ.items() if k.upper() != "ASTRA_API_KEY"},
+            "env": {k: v for k, v in os.environ.items() if k.upper() not in ("ASTRA_API_KEY", "ASTRA_PROFILES_JSON", "ASTRA_PROFILES_FILE")},
             "stdin": subprocess.DEVNULL,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
@@ -919,9 +1116,18 @@ def _context_length_detail(detail: str) -> bool:
     ))
 
 
-def _api_request(protocol, model, payload, logger, cache_key=None):
-    url = build_api_url(DEFAULT_BASE_URL, protocol, model)
-    key = resolve_api_key()
+def _echoes_api_key(value, key: str) -> bool:
+    if isinstance(value, str):
+        # For very short test/local keys, a substring inside an ordinary word is not an echoed token.
+        return key in value and (len(key) >= 8 or re.search(r"(?<!\w)" + re.escape(key) + r"(?!\w)", value) is not None)
+    if isinstance(value, dict):
+        return any(_echoes_api_key(v, key) for v in value.values())
+    return isinstance(value, list) and any(_echoes_api_key(v, key) for v in value)
+
+
+def _api_request(protocol, model, payload, logger, cache_key=None, *, base_url: str | None = None, api_key: str | None = None):
+    url = build_api_url(DEFAULT_BASE_URL if base_url is None else base_url, protocol, model)
+    key = _validate_api_key(resolve_api_key() if api_key is None else api_key)
     header = {"anthropic-messages": "x-api-key", "gemini-native": "x-goog-api-key"}.get(protocol, "Authorization")
     req = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), method="POST",
                                  headers={"Content-Type": "application/json", "User-Agent": f"{SERVER_NAME}/{SERVER_VERSION}",
@@ -931,9 +1137,15 @@ def _api_request(protocol, model, payload, logger, cache_key=None):
         req.add_unredirected_header("session_id", cache_key)
     if protocol == "anthropic-messages":
         req.add_header("anthropic-version", "2023-06-01")
+    def exchange():
+        result = _exchange(req, protocol, model, logger)
+        if _echoes_api_key(result, key):
+            raise RuntimeError("Upstream echoed the request credential; response discarded.")
+        return result
+
     event = _cancel_event.get()
     if event is None:
-        return _exchange(req, protocol, model, logger)
+        return exchange()
 
     # urllib cannot cancel a blocked connect/read portably. Isolate the transport,
     # never session mutation or tool execution. Late data is discarded. Limit
@@ -944,7 +1156,7 @@ def _api_request(protocol, model, payload, logger, cache_key=None):
     def read_response():
         try:
             with _cancel_scope(event):
-                future.set_result(_exchange(req, protocol, model, logger))
+                future.set_result(exchange())
         except BaseException as exc:
             future.set_exception(exc)
         finally:
@@ -1031,19 +1243,22 @@ def _exchange(req, protocol, model, logger):
 
 
 def call_astra_responses_api(input_items, instructions="", tools=None, reasoning_effort=DEFAULT_EFFORT,
-                             prompt_cache_key=None, *, logger=None, model: str | None = None):
+                             prompt_cache_key=None, *, logger=None, model: str | None = None,
+                             base_url: str | None = None, api_key: str | None = None):
     model = _default_model() if model is None else model
     # Never send `instructions`: the Phuket gateway supplies its own native Codex system prompt.
     history = [{"role": "developer", "content": instructions}, *input_items] if instructions else input_items
     payload = {"model": model, "store": False, "stream": True, "input": history, "tools": tools or []}
     if prompt_cache_key:
         payload["prompt_cache_key"] = prompt_cache_key
-    if _uses_phuket_client_metadata(DEFAULT_BASE_URL):
+    effective_base = DEFAULT_BASE_URL if base_url is None else base_url
+    if _uses_phuket_client_metadata(effective_base):
         identity = prompt_cache_key or str(uuid.uuid4())
         payload["client_metadata"] = {"session_id": identity, "thread_id": identity}
     if reasoning_effort != "none":
         payload.update(reasoning={"effort": reasoning_effort}, include=["reasoning.encrypted_content"])
-    return _api_request("openai-responses", model, payload, logger or (lambda _: None), prompt_cache_key)
+    return _api_request("openai-responses", model, payload, logger or (lambda _: None), prompt_cache_key,
+                        base_url=effective_base, api_key=api_key)
 
 
 def _parse_responses_sse(resp) -> dict[str, Any]:
@@ -1207,7 +1422,8 @@ def _gemini_schema(schema):
 
 
 def call_subagent_api(input_items, instructions="", tools=None, reasoning_effort=DEFAULT_EFFORT, prompt_cache_key=None,
-                      model: str | None = None, protocol: str | None = None, logger=None):
+                      model: str | None = None, protocol: str | None = None, logger=None, *,
+                      base_url: str | None = None, api_key: str | None = None):
     # Late defaults allow integrations to patch either the current or v1.2 model setting.
     model = _default_model() if model is None else model
     protocol = DEFAULT_PROTOCOL if protocol is None else protocol
@@ -1215,7 +1431,7 @@ def call_subagent_api(input_items, instructions="", tools=None, reasoning_effort
         raise ValueError("Invalid protocol or reasoning effort.")
     if protocol == "openai-responses":
         return call_astra_responses_api(input_items=input_items, instructions=instructions, tools=tools, reasoning_effort=reasoning_effort,
-                                        prompt_cache_key=prompt_cache_key, logger=logger, model=model)
+                                        prompt_cache_key=prompt_cache_key, logger=logger, model=model, base_url=base_url, api_key=api_key)
     system, turns = _translate(input_items, instructions, protocol)
     declarations = [{k: t[k] for k in ("name", "description", "parameters")} for t in tools or []]
     if protocol == "openai-chat":
@@ -1235,7 +1451,7 @@ def call_subagent_api(input_items, instructions="", tools=None, reasoning_effort
         if tools:
             # The native Schema endpoint does not accept JSON Schema's additionalProperties.
             payload["tools"] = [{"functionDeclarations": [{**d, "parameters": _gemini_schema(d["parameters"])} for d in declarations]}]
-    body = _api_request(protocol, model, payload, logger or (lambda _: None))
+    body = _api_request(protocol, model, payload, logger or (lambda _: None), base_url=base_url, api_key=api_key)
     output, incomplete = [], False
     if protocol == "openai-chat":
         choice, counts = body["choices"][0], body.get("usage") or {}
@@ -1320,6 +1536,8 @@ class AstraSession:
     protocol: str = field(default_factory=lambda: DEFAULT_PROTOCOL)
     chunk_compactions: int = 0
     max_context_tokens: int | None = None
+    profile: str = "default"
+    cache_endpoint: str | None = None  # Digest of protocol/base URL, never credentials.
     lock: threading.RLock = field(init=False, default_factory=threading.RLock)
     log_path: Path = field(init=False)
 
@@ -1332,7 +1550,7 @@ class AstraSession:
 # Store constructor fields only; the lock and local log path are rebuilt on restore.
 _SESSION_FIELDS = tuple(f.name for f in fields(AstraSession) if f.init)
 _OPTIONAL_SESSION_FIELDS = {"last_input_tokens", "last_input_history_len", "compactions", "last_compacted_at",
-                            "model", "protocol", "chunk_compactions", "max_context_tokens"}
+                            "model", "protocol", "chunk_compactions", "max_context_tokens", "profile", "cache_endpoint"}
 
 
 def _session_file(session_id: str) -> Path:
@@ -1385,6 +1603,8 @@ def _load_session(session_id: str) -> AstraSession | None:
         data["max_context_tokens"] = None  # A bad optional cap must not discard a resumable history.
     if "model" in data:
         _validate_model(data["model"])
+    if not isinstance(data.get("profile", "default"), str) or not _PROFILE_ID.fullmatch(data.get("profile", "default")):
+        raise ValueError(f"Invalid profile ID in {path.name}")
     if data.get("protocol", DEFAULT_PROTOCOL) not in VALID_PROTOCOLS:
         raise ValueError(f"Invalid protocol in {path.name}")
     for k in ("cwd", "prompt_cache_key"):
@@ -1435,6 +1655,7 @@ class BackgroundWorker:
     error: str | None = None
     done_event: threading.Event = field(default_factory=threading.Event)
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    profile: str = "default"
     owner_pid: int = field(init=False, default_factory=os.getpid)
     worker_file: Path = field(init=False)
 
@@ -1482,14 +1703,92 @@ def _session_lease(sid: str):
         yield
 
 
+def _resolve_execution_target(existing: AstraSession | None, requested_profile: str | None,
+                              requested_model: str | None, *, profiles: dict[str, SubagentProfile] | None = None) -> tuple[SubagentProfile, str]:
+    if profiles is None:
+        profiles = _load_profiles()
+    saved_id = existing.profile.casefold() if existing else "default"
+    ids = ", ".join(p.id for p in profiles.values())
+    if requested_profile is not None:
+        selector = requested_profile.strip().casefold() if isinstance(requested_profile, str) else ""
+        target = profiles.get(selector)
+        if target is None:
+            matches = [p for p in profiles.values() if selector in (p.name.casefold(), p.group_name.casefold())]
+            if len(matches) != 1:
+                why = "Ambiguous" if matches else "Unknown"
+                raise ValueError(f"{why} profile. Available profile IDs: {ids}.")
+            target = matches[0]
+    else:
+        # A saved ID is never resolved by display name. An unrelated group could reuse the name.
+        target = profiles.get(saved_id)
+        if target is None:
+            raise ValueError(f"Saved profile '{existing.profile}' was removed or disabled. Available profile IDs: {ids}.")
+        if requested_model is not None:
+            model = _requested_model(requested_model, existing.model if existing else None)
+            if not existing or (model != existing.model and model not in target.models):
+                matches = [p for p in profiles.values() if model in p.models]
+                if len(matches) == 1:
+                    target = matches[0]
+                elif len(matches) > 1:
+                    if profiles["default"] not in matches:
+                        raise ValueError("Model is ambiguous; specify profile= using one of: " + ", ".join(p.id for p in matches))
+                    target = profiles["default"]
+
+    same = target.id.casefold() == saved_id
+    if not same and not ALLOW_MODEL_OVERRIDE:
+        raise ValueError("Model and profile overrides are disabled.")
+    if requested_model is not None:
+        model = _requested_model(requested_model, existing.model if existing else None)
+    else:
+        model = existing.model if existing and same else target.default_model
+    if existing and same and target.is_default and target.protocol != existing.protocol:
+        # Pre-profile sessions have always retained their adapter across config changes.
+        target = replace(target, protocol=existing.protocol)
+    return target, model
+
+
+def _target_settings(existing, target, requested_effort, cap):
+    staying = existing is not None and existing.profile.casefold() == target.id.casefold()
+    effort = existing.reasoning_effort if staying and not target.is_default else target.reasoning_effort
+    if requested_effort is not None:
+        effort = (requested_effort or DEFAULT_EFFORT).lower()
+    if effort not in VALID_EFFORTS:
+        raise ValueError(f"Invalid reasoning_effort. Must be one of {VALID_EFFORTS}.")
+    if cap is None:
+        cap = existing.max_context_tokens if staying else None
+        if cap is None and not target.is_default:
+            cap = target.max_context_tokens
+    return effort, cap
+
+
 @contextmanager
-def _turn_session(sid, cwd, mode, effort, outside):
+def _turn_session(sid, cwd, mode, requested_effort, outside, profile, model, cap, base_url, api_key, profiles):
     with _session_lease(sid):
         with SESSIONS_LOCK:
-            session = _current_session(sid) or AstraSession(sid, str(Path(cwd).resolve()), mode, effort, outside)
-            SESSIONS[sid] = session
+            existing = _current_session(sid)
+        workspace = Path(cwd).resolve()
+        if existing and workspace != Path(existing.cwd).resolve():
+            raise ValueError("Use a new session for a different workspace.")
+        target, model = _resolve_execution_target(existing, profile, model, profiles=profiles)
+        effort, saved_cap = _target_settings(existing, target, requested_effort, cap)
+        base = target.base_url if base_url is None else base_url
+        key = target.api_key if api_key is None else _validate_api_key(api_key)
+        endpoint = hashlib.sha256((target.protocol + "\n" + base.rstrip("/")).encode()).hexdigest()
+        session = existing or AstraSession(sid, str(workspace), mode, effort, outside)
         with session.lock:
-            yield session
+            if existing and (target.id.casefold() != session.profile.casefold() or session.protocol != target.protocol
+                             or session.cache_endpoint not in (None, endpoint)):
+                session.prompt_cache_key = str(uuid.uuid4())
+            session.cache_endpoint = endpoint
+            session.profile, session.model, session.protocol = target.id, model, target.protocol
+            session.reasoning_effort = effort
+            if cap is not None:
+                _set_session_context_limit(session, cap)
+            else:
+                session.max_context_tokens = saved_cap
+            with SESSIONS_LOCK:
+                SESSIONS[sid] = session
+            yield session, {"base_url": base, "api_key": key}
 
 
 def _make_logger(log_path: Path):
@@ -1768,7 +2067,15 @@ _HANDOFF_PROMPT = (
 )
 
 
-def _rolling_summary(session: AstraSession, older: list[dict], limit: int, logger, *, focus: str | None = None) -> str:
+def _rolling_summary(session: AstraSession, older: list[dict], limit: int, logger, *, focus: str | None = None,
+                     base_url: str | None = None, api_key: str | None = None) -> str:
+    protocol = session.protocol
+    if base_url is None or api_key is None:
+        # Standalone maintenance has no enclosing turn. Resolve once for every chunk of this summary.
+        target, _ = _resolve_execution_target(session, None, None)
+        base_url = target.base_url if base_url is None else base_url
+        api_key = target.api_key if api_key is None else api_key
+        protocol = target.protocol
     prompt = _HANDOFF_PROMPT
     if focus and focus.strip():
         prompt += "\nPreservation focus: " + _preview(focus.strip(), 2000)
@@ -1797,7 +2104,8 @@ def _rolling_summary(session: AstraSession, older: list[dict], limit: int, logge
         request.append({"role": "user", "content": sample[:n]})
         assert n > 0 and estimate_history_tokens(request) < limit
         resp = call_subagent_api(input_items=request, tools=[], reasoning_effort="none" if session.reasoning_effort == "none" else "medium",
-                                 prompt_cache_key=session.prompt_cache_key, logger=logger, model=session.model, protocol=session.protocol)
+                                 prompt_cache_key=session.prompt_cache_key, logger=logger, model=session.model, protocol=protocol,
+                                 base_url=base_url, api_key=api_key)
         running = _extract_output_text(resp.get("output") or []) or resp.get("output_text", "").strip()
         if not running:
             raise ValueError("Empty handoff from summarizer")
@@ -1850,19 +2158,19 @@ def _deterministic_summary(session: AstraSession, older: list[dict], note_tokens
 
 
 def _handoff_notes(session: AstraSession, older: list[dict], limit: int, note_budget: int, use_llm: bool,
-                   focus: str | None) -> tuple[str, str]:
+                   focus: str | None, *, base_url: str | None, api_key: str | None) -> tuple[str, str]:
     if older and use_llm:
         logger = _make_logger(session.log_path)
         try:
-            return _rolling_summary(session, older, limit, logger, focus=focus), "llm"
+            return _rolling_summary(session, older, limit, logger, focus=focus, base_url=base_url, api_key=api_key), "llm"
         except Exception as exc:
-            logger(f"COMPACT summarization failed; using deterministic handoff: {exc}")
+            logger(f"COMPACT summarization failed; using deterministic handoff: {type(exc).__name__}")
     return _deterministic_summary(session, older, note_budget) or "No earlier readable items.", "deterministic"
 
 
 def compact_session_history(session: AstraSession, *, max_context_tokens: int | None = None,
                             tail_budget: int | None = None, use_llm: bool = True, focus: str | None = None,
-                            upto_index: int | None = None) -> tuple[list[dict], str]:
+                            upto_index: int | None = None, base_url: str | None = None, api_key: str | None = None) -> tuple[list[dict], str]:
     """Build a bounded replacement history without changing session or its original items."""
     limit = _session_context_limit(session, max_context_tokens)
     history = session.input_history[:upto_index]
@@ -1913,7 +2221,7 @@ def compact_session_history(session: AstraSession, *, max_context_tokens: int | 
     # Fit the notes to the exact space left by complete tail groups and the protected step.
     item_budget = target - estimate_history_tokens(prefix + tail)
     note_budget = item_budget - estimate_item_tokens(summary_item(""))
-    summary, method = _handoff_notes(session, older, limit, note_budget, use_llm, focus)
+    summary, method = _handoff_notes(session, older, limit, note_budget, use_llm, focus, base_url=base_url, api_key=api_key)
     rebuilt = [*prefix, summary_item(_bounded_note(summary, summary_item, item_budget)), *tail, *protected]
     assert estimate_history_tokens(rebuilt) < limit
     return rebuilt, method
@@ -1922,7 +2230,8 @@ def compact_session_history(session: AstraSession, *, max_context_tokens: int | 
 def compact_session_chunk_history(session: AstraSession, *, label: str | None = None, summary: str | None = None,
                                   chunk_groups: int | None = None, keep_recent_groups: int | None = None,
                                   focus: str | None = None, max_context_tokens: int | None = None,
-                                  use_llm: bool = True, upto_index: int | None = None) -> tuple[list[dict], str, dict]:
+                                  use_llm: bool = True, upto_index: int | None = None, base_url: str | None = None,
+                                  api_key: str | None = None) -> tuple[list[dict], str, dict]:
     """Replace the oldest eligible groups without modifying the live history or in-flight step."""
     limit = _session_context_limit(session, max_context_tokens)
     if chunk_groups is not None and (type(chunk_groups) is not int or chunk_groups < 1):
@@ -1953,14 +2262,14 @@ def compact_session_chunk_history(session: AstraSession, *, label: str | None = 
     note_budget = item_budget - estimate_item_tokens(chunk_item(""))
     if note_budget <= 0:
         rebuilt, method = compact_session_history(session, max_context_tokens=limit, use_llm=use_llm,
-                                                  focus=focus, upto_index=upto_index)
+                                                  focus=focus, upto_index=upto_index, base_url=base_url, api_key=api_key)
         return rebuilt, method, {"compacted": True, "mode": "full", "requested_mode": "chunk",
                                  "reason": "A minimal chunk would exceed the context limit."}
 
     older = [item for group in raw[:take] for item in group]
     text, method = (summary or "").strip(), "model_supplied"
     if not text:
-        text, method = _handoff_notes(session, older, limit, note_budget, use_llm, focus)
+        text, method = _handoff_notes(session, older, limit, note_budget, use_llm, focus, base_url=base_url, api_key=api_key)
     rebuilt = [*prefix, *pinned, chunk_item(_bounded_note(text, chunk_item, item_budget)), *tail]
     return rebuilt, method, dict(mode="chunk", compacted=True, chunk_id=chunk_id, label=title,
                                  groups_compacted=take, items_compacted=len(older))
@@ -2027,25 +2336,29 @@ def _commit_compaction(session: AstraSession, history: list[dict], method: str, 
 
 
 def compact_session(session: AstraSession, *, max_context_tokens: int | None = None, tail_budget: int | None = None,
-                    use_llm: bool = True, focus: str | None = None, upto_index: int | None = None) -> dict:
+                    use_llm: bool = True, focus: str | None = None, upto_index: int | None = None,
+                    base_url: str | None = None, api_key: str | None = None) -> dict:
     with session.lock:
         history, method = compact_session_history(session, max_context_tokens=max_context_tokens, tail_budget=tail_budget,
-                                                  use_llm=use_llm, focus=focus, upto_index=upto_index)
+                                                  use_llm=use_llm, focus=focus, upto_index=upto_index, base_url=base_url, api_key=api_key)
         return _commit_compaction(session, history, method, {"compacted": True, "mode": "full"}, upto_index)
 
 
 def compact_session_chunk(session: AstraSession, *, label: str | None = None, summary: str | None = None,
                           chunk_groups: int | None = None, keep_recent_groups: int | None = None,
                           focus: str | None = None, max_context_tokens: int | None = None,
-                          use_llm: bool = True, upto_index: int | None = None) -> dict:
+                          use_llm: bool = True, upto_index: int | None = None,
+                          base_url: str | None = None, api_key: str | None = None) -> dict:
     with session.lock:
         history, method, info = compact_session_chunk_history(session, label=label, summary=summary, chunk_groups=chunk_groups,
                                                               keep_recent_groups=keep_recent_groups, focus=focus, use_llm=use_llm,
-                                                              max_context_tokens=max_context_tokens, upto_index=upto_index)
+                                                              max_context_tokens=max_context_tokens, upto_index=upto_index,
+                                                              base_url=base_url, api_key=api_key)
         return _commit_compaction(session, history, method, info, upto_index)
 
 
-def _model_compact_context(session: AstraSession, call: dict, step_start: int) -> dict:
+def _model_compact_context(session: AstraSession, call: dict, step_start: int, *,
+                           base_url: str | None = None, api_key: str | None = None) -> dict:
     try:
         raw = call["arguments"]
         try:
@@ -2070,12 +2383,12 @@ def _model_compact_context(session: AstraSession, call: dict, step_start: int) -
         if focus is not None and not isinstance(focus, str):
             raise ValueError("focus must be a string")
         if mode == "full":
-            return compact_session(session, focus=focus, upto_index=step_start)
+            return compact_session(session, focus=focus, upto_index=step_start, base_url=base_url, api_key=api_key)
         if mode != "chunk":
             raise ValueError("mode must be chunk or full")
         return compact_session_chunk(session, label=args.get("label"), summary=args.get("summary"),
                                      chunk_groups=args.get("chunk_groups"), keep_recent_groups=args.get("keep_recent_groups"),
-                                     focus=focus, upto_index=step_start)
+                                     focus=focus, upto_index=step_start, base_url=base_url, api_key=api_key)
     except (ValueError, TypeError, OSError) as exc:
         return {"error": str(exc)}
 
@@ -2133,36 +2446,32 @@ def run_astra_agent_turn(
     task: str,
     cwd: str,
     mode: str = DEFAULT_MODE,
-    reasoning_effort: str = DEFAULT_EFFORT,
+    reasoning_effort: str | None = None,
     session_id: str | None = None,
     model: str | None = None,
+    profile: str | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
     max_steps: int | None = DEFAULT_MAX_STEPS,
     max_context_tokens: int | None = None,
     allow_outside_cwd: bool = False,
     worker_ref: BackgroundWorker | None = None,
     cancel_event: threading.Event | None = None,
+    _profiles: dict[str, SubagentProfile] | None = None,
 ) -> dict[str, Any]:
     if mode not in ("edit", "readonly"):
         raise ValueError(f"Invalid mode '{mode}'. Must be 'edit' or 'readonly'.")
-    effort = (reasoning_effort or DEFAULT_EFFORT).lower()
-    if effort not in VALID_EFFORTS:
-        raise ValueError(f"Invalid reasoning_effort '{effort}'. Must be one of {VALID_EFFORTS}.")
-    if model is not None:
-        _requested_model(model)
     max_steps = _validate_max_steps(max_steps)
     if max_context_tokens is not None:
         _required_context_limit(max_context_tokens)
 
     sid = _validate_session_id(session_id) if session_id is not None else f"astra-{uuid.uuid4().hex[:10]}"
-    with _cancel_scope(cancel_event), _turn_session(sid, cwd, mode, effort, allow_outside_cwd) as session:
-        if Path(cwd).resolve() != Path(session.cwd).resolve():
-            raise ValueError("Use a new session for a different workspace.")
-        if max_context_tokens is not None:
-            _set_session_context_limit(session, max_context_tokens)
-        if model is not None:
-            session.model = model
+    with _cancel_scope(cancel_event), _turn_session(sid, cwd, mode, reasoning_effort, allow_outside_cwd,
+                                                   profile, model, max_context_tokens, base_url, api_key, _profiles) as (session, transport):
+        effort = session.reasoning_effort
         if worker_ref is not None:
-            worker_ref.model, worker_ref.protocol = session.model, session.protocol
+            worker_ref.profile, worker_ref.model, worker_ref.protocol = session.profile, session.model, session.protocol
+            worker_ref.reasoning_effort = effort
             worker_ref.context_limit_tokens = _session_context_limit(session)
         logger = session.logger
         logger(
@@ -2217,7 +2526,7 @@ def run_astra_agent_turn(
                     if attempt or est >= _compact_trigger(limit) or est > limit:
                         # On a gateway rejection, shrink even a tail that our estimator thought fit.
                         budget = min(COMPACT_TAIL_TOKENS // 2, max(0, est - BASE_PROMPT_OVERHEAD_TOKENS) // 2) if attempt else None
-                        compact_session(session, tail_budget=budget)
+                        compact_session(session, tail_budget=budget, **transport)
                         compactions_this_turn += 1
                     _check_cancelled()
                     pre_step_len = len(session.input_history)
@@ -2228,7 +2537,7 @@ def run_astra_agent_turn(
                             tools=tools,
                             reasoning_effort=effort,
                             prompt_cache_key=session.prompt_cache_key,
-                            logger=logger,
+                            logger=logger, **transport,
                         )
                         break
                     except _ContextLengthError:
@@ -2302,7 +2611,7 @@ def run_astra_agent_turn(
                         tool_output = dump({"error": "Request cancelled; tool was not executed."})
                     elif fn_name == "compact_context":
                         trailing_len = len(session.input_history) - step_group_start
-                        report = _model_compact_context(session, session.input_history[-1], step_group_start)
+                        report = _model_compact_context(session, session.input_history[-1], step_group_start, **transport)
                         if worker_ref is not None:
                             worker_ref.context_limit_tokens = _session_context_limit(session)
                         step_group_start = len(session.input_history) - trailing_len
@@ -2358,6 +2667,7 @@ def run_astra_agent_turn(
         return {
             "session_id": session.session_id,
             "prompt_cache_key": session.prompt_cache_key,
+            "profile": session.profile,
             "model": session.model,
             "api_format": session.protocol,
             "reasoning_effort": effort,
@@ -2404,15 +2714,18 @@ def _mcp_tools():
     wid = text("ID returned by astra_spawn_worker.")
     task = {"task": text("Self-contained brief with target files, constraints and verification commands."), "cwd": cwd,
             "mode": {"type": "string", "enum": ["edit", "readonly"], "default": DEFAULT_MODE},
-            "model": text("Optional model. Omit to keep the saved session model or use the configured default for a new session."),
-            "max_context_tokens": _context_limit_schema(f"Optional sticky session cap up to 1,000,000 tokens. Omit to keep the saved cap or use the configured default ({MAX_CONTEXT_TOKENS:,} tokens) for a new session."),
-            "reasoning_effort": {"type": "string", "enum": list(VALID_EFFORTS), "default": DEFAULT_EFFORT},
+            "profile": text("Optional profile ID, name or unique group name (see astra_list_profiles). Omit to route by model or stay on the saved profile."),
+            "model": text("Freely select a model slug. A declared model can select its group automatically; specify profile to disambiguate or use an unlisted model there."),
+            "max_context_tokens": _context_limit_schema("Optional sticky session cap up to 1,000,000 tokens. Omit to keep the cap on the same profile or use the new profile's cap."),
+            "reasoning_effort": {"type": "string", "enum": list(VALID_EFFORTS),
+                                 "description": "Omit to use the selected profile's effort (or its saved session effort).",
+                                 **({} if os.environ.get("ASTRA_PROFILES_FILE") or os.environ.get("ASTRA_PROFILES_JSON") else {"default": DEFAULT_EFFORT})},
             "session_id": sid, "max_steps": {"type": "integer", "minimum": 0, "default": DEFAULT_MAX_STEPS,
                                              "description": "Optional step cap; 0 (default) means unlimited until the task completes."},
             "allow_outside_cwd": {"type": "boolean", "default": False, "description": "Allow explicit file paths outside the workspace."}}
     return [
-        tool("run_task", "Run a synchronous coding task to completion (max_steps=0 by default); reuse session_id for sequential work. For a background completion wakeup use astra_spawn_worker.", task, ["task", "cwd"]),
-        tool("spawn_worker", "Start a worker with unlimited steps by default. Give parallel workers disjoint files. Launch the returned watch_command in a background shell task, then end your turn. The host wakes you with the full JSON report.",
+        tool("run_task", "Run a synchronous task with free model or profile selection. Reuse session_id for sequential work; use astra_spawn_worker for parallel cross-group work.", task, ["task", "cwd"]),
+        tool("spawn_worker", "Start a worker with your choice of model or profile and unlimited steps by default. Give parallel cross-group workers disjoint files. Launch the returned watch_command in a background shell task, then end your turn. The host wakes you with the full JSON report.",
              {**task, "worker_name": text("Short worker label.")}, ["task", "cwd"]),
         tool("worker_status", "Inspect a worker, or omit worker_id to list workers. Prefer the background watch_command to polling.", {"worker_id": wid}),
         tool("wait_worker", "Fallback for hosts without background shell tasks. Normally start the spawn result's watch_command in the background and end your turn; the host wakes you on completion. A timed-out wait does not stop the worker.",
@@ -2423,6 +2736,7 @@ def _mcp_tools():
               "force": {"type": "boolean", "default": False, "description": "Compact this session_id even below the limit."},
               **_compaction_properties("full")}),
         tool("list_sessions", "List up to 30 recent sessions, newest first. Filter by cwd before resuming.", {"cwd": cwd}),
+        tool("list_profiles", "List configured subagent profiles, groups and selectable models. Choose model and/or profile for a task or spawn parallel workers across groups.", {}),
     ]
 
 
@@ -2432,7 +2746,8 @@ MCP_TOOLS = _mcp_tools()
 def astra_compact_session(session_id: str | None = None, *, all_over_limit: bool = False,
                           max_context_tokens: int | None = None, force: bool = False, mode: str = "full",
                           label: str | None = None, summary: str | None = None, chunk_groups: int | None = None,
-                          keep_recent_groups: int | None = None, focus: str | None = None) -> dict[str, Any]:
+                          keep_recent_groups: int | None = None, focus: str | None = None,
+                          base_url: str | None = None, api_key: str | None = None) -> dict[str, Any]:
     if mode not in ("chunk", "full") or (mode == "chunk" and all_over_limit):
         raise ValueError('mode must be full or chunk; all_over_limit requires full mode')
     if chunk_groups is not None and (type(chunk_groups) is not int or chunk_groups < 1):
@@ -2448,6 +2763,8 @@ def astra_compact_session(session_id: str | None = None, *, all_over_limit: bool
     if session_id is not None:
         ids = [_validate_session_id(session_id)]
     elif all_over_limit:
+        if base_url is not None or api_key is not None:
+            raise ValueError("Transport overrides require a single session_id.")
         with SESSIONS_LOCK:
             live_ids = set(SESSIONS)
         ids = sorted(live_ids.union(p.stem for p in _resolve_sessions_dir().glob("*.json")))
@@ -2477,9 +2794,10 @@ def astra_compact_session(session_id: str | None = None, *, all_over_limit: bool
                     SESSIONS[sid] = session
                 if mode == "chunk":
                     result = compact_session_chunk(session, max_context_tokens=limit, label=label, summary=summary,
-                                                   chunk_groups=chunk_groups, keep_recent_groups=keep_recent_groups, focus=focus)
+                                                   chunk_groups=chunk_groups, keep_recent_groups=keep_recent_groups, focus=focus,
+                                                   base_url=base_url, api_key=api_key)
                 else:
-                    result = compact_session(session, max_context_tokens=limit, focus=focus)
+                    result = compact_session(session, max_context_tokens=limit, focus=focus, base_url=base_url, api_key=api_key)
                 if result["compacted"]:
                     compacted.append({**result, "max_context_tokens": limit})
                 else:
@@ -2513,6 +2831,7 @@ def astra_list_sessions(cwd: str | None = None) -> dict[str, Any]:
             "compactions": s.compactions, "chunk_compactions": s.chunk_compactions,
             "session_id": s.session_id,
             "prompt_cache_key": s.prompt_cache_key,
+            "profile": s.profile,
             "model": s.model,
             "api_format": s.protocol,
             "cwd": s.cwd,
@@ -2553,6 +2872,7 @@ def _serialize_worker(w: BackgroundWorker, include_result: bool = True) -> dict[
         "worker_id": w.worker_id,
         "worker_name": w.worker_name,
         "session_id": w.session_id,
+        "profile": w.profile,
         "model": w.model,
         "api_format": w.protocol,
         **_limit_status(w.context_limit_tokens),
@@ -2608,122 +2928,121 @@ def _watch_command(argv: list[str]) -> str:
     return "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + base64.b64encode(script.encode("utf-16le")).decode("ascii")
 
 
+def astra_spawn_worker(*, task: str, cwd: str, mode: str = DEFAULT_MODE, reasoning_effort: str | None = None,
+                       session_id: str | None = None, model: str | None = None, profile: str | None = None,
+                       max_steps: int | None = DEFAULT_MAX_STEPS, max_context_tokens: int | None = None,
+                       allow_outside_cwd: bool = False, worker_name: str = "worker", cancel_event=None) -> dict:
+    max_steps = _validate_max_steps(max_steps)
+    cap = None if max_context_tokens is None else _required_context_limit(max_context_tokens)
+    sid = _validate_session_id(session_id or f"astra-{uuid.uuid4().hex[:10]}")
+    wid = f"w-{uuid.uuid4().hex[:8]}"
+    with SESSIONS_LOCK:
+        existing = _current_session(sid)
+    # One registry generation from admission through the background turn. A hot reload
+    # must not turn an approved ID into a display-name match on a different account.
+    profiles = _load_profiles()
+    target, model = _resolve_execution_target(existing, profile, model, profiles=profiles)
+    effort, saved_cap = _target_settings(existing, target, reasoning_effort, cap)
+    resolved_cwd = Path(cwd).resolve()
+    if not resolved_cwd.is_dir():
+        raise ValueError(f"cwd does not exist or is not a directory: {cwd}")
+    if existing and resolved_cwd != Path(existing.cwd).resolve():
+        raise ValueError("Use a new session for a different workspace.")
+    if mode not in ("edit", "readonly"):
+        raise ValueError(f"Invalid mode '{mode}'.")
+
+    worker = BackgroundWorker(
+        worker_id=wid, worker_name=worker_name, session_id=sid, cwd=str(resolved_cwd),
+        cancel_event=cancel_event if cancel_event is not None else threading.Event(),
+        profile=target.id, model=model, protocol=target.protocol, mode=mode,
+        context_limit_tokens=_context_limit(saved_cap), reasoning_effort=effort,
+    )
+    watch_argv = [sys.executable, str(Path(__file__).resolve()), "--wait-worker", wid,
+                  "--plugin-data", str(worker.worker_file.parent.parent)]
+    info = {**_serialize_worker(worker), "worker_file": str(worker.worker_file),
+            "watch_argv": watch_argv, "watch_command": _watch_command(watch_argv)}
+    _save_worker(worker)  # Visible even if the watcher starts before the first step.
+    with WORKERS_LOCK:
+        WORKERS[wid] = worker
+
+    def _runner() -> None:
+        try:
+            res = run_astra_agent_turn(
+                task=task,
+                cwd=str(resolved_cwd),
+                mode=mode,
+                reasoning_effort=reasoning_effort,
+                session_id=sid,
+                profile=target.id, model=model,
+                max_steps=max_steps,
+                max_context_tokens=cap,
+                allow_outside_cwd=allow_outside_cwd,
+                worker_ref=worker,
+                cancel_event=worker.cancel_event,
+                _profiles=profiles,
+            )
+        except Exception as e:
+            worker.error = f"{type(e).__name__}: {e}"
+            worker.status = "failed"
+        else:
+            worker.result = res
+            if res['status'] in ('cancelled', 'no_progress'):
+                worker.status, worker.error = 'failed', res['final_response']
+            else:
+                worker.status = "completed"
+        finally:
+            worker.finished_at = time.time()
+            try:
+                _save_worker(worker)  # Publish the terminal report before waking in-process waiters.
+            except (OSError, ValueError, TypeError) as exc:
+                worker.status, worker.result = "failed", None
+                worker.error = f"Could not save worker report: {type(exc).__name__}"
+                _log_stderr(worker.error)
+                # Write a small failure report if possible; never intentionally leave a live-looking file.
+                try:
+                    _save_worker(worker)
+                except OSError:
+                    worker.worker_file.unlink(missing_ok=True)
+            finally:
+                try:
+                    _prune_worker_files(worker.worker_file.parent)
+                finally:
+                    worker.done_event.set()
+
+    try:
+        threading.Thread(target=_runner, daemon=True).start()
+    except RuntimeError:
+        with WORKERS_LOCK:
+            WORKERS.pop(wid, None)
+        worker.worker_file.unlink(missing_ok=True)
+        raise
+    return info
+
+
+astra_run_task = run_astra_agent_turn
+
+
 def handle_tool_call(name: str, arguments: dict[str, Any], *, cancel_event=None) -> tuple[str, bool]:
     try:
         if name in ("astra_run_task", "astra_spawn_worker", "astra_compact_session"):
+            if "base_url" in arguments or "api_key" in arguments:
+                raise ValueError("Select a configured profile; transport overrides are not MCP tool arguments.")
             cap = _required_context_limit(arguments["max_context_tokens"]) if "max_context_tokens" in arguments else None
-        if name in ("astra_run_task", "astra_spawn_worker") and type(arguments.get("allow_outside_cwd", False)) is not bool:
-            raise ValueError("allow_outside_cwd must be a boolean.")
-        if name == "astra_run_task":
-            res = run_astra_agent_turn(
-                task=str(arguments["task"]),
-                cwd=str(arguments["cwd"]),
-                mode=str(arguments.get("mode", DEFAULT_MODE)),
-                reasoning_effort=str(arguments.get("reasoning_effort", DEFAULT_EFFORT)),
-                session_id=arguments.get("session_id"),
-                model=_requested_model(arguments["model"]) if "model" in arguments else None,
-                max_steps=arguments.get("max_steps", DEFAULT_MAX_STEPS),
-                max_context_tokens=cap,
-                allow_outside_cwd=bool(arguments.get("allow_outside_cwd", False)),
-                cancel_event=cancel_event,
-            )
+        if name in ("astra_run_task", "astra_spawn_worker"):
+            outside = arguments.get("allow_outside_cwd", False)
+            if type(outside) is not bool:
+                raise ValueError("allow_outside_cwd must be a boolean.")
+            opts = dict(task=str(arguments["task"]), cwd=str(arguments["cwd"]), mode=str(arguments.get("mode", DEFAULT_MODE)),
+                        reasoning_effort=str(arguments["reasoning_effort"]) if "reasoning_effort" in arguments else None,
+                        session_id=arguments.get("session_id"), profile=arguments.get("profile"),
+                        model=_validate_model(arguments["model"]) if "model" in arguments else None,
+                        max_steps=arguments.get("max_steps", DEFAULT_MAX_STEPS), max_context_tokens=cap,
+                        allow_outside_cwd=outside, cancel_event=cancel_event)
+            if name == "astra_spawn_worker":
+                res = astra_spawn_worker(**opts, worker_name=str(arguments.get("worker_name") or "worker"))
+                return json.dumps(res, ensure_ascii=False, indent=2), False
+            res = astra_run_task(**opts)
             return json.dumps(res, ensure_ascii=False, indent=2), res['status'] in ('cancelled', 'no_progress')
-
-        if name == "astra_spawn_worker":
-            task = str(arguments["task"])
-            cwd = str(arguments["cwd"])
-            mode = str(arguments.get("mode", DEFAULT_MODE))
-            effort = str(arguments.get("reasoning_effort", DEFAULT_EFFORT)).lower()
-            max_steps = _validate_max_steps(arguments.get("max_steps"))
-            allow_outside = bool(arguments.get("allow_outside_cwd", False))
-            wname = str(arguments.get("worker_name") or "worker")
-            sid = arguments.get("session_id") or f"astra-{uuid.uuid4().hex[:10]}"
-            wid = f"w-{uuid.uuid4().hex[:8]}"
-
-            _validate_session_id(sid)
-            model = _requested_model(arguments["model"]) if "model" in arguments else None
-            with SESSIONS_LOCK:
-                existing = _current_session(sid)
-            # Validate path & effort eagerly before spawning
-            resolved_cwd = Path(cwd).resolve()
-            if not resolved_cwd.exists() or not resolved_cwd.is_dir():
-                raise ValueError(f"cwd does not exist or is not a directory: {cwd}")
-            if effort not in VALID_EFFORTS:
-                raise ValueError(f"Invalid reasoning_effort '{effort}'.")
-            if mode not in ("edit", "readonly"):
-                raise ValueError(f"Invalid mode '{mode}'.")
-
-            worker = BackgroundWorker(
-                worker_id=wid,
-                worker_name=wname,
-                cancel_event=cancel_event if cancel_event is not None else threading.Event(),
-                session_id=sid,
-                cwd=str(resolved_cwd),
-                model=model if model is not None else existing.model if existing else _default_model(),
-                protocol=existing.protocol if existing else DEFAULT_PROTOCOL,
-                context_limit_tokens=_session_context_limit(existing, cap) if existing else _context_limit(cap),
-                mode=mode,
-                reasoning_effort=effort,
-            )
-            watch_argv = [sys.executable, str(Path(__file__).resolve()), "--wait-worker", wid,
-                          "--plugin-data", str(worker.worker_file.parent.parent)]
-            info = {**_serialize_worker(worker), "worker_file": str(worker.worker_file),
-                    "watch_argv": watch_argv, "watch_command": _watch_command(watch_argv)}
-            _save_worker(worker)  # Visible even if the watcher starts before the first step.
-            with WORKERS_LOCK:
-                WORKERS[wid] = worker
-
-            def _runner() -> None:
-                try:
-                    res = run_astra_agent_turn(
-                        task=task,
-                        cwd=str(resolved_cwd),
-                        mode=mode,
-                        reasoning_effort=effort,
-                        session_id=sid,
-                        model=model,
-                        max_steps=max_steps,
-                        max_context_tokens=cap,
-                        allow_outside_cwd=allow_outside,
-                        worker_ref=worker,
-                        cancel_event=worker.cancel_event,
-                    )
-                except Exception as e:
-                    worker.error = f"{type(e).__name__}: {e}"
-                    worker.status = "failed"
-                else:
-                    worker.result = res
-                    if res['status'] in ('cancelled', 'no_progress'):
-                        worker.status, worker.error = 'failed', res['final_response']
-                    else:
-                        worker.status = "completed"
-                finally:
-                    worker.finished_at = time.time()
-                    try:
-                        _save_worker(worker)  # Publish the terminal report before waking in-process waiters.
-                    except (OSError, ValueError, TypeError) as exc:
-                        worker.status, worker.result = "failed", None
-                        worker.error = f"Could not save worker report: {type(exc).__name__}"
-                        _log_stderr(worker.error)
-                        # Write a small failure report if possible; never intentionally leave a live-looking file.
-                        try:
-                            _save_worker(worker)
-                        except OSError:
-                            worker.worker_file.unlink(missing_ok=True)
-                    finally:
-                        try:
-                            _prune_worker_files(worker.worker_file.parent)
-                        finally:
-                            worker.done_event.set()
-
-            try:
-                threading.Thread(target=_runner, daemon=True).start()
-            except RuntimeError:
-                with WORKERS_LOCK:
-                    WORKERS.pop(wid, None)
-                worker.worker_file.unlink(missing_ok=True)
-                raise
-            return json.dumps(info, ensure_ascii=False, indent=2), False
 
         if name == "astra_worker_status":
             wid = arguments.get("worker_id")
@@ -2761,6 +3080,9 @@ def handle_tool_call(name: str, arguments: dict[str, Any], *, cancel_event=None)
         if name == "astra_compact_session":
             res = astra_compact_session(**arguments)
             return json.dumps(res, ensure_ascii=False, indent=2), False
+
+        if name == "astra_list_profiles":
+            return json.dumps(astra_list_profiles(), ensure_ascii=False, indent=2), False
 
         if name == "astra_list_sessions":
             res = astra_list_sessions(cwd=arguments.get("cwd"))
@@ -2822,6 +3144,11 @@ def main() -> None:
 
         if method == "initialize":
             client_ver = params.get("protocolVersion")
+            try:
+                profile_count = len(_load_profiles())
+            except ValueError:
+                send_error(req_id, -32603, "Invalid profile configuration; check the server environment and profiles file.")
+                return
             proto_ver = client_ver if client_ver in SUPPORTED_MCP_VERSIONS else "2025-03-26"
             send_result(
                 req_id,
@@ -2829,7 +3156,7 @@ def main() -> None:
                     "protocolVersion": proto_ver,
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-                    "_meta": {"model": _default_model(), "api_format": DEFAULT_PROTOCOL},
+                    "_meta": {"model": _default_model(), "api_format": DEFAULT_PROTOCOL, "profile_count": profile_count},
                 },
             )
             return
@@ -2839,7 +3166,7 @@ def main() -> None:
             return
 
         if method == "tools/list":
-            send_result(req_id, {"tools": MCP_TOOLS})
+            send_result(req_id, {"tools": _mcp_tools()})
             return
 
         if method == "resources/list":

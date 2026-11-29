@@ -79,7 +79,7 @@ export async function getSubagentUsage(db: SwitchDb): Promise<SubagentUsageRespo
     const limit = count(s.max_context_tokens);
     return {
       sessionId: text(s.session_id), cwd: text(s.cwd), mode: oneOf(s.mode, ['edit', 'readonly']), reasoningEffort: oneOf(s.reasoning_effort, ['none', 'low', 'medium', 'high', 'xhigh', 'max']),
-      model: text(s.model) || 'unknown', protocol: oneOf(s.protocol, subagentProtocols), turns: count(s.turns), lastInputTokens: count(s.last_input_tokens),
+      model: text(s.model) || 'unknown', profile: text(s.profile) || null, protocol: oneOf(s.protocol, subagentProtocols), turns: count(s.turns), lastInputTokens: count(s.last_input_tokens),
       maxContextTokens: limit >= MIN_SUBAGENT_CONTEXT_TOKENS && limit <= MAX_SUBAGENT_CONTEXT_TOKENS ? limit : initialLimit,
       compactions: count(s.compactions), chunkCompactions: count(s.chunk_compactions), filesChangedCount: Array.isArray(s.files_changed) ? s.files_changed.length : 0, updatedAt: timestamp(s.updated_at),
       ...usage(s.total_input_tokens, s.total_cached_tokens, s.total_output_tokens, s.total_reasoning_tokens),
@@ -89,7 +89,7 @@ export async function getSubagentUsage(db: SwitchDb): Promise<SubagentUsageRespo
     const u = w.usage ?? own(w.result).usage;
     return {
       workerId: text(w.worker_id), workerName: text(w.worker_name), sessionId: text(w.session_id), status: oneOf(w.status, ['running', 'completed', 'failed']) ?? 'unknown',
-      model: text(w.model) || 'unknown', protocol: oneOf(w.api_format, subagentProtocols), stepsUsed: count(w.steps_used),
+      model: text(w.model) || 'unknown', profile: text(w.profile) || null, protocol: oneOf(w.api_format, subagentProtocols), stepsUsed: count(w.steps_used),
       elapsedSeconds: typeof w.elapsed_s === 'number' && Number.isFinite(w.elapsed_s) && w.elapsed_s >= 0 ? w.elapsed_s : null,
       startedAt: timestamp(w.started_at), finishedAt: timestamp(w.finished_at), usage: isRecord(u) ? usage(u.input_tokens, u.cached_tokens, u.output_tokens, u.reasoning_tokens) : null,
     };

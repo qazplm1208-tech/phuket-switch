@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, CheckCheck, FileDiff, PlugZap, RefreshCw, Terminal, Trash2 } from 'lucide-react';
 import type { ApplySubagentRequest, ApplySubagentResult, SubagentDiffPreview, SubagentHarnessId, SubagentHarnessState, SubagentStatus, SubagentTestResult } from '@shared/types';
 import { api, ApiFailure } from '../api/client';
+import SubagentProfilesPanel from '../components/SubagentProfilesPanel';
 import SubagentConfigPanel from '../components/SubagentConfigPanel';
 import { HarnessPanel, PreviewDialog, SnippetDialog } from '../components/SubagentHarnessPanel';
 import { Badge, Btn, IconBtn, Metric, Notice, Section, Skeleton } from '../components/ui';
@@ -9,7 +10,7 @@ import { isMacPlatform, ms, supportedGroup, systemNote, time } from '../lib/disp
 import { useAction, useFeedback } from '../lib/feedback';
 import { useResource } from '../lib/resource';
 import { useStudio } from '../lib/studio';
-import { buildRequest, compactionIssue, draftFrom, endpointIssue, harnessName, maskOnly, origin, probeIssue, protocols, sourceIssue, sourceNames, testRequest, type Draft } from '../lib/subagent';
+import { activeGroupKeys, buildRequest, compactionIssue, draftFrom, endpointIssue, harnessName, maskOnly, origin, probeIssue, profileSecretScope, profilesIssue, protocols, sourceIssue, sourceNames, testRequest, type Draft, type ProfileSecrets } from '../lib/subagent';
 
 function actionError(error: unknown) {
   if (error instanceof ApiFailure) {
@@ -26,7 +27,7 @@ function actionError(error: unknown) {
   return '操作未完成，请刷新状态并检查本地配置。';
 }
 function ResultPanel({ r }: { r: SubagentTestResult }) {
-  const handshake = !!r.serverVersion && r.toolsCount === 6;
+  const handshake = !!r.serverVersion && r.toolsCount === 7;
   const upstream = r.upstreamOk === undefined ? '未探测' : r.upstreamOk === null ? '无可用凭据，已跳过' : r.upstreamOk ? '模型列表可访问' : '探测失败';
   return <section className="subagent-result" role="status" aria-label="子代理验证结果">
     <div className="spread"><div className="inline"><b>验证结果</b><Badge dot tone={handshake ? 'good' : 'bad'}>{handshake ? 'MCP 握手成功' : '握手失败'}</Badge></div><small>{time(r.testedAt)}</small></div>
@@ -52,16 +53,19 @@ function Editor({ status, replace, stale, loading, reload, groups, keys }: { sta
   const s = useStudio(), { notify, confirm } = useFeedback(), { pending, run } = useAction();
   const [edited, setEdited] = useState<Draft | null>(null), d = edited ?? draftFrom(status);
   const [secret, setSecret] = useState(''), [secretEpoch, bumpSecret] = useState(0);
-  const [probe, setProbe] = useState(false), [result, setResult] = useState<SubagentTestResult | null>(null);
+  const [profileSecrets, setProfileSecrets] = useState<ProfileSecrets>({});
+  const [probe, setProbe] = useState(false), [result, setResult] = useState<{ r: SubagentTestResult; uid?: string } | null>(null);
   const [preview, setPreview] = useState<{ diff: SubagentDiffPreview; request: ApplySubagentRequest } | null>(null);
   const [snippet, setSnippet] = useState<SubagentHarnessState | null>(null), [failure, setFailure] = useState('');
   const alive = useRef(true); useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const c = status.config, busy = !!pending, logged = !!s.session?.authenticated;
-  const rows = (groups.data?.groups ?? []).filter(supportedGroup), p = s.providers.data?.find(v => v.id === d.providerId), g = rows.find(v => String(v.id) === d.groupId);
-  const activeKeys = (keys.data?.items ?? []).filter(k => k.status === 'active' && g && (k.group_id ?? k.group?.id) === g.id);
+  const providers = s.providers.data ?? [], allKeys = keys.data?.items ?? [], rows = (groups.data?.groups ?? []).filter(supportedGroup);
+  const p = providers.find(v => v.id === d.providerId), g = rows.find(v => String(v.id) === d.groupId);
+  const pickers = { groups: rows, allKeys, groupsLoading: groups.loading, keysLoading: keys.loading, groupsError: !!groups.error, keysError: !!keys.error, reloadGroups: groups.reload, reloadKeys: keys.reload };
+  const enabledCount = (c.profiles ?? []).filter(p => p.enabled).length, extraSecrets = Object.values(profileSecrets);
   const installed = status.harnesses.filter(h => h.installed), removable = status.harnesses.filter(h => h.installed || h.rulesInstalled);
-  const endpointError = endpointIssue(d), sourceError = sourceIssue(d, status, secret, logged, p, g, activeKeys);
-  const invalid = endpointError || sourceError || compactionIssue(d) ||
+  const endpointError = endpointIssue(d), sourceError = sourceIssue(d, status, secret, logged, p, g, activeGroupKeys(allKeys, d.groupId));
+  const invalid = endpointError || sourceError || compactionIssue(d) || profilesIssue(d, status, profileSecrets, logged, providers, rows, allKeys) ||
     (d.customInstructions.includes('PHUKET_SWITCH_SUBAGENT_') ? '补充指令不能包含配置管理标记。' : '') || (!d.targets.length ? '请选择要部署的客户端。' : '');
   const probeHint = probeIssue(d, status, sourceError, p), pythonReady = status.python.meetsMinimum && status.python.available;
   const pythonIssue = !pythonReady && d.pythonPath.trim() === (c.pythonPath || '') ? '部署前请先配置 Python 3.10+。' : '';
@@ -69,6 +73,11 @@ function Editor({ status, replace, stale, loading, reload, groups, keys }: { sta
   function edit(patch: Partial<Draft>) {
     const changedOrigin = patch.baseUrl !== undefined && origin(patch.baseUrl.trim()) !== origin(d.baseUrl.trim());
     if (changedOrigin || (patch.source && patch.source !== d.source) || (patch.manual && patch.manual !== d.manual)) { clearSecret(); setProbe(false); }
+    if (patch.profiles) {
+      const scopes = new Map(d.profiles.map(row => [row.uid, profileSecretScope(row)]));
+      const keep = new Set(patch.profiles.filter(row => scopes.get(row.uid) === profileSecretScope(row)).map(row => row.uid));
+      setProfileSecrets(current => Object.fromEntries(Object.entries(current).filter(([uid]) => keep.has(uid))));
+    }
     setEdited({ ...d, ...patch }); setResult(null); setFailure('');
   }
   function refresh() { reload(); groups.reload(); if (logged) keys.reload(); s.providers.reload(); setResult(null); }
@@ -79,9 +88,10 @@ function Editor({ status, replace, stale, loading, reload, groups, keys }: { sta
     s.overview.reload(); s.backups.reload(); if (!alive.current) return;
     replace(out.status); if (logged) keys.reload(); setResult(null); setPreview(null); setSnippet(null);
     if (removed) setEdited(draft => draft && { ...draft, targets: draft.targets.filter(id => !removed.includes(id)) });
-    else { clearSecret(); setEdited(null); }
+    else { clearSecret(); setProfileSecrets({}); setEdited(null); }
     notify(removed ? '已移除子代理配置' : '已部署子代理', systemNote(out.system));
   }
+  const request = () => buildRequest(d, secret, status, p, profileSecrets, providers);
   function apply(request: ApplySubagentRequest) { action('apply', async () => accept(await api.applySubagent(request))); }
   function remove(ids: SubagentHarnessId[]) {
     const names = status.harnesses.filter(h => ids.includes(h.id)).map(h => harnessName(h.id, h.name));
@@ -101,25 +111,29 @@ function Editor({ status, replace, stale, loading, reload, groups, keys }: { sta
       {!pythonReady && <Notice>请安装 Python 3.10 或更高版本{isMacPlatform() && <>（Homebrew：<code>brew install python@3.13</code>）</>}，或在高级选项中指定解释器路径。</Notice>}
       <div className="subagent-metrics"><Metric label="当前默认模型" value={<code>{c.model}</code>} /><Metric label="协议" value={protocols[c.protocol][0]}/><Metric label="推理强度" value={c.reasoningEffort}/>
         <Metric label="上下文上限" value={c.maxContextTokens === 1_000_000 ? '1M' : c.maxContextTokens % 1000 === 0 ? `${c.maxContextTokens / 1000}K` : c.maxContextTokens.toLocaleString('zh-CN')} />
+        <Metric label="跨分组子代理" value={enabledCount ? `${enabledCount} 个扩展分组` : '仅默认分组'} detail={c.allowModelOverride ? '允许自由选模' : '锁定默认'}/>
         <Metric label="分块压缩" value={c.enableChunkCompaction ? `已开启 · ${c.compactTriggerPct}% 兜底` : `仅自动压缩 · ${c.compactTriggerPct}%`}/>
         <Metric label="凭据来源" value={<>{sourceNames[c.keySource]}<small>{maskOnly(c.maskedKey) || (status.userEnvHasKey ? '环境变量已配置' : '未配置密钥')}</small></>}/><Metric label="已部署客户端" value={`${installed.length} / ${status.harnesses.length}`}/><Metric label="最近更新" value={c.updatedAt ? time(c.updatedAt, true) : '尚未部署'}/></div>
       <div className="subagent-test-actions"><Btn icon={PlugZap} busy={pending === 'test'} disabled={busy || !!endpointError} onClick={() => action('test', async () => {
-        const r = await api.testSubagent(testRequest(d, secret, probe && !probeHint, status, p)); if (alive.current) setResult(r);
+        const r = await api.testSubagent(testRequest(d, secret, probe && !probeHint, status, p)); if (alive.current) setResult({ r });
       })}>验证子代理</Btn>
         <label className="check"><input type="checkbox" checked={probe && !probeHint} disabled={busy || !!probeHint} onChange={e => { setProbe(e.target.checked); setResult(null); }} />同时探测上游模型列表</label>
         {probeHint && <small>{probeHint}</small>}
       </div>
-      {result && <ResultPanel r={result}/>}
+      {result && !result.uid && <ResultPanel r={result.r}/>}
     </section>
-    <SubagentConfigPanel d={d} status={status} edit={edit} busy={busy} groups={rows} activeKeys={activeKeys} groupsLoading={groups.loading} keysLoading={keys.loading}
-      groupsError={!!groups.error} keysError={!!keys.error} reloadGroups={groups.reload} reloadKeys={keys.reload} provider={p} group={g} secret={secret} setSecret={v => { setSecret(v); setResult(null); setFailure(''); }} secretEpoch={secretEpoch} />
+    <SubagentConfigPanel d={d} status={status} edit={edit} busy={busy} pickers={pickers} provider={p} group={g} secret={secret} setSecret={v => { setSecret(v); setResult(null); setFailure(''); }} secretEpoch={secretEpoch} />
+    <SubagentProfilesPanel d={d} status={status} edit={edit} pickers={pickers} pending={pending} secrets={profileSecrets}
+      setSecret={(uid, key) => { setProfileSecrets(current => ({ ...current, [uid]: key })); setResult(null); setFailure(''); }}
+      test={row => action(`test:${row.uid}`, async () => { const r = await api.testSubagent({ profileId: row.id, testUpstream: true }); if (alive.current) setResult({ r, uid: row.uid }); })}
+      testedUid={result?.uid} result={result?.uid && <ResultPanel r={result.r}/>} />
     <HarnessPanel status={status} draft={d} select={targets => edit({ targets })} snippet={setSnippet} remove={remove} busy={busy}/>
     <footer className="subagent-footer"><div className="subagent-footer-state" role="status">{failure || invalid || pythonIssue || (edited ? '有尚未部署的更改' : `已选择 ${d.targets.length} 个客户端`)}</div>
       <div className="actions">{removable.length > 0 && <Btn kind="ghost" className="danger-hover" icon={Trash2} disabled={busy} onClick={() => remove(removable.map(h => h.id))}>移除全部已部署</Btn>}
-        <Btn icon={FileDiff} busy={pending === 'preview'} disabled={busy || !!invalid} onClick={() => action('preview', async () => { const request = buildRequest(d, secret, status, p); const diff = await api.previewSubagent(request); if (alive.current) setPreview({ diff, request }); })}>预览变更 Diff</Btn>
-        <Btn kind="primary" icon={CheckCheck} busy={pending === 'apply'} disabled={busy || !!(invalid || pythonIssue)} onClick={() => apply(buildRequest(d, secret, status, p))}>部署到所选客户端（{d.targets.length}）</Btn></div>
+        <Btn icon={FileDiff} busy={pending === 'preview'} disabled={busy || !!invalid} onClick={() => action('preview', async () => { const snapshot = request(); const diff = await api.previewSubagent(snapshot); if (alive.current) setPreview({ diff, request: snapshot }); })}>预览变更 Diff</Btn>
+        <Btn kind="primary" icon={CheckCheck} busy={pending === 'apply'} disabled={busy || !!(invalid || pythonIssue)} onClick={() => apply(request())}>部署到所选客户端（{d.targets.length}）</Btn></div>
     </footer>
-    {snippet && <SnippetDialog h={snippet} secret={secret} close={() => setSnippet(null)} />}
-    {preview && <PreviewDialog diff={preview.diff} secret={secret} error={failure} issue={preview.diff.warnings.some(w => w.includes('Python 3.10')) ? '请先检查解释器路径。' : pythonIssue} busy={pending === 'apply'} close={() => setPreview(null)} apply={() => apply(preview.request)} />}
+    {snippet && <SnippetDialog h={snippet} secret={secret} extraSecrets={extraSecrets} close={() => setSnippet(null)} />}
+    {preview && <PreviewDialog diff={preview.diff} secret={secret} extraSecrets={extraSecrets} error={failure} issue={preview.diff.warnings.some(w => w.includes('Python 3.10')) ? '请先检查解释器路径。' : pythonIssue} busy={pending === 'apply'} close={() => setPreview(null)} apply={() => apply(preview.request)} />}
   </div>;
 }

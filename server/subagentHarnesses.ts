@@ -11,7 +11,8 @@ import { parseToml, replaceTomlSubtree } from './surgicalToml.js';
 import { editSubagentBlock, subagentBlock } from './subagentRules.js';
 import { renderSubagentRules as ruleText, renderSubagentSkill, withoutLegacyNativeRules } from './subagentTemplates.js';
 
-export type StoredConfig = SubagentConfig & { apiKey: string };
+import type { StoredSubagentConfig as StoredConfig } from './db.js';
+import { configKeys, publicConfig, publicStrings, scrub } from './subagentRedaction.js';
 export const serverName = 'gpt-astra-subagent';
 const names: Record<Id, string> = { antigravity: 'Antigravity', 'claude-code': 'Claude Code', codex: 'Codex', 'gemini-cli': 'Gemini CLI', 'claude-desktop': 'Claude Desktop', cursor: 'Cursor', windsurf: 'Windsurf', opencode: 'OpenCode', cline: 'Cline' };
 const dirExists = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false })?.isDirectory() === true;
@@ -34,10 +35,21 @@ function paths(id: Id) {
   if (id === 'cline' && dirExists(path.dirname(f.clineVsMcp))) mcp.splice(0, 1, f.clineVsMcp);
   return { mcp, rules, root };
 }
+const profilePath = (id: Id, f: ReturnType<typeof subagentPaths>) => id === 'antigravity' ? f.pluginProfiles : f.runtimeProfiles;
+export function renderProfilesFile(c: StoredConfig, masked = false, keys = configKeys(c)) {
+  // Default authentication stays in its original key store. Disabled credentials stay in SQLite.
+  const defaults = publicStrings({ name: c.groupName || c.keyName || '默认分组', group_name: c.groupName, models: [c.model], notes: '' }, keys);
+  const profiles = c.profiles.filter(p => p.enabled).map(p => {
+    const fields = { id: p.id, name: scrub(p.name, keys), group_name: scrub(p.groupName, keys), enabled: p.enabled, protocol: p.protocol,
+      base_url: p.baseUrl, model: p.model, models: p.models, reasoning_effort: p.reasoningEffort, max_context_tokens: p.maxContextTokens, notes: scrub(p.notes ?? '', keys) };
+    return { ...(masked ? publicStrings(fields, keys) : fields), api_key: masked ? '[REDACTED]' : p.apiKey };
+  });
+  return jsonText({ version: 1, default: defaults, profiles });
+}
 function entry(id: Id, c: StoredConfig, command: string, direct: DirectBypassConfig, download: DirectDownloadConfig, masked = false) {
   const f = subagentPaths(), args = ['-u', id === 'antigravity' ? f.pluginServer : f.runtime];
   const env = { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1',
-    ASTRA_BASE_URL: c.baseUrl, ASTRA_MODEL: c.model, ASTRA_PROTOCOL: c.protocol, ASTRA_DEFAULT_REASONING_EFFORT: c.reasoningEffort, ASTRA_REASONING_EFFORT: c.reasoningEffort,
+    ASTRA_PROFILES_FILE: profilePath(id, f), ASTRA_BASE_URL: c.baseUrl, ASTRA_MODEL: c.model, ASTRA_PROTOCOL: c.protocol, ASTRA_DEFAULT_REASONING_EFFORT: c.reasoningEffort, ASTRA_REASONING_EFFORT: c.reasoningEffort,
     ASTRA_DEFAULT_MODE: c.defaultMode, ASTRA_ALLOW_MODEL_OVERRIDE: c.allowModelOverride ? '1' : '0', ASTRA_MAX_CONTEXT_TOKENS: String(c.maxContextTokens),
     ASTRA_ALLOW_MODEL_COMPACTION: c.enableChunkCompaction ? '1' : '0',
     ASTRA_COMPACT_TRIGGER_TOKENS: String(Math.max(5584, Math.min(c.maxContextTokens, Math.round(c.maxContextTokens * c.compactTriggerPct / 100)))),
@@ -67,12 +79,20 @@ function renderMcp(id: Id, src: string | null, value: ReturnType<typeof entry> |
   if (id === 'antigravity' && !value && !Object.keys(next).length && Object.keys(doc).length === 1) return null;
   return jsonText({ ...doc, [key]: next });
 }
-export function harnessStates(c: StoredConfig, exe: string, direct: DirectBypassConfig, download: DirectDownloadConfig): SubagentHarnessState[] {
+export function harnessStates(c: StoredConfig, exe: string, direct: DirectBypassConfig, download: DirectDownloadConfig, display = publicConfig(c, configKeys(c))): SubagentHarnessState[] {
+  const counts = new Map<string, number>(), f = subagentPaths();
+  const profileCount = (file: string) => {
+    if (!counts.has(file)) {
+      const { profiles } = parseJson(managedText(file));
+      counts.set(file, Array.isArray(profiles) ? profiles.filter(p => isRecord(p) && p.enabled === true).length : 0);
+    }
+    return counts.get(file)!;
+  };
   return subagentHarnessIds.map(id => {
     const p = paths(id), value = entry(id, c, exe, direct, download, true), notes: string[] = [];
-    const rulesSnippet = (id === 'cursor' ? '---\ndescription: Phuket subagent\nalwaysApply: true\n---\n' : '') + ruleText(c, id);
+    const rulesSnippet = (id === 'cursor' ? '---\ndescription: Phuket subagent\nalwaysApply: true\n---\n' : '') + ruleText(display, id);
     const state: SubagentHarnessState = { id, name: names[id], detected: dirExists(p.root), installed: false, rulesInstalled: false, supportsRules: !!p.rules,
-      installedModel: null, installedProtocol: null, mcpPath: p.mcp[0], rulesPath: p.rules, snippet: renderMcp(id, null, value)!, rulesSnippet, notes };
+      installedModel: null, installedProtocol: null, installedProfileCount: 0, mcpPath: p.mcp[0], rulesPath: p.rules, snippet: renderMcp(id, null, value)!, rulesSnippet, notes };
     if (!p.rules) notes.push(id === 'cursor' ? 'Paste the rule in .cursor/rules/phuket-subagent.mdc.' : 'Paste the rule manually into your project instructions.');
     if (p.mcp.length > 1) notes.push('Also manages: ' + p.mcp.slice(1).join(', '));
     try {
@@ -84,6 +104,12 @@ export function harnessStates(c: StoredConfig, exe: string, direct: DirectBypass
           const env = own(server.env ?? server.environment);
           state.installedModel = typeof env.ASTRA_MODEL === 'string' ? env.ASTRA_MODEL : null;
           state.installedProtocol = subagentProtocols.includes(env.ASTRA_PROTOCOL) ? env.ASTRA_PROTOCOL : null;
+          // Only open this harness's managed catalog, never a path supplied by a foreign MCP entry.
+          const catalog = profilePath(id, f);
+          if (env.ASTRA_PROFILES_FILE === catalog) {
+            try { state.installedProfileCount = profileCount(catalog); }
+            catch { notes.push('The installed profile catalog could not be read.'); }
+          }
         }
       }
       if (p.rules) state.rulesInstalled = !!subagentBlock(managedText(p.rules) ?? '');
@@ -114,17 +140,17 @@ export function checkUserKeyDestinations(baseUrl: string | null, plan: Plan, inc
     }
   }
 }
-export function installPlan(ids: Id[], c: StoredConfig, exe: string, script: string, direct: DirectBypassConfig, download: DirectDownloadConfig): Plan {
-  const f = subagentPaths(), plan: Plan = new Map();
+export function installPlan(ids: Id[], c: StoredConfig, exe: string, script: string, direct: DirectBypassConfig, download: DirectDownloadConfig, keys = configKeys(c)): Plan {
+  const f = subagentPaths(), plan: Plan = new Map(), display = publicConfig(c, keys), catalog = renderProfilesFile(c, false, keys);
   const helpers = (dns: string, net: string) => {
     if (direct.enabled && direct.applyToSubagent) {
       plan.set(dns, fs.readFileSync(bundledDirectFile('direct_dns.py'), 'utf8'));
       plan.set(net, fs.readFileSync(bundledDirectFile('direct_net.py'), 'utf8'));
     }
   };
-  if (ids.some(id => id !== 'antigravity')) { plan.set(f.runtime, script); helpers(f.runtimeDirectDns, f.runtimeDirectNet); }
+  if (ids.some(id => id !== 'antigravity')) { plan.set(f.runtimeProfiles, catalog); plan.set(f.runtime, script); helpers(f.runtimeDirectDns, f.runtimeDirectNet); }
   for (const id of ids) {
-    const p = paths(id), block = ruleText(c, id);
+    const p = paths(id), block = ruleText(display, id);
     for (const file of p.mcp) plan.set(file, renderMcp(id, managedText(file), entry(id, c, exe, direct, download)));
     if (p.rules) {
       const before = managedText(p.rules);
@@ -140,8 +166,8 @@ export function installPlan(ids: Id[], c: StoredConfig, exe: string, script: str
         mcpConfig: './mcp_config.json', rules: c.writeRules ? ['./rules/AGENTS.md'] : [], skills: ['./skills'],
         suggestedPrompts: [`规划当前项目的改造方案，并交由 ${c.model} 子代理完成实现与测试`, `并行派出多个 ${c.model} 子代理分别修改不同模块并汇总验收`, `让 ${c.model} 在只读模式下审查当前代码变更并给出修复建议`],
       }));
-      plan.set(f.pluginServer, script); helpers(f.pluginDirectDns, f.pluginDirectNet);
-      plan.set(f.pluginSkill, renderSubagentSkill(c));
+      plan.set(f.pluginProfiles, catalog); plan.set(f.pluginServer, script); helpers(f.pluginDirectDns, f.pluginDirectNet);
+      plan.set(f.pluginSkill, renderSubagentSkill(display));
     }
   }
   return plan;
@@ -163,7 +189,7 @@ export function uninstallPlan(ids: Id[], removeRules: boolean, c: StoredConfig):
       }
     }
     if (id === 'antigravity') {
-      for (const file of [f.pluginServer, f.pluginDirectDns, f.pluginDirectNet, f.pluginSkill, f.pluginManifest]) plan.set(file, null);
+      for (const file of [f.pluginProfiles, f.pluginServer, f.pluginDirectDns, f.pluginDirectNet, f.pluginSkill, f.pluginManifest]) plan.set(file, null);
     }
   }
   // Unselected harnesses (including a second Cline installation) may still use this script.
@@ -171,6 +197,7 @@ export function uninstallPlan(ids: Id[], removeRules: boolean, c: StoredConfig):
     (id === 'cline' ? [f.clineMcp, f.clineVsMcp] : paths(id).mcp).some(file => {
       try { return !!configNode(id, managedText(file)).servers[serverName]; } catch { return true; }
     }));
+  if (!stillUsed) plan.set(f.runtimeProfiles, null);
   if (!stillUsed && ids.some(id => id !== 'antigravity') && Object.values(c.targets).some(Boolean)) {
     for (const file of [f.runtime, f.runtimeDirectDns, f.runtimeDirectNet]) plan.set(file, null);
   }
