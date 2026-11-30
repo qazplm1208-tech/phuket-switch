@@ -5,7 +5,7 @@ import { useStudio } from './lib/studio';
 import Titlebar from './components/Titlebar';
 import Sidebar from './components/Sidebar';
 import LoginModal from './components/LoginModal';
-import { Btn, Empty, Modal, Skeleton } from './components/ui';
+import { Badge, Btn, Empty, Modal, Skeleton } from './components/ui';
 import SwitchHub from './pages/SwitchHub';
 const Groups = lazy(() => import('./pages/GroupsAndKeys'));
 const UsageView = lazy(() => import('./pages/UsageView'));
@@ -13,6 +13,7 @@ const Monitors = lazy(() => import('./pages/ChannelMonitor'));
 const ProxyView = lazy(() => import('./pages/LocalProxyView'));
 const Lab = lazy(() => import('./pages/SpeedLabView'));
 const SubagentView = lazy(() => import('./pages/SubagentView'));
+const HarnessView = lazy(() => import('./pages/HarnessView'));
 const Extensions = lazy(() => import('./pages/ExtensionsAndSettings'));
 
 function Jump({ close }: { close: () => void }) {
@@ -73,7 +74,7 @@ export default function App() {
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
   }, []);
-  const name = NAV.find((n) => n.path === s.path)?.name;
+  const page = NAV.find((n) => n.path === s.path);
   return (
     <div className="shell">
       <a className="skip-link" href="#main-content">
@@ -83,7 +84,7 @@ export default function App() {
       <Sidebar />
       <main id="main-content" tabIndex={-1} key={s.path}>
         <div className="page">
-          {s.path !== '/' && name && <h1 className="page-title">{name}</h1>}
+          {s.path !== '/' && page && <h1 className={'badge' in page ? 'page-title inline' : 'page-title'}>{page.name}{'badge' in page && <Badge tone="amber">{page.badge}</Badge>}</h1>}
           <Suspense fallback={<Skeleton rows={3} />}>
             {s.path === '/' ? (
               <SwitchHub key={s.client} />
@@ -99,6 +100,8 @@ export default function App() {
               <Lab />
             ) : s.path === '/subagent' ? (
               <SubagentView key={s.identity} />
+            ) : s.path === '/harness' ? (
+              <HarnessView key={s.identity} />
             ) : s.path === '/extensions' ? (
               <Extensions />
             ) : (

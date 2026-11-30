@@ -32,6 +32,14 @@ Apply installs `profiles.json` (mode `0600`) alongside each selected runtime. It
 
 `GET /api/subagent/usage` is read-only. Session and worker rows include `profile` when recorded (`null` for older snapshots). It projects metadata from `sessions/*.json` and `workers/*.json` under `PLUGIN_DATA`, or `~/.gemini/antigravity/plugin_data/gpt-astra-subagent` by default. Missing data yields empty lists and zero totals; unreadable, malformed, linked or oversized (>16 MiB) snapshots are skipped. `totals` and `byModel` sum cumulative **session** counters, grouping by model and protocol. `cachedTokens` is a subset of input, `reasoningTokens` a subset of output, and `totalTokens` is input plus output. `cacheHitRatePct` is 100 times summed cached tokens divided by summed input (one decimal; zero if no input). Worker usage is informational and never added to those totals. Timestamps are ISO 8601 UTC. History, commands, paths of changed files, worker results, cache keys and credentials are not returned.
 
+The independent **Multi-Agent Harness (Preview)** uses the `phuket-harness` MCP entry. `GET` and `PUT /api/harness` inspect or save team settings without deploying them. `/preview-diff`, `/apply` and `/remove` manage selected clients with redacted previews and restorable backups. Apply writes private `harness.json` files containing the default Subagent connection and enabled extra profiles; no credential is returned by these endpoints. `/test` checks the ten local MCP tools and enabled agents' runtimes, workspaces and profiles without running a task or contacting a model.
+
+`dispatchOnlyCoordinator`, `autoRecordWorklog`, and `enableConflictBoard` default to `true`, including for older databases and backups. `defaultConflictResources` defaults to `[]`. A catalog accepts up to 24 distinct lowercase resource IDs (`^[a-z0-9][a-z0-9._:-]{1,63}$`), a 1–200 character description per resource, and up to 12 match keywords of 2–80 characters each. Omit fields on PUT to preserve them; send `[]` to clear the catalog.
+
+`GET /api/harness/bus` returns a team's peers, messages and conflict board (catalog, active notices, FIFO queues, reserved turns and recent events). `worklogAgents` contains **only** each agent's ID, role, round count and latest timestamp. `GET /api/harness/worklogs?agentId=<id>` reads the most recent rounds of **one** descriptive agent ID in chronological order; omitted IDs, lists and wildcards are rejected. `limit` is an integer from 1 to 50 (default 10). Log entries and board data are projected and redacted.
+
+`DELETE /api/harness/bus` clears that team's messages, read positions, idle roster entries, board state and worklog JSONL files under the runtime lock. Running roster entries, other teams and unrelated files are preserved. All three routes accept an optional `teamId` (default `default`). Teams live under `bus/<teamId>/` in `PHUKET_HARNESS_DATA`, then `PLUGIN_DATA`, or `~/.gemini/antigravity/plugin_data/phuket-harness` when neither is set. Reads reject linked paths and files over 4 MiB; a missing team yields empty data.
+
 Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalTokens` and `cacheHitRatePct` from the upstream JSON or SSE usage report, even for translated requests. Missing measurements are null or absent, not inferred cache misses. Input includes Anthropic cache reads and writes; only cache reads are hits. No message text is stored.
 
 `AppSettings.autoCheckUpdates` is an optional boolean, defaulting to `true` for new and existing databases. A settings PUT that omits it preserves the saved preference. Only the desktop main process checks GitHub on startup; downloading and restarting are separate user actions.
@@ -59,6 +67,15 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 | `POST /api/subagent/apply` | `ApplySubagentRequest` | 200 | `ApplySubagentResult` |
 | `POST /api/subagent/remove` | `RemoveSubagentRequest` | 200 | `ApplySubagentResult` |
 | `POST /api/subagent/test` | `SubagentTestRequest` | 200 | `SubagentTestResult` |
+| `GET /api/harness` | `NoBody` | 200 | `HarnessStatus` |
+| `PUT /api/harness` | `SaveHarnessRequest` | 200 | `HarnessStatus` |
+| `POST /api/harness/preview-diff` | `ApplyHarnessRequest` | 200 | `HarnessDiffPreview` |
+| `POST /api/harness/apply` | `ApplyHarnessRequest` | 200 | `ApplyHarnessResult` |
+| `POST /api/harness/remove` | `RemoveHarnessRequest` | 200 | `ApplyHarnessResult` |
+| `POST /api/harness/test` | `HarnessTestRequest` | 200 | `HarnessTestResult` |
+| `GET /api/harness/bus` | `HarnessBusQuery` | 200 | `HarnessBusSnapshot` |
+| `GET /api/harness/worklogs` | `HarnessWorklogQuery` | 200 | `HarnessWorklogResponse` |
+| `DELETE /api/harness/bus` | `HarnessBusQuery` | 204 | `NoBody` |
 | `GET /api/image-prompt` | `NoBody` | 200 | `ImagePromptStatus` |
 | `POST /api/image-prompt/apply` | `ApplyImagePromptRequest` | 200 | `ApplyImagePromptResult` |
 | `POST /api/image-prompt/remove` | `RemoveImagePromptRequest` | 200 | `ApplyImagePromptResult` |

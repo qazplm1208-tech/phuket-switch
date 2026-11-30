@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { AppType, DirectDownloadConfig, SystemApplyResult } from '../shared/types.js';
-import { directDownloadConfig, storedSubagentProfiles } from './validation.js';
+import { isDeepStrictEqual } from 'node:util';
+import type { AppType, DirectDownloadConfig, HarnessConfig, SystemApplyResult } from '../shared/types.js';
+import { directDownloadConfig, storedHarnessConfig, storedSubagentProfiles } from './validation.js';
 import { readAstraUserEnvKey, writeAstraUserEnvKey } from './subagentEnvironment.js';
 import { agyEnvNote, readAgyEnv, validAgyEnv, writeAgyEnv, type AgyEnv } from './agyEnvironment.js';
 import { normalizeSubagentTargets, type StoredSubagentConfig, type SwitchDb } from './db.js';
@@ -48,6 +49,19 @@ export function subagentPaths() {
     clineMcp: at('.cline', 'data', 'settings', 'cline_mcp_settings.json'), clineRules: at('.cline', 'rules', 'phuket-subagent.md'),
   };
 }
+export function harnessPaths() {
+  const home = getUserHome(), runtime = (name: string) => path.join(home, '.phuket-switch', 'harness', 'server', name);
+  const plugin = (...p: string[]) => path.join(home, '.gemini', 'config', 'plugins', 'phuket-harness', ...p);
+  return {
+    runtimeConfig: runtime('harness.json'), runtimeServer: runtime('harness_mcp_server.py'), runtimeAstra: runtime('astra_mcp_server.py'),
+    runtimeDirectDns: runtime('direct_dns.py'), runtimeDirectNet: runtime('direct_net.py'),
+    pluginManifest: plugin('plugin.json'), pluginMcp: plugin('mcp_config.json'), pluginRules: plugin('rules', 'AGENTS.md'),
+    pluginSkill: plugin('skills', 'phuket-harness-preview', 'SKILL.md'), pluginServer: plugin('server', 'harness_mcp_server.py'),
+    pluginAstra: plugin('server', 'astra_mcp_server.py'), pluginConfig: plugin('server', 'harness.json'),
+    pluginDirectDns: plugin('server', 'direct_dns.py'), pluginDirectNet: plugin('server', 'direct_net.py'),
+    clineRules: path.join(home, '.cline', 'rules', 'phuket-harness.md'),
+  };
+}
 export function directDownloadPaths() {
   const home = getUserHome(), dir = path.join(home, '.phuket-switch', 'direct-download'), at = (name: string) => path.join(dir, name);
   const plugin = path.join(home, '.gemini', 'config', 'plugins', 'phuket-direct-download');
@@ -55,7 +69,7 @@ export function directDownloadPaths() {
     antigravityPluginManifest: path.join(plugin, 'plugin.json'), antigravityRules: path.join(plugin, 'rules', 'AGENTS.md'),
     cmd: at(process.platform === 'win32' ? 'phuket-dl.cmd' : 'phuket-dl'), clineRules: path.join(home, '.cline', 'rules', 'phuket-direct-download.md') };
 }
-function checkUnlinkedPath(file: string) {
+export function checkUnlinkedPath(file: string) {
   assertNotCcSwitch(file);
   const home = getUserHome();
   // All components from the target through the home (inclusive) must be unlinked. Don't
@@ -69,7 +83,7 @@ function checkUnlinkedPath(file: string) {
 function checkTarget(file: string) {
   const { dir: _dir, ...downloadFiles } = directDownloadPaths();
   if (!Object.values(cliPaths()).includes(file) && !Object.values(subagentPaths()).includes(file) &&
-      !Object.values(downloadFiles).includes(file)) throw conflict('Path is not a managed CLI configuration.');
+      !Object.values(harnessPaths()).includes(file) && !Object.values(downloadFiles).includes(file)) throw conflict('Path is not a managed CLI configuration.');
   checkUnlinkedPath(file);
 }
 export function managedBytes(file: string) { checkTarget(file); return bytes(file); }
@@ -101,9 +115,10 @@ function atomicWrite(file: string, content: Buffer | null) {
 type AgySnapshot = { bindings: Record<string, string>; env?: AgyEnv };
 type SubagentSnapshot = { config: StoredSubagentConfig; userKey?: string | null };
 type DownloadSnapshot = { config: DirectDownloadConfig };
-export type Plan = Map<string, string | Buffer | null> & { antigravity?: AgySnapshot; subagent?: SubagentSnapshot; directDownload?: DownloadSnapshot };
+type HarnessSnapshot = { config: HarnessConfig };
+export type Plan = Map<string, string | Buffer | null> & { antigravity?: AgySnapshot; subagent?: SubagentSnapshot; directDownload?: DownloadSnapshot; harness?: HarnessSnapshot };
 type Original = { file: string; content: Buffer | null };
-function snapshot(db: SwitchDb, appType: AppType, reason: string, originals: Original[], agy?: AgySnapshot, subagent?: SubagentSnapshot, download?: DownloadSnapshot) {
+function snapshot(db: SwitchDb, appType: AppType, reason: string, originals: Original[], agy?: AgySnapshot, subagent?: SubagentSnapshot, download?: DownloadSnapshot, harness?: HarnessSnapshot) {
   const createdAt = now(), id = createdAt.replace(/[:.]/g, '-') + '-' + randomUUID();
   const dir = path.join(getDataDir(), 'backups', id); assertNotCcSwitch(dir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -112,6 +127,7 @@ function snapshot(db: SwitchDb, appType: AppType, reason: string, originals: Ori
       if (content !== null) fs.writeFileSync(path.join(dir, `${i}.original`), content, { mode: 0o600, flag: 'wx', flush: true });
       return { path: file, existed: content !== null };
     });
+    if (harness) fs.writeFileSync(path.join(dir, 'harness.json'), jsonText(harness), { mode: 0o600, flag: 'wx', flush: true });
     if (download) fs.writeFileSync(path.join(dir, 'direct-download.json'), jsonText(download), { mode: 0o600, flag: 'wx', flush: true });
     if (subagent) fs.writeFileSync(path.join(dir, 'subagent.json'), jsonText(subagent), { mode: 0o600, flag: 'wx', flush: true });
     if (agy) fs.writeFileSync(path.join(dir, 'antigravity.json'), jsonText(agy), { mode: 0o600, flag: 'wx', flush: true });
@@ -139,8 +155,10 @@ export function commitFiles(db: SwitchDb, app: AppType, reason: string, plan: Pl
   const stateChanged = sub && JSON.stringify(previousSub?.config) !== JSON.stringify(sub.config);
   const previousDownload = plan.directDownload ? { config: db.state('directDownload') } : undefined;
   const downloadChanged = plan.directDownload && JSON.stringify(previousDownload?.config) !== JSON.stringify(plan.directDownload.config);
-  if (!originals.length && !keyChanged && !stateChanged && !downloadChanged) return { ...notApplied(), ...note };
-  const backupId = forceSnapshot || createBackup ? snapshot(db, app, reason, originals, previous, previousSub, previousDownload) : null;
+  const previousHarness = plan.harness ? { config: db.state('harness') } : undefined;
+  const harnessChanged = plan.harness && !isDeepStrictEqual(previousHarness?.config, plan.harness.config);
+  if (!originals.length && !keyChanged && !stateChanged && !downloadChanged && !harnessChanged) return { ...notApplied(), ...note };
+  const backupId = forceSnapshot || createBackup ? snapshot(db, app, reason, originals, previous, previousSub, previousDownload, previousHarness) : null;
   const written = new Set<string>();
   let writingEnv = false;
   try {
@@ -148,6 +166,7 @@ export function commitFiles(db: SwitchDb, app: AppType, reason: string, plan: Pl
     if (envChanged && agy?.env) { writingEnv = true; writeAgyEnv(agy.env); }
     if (keyChanged) { writingEnv = true; writeAstraUserEnvKey(sub!.userKey!); }
     if (plan.directDownload) db.setState('directDownload', plan.directDownload.config);
+    if (plan.harness) db.setState('harness', plan.harness.config);
     if (sub) db.setState('subagent', sub.config);
     if (agy) db.setState('antigravityModelBindings', agy.bindings);
   } catch (e) {
@@ -182,6 +201,14 @@ export function readBackupPlan(db: SwitchDb, id: string) {
     if (!storedSubagentProfiles.safeParse(sub.config.profiles).success) throw conflict('Invalid subagent profiles in backup.');
     sub.config.targets = normalizeSubagentTargets(sub.config.targets);
     plan.subagent = sub as SubagentSnapshot;
+  }
+  const harnessFile = path.join(dir, 'harness.json');
+  const harnessStat = fs.lstatSync(harnessFile, { throwIfNoEntry: false });
+  if (harnessStat) {
+    if (!harnessStat.isFile()) throw conflict('Invalid harness backup path.');
+    const parsed = storedHarnessConfig.safeParse(parseJson(textFile(harnessFile)).config);
+    if (!parsed.success) throw conflict('Incomplete harness backup.');
+    plan.harness = { config: parsed.data };
   }
   const downloadFile = path.join(dir, 'direct-download.json');
   if (fs.existsSync(downloadFile)) {

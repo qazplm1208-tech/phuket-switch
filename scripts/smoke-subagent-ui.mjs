@@ -25,6 +25,34 @@ function seedAstraUsage(data, home) {
     status: 'completed', profile: 'relay', model, api_format: 'openai-responses', steps_used: 3, elapsed_s: 2.5, started_at: stamp - 2.5, finished_at: stamp,
     usage: { input_tokens: 900, cached_tokens: 450, output_tokens: 100, reasoning_tokens: 20 } });
 }
+function seedHarnessBus(data, workspace) {
+  const team = path.join(data, 'bus', 'default'), logs = path.join(team, 'worklogs');
+  fs.mkdirSync(logs, { recursive: true }); fs.mkdirSync(workspace, { recursive: true });
+  const backend = 'backend-api-dev', frontend = 'frontend-ui-dev', qa = 'qa-security-auditor', now = Date.now() / 1000;
+  const roles = { [backend]: '后端接口工程师', [frontend]: '前端界面工程师', [qa]: '测试与安全审查员' };
+  const roster = Object.fromEntries(Object.entries(roles).map(([id, role_name]) => [id, { agent_id: id, role_name, harness_type: 'astra-native', workspace,
+    mode: id === qa ? 'readonly' : 'edit', status: id === backend ? 'running' : 'idle', updated_at: now }]));
+  const other = path.join(data, 'bus', 'other-team'); fs.mkdirSync(other, { recursive: true });
+  fs.writeFileSync(path.join(other, 'roster.json'), JSON.stringify({ [frontend]: roster[frontend] }));
+  const write = (name, value) => fs.writeFileSync(path.join(team, name), JSON.stringify(value) + '\n');
+  write('roster.json', roster);
+  write('messages.jsonl', { id: 'query-contract', from_agent: frontend, from_role: roles[frontend], to_agent: backend, kind: 'contract_query',
+    subject: 'fixture-schema-contract', body: `请确认响应格式 ${secret}`, created_at: now });
+  write('board.json', {
+    potential_conflicts: [{ resource: 'npm-build', description: '共用构建目录', match_keywords: ['npm run build'] }],
+    active_notices: { 'npm-build': { notice_id: 'active-build', holder_agent: backend, holder_role: roles[backend], command_summary: 'build-fixture-api', executed: false, posted_at: now } },
+    queues: { 'npm-build': [frontend, qa].map((agent_id, i) => ({ agent_id, role_name: roles[agent_id], command_summary: 'npm run build', enqueued_at: now + i })) },
+    pending_turns: { 'dev-port': { agent_id: qa, role_name: roles[qa], notified_at: now } },
+    recent_events: [{ event: 'enqueued', resource: 'npm-build', agent_id: frontend, queue_position: 1, created_at: now }],
+  });
+  for (const agent_id of [backend, frontend]) {
+    const rounds = agent_id === backend ? [1, 2] : [1];
+    const rows = rounds.map(n => JSON.stringify({ id: `${agent_id}-${n}`, agent_id, role_name: roles[agent_id], round_number: n, harness_type: 'astra-native', workspace,
+      model: 'fixture-model', status: 'completed', task_summary: `task-${agent_id}-${n}`, how_implemented: `implementation-${agent_id}-${n} ${profileSecret}`,
+      files_changed: [`${agent_id}.ts`], commands_run: [{ command: `fixture-check --token ${secret}`, exit_code: 0 }], created_at: now + n }));
+    fs.writeFileSync(path.join(logs, `${agent_id}.jsonl`), rows.join('\n') + '\n');
+  }
+}
 function seedProxyUsage(db) {
   const base = { createdAt: new Date().toISOString(), appType: 'codex', protocol: 'openai-responses', providerId: null,
     model: 'requested-model', effectiveModel: 'proxy-model', statusCode: 200, latencyMs: 100, failoverCount: 0 };
@@ -58,7 +86,7 @@ async function host() {
 async function exercise(temp) {
   const home = path.join(temp, 'user'), data = path.join(temp, 'plugin-data');
   for (const key of Object.keys(process.env)) if (key.startsWith('ASTRA_')) delete process.env[key];
-  Object.assign(process.env, { PHUKET_SWITCH_USER_HOME: home, PHUKET_SWITCH_HOME: path.join(temp, 'db'), PLUGIN_DATA: data,
+  Object.assign(process.env, { PHUKET_SWITCH_USER_HOME: home, PHUKET_SWITCH_HOME: path.join(temp, 'db'), PLUGIN_DATA: data, PHUKET_HARNESS_DATA: path.join(home, 'harness-data'),
     TMP: temp, TEMP: temp, TMPDIR: temp, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1', ASTRA_API_KEY: 'fixture-env-token' });
   fs.mkdirSync(path.join(home, '.cursor'), { recursive: true });
   seedAstraUsage(data, home);
@@ -93,8 +121,10 @@ async function exercise(temp) {
   runtime.db.createProvider({ name: '测试供应商', appType: 'codex', protocol: 'openai-responses', baseUrl: 'https://catalog.invalid/v1', apiKey: 'fixture-provider-credential', model: 'provider-model', availableModels: ['provider-other'] });
   const server = http.createServer(createManagementApp(undefined, runtime));
   runtime.db.setState('proxySettings', { ...runtime.db.state('proxySettings'), port: fixtureProxyPort });
-  const requests = {}, tests = []; let lastPath = '(no requests)';
-  server.prependListener('request', req => { const route = req.url; lastPath = route.split('?')[0]; if (!['/api/subagent/apply','/api/subagent/preview-diff','/api/subagent/test'].includes(route)) return;
+  const requests = {}, tests = [], worklogReads = []; let lastPath = '(no requests)';
+  server.prependListener('request', req => { const route = req.url; lastPath = route.split('?')[0];
+    if (lastPath === '/api/harness/worklogs') worklogReads.push(Object.fromEntries(new URL(route, 'http://localhost').searchParams));
+    if (!['/api/subagent/apply','/api/subagent/preview-diff','/api/subagent/test','/api/harness/preview-diff','/api/harness/apply'].includes(route)) return;
     let body = ''; req.on('data', b => body += b); req.on('end', () => { const data = JSON.parse(body); if (route === '/api/subagent/test') tests.push(data); else requests[route] = data; }); });
   let child;
   try {
@@ -109,6 +139,10 @@ async function exercise(temp) {
     assert.ok(isDeepStrictEqual(requests['/api/subagent/apply'], requests['/api/subagent/preview-diff']), 'preview and apply use identical snapshots');
     assert.equal(requests['/api/subagent/apply'].enableChunkCompaction, false);
     assert.equal(requests['/api/subagent/apply'].compactTriggerPct, 75); assert.equal(requests['/api/subagent/apply'].compactKeepRecentGroups, 0);
+    assert.ok(isDeepStrictEqual(requests['/api/harness/apply'], requests['/api/harness/preview-diff']), 'Harness confirmation writes the previewed snapshot');
+    assert.deepEqual(requests['/api/harness/apply'].targets, ['cursor']);
+    assert.deepEqual(worklogReads, [{ teamId: 'default', agentId: 'backend-api-dev', limit: '15' }], 'only one explicitly selected agent was fetched');
+    console.log('Harness preview passed: 10-tool handshake, Cursor coexistence, scoped bus clear, FIFO board, one redacted agent log request, and preview/apply parity.');
     const applied = requests['/api/subagent/apply'], customTests = tests.filter(t => t.baseUrl === customBase);
     assert.ok(applied.apiKey === secret); assert.equal(applied.model, 'my-custom:8b'); assert.equal(applied.baseUrl, customBase);
     assert.deepEqual(applied.profiles.map(p => p.id), ['gemini','relay','audit']);
@@ -145,7 +179,10 @@ async function renderer({ app, BrowserWindow, session }) {
   await app.whenReady(); session.defaultSession.webRequest.onBeforeRequest((d, cb) => cb({ cancel: !d.url.startsWith(origin + '/') }));
   const w = new BrowserWindow({ show: false, width: 1060, height: 820, webPreferences: { sandbox: true, nodeIntegration: false, contextIsolation: true } });
   const errors = [];
-  w.webContents.on('console-message', event => { if (event.level === 'error') errors.push(event.message); });
+  w.webContents.on('console-message', event => {
+    if ([secret, profileSecret, 'fixture-env-token', 'fixture-provider-credential'].some(k => event.message.includes(k))) errors.push('Fixture credential reached the renderer console.');
+    if (event.level === 'error') errors.push(event.message);
+  });
   w.webContents.on('render-process-gone', (_event, details) => errors.push(`Renderer exited: ${details.reason}`));
   const js = code => w.webContents.executeJavaScript(code), wait = async (code, what) => { for (let i=0;i<240;i++) { if (await js(code)) return; await delay(40); } throw Error('UI timeout: ' + what); };
   async function claudeInstallations() {
@@ -210,6 +247,72 @@ async function renderer({ app, BrowserWindow, session }) {
     await js("document.querySelector('.subagent-test-actions input').click()"); await click('验证子代理');
     await wait("document.querySelector('.subagent-result')?.textContent.includes('模型列表可访问')", 'model discovery');
   };
+  async function harnessPreview() {
+    const home = process.env.PHUKET_SWITCH_USER_HOME, data = process.env.PHUKET_HARNESS_DATA;
+    assert.equal(data, path.join(home, 'harness-data'));
+    const workspace = path.join(home, 'worktrees', 'backend-api-dev'); seedHarnessBus(data, workspace);
+    const { subagentPaths, harnessPaths } = await import('../dist/server/configFiles.js');
+    const mcpFile = subagentPaths().cursorMcp, readServers = () => JSON.parse(fs.readFileSync(mcpFile, 'utf8')).mcpServers;
+    const existing = readServers()['gpt-astra-subagent']; assert.ok(existing && !readServers()['phuket-harness'], 'pre-existing Cursor Subagent deployment');
+    const nav = p => js(`document.querySelector('.sidebar a[href="${p}"]').click()`);
+    const cursor = `document.querySelector('.harness-view [aria-label="选择 Cursor"]')`, pane = "document.querySelector('.harness-monitor [role=tabpanel]')";
+    const deploy = "btn('部署预览版到所选客户端（1）')";
+    await nav('/harness'); await wait("location.pathname==='/harness' && document.querySelectorAll('.harness-view .subagent-harness').length===9", 'independent Harness page');
+    assert.ok(await js(`document.querySelector('.sidebar a[href="/harness"][aria-current=page] .nav-preview-badge').textContent==='预览版' && document.querySelectorAll('main h1').length===1 && document.querySelector('h1 .badge.amber').textContent==='预览版'`));
+    assert.deepEqual(await js("[...document.querySelectorAll('.harness-runtimes code')].map(el=>el.textContent)"), ['astra-native','claude-code','codex','gemini-cli','deepseek-harness','opencode']);
+    await click('测试与安全审查员');
+    assert.ok(await js("field('代理标识').value==='qa-security-auditor' && field('执行模式').value==='readonly' && ![...document.querySelectorAll('.harness-permissions label')].find(l=>l.textContent.includes('Shell')).querySelector('input').checked"));
+    await js("document.querySelector('[aria-label=\"移除 测试与安全审查员\"]').click()");
+    await click('后端接口工程师'); await js(`${cursor}.click()`);
+    assert.ok(await js(`field('代理标识').value==='backend-api-dev' && !${deploy}.disabled && !btn('预览变更 Diff').disabled`));
+    await set('代理标识', 'worker1');
+    assert.ok(await js(`document.querySelector('.subagent-footer-state').textContent.includes('职能') && btn('仅保存配置').disabled && btn('预览变更 Diff').disabled && ${deploy}.disabled`));
+    await set('代理标识', 'backend-api-dev'); await set('工作区绝对路径', workspace);
+    await click('构建打包 (npm-build)'); await set('资源标识', 'fixture-build-lock'); await set('冲突原因', '共用构建输出目录'); await set('匹配命令关键词', 'npm run build, vite build');
+    await js(`${cursor}.click()`); assert.ok(await js("btn('预览变更 Diff').disabled && !btn('仅保存配置').disabled"));
+    await click('仅保存配置'); await wait("document.querySelector('.toast-stack').textContent.includes('Harness 配置已保存')", 'save without targets');
+    assert.ok(!readServers()['phuket-harness'] && !fs.existsSync(harnessPaths().runtimeConfig), 'save does not deploy');
+    await click('验证 Harness'); await wait("document.querySelector('.harness-test-result')?.textContent.includes('MCP 握手成功')", 'real Harness handshake');
+    assert.ok(await js(`(() => {const r=document.querySelector('.harness-test-result');return r.querySelectorAll('.tags code').length===10 && ['10 个','1.3.0-preview','harness_read_worklogs','harness_board_status'].every(t=>r.textContent.includes(t)) && r.querySelector('tbody tr')?.textContent.includes('backend-api-dev') && r.querySelector('tbody tr .badge.good')?.textContent==='就绪'})()`));
+    await js(`${cursor}.click()`); await click('预览变更 Diff'); await wait("document.querySelector('dialog .diff-grid') && document.querySelector('dialog').textContent.includes('harness.json')", 'Harness diff'); await leaks();
+    assert.ok(await js("document.querySelector('dialog').textContent.includes('[REDACTED]') && document.querySelector('dialog').textContent.includes('phuket-harness')"));
+    assert.ok(!readServers()['phuket-harness'], 'preview does not deploy');
+    await click('确认并写入'); await wait(`!document.querySelector('dialog[open]') && ${cursor}.closest('li').textContent.includes('已部署 · 1 位代理')`, 'confirmed Harness deployment');
+    const hosts = readServers(); assert.ok(isDeepStrictEqual(hosts['gpt-astra-subagent'], existing), 'Subagent MCP entry unchanged');
+    assert.equal(hosts['phuket-harness']?.env.HARNESS_CONFIG_FILE, harnessPaths().runtimeConfig);
+    const deployed = JSON.parse(fs.readFileSync(harnessPaths().runtimeConfig, 'utf8'));
+    assert.equal(deployed.agents[0].workspace, workspace); assert.equal(deployed.default_conflict_resources[0].resource, 'fixture-build-lock');
+    assert.deepEqual(deployed.default_conflict_resources[0].match_keywords, ['npm run build', 'vite build']);
+    await js(`document.querySelector('[aria-label="Cursor 配置片段"]').click()`); await wait("document.querySelectorAll('dialog .subagent-snippet').length===2", 'Harness snippets'); await leaks();
+    await js(`document.querySelector('[aria-label="复制Harness 分工规则"]').click()`);
+    assert.ok(await js(`window.copied.includes('harness_read_worklogs') && !${JSON.stringify([secret, profileSecret])}.some(k=>window.copied.includes(k))`));
+    await js("document.querySelector('dialog [aria-label=关闭]').click()");
+    await click('单代理轮次实现记录'); await wait(`field('查阅代理')?.options.length===3 && ${pane}.textContent.includes('按需单代理查阅')`, 'worklog summaries only');
+    assert.ok(await js(`!${pane}.textContent.includes('implementation-') && !field('查阅代理').value`));
+    await set('查阅代理', 'backend-api-dev'); await wait(`${pane}.textContent.includes('implementation-backend-api-dev-2 [REDACTED]')`, 'selected worklog redacted');
+    assert.deepEqual(await js("[...document.querySelectorAll('.harness-rounds h4')].map(el=>el.textContent)"), ['task-backend-api-dev-1','task-backend-api-dev-2']);
+    assert.ok(await js(`${pane}.textContent.includes('退出码 0') && !${pane}.textContent.includes('implementation-frontend-ui-dev')`)); await leaks();
+    await set('团队', 'other-team'); await wait(`${pane}?.textContent.includes('当前团队暂无轮次记录') && !document.querySelector('.harness-rounds')`, 'team selection hides old details');
+    await click('清空当前团队数据'); await wait("!!btn('确认清空')", 'clear only the other team'); await click('确认清空');
+    await wait("document.querySelector('.toast-stack').textContent.includes('当前团队数据已清空')", 'clear confirmed');
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(data, 'bus', 'other-team', 'roster.json'), 'utf8')), {});
+    await set('团队', 'default'); await click('点对点通信总线'); await wait(`${pane}?.textContent.includes('fixture-schema-contract')`, 'fixture message');
+    assert.ok(await js(`${pane}.textContent.includes('契约询问') && ${pane}.textContent.includes('请确认响应格式 [REDACTED]') && ${pane}.querySelectorAll('tbody tr').length===3`)); await leaks();
+    await click('防冲突留言板'); await wait(`${pane}?.textContent.includes('build-fixture-api')`, 'active build notice');
+    assert.ok(await js(`${pane}.textContent.includes('[到号待认领]') && ${pane}.textContent.includes('enqueued')`));
+    assert.deepEqual(await js(`[...${pane}.querySelector('ol').children].map(li=>li.querySelector('code').textContent)`), ['frontend-ui-dev','qa-security-auditor']);
+    const [width, height] = w.getContentSize(); w.setContentSize(440, 700);
+    await wait('innerWidth===440', 'narrow Harness layout');
+    assert.ok(await js(`(() => {const a=document.querySelector('.sidebar a[href="/harness"]'), b=a.querySelector('em').getBoundingClientRect(), r=a.getBoundingClientRect();return b.width>0 && b.left>=r.left && b.right<=r.right && b.bottom<=r.bottom && [...document.querySelectorAll('main,.harness-panel')].every(el=>el.scrollWidth<=el.clientWidth+1)})()`), 'narrow Harness panels and visible sidebar pill');
+    w.setContentSize(width, height); await leaks();
+    await js(`document.querySelector('[aria-label="移除 Cursor"]').click()`); await wait("!!btn('确认移除')", 'confirm single Harness removal'); await click('取消');
+    assert.ok(readServers()['phuket-harness']); await click('移除全部已部署'); await click('确认移除');
+    await wait(`!document.querySelector('dialog[open]') && !btn('移除全部已部署') && !${cursor}.checked`, 'removed only Harness');
+    const remaining = readServers(); assert.ok(!remaining['phuket-harness'] && isDeepStrictEqual(remaining['gpt-astra-subagent'], existing), 'Harness removal leaves original Subagent intact');
+    assert.equal(errors.length, 0, 'no Harness renderer errors');
+    await nav('/subagent'); await wait("!!card('relay') && document.querySelectorAll('.subagent-harness .badge.good').length===3", 'original Subagent deployment preserved');
+    await js("document.querySelector('.subagent-fields details:not([open]) summary')?.click()");
+  }
   async function titlebarLayouts() {
     w.setContentSize(920, 700);
     for (const platform of ['win32', 'darwin']) {
@@ -371,7 +474,7 @@ async function renderer({ app, BrowserWindow, session }) {
   }
   try {
     await claudeInstallations();
-    await page(); assert.deepEqual(await js(`[...document.querySelectorAll('.sidebar nav a')].slice(-3).map(x=>x.pathname)`), ['/lab','/subagent','/extensions']);
+    await page(); assert.deepEqual(await js(`[...document.querySelectorAll('.sidebar nav a')].slice(-4).map(x=>x.pathname)`), ['/lab','/subagent','/harness','/extensions']);
     assert.ok(await js("document.querySelector('.subagent-profiles h2').textContent==='跨分组多模型子代理池' && document.querySelectorAll('[aria-label=允许模型自由选择模型与跨分组调度]').length===1"));
     const harness = name => `document.querySelector('.subagent-harness input[aria-label="选择 ${name}"]')`;
     const unified = 'Claude（CLI / 桌面端）';
@@ -437,6 +540,7 @@ async function renderer({ app, BrowserWindow, session }) {
       return body.scrollTop>0 && Math.abs(a.bottom-b.bottom)<=1 && Math.abs(a.left-b.left)<=1 && Math.abs(body.clientWidth-b.width)<=1 && getComputedStyle(foot).zIndex==='3' && getComputedStyle(foot).backgroundColor!=='rgba(0, 0, 0, 0)'; })()`), 'sticky diff footer seals the scrollport');
     await click('确认并写入'); await wait("!document.querySelector('dialog[open]') && document.querySelectorAll('.subagent-harness .badge.good').length === 3", 'applied snapshot');
     assert.ok(await js("document.querySelector('.subagent-metrics').textContent.includes('3 个扩展分组') && [...document.querySelectorAll('.subagent-harness-badges')].filter(e=>e.textContent.includes('+3 个跨分组')).length===3"));
+    await harnessPreview();
     await js("btn('验证上游',card('relay')).click()"); await wait("card('relay').querySelector('.subagent-result')?.textContent.includes('模型列表可访问')", 'saved profile upstream probe');
     await js("card('audit').querySelector('[aria-expanded]').click()"); assert.equal(await js("pfield('凭据选择').value"), 'saved');
     await pset('接口 Base URL','https://REVIEW.invalid:443/relay'); assert.ok(!await js("!!pfield('分组新密钥')"));

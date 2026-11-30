@@ -4,12 +4,12 @@ type Route = keyof ApiContract;
 type Input<R extends Route> = ApiContract[R]['input'];
 type Params = Record<string, string | number>;
 export class ApiFailure extends Error {
-  constructor(
-    readonly status: number,
-    readonly code: string,
-    message: string,
-  ) {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string, message: string) {
     super(message);
+    this.status = status;
+    this.code = code;
     this.name = 'ApiFailure';
   }
 }
@@ -110,6 +110,15 @@ export const api = {
   applySubagent: (body: Input<'POST /api/subagent/apply'>) => send('POST /api/subagent/apply', body),
   removeSubagent: (body: Input<'POST /api/subagent/remove'>) => send('POST /api/subagent/remove', body),
   testSubagent: (body: Input<'POST /api/subagent/test'> = {}) => send('POST /api/subagent/test', body),
+  harness: (s?: AbortSignal) => send('GET /api/harness', undefined, {}, s),
+  saveHarness: (body: Input<'PUT /api/harness'>) => send('PUT /api/harness', body),
+  previewHarness: (body: Input<'POST /api/harness/preview-diff'>) => send('POST /api/harness/preview-diff', body),
+  applyHarness: (body: Input<'POST /api/harness/apply'>) => send('POST /api/harness/apply', body),
+  removeHarness: (body: Input<'POST /api/harness/remove'>) => send('POST /api/harness/remove', body),
+  testHarness: (body: Input<'POST /api/harness/test'> = {}) => send('POST /api/harness/test', body),
+  harnessBus: (q: Input<'GET /api/harness/bus'> = {}, s?: AbortSignal) => send('GET /api/harness/bus', q, {}, s),
+  clearHarnessBus: (q: Input<'DELETE /api/harness/bus'> = {}) => send('DELETE /api/harness/bus', q),
+  harnessWorklogs: (q: Input<'GET /api/harness/worklogs'>, s?: AbortSignal) => send('GET /api/harness/worklogs', q, {}, s),
   imagePrompt: (s?: AbortSignal) => send('GET /api/image-prompt', undefined, {}, s),
   keys: (query: Input<'GET /api/phuket/keys'> = {}, s?: AbortSignal) =>
     send('GET /api/phuket/keys', query, {}, s),

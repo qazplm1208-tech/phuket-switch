@@ -1,4 +1,4 @@
-import { Activity, BarChart3, Bot, Cable, Gauge, KeyRound, Layers2, Settings2 } from 'lucide-react';
+import { Activity, BarChart3, Bot, Cable, Gauge, KeyRound, Layers2, Settings2, Workflow } from 'lucide-react';
 import type {
   AppType,
   ChannelMonitorStatus,
@@ -26,6 +26,7 @@ export const NAV = [
   { path: '/proxy', name: '本地代理', icon: Cable },
   { path: '/lab', name: '检测与测速', icon: Gauge },
   { path: '/subagent', name: '子代理', icon: Bot },
+  { path: '/harness', name: 'Harness', badge: '预览版', icon: Workflow },
   { path: '/extensions', name: '扩展与设置', icon: Settings2 },
 ] as const;
 export type PagePath = (typeof NAV)[number]['path'];

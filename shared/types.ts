@@ -841,6 +841,205 @@ export interface SubagentTestResult {
   upstreamOk?: boolean | null; upstreamError?: string; error?: string; testedAt: string;
 }
 
+export const harnessRuntimeTypes = ['astra-native', 'claude-code', 'codex', 'gemini-cli', 'deepseek-harness', 'opencode'] as const;
+export type HarnessRuntimeType = typeof harnessRuntimeTypes[number];
+export const harnessWorkspaceModes = ['dedicated', 'worktree', 'shared'] as const;
+export type HarnessWorkspaceMode = typeof harnessWorkspaceModes[number];
+export const harnessPeerMessageKinds = ['contract_query', 'contract_answer', 'handoff', 'blocker'] as const;
+export type HarnessPeerMessageKind = typeof harnessPeerMessageKinds[number];
+
+export interface HarnessAgentConfig {
+  id: string;
+  roleName: string;
+  responsibility: string;
+  enabled: boolean;
+  profileId: string;
+  model?: string;
+  reasoningEffort: SubagentReasoningEffort;
+  maxContextTokens: number;
+  workspace: string;
+  workspaceMode: HarnessWorkspaceMode;
+  ownedPaths: string[];
+  harnessType: HarnessRuntimeType;
+  mode: SubagentMode;
+  allowOutsideWorkspace: boolean;
+  allowShell: boolean;
+  maxSteps: number;
+  extraArgs: string[];
+  allowPeerMessaging: boolean;
+  customPrompt?: string;
+}
+export interface HarnessConflictResource {
+  resource: string;
+  description: string;
+  matchKeywords: string[];
+}
+export interface HarnessConfig {
+  preview: true;
+  enabled: boolean;
+  dispatchOnlyCoordinator: boolean;
+  autoRecordWorklog: boolean;
+  enableConflictBoard: boolean;
+  defaultConflictResources: HarnessConflictResource[];
+  strictAntiChatter: boolean;
+  maxPeerMessagesPerTurn: number;
+  maxMessagesPerPair: number;
+  allowAutoWakePeer: boolean;
+  defaultWorkspace: string;
+  teamInstructions?: string;
+  writeRules: boolean;
+  agents: HarnessAgentConfig[];
+  targets: Record<SubagentHarnessId, boolean>;
+  updatedAt: string | null;
+}
+export interface HarnessRuntimeInfo {
+  id: HarnessRuntimeType;
+  name: string;
+  available: boolean;
+  executable: string | null;
+  supportsNativePeerTools: boolean;
+  note: string;
+}
+export interface HarnessClientState {
+  id: SubagentHarnessId;
+  name: string;
+  detected: boolean;
+  installed: boolean;
+  rulesInstalled: boolean;
+  supportsRules: boolean;
+  installedAgentCount: number;
+  mcpPath: string;
+  rulesPath: string | null;
+  snippet: string;
+  rulesSnippet: string;
+  notes: string[];
+}
+export interface HarnessProfileSummary {
+  id: string;
+  name: string;
+  groupName: string;
+  protocol: SubagentProtocol;
+  model: string;
+  models: string[];
+  isDefault: boolean;
+}
+export interface HarnessStatus {
+  preview: true;
+  version: string;
+  config: HarnessConfig;
+  python: SubagentPythonInfo;
+  runtimes: HarnessRuntimeInfo[];
+  availableProfiles: HarnessProfileSummary[];
+  clients: HarnessClientState[];
+  runtimeScriptPath: string;
+  strictPromptPreview: string;
+  updatedAt: string;
+}
+export interface SaveHarnessRequest {
+  enabled?: boolean;
+  dispatchOnlyCoordinator?: boolean;
+  autoRecordWorklog?: boolean;
+  enableConflictBoard?: boolean;
+  defaultConflictResources?: HarnessConflictResource[];
+  strictAntiChatter?: boolean;
+  maxPeerMessagesPerTurn?: number;
+  maxMessagesPerPair?: number;
+  allowAutoWakePeer?: boolean;
+  defaultWorkspace?: string;
+  teamInstructions?: string;
+  writeRules?: boolean;
+  agents?: HarnessAgentConfig[];
+}
+export interface ApplyHarnessRequest extends SaveHarnessRequest { targets: SubagentHarnessId[] }
+export interface RemoveHarnessRequest { targets: SubagentHarnessId[]; removeRules?: boolean }
+export interface HarnessDiffPreview { preview: true; files: ConfigDiffFile[]; warnings: string[] }
+export interface ApplyHarnessResult { status: HarnessStatus; system: SystemApplyResult }
+export interface HarnessTestRequest { agentId?: string; pythonPath?: string }
+export interface HarnessTestAgentCheck {
+  agentId: string;
+  roleName: string;
+  harnessType: HarnessRuntimeType;
+  runtimeAvailable: boolean;
+  workspace: string;
+  workspaceExists: boolean;
+  profileFound: boolean;
+  ok: boolean;
+  issue?: string;
+}
+export interface HarnessTestResult {
+  ok: boolean;
+  preview: true;
+  latencyMs: number;
+  handshakeLatencyMs?: number;
+  pythonExecutable: string | null;
+  pythonVersion: string | null;
+  serverVersion: string | null;
+  toolsCount: number;
+  tools: string[];
+  agents: HarnessTestAgentCheck[];
+  error?: string;
+  testedAt: string;
+}
+export interface HarnessBusQuery { teamId?: string }
+export interface HarnessBusPeer {
+  agentId: string;
+  roleName: string;
+  responsibility: string;
+  harnessType: HarnessRuntimeType;
+  workspace: string;
+  ownedPaths: string[];
+  mode: SubagentMode;
+  status: 'idle' | 'running' | 'completed' | 'failed';
+  updatedAt: string | null;
+}
+export interface HarnessBusMessage {
+  id: string;
+  fromAgent: string;
+  fromRole: string;
+  toAgent: string;
+  kind: HarnessPeerMessageKind;
+  subject: string;
+  body: string;
+  replyTo?: string | null;
+  expectReply: boolean;
+  createdAt: string;
+}
+export interface HarnessBoardNotice {
+  noticeId: string; resource: string; holderAgent: string; holderRole: string;
+  commandSummary: string; executed: boolean; postedAt: string;
+}
+export interface HarnessBoardWaiter { agentId: string; roleName: string; commandSummary: string; enqueuedAt: string }
+export interface HarnessBoardPendingTurn { agentId: string; roleName: string; notifiedAt: string }
+export interface HarnessBoardEvent { id: string; type: string; resource: string; agentId: string; detail: string; createdAt: string }
+export interface HarnessBoardSnapshot {
+  potentialConflicts: HarnessConflictResource[];
+  activeNotices: HarnessBoardNotice[];
+  queues: Record<string, HarnessBoardWaiter[]>;
+  pendingTurns: Record<string, HarnessBoardPendingTurn>;
+  recentEvents: HarnessBoardEvent[];
+}
+export interface HarnessWorklogAgentSummary { agentId: string; roleName: string; roundsCount: number; latestAt: string | null }
+export interface HarnessWorklogQuery { teamId?: string; agentId: string; limit?: number }
+export interface HarnessWorklogEntry {
+  id: string; roundNumber: number; agentId: string; roleName: string; harnessType: HarnessRuntimeType;
+  workspace: string; model: string; taskSummary: string; howImplemented: string;
+  filesChanged: string[]; commandsRun: { command: string; exitCode: number | null }[];
+  status: string; createdAt: string;
+}
+export interface HarnessWorklogResponse {
+  preview: true; teamId: string; agentId: string; totalRounds: number; entries: HarnessWorklogEntry[]; updatedAt: string;
+}
+export interface HarnessBusSnapshot {
+  preview: true;
+  teamId: string;
+  teams: string[];
+  peers: HarnessBusPeer[];
+  messages: HarnessBusMessage[];
+  board: HarnessBoardSnapshot;
+  worklogAgents: HarnessWorklogAgentSummary[];
+  updatedAt: string;
+}
+
 export interface PromptPreset {
   id: string;
   name: string;
@@ -963,6 +1162,15 @@ export interface ApiContract {
   'POST /api/subagent/apply': Route<ApplySubagentRequest, ApplySubagentResult>;
   'POST /api/subagent/remove': Route<RemoveSubagentRequest, ApplySubagentResult>;
   'POST /api/subagent/test': Route<SubagentTestRequest, SubagentTestResult>;
+  'GET /api/harness': Route<NoBody, HarnessStatus>;
+  'PUT /api/harness': Route<SaveHarnessRequest, HarnessStatus>;
+  'POST /api/harness/preview-diff': Route<ApplyHarnessRequest, HarnessDiffPreview>;
+  'POST /api/harness/apply': Route<ApplyHarnessRequest, ApplyHarnessResult>;
+  'POST /api/harness/remove': Route<RemoveHarnessRequest, ApplyHarnessResult>;
+  'POST /api/harness/test': Route<HarnessTestRequest, HarnessTestResult>;
+  'GET /api/harness/bus': Route<HarnessBusQuery, HarnessBusSnapshot>;
+  'GET /api/harness/worklogs': Route<HarnessWorklogQuery, HarnessWorklogResponse>;
+  'DELETE /api/harness/bus': Route<HarnessBusQuery, NoBody, 204>;
   'GET /api/image-prompt': Route<NoBody, ImagePromptStatus>;
   'POST /api/image-prompt/apply': Route<ApplyImagePromptRequest, ApplyImagePromptResult>;
   'POST /api/image-prompt/remove': Route<RemoveImagePromptRequest, ApplyImagePromptResult>;

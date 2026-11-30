@@ -255,6 +255,15 @@
   color: var(--secondary);
   font-weight: 500;
 }
+.nav-preview-badge {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--amber-fill);
+  color: var(--amber);
+  font: 600 10px/1.35 var(--ui);
+  white-space: nowrap;
+}
 .sidebar nav a:hover {
   background: var(--hover);
   color: var(--text);

@@ -1,4 +1,17 @@
-# Phuket Switch v1.2.1 · 2026-11-30
+# Phuket Switch v1.3.0 · 2026-11-30
+
+- **独立的 Multi-Agent Harness（预览版）**：按角色为每个子代理选择运行时、连接分组和工作区，支持独立目录、Git worktree 或共享目录。子代理以描述职责的 ID 直接交换契约问题、答案和交接信息；严格沟通规则禁止可自行查证的问题、催进度和无效确认。原「子代理」部署可继续共存。
+- **主代理仅派单**：默认由主代理拆分目标、明确验收标准并指派专家，阅读代码、设计、实现和验证由专家在各自工作区完成。每轮自动记录具体实现；需要交接文档、总结或发布说明时，只按需读取一个子代理的记录，不唤醒全队。
+- **冲突预防留言板**：并行派单前登记可能互斥的命令和资源。资源被占用时，代理立即取消本次执行、按 FIFO 排队并处理其他工作；收到轮到自己的通知后再执行，完成后才撤下占用公告。
+
+## 下载与更新
+
+- **Windows x64**：安装版 `Phuket.Switch.Setup.1.3.0.exe`；便携版 `Phuket.Switch.1.3.0.exe`。
+- **macOS**：Apple Silicon 选 `Phuket.Switch.1.3.0-arm64.dmg` 或 `Phuket.Switch.1.3.0-arm64.zip`；Intel 选 `Phuket.Switch.1.3.0-x64.dmg` 或 `Phuket.Switch.1.3.0-x64.zip`。请从[官方发布页](https://github.com/qazplm1208-tech/phuket-switch/releases)下载。
+
+---
+
+## Phuket Switch v1.2.1 · 2026-11-30
 
 - **Claude CLI 与桌面端合二为一**：供应商切换、本地代理接管与子代理部署共用「Claude」入口。自动检测 Claude Code CLI 和 Claude Desktop，只写入已安装的一端；两者共存时同步双写，并提示配置漂移。升级时自动迁移旧版 `claude-desktop` 记录。
 - **全面适配 DeepSeek Harness（`~/.dsh/`）**：供应商切换与代理接管无损写入 `.credentials.yaml` 和 `profiles/desktop/cordis.patch.yml`，保留现有登录、其他模型与 `!!js` 表达式。按供应商协议及模型自动映射 `openai-responses`、`openai-completions`、`anthropic-messages` 或 `google-generative-ai`；重启 DeepSeek Harness 后生效。子代理 MCP 通过 `~/.dsh/cordis.patch.yml` 的 `@deepseek-ai/dsh-mcp-client` 部署，直连下载规则写入 `~/.dsh/AGENTS.md`。

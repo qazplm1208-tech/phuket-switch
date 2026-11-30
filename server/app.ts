@@ -17,6 +17,7 @@ import { applyPrompt, deleteMcp, listMcp, listSkills, upsertMcp } from './extens
 import { applyDirectDownload, getDirectDownloadStatus, previewDirectDownload, removeDirectDownload, testDirectDownload } from './directDownloadManager.js';
 import { applySubagent, getSubagentStatus, previewSubagent, removeSubagent, testSubagent } from './subagentManager.js';
 import { getSubagentUsage } from './subagentUsage.js';
+import { applyHarness, clearHarnessBus, getHarnessBus, getHarnessStatus, getHarnessWorklogs, previewHarness, removeHarness, saveHarnessConfig, testHarness } from './harnessManager.js';
 import { applyImagePrompt, getImagePromptStatus, removeImagePrompt } from './imagePrompt.js';
 import { detectCcSwitch, importCcSwitch } from './ccSwitchImport.js';
 import { diagnosticKey, runConnectionCheck } from './diagnostics.js';
@@ -56,7 +57,11 @@ export function createManagementApp(webRoot = defaultWebRoot, runtime = createRu
   function route<K extends keyof ApiContract>(key: K, status: ApiContract[K]['status'], schema: ZodType<ApiContract[K]['input']> | null, fn: (data: ApiContract[K]['input'], params: Record<string, string>) => ApiContract[K]['response'] | Promise<ApiContract[K]['response']>) {
     const [method, path] = key.split(' ');
     app[method.toLowerCase() as 'get' | 'post' | 'put' | 'delete'](path, async (req, res) => {
-      const input = method === 'GET' ? req.query : req.body;
+      let input = method === 'GET' ? req.query : req.body;
+      if (key === 'DELETE /api/harness/bus' && Object.keys(req.query).length) {
+        if (input != null && Object.keys(input).length) throw bad('Specify the bus team in the query or the body, not both.');
+        input = req.query;
+      }
       if (!schema && input !== undefined && Object.keys(input).length) throw bad('This route does not accept input.');
       const result = await fn(schema ? schema.parse(input ?? {}) : undefined as ApiContract[K]['input'], req.params as Record<string, string>);
       if (status === 204) res.status(204).end(); else res.status(status).json(result);
@@ -83,6 +88,15 @@ export function createManagementApp(webRoot = defaultWebRoot, runtime = createRu
   route('POST /api/subagent/apply', 200, v.applySubagent, req => applySubagent(db, phuket, req));
   route('POST /api/subagent/remove', 200, v.removeSubagent, req => removeSubagent(db, req));
   route('POST /api/subagent/test', 200, v.testSubagent, req => testSubagent(db, req, runtime.fetch));
+  route('GET /api/harness', 200, null, () => getHarnessStatus(db));
+  route('PUT /api/harness', 200, v.saveHarness, req => saveHarnessConfig(db, req));
+  route('POST /api/harness/preview-diff', 200, v.applyHarness, req => previewHarness(db, req));
+  route('POST /api/harness/apply', 200, v.applyHarness, req => applyHarness(db, req));
+  route('POST /api/harness/remove', 200, v.removeHarness, req => removeHarness(db, req));
+  route('POST /api/harness/test', 200, v.testHarness, req => testHarness(db, req));
+  route('GET /api/harness/bus', 200, v.harnessBusQuery, q => getHarnessBus(db, q.teamId));
+  route('GET /api/harness/worklogs', 200, v.harnessWorklogQuery, q => getHarnessWorklogs(db, q));
+  route('DELETE /api/harness/bus', 204, v.harnessBusQuery, q => clearHarnessBus(db, q.teamId));
   route('GET /api/image-prompt', 200, null, () => getImagePromptStatus(db));
   route('POST /api/image-prompt/apply', 200, v.applyImagePrompt, req => applyImagePrompt(db, phuket, session()?.token ?? null, req));
   route('POST /api/image-prompt/remove', 200, v.removeImagePrompt, req => removeImagePrompt(db, req));

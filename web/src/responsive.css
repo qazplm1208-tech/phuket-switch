@@ -73,6 +73,12 @@
     justify-content: center;
     padding: 0;
   }
+  .sidebar nav a:has(.nav-preview-badge) {
+    height: 42px;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .sidebar .nav-preview-badge { padding: 0 3px; font-size: 9px; }
   .sidebar nav a span,
   .sidebar-fast > span,
   .sidebar-fast .toggle {

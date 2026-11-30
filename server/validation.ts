@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import { isIP } from 'node:net';
-import { directBypassModes, directDownloadModes, directDownloadTargets, paymentStatuses, subagentHarnessIds, subagentProtocols } from '../shared/types.js';
+import { directBypassModes, directDownloadModes, directDownloadTargets, harnessRuntimeTypes, harnessWorkspaceModes, paymentStatuses, subagentHarnessIds, subagentProtocols } from '../shared/types.js';
 import { apps, canonicalApp } from './db.js';
-import { MODEL_SLUG, MAX_SUBAGENT_CONTEXT_TOKENS, MIN_SUBAGENT_CONTEXT_TOKENS } from '../shared/constants.js';
+import { DEFAULT_HARNESS_POLICIES, HARNESS_RESOURCE_ID, isDescriptiveAgentId, MODEL_SLUG, MAX_SUBAGENT_CONTEXT_TOKENS, MIN_SUBAGENT_CONTEXT_TOKENS } from '../shared/constants.js';
 import { httpBase, normalizeLoginEmail, normalizeLoginPassword, normalizeLoginToken } from './common.js';
 
 export const appType = z.enum(apps).transform(canonicalApp), target = z.enum(['claude','codex']);
@@ -104,6 +104,43 @@ export const applySubagent = z.strictObject({
   keyStorage: z.enum(['user-env','mcp-env']).optional(), writeRules: z.boolean().optional(),
   customInstructions: z.string().max(8192).refine(s => !s.includes('PHUKET_SWITCH_SUBAGENT_')).optional(),
 }).refine(subagentSource, sourceMessage);
+// Validate controls before trimming: a trailing newline in a path or CLI argument must not be accepted.
+const harnessText = (max: number) => z.string().max(max).refine(s => !/[\x00-\x1f\x7f-\x9f\u2028\u2029]|PHUKET_SWITCH_(?:HARNESS_|[A-Z_]+_(?:START|END))/i.test(s), 'Invalid harness text or rule marker.');
+const harnessAgentId = z.string().refine(isDescriptiveAgentId, 'Use a descriptive lowercase role ID, not a generic agent name.');
+const harnessAgent = z.strictObject({
+  id: harnessAgentId, roleName: harnessText(60).trim().min(2), responsibility: harnessText(300).trim().min(4), enabled: z.boolean(),
+  profileId: harnessText(64).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/), model: harnessText(256).regex(MODEL_SLUG).optional(),
+  reasoningEffort: subagentEffort, maxContextTokens: subagentContext, workspace: harnessText(4096), workspaceMode: z.enum(harnessWorkspaceModes),
+  ownedPaths: z.array(harnessText(4096).min(1).refine(s => !!s.trim() && !/^[\\/]|:/.test(s) && !s.split(/[\\/]/).includes('..'), 'Expected a workspace-relative path without traversal.')).max(30),
+  harnessType: z.enum(harnessRuntimeTypes), mode: z.enum(['edit', 'readonly']), allowOutsideWorkspace: z.boolean(), allowShell: z.boolean(),
+  maxSteps: z.int().min(0).max(200), extraArgs: z.array(harnessText(4096)).max(20), allowPeerMessaging: z.boolean(), customPrompt: harnessText(8192).optional(),
+});
+const conflictResource = z.strictObject({
+  resource: harnessText(64).regex(HARNESS_RESOURCE_ID), description: harnessText(200).trim().min(1),
+  matchKeywords: z.array(harnessText(80).trim().min(2)).max(12),
+});
+const harnessOptions = z.strictObject({
+  dispatchOnlyCoordinator: z.boolean(), autoRecordWorklog: z.boolean(), enableConflictBoard: z.boolean(),
+  defaultConflictResources: z.array(conflictResource).max(24).refine(rows => new Set(rows.map(r => r.resource.toLowerCase())).size === rows.length, 'Duplicate conflict resource.'),
+  enabled: z.boolean(), strictAntiChatter: z.boolean(), maxPeerMessagesPerTurn: z.int().min(1).max(12), maxMessagesPerPair: z.int().min(1).max(10),
+  allowAutoWakePeer: z.boolean(), defaultWorkspace: harnessText(4096), teamInstructions: harnessText(8192).optional(), writeRules: z.boolean(),
+  agents: z.array(harnessAgent).max(16).refine(uniqueProfileIds, 'Duplicate harness agent ID.'),
+});
+const harnessTargets = z.array(z.enum(subagentHarnessIds)).min(1).max(subagentHarnessIds.length).refine(ids => new Set(ids).size === ids.length, 'Duplicate harness target.');
+export const saveHarness = harnessOptions.partial();
+export const applyHarness = saveHarness.extend({ targets: harnessTargets });
+export const removeHarness = z.strictObject({ targets: harnessTargets, removeRules: z.boolean().optional() });
+export const testHarness = z.strictObject({ agentId: harnessAgentId.optional(), pythonPath: harnessText(4096).optional() });
+export const harnessBusQuery = z.strictObject({ teamId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)
+  .refine(s => !s.endsWith('.') && !/^(?:con|nul|aux|prn|com[1-9]|lpt[1-9])(?:\.|$)/i.test(s), 'Invalid team ID.').optional() });
+export const harnessWorklogAgentId = harnessAgentId.refine(s => !/^(?:con|prn|aux|nul|com\d|lpt\d)$/i.test(s), 'Unsafe worklog filename.');
+export const harnessWorklogQuery = harnessBusQuery.extend({ agentId: harnessWorklogAgentId,
+  limit: z.union([z.int(), z.string().regex(/^\d{1,2}$/).transform(Number)]).pipe(z.int().min(1).max(50)).default(10),
+});
+// Apply preview policy defaults only to old stored snapshots; a partial PUT must preserve saved false values.
+export const storedHarnessConfig = z.preprocess(raw => typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? { ...DEFAULT_HARNESS_POLICIES, ...raw } : raw,
+  harnessOptions.extend({ preview: z.literal(true), targets: z.record(z.enum(subagentHarnessIds), z.boolean()), updatedAt: z.iso.datetime().nullable() }));
+
 export const createProvider = provider.superRefine((r, ctx) => {
   if (sourceCount(r) !== 1) ctx.addIssue({ code: 'custom', message: '请选择一种密钥来源。' });
   if (r.autoCreatePhuketKey && !r.phuketGroupId) ctx.addIssue({ code: 'custom', path: ['phuketGroupId'], message: '自动新建密钥需要选择 PhuketAI 分组。' });

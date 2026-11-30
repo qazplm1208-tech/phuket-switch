@@ -10,12 +10,12 @@ export default function Sidebar() {
   return (
     <aside className="sidebar">
       <nav aria-label="主导航">
-        {NAV.map(({ path, name, icon: Icon }) => (
+        {NAV.map(({ path, name, icon: Icon, ...meta }) => (
           <a
             href={path}
             key={path}
-            title={name}
-            aria-label={name}
+            title={'badge' in meta ? `${name}（${meta.badge}）` : name}
+            aria-label={'badge' in meta ? `${name}（${meta.badge}）` : name}
             aria-current={s.path === path ? 'page' : undefined}
             onClick={(e) => {
               if (e.ctrlKey || e.metaKey || e.shiftKey) return;
@@ -25,6 +25,7 @@ export default function Sidebar() {
           >
             <Icon size={16} />
             <span>{name}</span>
+            {'badge' in meta && <em className="nav-preview-badge">{meta.badge}</em>}
           </a>
         ))}
       </nav>
