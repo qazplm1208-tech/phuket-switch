@@ -17,3 +17,6 @@ web/.qa/
 *.db
 *.db-*
 *.tsbuildinfo
+
+# Local experiment scripts (measurement probes, not part of the app)
+.probe/

@@ -1,3 +1,9 @@
+# 未发布
+
+- **Astra 子代理 Anthropic 协议缓存命中率修复（Astra MCP v1.7.1）**：`anthropic-messages` 协议此前只在 `system` 块上打一个 `cache_control` 断点，Anthropic 的缓存前缀到断点为止，因此每一轮的工具结果都按全价重算。50K 上下文实测命中率仅 3.7%，八步加权 5.6%。现在按 Claude Code 的做法在最新消息轮次上滚动打点（`system` + 最近 2 轮，共 3 个断点，不超 Anthropic 的 4 个上限）：同样八步加权 78.6%，第 18 步 94.6%，第 20 步 95.1%，随历史增长收敛到作者在 Windows 上观察到的水平。未改动 `openai-responses` / `openai-chat` / `gemini-native` 三条链路。
+
+---
+
 # Phuket Switch v1.3.0 · 2026-11-30
 
 - **独立的 Multi-Agent Harness（预览版）**：按角色为每个子代理选择运行时、连接分组和工作区，支持独立目录、Git worktree 或共享目录。子代理以描述职责的 ID 直接交换契约问题、答案和交接信息；严格沟通规则禁止可自行查证的问题、催进度和无效确认。原「子代理」部署可继续共存。

@@ -53,7 +53,7 @@ class AstraTests(unittest.TestCase):
     def test_real_stdio_initialize_and_tools_reflect_environment(self):
         init, tools = self.handshake(ASTRA_MODEL='  custom-8b  ', ASTRA_PROTOCOL='OPENAI-CHAT')
         self.assertEqual(init['protocolVersion'], '2025-11-25')
-        self.assertEqual(init['serverInfo']['version'], '1.7.0')
+        self.assertEqual(init['serverInfo']['version'], '1.7.1')
         self.assertEqual(len(tools), 7)
         self.assertEqual(init['_meta'], {'model': 'custom-8b', 'api_format': 'openai-chat', 'profile_count': 1})
         self.assertEqual({t['name'] for t in tools}, {'astra_run_task', 'astra_spawn_worker', 'astra_worker_status', 'astra_wait_worker', 'astra_list_sessions', 'astra_compact_session', 'astra_list_profiles'})
@@ -669,6 +669,45 @@ class AstraTests(unittest.TestCase):
         self.assertEqual(body['messages'][1]['content'][1]['input'], {'path': 'notes'})
         self.assertEqual([b['tool_use_id'] for b in body['messages'][2]['content']], ['first', 'second'])
         self.assertEqual(result['usage']['total_tokens'], 15)
+
+    def test_anthropic_cache_breakpoints_mark_newest_turns(self):
+        # A system-only breakpoint leaves every tool result uncached on every step.
+        # The newest turns must carry their own breakpoints so each step reads the
+        # previous step's whole prompt from cache.
+        history = [astra.message('one', 'user'), astra.message('two', 'user'), astra.message('checking'),
+                   astra.call_item('read_file', {'path': 'notes'}, 'first'), astra.call_item('list_dir', {}, 'second'),
+                   {'type': 'function_call_output', 'call_id': 'first', 'output': 'data'},
+                   {'type': 'function_call_output', 'call_id': 'second', 'output': 'ok'}]
+        with patch.object(astra.urllib.request, 'urlopen', return_value=Response({'content': [{'type': 'text', 'text': 'ready'}], 'usage': {'input_tokens': 1}})) as send:
+            astra.call_subagent_api(history, 'policy', astra.build_openai_tools('edit'), 'none', 'stable-key',
+                                    model='custom-model', protocol='anthropic-messages')
+        body = json.loads(send.call_args.args[0].data)
+        self.assertEqual(body['system'][0]['cache_control'], {'type': 'ephemeral'})
+        # System + the newest two message turns, still inside Anthropic's limit of four.
+        marked = [i for i, m in enumerate(body['messages']) if m['content'][-1].get('cache_control')]
+        self.assertEqual(marked, [len(body['messages']) - 2, len(body['messages']) - 1])
+        breakpoints = sum(1 for block in body['system'] if block.get('cache_control'))
+        breakpoints += sum(1 for m in body['messages'] for b in m['content'] if b.get('cache_control'))
+        self.assertLessEqual(breakpoints, astra.ANTHROPIC_CACHE_BREAKPOINTS)
+        # Marking must not rewrite any text.
+        self.assertEqual(body['messages'][2]['content'][0], {'type': 'tool_result', 'tool_use_id': 'first', 'content': 'data'})
+        self.assertEqual(body['messages'][2]['content'][1]['content'], 'ok')
+        self.assertEqual([b['tool_use_id'] for b in body['messages'][2]['content']], ['first', 'second'])
+
+    def test_anthropic_cache_breakpoints_never_exceed_limit_and_skip_empty(self):
+        self.assertEqual(astra._mark_anthropic_breakpoints('', []) , [])
+        messages = [{'role': 'user', 'content': [{'type': 'text', 'text': f'm{i}'}]} for i in range(10)]
+        with patch.object(astra, 'ANTHROPIC_TAIL_CACHE_BREAKPOINTS', 99):
+            blocks = astra._mark_anthropic_breakpoints('policy', messages)
+        marked = [m for m in messages if m['content'][-1].get('cache_control')]
+        # Clamped to whatever is left of the per-request budget after the system block.
+        self.assertEqual(len(marked), astra.ANTHROPIC_CACHE_BREAKPOINTS - len(blocks))
+        self.assertEqual(len(blocks), 1)
+        with patch.object(astra, 'ANTHROPIC_TAIL_CACHE_BREAKPOINTS', 0):
+            fresh = [{'role': 'user', 'content': [{'type': 'text', 'text': f'm{i}'}]} for i in range(10)]
+            blocks = astra._mark_anthropic_breakpoints('policy', fresh)
+        self.assertEqual(len(blocks), 1)
+        self.assertFalse(any(b.get('cache_control') for m in fresh for b in m['content']))
 
     def test_gemini_translation_preserves_call_names_and_signature(self):
         req, body, result = self.request('gemini-native', {'candidates': [{'content': {'parts': [{'text': 'ready'}, {'functionCall': {'id': 'native-17', 'name': 'edit_file', 'args': {'path': 'a'}}, 'thoughtSignature': 'opaque-signature'}]}}], 'usageMetadata': {'promptTokenCount': 12, 'candidatesTokenCount': 3, 'cachedContentTokenCount': 4, 'totalTokenCount': 15}})

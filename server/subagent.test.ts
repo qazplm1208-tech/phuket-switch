@@ -177,7 +177,7 @@ test('install writes native shapes, private credentials, bounded Windsurf rules 
   }
   assert.equal(fs.existsSync(f.clineMcp), false); assert.equal(read(f.pluginServer), read(bundledScript())); assert.equal(read(f.runtime), read(bundledScript()));
   const manifest = doc(f.pluginManifest);
-  assert.equal(manifest.version, '1.7.0'); assert.equal(manifest.name, name); assert.equal(manifest.mcpConfig, './mcp_config.json');
+  assert.equal(manifest.version, '1.7.1'); assert.equal(manifest.name, name); assert.equal(manifest.mcpConfig, './mcp_config.json');
   assert.deepEqual(manifest.rules, ['./rules/AGENTS.md']); assert.deepEqual(manifest.skills, ['./skills']); assert.ok(manifest.author && manifest.keywords.includes(req.protocol));
   assert.ok(manifest.displayName.includes(req.model) && manifest.description.includes(req.protocol));
   for (const text of [read(f.pluginRules), read(f.pluginSkill)]) {
@@ -384,7 +384,7 @@ test('saved provider inheritance, real MCP handshake and optional read-only upst
   const applied = await api('subagent/apply', { targets: ['gemini-cli'], providerId: p.id, keyStorage: 'mcp-env' });
   assert.equal(applied.status.config.providerId, p.id); assert.equal(applied.status.config.keySource, 'provider'); assert.equal(applied.status.config.protocol, p.protocol);
   let calls = 0; upstream = async (u, init) => { calls++; assert.equal(String(u), 'https://fixture.invalid/relay/v1beta/models'); assert.equal(new Headers(init?.headers).get('x-goog-api-key'), secret); return json({ models: [] }); };
-  const handshake = await api('subagent/test', {}); assert.equal(handshake.ok, true); assert.equal(calls, 0); assert.equal(handshake.serverVersion, '1.7.0'); assert.equal(handshake.toolsCount, 7); assert.equal(new Set(handshake.tools).size, 7); assert.ok(handshake.tools.includes('astra_list_profiles'));
+  const handshake = await api('subagent/test', {}); assert.equal(handshake.ok, true); assert.equal(calls, 0); assert.equal(handshake.serverVersion, '1.7.1'); assert.equal(handshake.toolsCount, 7); assert.equal(new Set(handshake.tools).size, 7); assert.ok(handshake.tools.includes('astra_list_profiles'));
   assert.equal(handshake.effectiveModel, p.model); assert.equal(handshake.effectiveProtocol, p.protocol); assert.ok(handshake.pythonExecutable && handshake.pythonVersion);
   const check = await api('subagent/test', { providerId: p.id, testUpstream: true }); assert.equal(check.upstreamOk, true); assert.equal(calls, 1);
   upstream = async () => json({ error: secret }, 403); const denied = await api('subagent/test', { testUpstream: true }); assert.equal(denied.ok, false); assert.equal(denied.upstreamOk, false); noSecrets(denied, secret);

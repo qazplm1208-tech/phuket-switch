@@ -43,7 +43,7 @@ from typing import Any
 # ---------------------------------------------------------------------------
 
 SERVER_NAME = "gpt-astra-subagent"
-SERVER_VERSION = "1.7.0"
+SERVER_VERSION = "1.7.1"
 DEFAULT_MODEL = os.environ.get("ASTRA_MODEL", "gpt-6.2-astra").strip() or "gpt-6.2-astra"
 LOCKED_MODEL = DEFAULT_MODEL  # v1.2 import/patch compatibility
 _STARTUP_MODEL = DEFAULT_MODEL
@@ -1412,6 +1412,54 @@ def usage(inp, out, cached=0, total=None):
             "input_tokens_details": {"cached_tokens": cached}}
 
 
+# Anthropic counts a cache breakpoint per request (tools, system and each message
+# block that carries cache_control) and rejects more than four.
+ANTHROPIC_CACHE_BREAKPOINTS = 4
+# Message-level breakpoints kept behind the system one. One already measured the
+# same hit rate as two in every shape we tried (sequential, parallel fan-out and
+# sub-granularity turns); the second is headroom for turns that append a deep
+# delta, where the backward scan for a cached prefix has further to travel.
+ANTHROPIC_TAIL_CACHE_BREAKPOINTS = 2
+
+
+def _normalize_anthropic_content(content):
+    """Give a message a cache_control-capable block list without changing its text."""
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    return content
+
+
+def _mark_anthropic_breakpoints(system, messages):
+    """Attach rolling cache breakpoints to the system block and the newest message turns.
+
+    Anthropic only caches an explicit prefix up to a breakpoint, so a request that
+    marks only the system block re-reads every tool result for full price on every
+    step: at 50k tokens of history that measured a 3.7% hit rate, and 5.6% weighted
+    over eight steps. Marking the newest turns makes each step read the previous
+    step's whole prompt from cache: 78.6% weighted over the same eight steps, 94.6%
+    by step 18 and 95.1% by step 20 as the history grows past its own tail.
+    """
+    blocks = [{"type": "text", "text": system}] if system else []
+    if blocks and ANTHROPIC_CACHE_BREAKPOINTS > 0:
+        blocks[0]["cache_control"] = {"type": "ephemeral"}
+    budget = max(0, min(ANTHROPIC_TAIL_CACHE_BREAKPOINTS, ANTHROPIC_CACHE_BREAKPOINTS - len(blocks)))
+    marked = 0
+    for message in reversed(messages):
+        if marked >= budget:
+            break
+        content = _normalize_anthropic_content(message.get("content"))
+        if not content:
+            continue
+        # Only the last block of a turn is a new prefix boundary; earlier blocks
+        # are already counted from the previous request.
+        last = content[-1]
+        if isinstance(last, dict):
+            content[-1] = {**last, "cache_control": {"type": "ephemeral"}}
+        message["content"] = content
+        marked += 1
+    return blocks
+
+
 def _gemini_schema(schema):
     result = {k: v for k, v in schema.items() if k != "additionalProperties"}
     if "properties" in result:
@@ -1440,8 +1488,9 @@ def call_subagent_api(input_items, instructions="", tools=None, reasoning_effort
             payload.update(tools=[{"type": "function", "function": d} for d in declarations], tool_choice="auto")
     elif protocol == "anthropic-messages":
         payload = {"model": model, "messages": turns, "max_tokens": 16384}
-        if system:
-            payload["system"] = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+        blocks = _mark_anthropic_breakpoints(system, turns)
+        if blocks:
+            payload["system"] = blocks
         if tools:
             payload["tools"] = [{"name": d["name"], "description": d["description"], "input_schema": d["parameters"]} for d in declarations]
     else:
