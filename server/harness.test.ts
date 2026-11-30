@@ -9,6 +9,7 @@ import { HARNESS_VERSION, isDescriptiveAgentId } from '../shared/constants.js';
 import { harnessRuntimeTypes, subagentHarnessIds as ids, type HarnessAgentConfig, type HarnessBusSnapshot, type HarnessDiffPreview, type HarnessStatus, type HarnessTestResult, type HarnessWorklogResponse, type SubagentHarnessId } from '../shared/types.js';
 import { createManagementApp, createRuntime } from './app.js';
 import { harnessPaths, jsonText, subagentPaths } from './configFiles.js';
+import { SwitchDb } from './db.js';
 import { dshPatch, isDshMap } from './dshYaml.js';
 import { bundledHarnessScript, detectHarnessRuntimes, harnessServerName } from './harnessHarnesses.js';
 import { HARNESS_END, HARNESS_START, harnessBlock } from './harnessRules.js';
@@ -112,6 +113,64 @@ test('coordinator policies validate, persist on partial PUT, deploy with scrubbe
   await api('POST', `backups/${system.backupId}/restore`, {}); assert.deepEqual(newFields.map(k => runtime.db.state('harness')[k]), [true, true, true, []]);
 });
 
+test('dynamic dispatch options validate the merged policy, survive restart and restore v1.3.0 presets', async () => {
+  const fields = ['allowedRuntimes', 'defaultRuntime', 'defaultWorkspaceMode', 'defaultMode', 'modelNotes'] as const;
+  const initial = (await get()).config, defaults = [[...harnessRuntimeTypes], 'astra-native', 'dedicated', 'edit', {}];
+  assert.deepEqual(fields.map(k => initial[k]), defaults); assert.deepEqual(initial.agents, []);
+  const legacy = Object.fromEntries(Object.entries(initial).filter(([k]) => !(fields as readonly string[]).includes(k)));
+  delete legacy.agents; assert.deepEqual(storedHarnessConfig.parse(legacy).agents, []);
+  runtime.db.setState('harness', { ...legacy, agents: [agent()] } as typeof initial);
+  assert.deepEqual(fields.map(k => runtime.db.state('harness')[k]), defaults);
+  for (const body of [{ allowedRuntimes: [] }, { allowedRuntimes: ['unknown'] }, { allowedRuntimes: ['codex'] }, { defaultRuntime: 'python' },
+    { allowedRuntimes: ['opencode'], defaultRuntime: 'codex' }, { defaultWorkspaceMode: 'private' }, { defaultMode: 'shell' },
+    { modelNotes: { default: 'x'.repeat(201) } }, { modelNotes: { default: 'line\n' } }, { modelNotes: { default: 'PHUKET_SWITCH_custom' } },
+    { modelNotes: { 'bad key': 'x' } }, { modelNotes: { ['__proto__']: 'invalid' } }, { modelNotes: { default: 123 } },
+    { modelNotes: Object.fromEntries(Array.from({ length: 61 }, (_, i) => [`model-${i}`, 'hint'])) }]) await api('PUT', 'harness', body, 400);
+  assert.ok(saveHarness.safeParse({ modelNotes: Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`org/model:${i}`, 'x'.repeat(200)])) }).success);
+  runtime.db.setState('subagent', { ...runtime.db.state('subagent'), apiKey: secret });
+  const policy = { allowedRuntimes: ['claude-code', 'astra-native'], defaultRuntime: 'claude-code', defaultWorkspaceMode: 'worktree', defaultMode: 'readonly' };
+  const saved: HarnessStatus = await api('PUT', 'harness', { ...policy, allowedRuntimes: ['claude-code', 'astra-native', 'claude-code'], agents: [],
+    modelNotes: { default: `Fast ${secret}`, 'org/model:latest': 'sk-clipboard-key password="private value"', [secret]: 'not a model ID', 'sk-key-paste': 'not a profile' } });
+  const safeNotes = { default: 'Fast [REDACTED]', 'org/model:latest': '[REDACTED] password=[REDACTED]' };
+  assert.deepEqual(saved.config.modelNotes, safeNotes); assert.deepEqual(saved.config.allowedRuntimes, policy.allowedRuntimes); noSecrets(saved, 'sk-clipboard-key', 'sk-key-paste');
+  const config = (await api('PUT', 'harness', { teamInstructions: 'Keep changes scoped' })).config;
+  const reopened = new SwitchDb(); try { assert.deepEqual(reopened.state('harness'), config); } finally { reopened.close(); }
+  await api('POST', 'harness/preview-diff', { targets: ['codex'], defaultRuntime: 'gemini-cli' }, 400);
+  const { system } = await api('POST', 'harness/apply', { targets: ['codex'] });
+  const file = harnessPaths().runtimeConfig, catalog = JSON.parse(read(file));
+  assert.deepEqual([catalog.allowed_runtimes, catalog.default_runtime, catalog.default_workspace_mode, catalog.default_mode, catalog.model_notes, catalog.agents],
+    [policy.allowedRuntimes, 'claude-code', 'worktree', 'readonly', safeNotes, []]);
+  await api('PUT', 'harness', { modelNotes: {}, defaultRuntime: 'astra-native', defaultMode: 'edit' });
+  await api('POST', `backups/${system.backupId}/restore`, {}); assert.deepEqual(runtime.db.state('harness'), config); assert.ok(!fs.existsSync(file));
+  const backup = path.join(process.env.PHUKET_SWITCH_HOME!, 'backups', system.backupId, 'harness.json');
+  write(backup, jsonText({ config: { ...legacy, agents: [agent()] } }));
+  await api('POST', `backups/${system.backupId}/restore`, {}); const restored = (await get()).config;
+  assert.deepEqual(restored.agents, [agent()]); assert.deepEqual(fields.map(k => restored[k]), defaults);
+});
+
+test('dynamic rules and skill expose enabled models, notes and allowed harnesses without advertising unrelated providers', async () => {
+  const h = harnessPaths(), base = 'https://example.invalid/v1';
+  await api('POST', 'subagent/apply', { targets: ['codex'], model: 'gpt-work', apiKey: secret, profiles: [
+    { id: 'ccmax', name: 'Claude', enabled: true, protocol: 'anthropic-messages', model: 'claude-sonnet-5-5', models: ['claude-opus'], notes: 'Contract reviews', apiKey: extra, baseUrl: base },
+    { id: 'offline', name: 'Disabled', enabled: false, protocol: 'openai-chat', model: 'offline-model', apiKey: 'disabled-key', baseUrl: base }] });
+  runtime.db.createProvider({ name: 'Private provider', appType: 'claude', protocol: 'anthropic-messages', model: 'not-in-subagent', baseUrl: base, apiKey: providerKey });
+  const req = { targets: ['antigravity', 'windsurf'], allowedRuntimes: ['astra-native', 'claude-code'], modelNotes: { 'claude-sonnet-5-5': 'UI checks', default: `Quick ${providerKey}` } };
+  const diff: HarnessDiffPreview = await api('POST', 'harness/preview-diff', req); noSecrets(diff, 'not-in-subagent', 'offline-model', 'disabled-key');
+  const { status }: { status: HarnessStatus } = await api('POST', 'harness/apply', req);
+  assert.deepEqual(status.availableProfiles.map(p => [p.id, p.notes]), [['default', ''], ['ccmax', 'Contract reviews']]); noSecrets(status, 'offline-model', 'not-in-subagent', 'disabled-key');
+  assert.equal(status.clients.find(c => c.id === 'claude-code')!.name, 'Claude');
+  for (const c of status.clients.filter(c => c.installed)) { assert.equal(c.installedAgentCount, 0); assert.equal(c.installedRuntimeCount, 2); }
+  for (const value of [...status.clients.map(c => c.rulesSnippet), read(h.pluginRules), read(h.pluginSkill), read(subagentPaths().windsurfRules)]) {
+    assertDisciplines(value); assert.doesNotMatch(value, /No enabled agents|offline-model|not-in-subagent/);
+    for (const token of ['agent_id', 'agent1/worker/test', 'model/profile', 'cwd/workspace_mode', 'harness_type', 'Models & Notes', 'default=gpt-work', 'ccmax=claude-sonnet-5-5', 'Contract reviews', 'UI checks', 'Allowed Harnesses: astra-native, claude-code']) assert.ok(value.includes(token), `Rule missing ${token}`);
+    noSecrets(value);
+  }
+  assert.ok(!read(h.pluginConfig).includes(providerKey)); assert.ok(!read(h.runtimeConfig).includes('not-in-subagent'));
+  const many = Object.fromEntries(['default', 'ccmax', 'claude-sonnet-5-5', 'claude-opus', ...Array.from({ length: 56 }, (_, i) => `model-${i}`)].map(id => [id, 'n'.repeat(200)]));
+  const crowded: HarnessStatus = await api('PUT', 'harness', { modelNotes: many, teamInstructions: 'x'.repeat(8000) });
+  for (const c of crowded.clients.filter(c => c.id !== 'antigravity')) { assertDisciplines(c.rulesSnippet); assert.ok(c.rulesSnippet.replace(/\r?\n/g, '\r\n').length <= (c.id === 'windsurf' ? 1400 : 1800)); }
+});
+
 test('preview, install, remove and restore preserve independently installed Subagent servers and marked rules on every client', async () => {
   const s = subagentPaths(), h = harnessPaths();
   for (const file of [s.claudeMcp, s.desktopMcp, s.desktop3pMcp, s.clineVsMcp]) write(file, jsonText({ mcpServers: { foreign: { command: 'local', headers: { X: 'opaque-foreign-header' } } } }));
@@ -147,7 +206,10 @@ test('preview, install, remove and restore preserve independently installed Suba
     assertDisciplines(c.rulesSnippet); if (c.rulesPath) assertDisciplines(read(c.rulesPath));
     assert.ok(c.installed); assert.equal(c.installedAgentCount, 2); assert.equal(c.rulesInstalled, c.supportsRules);
     for (const name of toolNames) assert.ok(c.rulesSnippet.includes(name)); assert.match(c.rulesSnippet, /watch_command/);
-    if (c.id !== 'antigravity') assert.ok(c.rulesSnippet.replace(/\r?\n/g, '\r\n').length <= (c.id === 'windsurf' ? 1400 : 1800));
+    if (c.id !== 'antigravity') {
+      const size = c.rulesSnippet.replace(/\r?\n/g, '\r\n').length;
+      assert.ok(size <= (c.id === 'windsurf' ? 1400 : 1800), `${c.id} rule is ${size} characters`);
+    }
     const hosts = servers(c.id, c.mcpPath), e = hosts[harnessServerName];
     assert.equal((e.env ?? e.environment).HARNESS_CONFIG_FILE, c.id === 'antigravity' ? h.pluginConfig : h.runtimeConfig);
     if (c.id !== 'antigravity') assert.ok(hosts[astra]);
@@ -296,6 +358,41 @@ test('MCP test checks the real server, all ten tools and enabled agent readiness
   const failed = agent({ id: 'quality-auditor', profileId: 'absent', workspace: path.join(home, 'missing') }); await api('PUT', 'harness', { agents: [a, failed] });
   const bad = await api('POST', 'harness/test', { agentId: failed.id }); assert.equal(bad.toolsCount, 10); assert.ok(!bad.ok && !bad.agents[0].workspaceExists && !bad.agents[0].profileFound); assert.equal(bad.agents.length, 1);
   const unavailable = await api('POST', 'harness/test', { pythonPath: path.join(home, 'missing', 'python') }); assert.ok(!unavailable.ok); assert.equal(unavailable.toolsCount, 0); assert.ok(unavailable.error);
+});
+
+test('dynamic-only readiness requires the v1.3.1 ten-tool handshake, a usable allowed runtime and a valid default workspace', async () => {
+  const interpreter = (await get()).python.executable; assert.ok(interpreter);
+  const before = process.env.PATH;
+  try {
+    process.env.PATH = path.join(home, 'empty-path');
+    const check = (): Promise<HarnessTestResult> => api('POST', 'harness/test', { pythonPath: interpreter });
+    await api('PUT', 'harness', { agents: [], allowedRuntimes: ['claude-code', 'astra-native'], defaultRuntime: 'claude-code', defaultWorkspace: home });
+    const ok = await check(); assert.equal(ok.ok, true, ok.error); assert.equal(ok.serverVersion, '1.3.1-preview');
+    assert.deepEqual(ok.agents, []); assert.equal(ok.toolsCount, 10); assert.deepEqual(ok.tools.sort(), toolNames);
+    await api('PUT', 'harness', { allowedRuntimes: ['claude-code'] });
+    const missingCli = await check(); assert.ok(!missingCli.ok); assert.equal(missingCli.toolsCount, 10); assert.match(missingCli.error!, /allowed.*runtime/i);
+    const cli = path.join(home, '.local', 'bin', process.platform === 'win32' ? 'claude.exe' : 'claude'); write(cli, 'must never run'); fs.chmodSync(cli, 0o700);
+    assert.ok((await check()).ok);
+    await api('PUT', 'harness', { defaultWorkspace: path.join(home, 'missing'), agents: [agent({ harnessType: 'claude-code' })] });
+    const missingDir = await check(); assert.equal(missingDir.ok, false); assert.match(missingDir.error!, /default workspace/i); assert.ok(missingDir.agents[0].ok);
+  } finally { if (before === undefined) delete process.env.PATH; else process.env.PATH = before; }
+});
+
+test('GUI discovery finds Claude in home install directories without consulting host AppData or running a CLI', async () => {
+  const envKeys = ['PATH', 'APPDATA', 'LOCALAPPDATA', 'USERPROFILE'] as const, env = { ...process.env };
+  const win = process.platform === 'win32', exe = win ? 'claude.cmd' : 'claude';
+  const detect = () => detectHarnessRuntimes({ available: true, meetsMinimum: true, executable: null, version: null });
+  try {
+    process.env.PATH = '.'; process.env.APPDATA = path.join(root, 'host-roaming'); process.env.LOCALAPPDATA = path.join(root, 'host-local'); process.env.USERPROFILE = path.join(root, 'host-home');
+    for (const dir of [path.join(process.env.APPDATA, 'npm'), path.join(process.env.LOCALAPPDATA, 'Programs', 'claude'), path.join(process.env.USERPROFILE, '.local', 'bin')]) write(path.join(dir, exe), 'host CLI');
+    assert.deepEqual(detect().map(r => r.name), ['Astra 内置原生', 'Claude Code', 'Codex', 'Gemini CLI', 'DeepSeek Harness', 'OpenCode']);
+    assert.equal(detect().find(r => r.id === 'claude-code')!.available, false);
+    const dirs = [path.join(home, '.local', 'bin'), path.join(home, '.claude', 'local'), ...(win ? [path.join(home, 'AppData', 'Roaming', 'npm'), path.join(home, 'AppData', 'Local', 'Programs', 'claude')] : [path.join(home, '.npm-global', 'bin')])];
+    for (const dir of dirs) {
+      const file = path.join(dir, exe); write(file, 'not an executable script'); fs.chmodSync(file, 0o700);
+      assert.equal(detect().find(r => r.id === 'claude-code')!.executable, file); fs.unlinkSync(file);
+    }
+  } finally { for (const k of envKeys) { if (env[k] === undefined) delete process.env[k]; else process.env[k] = env[k]; } }
 });
 
 test('external runtime discovery checks executable files in absolute PATH entries without launching a command', () => {

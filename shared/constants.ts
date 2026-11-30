@@ -1,9 +1,12 @@
-import type { PhuketApiKeyView, PhuketGroupMetadata } from './types.js';
+import { harnessRuntimeTypes, type HarnessConfig, type PhuketApiKeyView, type PhuketGroupMetadata } from './types.js';
 import type { AppType, ClaudeModelMap, GptFastConfig, PhuketGroup, ProtocolType, ProxySettings, SpeedMode } from './types.js';
 
-export const APP_VERSION = '1.3.0';
+export const APP_VERSION = '1.3.1';
 export const SUBAGENT_VERSION = '1.7.0';
-export const HARNESS_VERSION = '1.3.0-preview';
+export const HARNESS_VERSION = '1.3.1-preview';
+export const DEFAULT_HARNESS_DISPATCH = {
+  allowedRuntimes: [...harnessRuntimeTypes], defaultRuntime: 'astra-native', defaultWorkspaceMode: 'dedicated', defaultMode: 'edit', modelNotes: {},
+} satisfies Pick<HarnessConfig, 'allowedRuntimes' | 'defaultRuntime' | 'defaultWorkspaceMode' | 'defaultMode' | 'modelNotes'>;
 export const DEFAULT_HARNESS_POLICIES = { dispatchOnlyCoordinator: true, autoRecordWorklog: true, enableConflictBoard: true, defaultConflictResources: [] };
 export const HARNESS_RESOURCE_ID = /^[a-z0-9][a-z0-9._:-]{1,63}$/;
 export const HARNESS_RESERVED_AGENT_IDS = ['agent', 'worker', 'subagent', 'bot', 'helper', 'assistant', 'model', 'llm', 'ai', 'task', 'job', 'test', 'tmp', 'temp', 'foo', 'bar', 'demo', 'sample', 'default', 'all', 'coordinator', 'main', 'primary', 'secondary', 'general', 'misc', 'other', 'unknown', 'user', 'system', 'admin'] as const;

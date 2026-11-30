@@ -3,7 +3,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { HARNESS_VERSION } from '../shared/constants.js';
 import { harnessRuntimeTypes, subagentHarnessIds, type DirectBypassConfig, type HarnessClientState, type HarnessConfig,
-  type HarnessRuntimeInfo, type HarnessRuntimeType, type SubagentHarnessId as Id, type SubagentPythonInfo } from '../shared/types.js';
+  type HarnessProfileSummary, type HarnessRuntimeInfo, type HarnessRuntimeType, type SubagentHarnessId as Id, type SubagentPythonInfo } from '../shared/types.js';
 import { bad, conflict, getUserHome, isRecord, own } from './common.js';
 import { harnessPaths, jsonText, managedText, parseJson, subagentPaths, type Plan } from './configFiles.js';
 import type { StoredSubagentConfig } from './db.js';
@@ -13,6 +13,7 @@ import { editHarnessBlock, harnessBlock } from './harnessRules.js';
 import { renderHarnessRules, renderHarnessSkill } from './harnessTemplates.js';
 import { bundledScript } from './subagentPython.js';
 import { configKeys, publicStrings, scrub } from './subagentRedaction.js';
+import { harnessPublicText, scrubModelNotes } from './validation.js';
 import { parseToml, replaceTomlSubtree } from './surgicalToml.js';
 
 export const harnessServerName = 'phuket-harness';
@@ -29,12 +30,23 @@ function findExecutable(command: string, dirs: string[]) {
   }
   return null;
 }
+function runtimeSearchDirs() {
+  const home = getUserHome(), isolated = process.env.PHUKET_SWITCH_USER_HOME !== undefined;
+  const at = (...parts: string[]) => path.join(home, ...parts);
+  const userBins = [at('.local', 'bin'), at('.claude', 'local')];
+  const fallback = process.platform === 'win32'
+    ? [path.join(!isolated && process.env.APPDATA || at('AppData', 'Roaming'), 'npm'), ...userBins,
+      path.join(!isolated && process.env.LOCALAPPDATA || at('AppData', 'Local'), 'Programs', 'claude')]
+    : [...(isolated ? [] : ['/opt/homebrew/bin', '/usr/local/bin']), ...userBins, at('.npm-global', 'bin')];
+  const envDirs = (process.env.PATH ?? '').split(path.delimiter).map(d => d.replace(/^"(.*)"$/, '$1'));
+  return [...new Set([...envDirs, ...fallback].filter(d => path.isAbsolute(d)))];
+}
 export function detectHarnessRuntimes(python: SubagentPythonInfo): HarnessRuntimeInfo[] {
-  const dirs = [...new Set((process.env.PATH ?? '').split(path.delimiter).map(d => d.replace(/^"(.*)"$/, '$1')).filter(d => path.isAbsolute(d)))];
+  const dirs = runtimeSearchDirs();
   return harnessRuntimeTypes.map(id => {
-    if (id === 'astra-native') return { id, name: 'Astra Native', available: python.meetsMinimum, executable: python.executable, supportsNativePeerTools: true, note: 'Native peer tools; Python 3.10+ required.' };
+    if (id === 'astra-native') return { id, name: 'Astra 内置原生', available: python.meetsMinimum, executable: python.executable, supportsNativePeerTools: true, note: 'Native peer tools; Python 3.10+ required.' };
     const executable = findExecutable(commands[id], dirs);
-    return { id, name: names[id], available: !!executable, executable, supportsNativePeerTools: false, note: 'External CLI; peer messages use the peer CLI bridge.' };
+    return { id, name: id === 'claude-code' ? 'Claude Code' : names[id], available: !!executable, executable, supportsNativePeerTools: false, note: 'External CLI; peer messages use the peer CLI bridge.' };
   });
 }
 export function bundledHarnessScript() {
@@ -47,12 +59,13 @@ export function renderHarnessConfigFile(harness: HarnessConfig, subagent: Stored
     const extra = 'id' in p;
     const fields = { id: extra ? p.id : 'default', name: scrub(extra ? p.name : p.groupName || p.keyName || 'Default', keys), group_name: scrub(p.groupName, keys),
       enabled: true, protocol: p.protocol, base_url: p.baseUrl, model: p.model, models: extra ? p.models : [p.model], reasoning_effort: p.reasoningEffort,
-      max_context_tokens: p.maxContextTokens, notes: scrub(extra ? p.notes ?? '' : '', keys) };
+      max_context_tokens: p.maxContextTokens, notes: harnessPublicText(scrub(extra ? p.notes ?? '' : '', keys)) };
     return { ...(masked ? publicStrings(fields, keys) : fields), api_key: masked ? '[REDACTED]' : p.apiKey };
   };
   const c = publicStrings(harness, keys);
   return jsonText({ version: 1, preview: true, enabled: c.enabled, default_workspace: c.defaultWorkspace, team_instructions: c.teamInstructions ?? '',
     strict_anti_chatter: c.strictAntiChatter, max_peer_messages_per_turn: c.maxPeerMessagesPerTurn, max_messages_per_pair: c.maxMessagesPerPair, allow_auto_wake_peer: c.allowAutoWakePeer,
+    allowed_runtimes: c.allowedRuntimes, default_runtime: c.defaultRuntime, default_workspace_mode: c.defaultWorkspaceMode, default_mode: c.defaultMode, model_notes: scrubModelNotes(c.modelNotes, keys),
     dispatch_only_coordinator: c.dispatchOnlyCoordinator, auto_record_worklog: c.autoRecordWorklog, enable_conflict_board: c.enableConflictBoard,
     default_conflict_resources: c.defaultConflictResources.map(r => ({ resource: r.resource, description: r.description, match_keywords: r.matchKeywords })),
     default_profile: profile(subagent), profiles: subagent.profiles.filter(p => p.enabled).map(profile),
@@ -182,13 +195,13 @@ function renderMcp(id: Id, src: string | null, value: ReturnType<typeof entry> |
   if (maps.length > 1) throw conflict('Duplicate MCP server tables in JSON.');
   return maps.length ? editJsonMember(src, maps[0].start, harnessServerName, value) : editJsonMember(src, root, key, value && { [harnessServerName]: value });
 }
-export function harnessClientStates(c: HarnessConfig, exe: string, direct?: DirectBypassConfig): HarnessClientState[] {
-  const counts = new Map<string, number>(), h = harnessPaths();
+export function harnessClientStates(c: HarnessConfig, exe: string, direct?: DirectBypassConfig, profiles: HarnessProfileSummary[] = []): HarnessClientState[] {
+  const counts = new Map<string, Pick<HarnessClientState, 'installedAgentCount' | 'installedRuntimeCount'>>(), h = harnessPaths();
   return subagentHarnessIds.map(id => {
     const p = paths(id), file = p.mcp[0], notes: string[] = [];
     const state: HarnessClientState = { id, name: names[id], detected: dirExists(p.root), installed: false, rulesInstalled: false, supportsRules: !!p.rules, installedAgentCount: 0,
       mcpPath: file, rulesPath: p.rules, snippet: renderMcp(id, null, entry(id, file, exe, direct))!,
-      rulesSnippet: (id === 'cursor' ? '---\ndescription: Phuket Harness Preview\nalwaysApply: true\n---\n' : '') + renderHarnessRules(c, id), notes };
+      rulesSnippet: renderHarnessRules(c, id, profiles), notes };
     if (!p.rules) notes.push(id === 'cursor' ? 'Paste the rule in .cursor/rules/phuket-harness.mdc.' : 'Paste the rule into your project instructions.');
     if (p.mcp.length > 1) notes.push('Also manages: ' + p.mcp.slice(1).join(', '));
     try {
@@ -199,10 +212,11 @@ export function harnessClientStates(c: HarnessConfig, exe: string, direct?: Dire
           const config = configPath(id, h);
           if (own(server.env ?? server.environment).HARNESS_CONFIG_FILE !== config) continue; // Never open a foreign path.
           if (!counts.has(config)) {
-            const { agents } = parseJson(managedText(config));
-            counts.set(config, Array.isArray(agents) ? agents.filter(a => isRecord(a) && a.enabled === true).length : 0);
+            const { agents, allowed_runtimes } = parseJson(managedText(config));
+            counts.set(config, { installedAgentCount: Array.isArray(agents) ? agents.filter(a => isRecord(a) && a.enabled === true).length : 0,
+              ...(Array.isArray(allowed_runtimes) ? { installedRuntimeCount: harnessRuntimeTypes.filter(id => allowed_runtimes.includes(id)).length } : {}) });
           }
-          state.installedAgentCount = counts.get(config)!;
+          Object.assign(state, counts.get(config));
         }
       }
       if (p.rules) state.rulesInstalled = !!harnessBlock(managedText(p.rules) ?? '');
@@ -210,7 +224,7 @@ export function harnessClientStates(c: HarnessConfig, exe: string, direct?: Dire
     return state;
   });
 }
-export function harnessInstallPlan(ids: Id[], c: HarnessConfig, sub: StoredSubagentConfig, exe: string, keys = configKeys(sub), direct?: DirectBypassConfig): Plan {
+export function harnessInstallPlan(ids: Id[], c: HarnessConfig, sub: StoredSubagentConfig, exe: string, keys = configKeys(sub), direct?: DirectBypassConfig, profiles: HarnessProfileSummary[] = []): Plan {
   const plan: Plan = new Map(), h = harnessPaths(), config = renderHarnessConfigFile(c, sub, false, keys), display = publicStrings(c, keys);
   if (Buffer.byteLength(config) > 2 * 1024 * 1024) throw bad('Harness configuration exceeds the runtime limit of 2 MiB.');
   const server = fs.readFileSync(bundledHarnessScript(), 'utf8'), astra = fs.readFileSync(bundledScript(), 'utf8');
@@ -223,14 +237,14 @@ export function harnessInstallPlan(ids: Id[], c: HarnessConfig, sub: StoredSubag
     for (const file of p.mcp) plan.set(file, renderMcp(id, managedText(file), entry(id, file, exe, direct)));
     if (p.rules) {
       const src = managedText(p.rules);
-      if (c.writeRules || src !== null) plan.set(p.rules, editHarnessBlock(src ?? '', c.writeRules ? renderHarnessRules(display, id) : null));
+      if (c.writeRules || src !== null) plan.set(p.rules, editHarnessBlock(src ?? '', c.writeRules ? renderHarnessRules(display, id, profiles) : null));
     }
     if (id === 'antigravity') {
       const manifest = parseJson(managedText(h.pluginManifest));
       plan.set(h.pluginManifest, jsonText({ ...manifest, name: harnessServerName, version: HARNESS_VERSION, displayName: 'Multi-Agent Harness (Preview / 预览版)',
         author: manifest.author ?? 'Phuket Switch', description: 'Coordinate scoped workspace agents with the phuket-harness MCP server.',
         mcpConfig: './mcp_config.json', rules: c.writeRules ? ['./rules/AGENTS.md'] : [], skills: ['./skills'] }));
-      plan.set(h.pluginSkill, renderHarnessSkill(display)); plan.set(h.pluginConfig, config); plan.set(h.pluginServer, server); plan.set(h.pluginAstra, astra);
+      plan.set(h.pluginSkill, renderHarnessSkill(display, profiles)); plan.set(h.pluginConfig, config); plan.set(h.pluginServer, server); plan.set(h.pluginAstra, astra);
       plan.set(h.pluginDirectDns, dns); plan.set(h.pluginDirectNet, net);
     }
   }

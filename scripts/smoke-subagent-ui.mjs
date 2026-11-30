@@ -78,8 +78,8 @@ function accountUsageFixture(url, reads) {
   }
 }
 async function host() {
-  const scratch = path.join(root, '.desktop'); fs.mkdirSync(scratch, { recursive: true });
-  const temp = fs.mkdtempSync(path.join(scratch, 'subagent-ui-'));
+  // A single per-run directory, including Chromium's home and both buses; no shared preview server or scratch parent.
+  const temp = fs.mkdtempSync(path.join(root, '.subagent-ui-'));
   try { await exercise(temp); }
   finally { fs.rmSync(temp, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); }
 }
@@ -124,7 +124,7 @@ async function exercise(temp) {
   const requests = {}, tests = [], worklogReads = []; let lastPath = '(no requests)';
   server.prependListener('request', req => { const route = req.url; lastPath = route.split('?')[0];
     if (lastPath === '/api/harness/worklogs') worklogReads.push(Object.fromEntries(new URL(route, 'http://localhost').searchParams));
-    if (!['/api/subagent/apply','/api/subagent/preview-diff','/api/subagent/test','/api/harness/preview-diff','/api/harness/apply'].includes(route)) return;
+    if (!(req.method === 'PUT' && route === '/api/harness') && !['/api/subagent/apply','/api/subagent/preview-diff','/api/subagent/test','/api/harness/preview-diff','/api/harness/apply'].includes(route)) return;
     let body = ''; req.on('data', b => body += b); req.on('end', () => { const data = JSON.parse(body); if (route === '/api/subagent/test') tests.push(data); else requests[route] = data; }); });
   let child;
   try {
@@ -140,6 +140,7 @@ async function exercise(temp) {
     assert.equal(requests['/api/subagent/apply'].enableChunkCompaction, false);
     assert.equal(requests['/api/subagent/apply'].compactTriggerPct, 75); assert.equal(requests['/api/subagent/apply'].compactKeepRecentGroups, 0);
     assert.ok(isDeepStrictEqual(requests['/api/harness/apply'], requests['/api/harness/preview-diff']), 'Harness confirmation writes the previewed snapshot');
+    assert.ok(requests['/api/harness'] && !Object.hasOwn(requests['/api/harness'], 'agents') && !Object.hasOwn(requests['/api/harness/apply'], 'agents'), 'saving and deploying dynamic settings do not overwrite a legacy roster');
     assert.deepEqual(requests['/api/harness/apply'].targets, ['cursor']);
     assert.deepEqual(worklogReads, [{ teamId: 'default', agentId: 'backend-api-dev', limit: '15' }], 'only one explicitly selected agent was fetched');
     console.log('Harness preview passed: 10-tool handshake, Cursor coexistence, scoped bus clear, FIFO board, one redacted agent log request, and preview/apply parity.');
@@ -260,28 +261,50 @@ async function renderer({ app, BrowserWindow, session }) {
     await nav('/harness'); await wait("location.pathname==='/harness' && document.querySelectorAll('.harness-view .subagent-harness').length===9", 'independent Harness page');
     assert.ok(await js(`document.querySelector('.sidebar a[href="/harness"][aria-current=page] .nav-preview-badge').textContent==='预览版' && document.querySelectorAll('main h1').length===1 && document.querySelector('h1 .badge.amber').textContent==='预览版'`));
     assert.deepEqual(await js("[...document.querySelectorAll('.harness-runtimes code')].map(el=>el.textContent)"), ['astra-native','claude-code','codex','gemini-cli','deepseek-harness','opencode']);
-    await click('测试与安全审查员');
-    assert.ok(await js("field('代理标识').value==='qa-security-auditor' && field('执行模式').value==='readonly' && ![...document.querySelectorAll('.harness-permissions label')].find(l=>l.textContent.includes('Shell')).querySelector('input').checked"));
-    await js("document.querySelector('[aria-label=\"移除 测试与安全审查员\"]').click()");
-    await click('后端接口工程师'); await js(`${cursor}.click()`);
-    assert.ok(await js(`field('代理标识').value==='backend-api-dev' && !${deploy}.disabled && !btn('预览变更 Diff').disabled`));
-    await set('代理标识', 'worker1');
-    assert.ok(await js(`document.querySelector('.subagent-footer-state').textContent.includes('职能') && btn('仅保存配置').disabled && btn('预览变更 Diff').disabled && ${deploy}.disabled`));
-    await set('代理标识', 'backend-api-dev'); await set('工作区绝对路径', workspace);
+    const runtimeLabel = '默认子代理运行器', runtimeSwitch = name => `document.querySelector('.harness-runtimes [aria-label="允许 ${name}"]')`;
+    const flip = name => js(`${runtimeSwitch(name)}.click()`);
+    assert.ok(await js(`!document.querySelector('.harness-view').textContent.includes('职能子代理列表') && ![...document.querySelectorAll('.harness-view button')].some(b=>/后端接口工程师|前端界面工程师|测试与安全审查员|自定义职能代理/.test(b.textContent))`), 'no static role presets');
+    assert.ok(await js(`document.querySelector('.harness-runtimes').closest('section').querySelector('h2').textContent.includes('含 Claude Code') && ${runtimeSwitch('Claude Code')}.closest('li').querySelector('code').textContent==='claude-code' && field('${runtimeLabel}').querySelector('[value="claude-code"]').textContent==='Claude Code (claude-code)'`));
+    assert.ok(await js(`(() => {const paths=document.querySelector('[aria-label="选择 Claude（CLI / 桌面端）"]').closest('li').querySelector('.subagent-paths');return paths.textContent.includes('Claude Code CLI 配置') && paths.textContent.includes('同步写入 · Claude Desktop 配置') && !!document.querySelector('[aria-label="选择 Antigravity（反重力）"]')})()`));
+    await set(runtimeLabel, 'claude-code'); await flip('Claude Code');
+    assert.ok(await js(`field('${runtimeLabel}').value==='astra-native' && !field('${runtimeLabel}').querySelector('[value="claude-code"]')`), 'disabling the default chooses the first remaining runtime');
+    for (const name of ['Codex', 'Gemini CLI', 'DeepSeek Harness', 'OpenCode']) await flip(name);
+    assert.ok(await js(`${runtimeSwitch('Astra 内置原生')}.disabled && field('${runtimeLabel}').options.length===1`), 'last runtime cannot be disabled');
+    await flip('Claude Code'); await set(runtimeLabel, 'claude-code'); await set('默认工作区模式', 'worktree'); await set('默认执行模式', 'readonly'); await set('默认基础工作区', workspace);
+
+    const noteLabel = '模型/分组说明（可选）', auditNote = `document.querySelector('.harness-models li[aria-label$=" · audit"] input')`;
+    const scrubbedNote = '擅长复核契约 [REDACTED]';
+    assert.deepEqual(await js("[...document.querySelectorAll('.harness-profile-list .badge code')].map(el=>el.textContent)"), ['default','gemini','relay','audit']);
+    assert.ok(await js(`document.querySelector('.harness-models h2').textContent==='可用模型与说明' && document.querySelector('.harness-models').textContent.includes('Gemini 原生') && ${auditNote}.placeholder==='代码审查' && !${auditNote}.value && ${auditNote}.maxLength===200`));
+    await js(`${cursor}.click()`); await set(noteLabel, 'PHUKET_SWITCH_NOTE');
+    assert.ok(await js(`document.querySelector('.subagent-footer-state').textContent.includes('模型说明') && btn('仅保存配置').disabled && btn('预览变更 Diff').disabled && ${deploy}.disabled`));
+    await set(noteLabel, ' '); // Whitespace-only notes should not create an override.
+    await click('补充指定单个模型说明'); await set('模型标识', 'constructor');
+    assert.ok(await js("field('单个模型说明（可选）').disabled"));
+    await set('模型标识', 'temporary-model'); await set('单个模型说明（可选）', '临时说明'); await js("document.querySelector('[aria-label=删除单个模型说明]').click()");
+    await click('audit-alt'); await set('单个模型说明（可选）', '按需复核');
+    await js(`setValue(${auditNote}, ${JSON.stringify('擅长复核契约 ' + profileSecret)})`);
+    await click('预览变更 Diff'); await wait(`document.querySelector('dialog .diff-grid') && document.querySelector('dialog').textContent.includes('${scrubbedNote}')`, 'unsaved note is scrubbed in the diff');
+    assert.ok(!await js(`document.querySelector('dialog').outerHTML.includes(${JSON.stringify(profileSecret)})`), 'diff does not expose the pasted fixture key'); await click('取消');
     await click('构建打包 (npm-build)'); await set('资源标识', 'fixture-build-lock'); await set('冲突原因', '共用构建输出目录'); await set('匹配命令关键词', 'npm run build, vite build');
     await js(`${cursor}.click()`); assert.ok(await js("btn('预览变更 Diff').disabled && !btn('仅保存配置').disabled"));
     await click('仅保存配置'); await wait("document.querySelector('.toast-stack').textContent.includes('Harness 配置已保存')", 'save without targets');
+    await wait(`${auditNote}.value==='${scrubbedNote}'`, 'saved model note is redacted'); await leaks();
+    assert.ok(await js(`fetch('/api/harness').then(r=>r.json()).then(({config:c})=>c.modelNotes.audit==='${scrubbedNote}' && c.modelNotes['audit-alt']==='按需复核' && Object.keys(c.modelNotes).length===2 && !c.agents.length && c.defaultRuntime==='claude-code')`), 'public saved status contains only the two nonempty annotations and no static agents');
     assert.ok(!readServers()['phuket-harness'] && !fs.existsSync(harnessPaths().runtimeConfig), 'save does not deploy');
     await click('验证 Harness'); await wait("document.querySelector('.harness-test-result')?.textContent.includes('MCP 握手成功')", 'real Harness handshake');
-    assert.ok(await js(`(() => {const r=document.querySelector('.harness-test-result');return r.querySelectorAll('.tags code').length===10 && ['10 个','1.3.0-preview','harness_read_worklogs','harness_board_status'].every(t=>r.textContent.includes(t)) && r.querySelector('tbody tr')?.textContent.includes('backend-api-dev') && r.querySelector('tbody tr .badge.good')?.textContent==='就绪'})()`));
+    assert.ok(await js(`(() => {const r=document.querySelector('.harness-test-result');return r.querySelectorAll('.tags code').length===10 && ['10 个','1.3.1-preview','harness_read_worklogs','harness_board_status','动态派单模式就绪'].every(t=>r.textContent.includes(t)) && !r.querySelector('tbody')})()`), 'v1.3.1 dynamic-only handshake');
     await js(`${cursor}.click()`); await click('预览变更 Diff'); await wait("document.querySelector('dialog .diff-grid') && document.querySelector('dialog').textContent.includes('harness.json')", 'Harness diff'); await leaks();
     assert.ok(await js("document.querySelector('dialog').textContent.includes('[REDACTED]') && document.querySelector('dialog').textContent.includes('phuket-harness')"));
     assert.ok(!readServers()['phuket-harness'], 'preview does not deploy');
-    await click('确认并写入'); await wait(`!document.querySelector('dialog[open]') && ${cursor}.closest('li').textContent.includes('已部署 · 1 位代理')`, 'confirmed Harness deployment');
+    await click('确认并写入'); await wait(`!document.querySelector('dialog[open]') && ${cursor}.closest('li').textContent.includes('已部署 · 2 个运行器')`, 'confirmed Harness deployment');
     const hosts = readServers(); assert.ok(isDeepStrictEqual(hosts['gpt-astra-subagent'], existing), 'Subagent MCP entry unchanged');
     assert.equal(hosts['phuket-harness']?.env.HARNESS_CONFIG_FILE, harnessPaths().runtimeConfig);
     const deployed = JSON.parse(fs.readFileSync(harnessPaths().runtimeConfig, 'utf8'));
-    assert.equal(deployed.agents[0].workspace, workspace); assert.equal(deployed.default_conflict_resources[0].resource, 'fixture-build-lock');
+    assert.deepEqual(deployed.agents, []); assert.deepEqual(deployed.allowed_runtimes, ['astra-native', 'claude-code']);
+    assert.deepEqual([deployed.default_runtime, deployed.default_workspace_mode, deployed.default_mode, deployed.default_workspace], ['claude-code','worktree','readonly',workspace]);
+    assert.ok(isDeepStrictEqual(deployed.model_notes, { audit: scrubbedNote, 'audit-alt': '按需复核' }), 'private config only stores scrubbed model notes');
+    assert.equal(deployed.default_conflict_resources[0].resource, 'fixture-build-lock');
     assert.deepEqual(deployed.default_conflict_resources[0].match_keywords, ['npm run build', 'vite build']);
     await js(`document.querySelector('[aria-label="Cursor 配置片段"]').click()`); await wait("document.querySelectorAll('dialog .subagent-snippet').length===2", 'Harness snippets'); await leaks();
     await js(`document.querySelector('[aria-label="复制Harness 分工规则"]').click()`);

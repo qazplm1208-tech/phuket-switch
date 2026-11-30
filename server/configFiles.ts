@@ -3,7 +3,8 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { AppType, DirectDownloadConfig, HarnessConfig, SystemApplyResult } from '../shared/types.js';
-import { directDownloadConfig, storedHarnessConfig, storedSubagentProfiles } from './validation.js';
+import { directDownloadConfig, scrubModelNotes, storedHarnessConfig, storedSubagentProfiles } from './validation.js';
+import { secrets } from './subagentRedaction.js';
 import { readAstraUserEnvKey, writeAstraUserEnvKey } from './subagentEnvironment.js';
 import { agyEnvNote, readAgyEnv, validAgyEnv, writeAgyEnv, type AgyEnv } from './agyEnvironment.js';
 import { normalizeSubagentTargets, type StoredSubagentConfig, type SwitchDb } from './db.js';
@@ -208,7 +209,7 @@ export function readBackupPlan(db: SwitchDb, id: string) {
     if (!harnessStat.isFile()) throw conflict('Invalid harness backup path.');
     const parsed = storedHarnessConfig.safeParse(parseJson(textFile(harnessFile)).config);
     if (!parsed.success) throw conflict('Incomplete harness backup.');
-    plan.harness = { config: parsed.data };
+    plan.harness = { config: { ...parsed.data, modelNotes: scrubModelNotes(parsed.data.modelNotes, secrets(db, process.env.ASTRA_API_KEY)) } };
   }
   const downloadFile = path.join(dir, 'direct-download.json');
   if (fs.existsSync(downloadFile)) {

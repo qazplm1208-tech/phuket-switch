@@ -1,4 +1,4 @@
-import type { HarnessAgentConfig, HarnessConfig, SubagentHarnessId } from '../shared/types.js';
+import type { HarnessAgentConfig, HarnessConfig, HarnessProfileSummary, SubagentHarnessId } from '../shared/types.js';
 import { HARNESS_END, HARNESS_START } from './harnessRules.js';
 
 const title = 'Multi-Agent Harness (Preview / 预览版) · phuket-harness';
@@ -23,14 +23,14 @@ export function strictAntiChatterPreview(c: HarnessConfig, compact = false) {
     : peers;
   return [dispatch, logs, board, `${messages} Auto-wake ${c.allowAutoWakePeer ? 'on' : 'off'}.`].join('\n');
 }
-const tools = 'harness_list_agents: scope disjoint writes. After spawning, run watch_command in the background and end your turn; do not poll. Without a watcher use harness_wait_agent or harness_agent_status. Check harness_list_bus before harness_send_peer_message.';
+const tools = 'harness_list_agents 查可用分组、模型说明与运行器。按任务动态命名 agent_id（如 schema-reviewer，禁 agent1/worker/test）；无需预设角色。为每人选 model/profile、独立 cwd/workspace_mode 和 harness_type，划清写入范围。后台执行 watch_command 后立即结束本轮，不轮询；无 watcher 才用 harness_wait_agent 或 harness_agent_status。先看 harness_list_bus 再用 harness_send_peer_message。';
 function agentRow(a: HarnessAgentConfig, c: HarnessConfig) {
   return `${a.id} | ${a.roleName}: ${a.responsibility} | ${a.harnessType} | ${a.workspace || c.defaultWorkspace || '(task workspace)'} (${a.workspaceMode}, ${a.mode}) | ${a.profileId}/${a.model || '(profile model)'}`;
 }
 function roster(c: HarnessConfig, budget: number) {
   const enabled = c.agents.filter(a => a.enabled), rows = enabled.map(a => agentRow(a, c));
   const full = ['\nEnabled agents:', ...rows].join('\n');
-  if (!rows.length) return '\nNo enabled agents.';
+  if (!rows.length) return '';
   if (length(full) <= budget) return full;
   // Keep complete rows/IDs; never truncate a path or role in a way that suggests different ownership.
   const more = '\nFull roster: harness_list_agents.';
@@ -47,15 +47,42 @@ function roster(c: HarnessConfig, budget: number) {
   }
   return length(result + more) <= budget ? result + more : '';
 }
+// Catalog labels are data, not marked rules. Never let a saved Subagent profile introduce new rule delimiters or lines.
+const inline = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ').replace(/PHUKET_SWITCH_/gi, 'Phuket Switch ');
+function catalog(c: HarnessConfig, profiles: readonly HarnessProfileSummary[], budget: number) {
+  const header = `\nAllowed Harnesses: ${c.allowedRuntimes.join(', ')} (default: ${c.defaultRuntime})\nModels & Notes: `;
+  const entries: string[] = [], hints = new Map<string, string>(), notes = new Map(Object.entries(c.modelNotes));
+  let remaining = Math.min(1500, budget) - length(header) - 3, omitted = false;
+  const add = (s: string) => {
+    const cost = s.length + (entries.length ? 2 : 0);
+    if (cost <= remaining) { entries.push(s); remaining -= cost; } else omitted = true;
+  };
+  // Reserve the short catalog for each profile's primary model first; never truncate an identifier.
+  for (const p of profiles) {
+    add(inline(`${p.id}=${p.model}`));
+    const profileNote = notes.get(p.id) || p.notes;
+    if (profileNote) hints.set(p.id, profileNote);
+    for (const model of [p.model, ...p.models]) { const hint = notes.get(model); if (hint) hints.set(model, hint); }
+  }
+  for (const [id, hint] of hints) {
+    const label = inline(id) + ': ', note = inline(hint), room = Math.min(80, remaining - label.length - 2);
+    if (room < 4) { omitted = true; continue; }
+    add(label + (note.length > room ? note.slice(0, room - 1) + '…' : note));
+  }
+  for (const p of profiles) for (const model of new Set(p.models)) if (model !== p.model) add(inline(`${p.id}=${model}`));
+  return header + (entries.length ? entries.join('; ') + (omitted ? '; …' : '') : 'harness_list_agents');
+}
 const notes = (c: HarnessConfig) => c.teamInstructions?.trim() ? `\nTeam instructions: ${c.teamInstructions.trim()}` : '';
-export function renderHarnessRules(c: HarnessConfig, id: SubagentHarnessId) {
-  const max = id === 'antigravity' ? Infinity : id === 'windsurf' ? 1400 : id === 'cursor' ? 1740 : 1800;
+export function renderHarnessRules(c: HarnessConfig, id: SubagentHarnessId, profiles: readonly HarnessProfileSummary[] = []) {
+  const frontmatter = id === 'cursor' ? '---\ndescription: Phuket Harness Preview\nalwaysApply: true\n---\n' : '';
+  const max = (id === 'antigravity' ? Infinity : id === 'windsurf' ? 1400 : 1800) - length(frontmatter);
   let body = `# ${title}\n${tools}\n${strictAntiChatterPreview(c, id === 'windsurf' || id === 'cursor')}`;
+  body += catalog(c, profiles, max - length(block(body)));
   body += roster(c, max - length(block(body)));
   const custom = notes(c);
   if (length(block(body + custom)) <= max) body += custom;
-  return block(body);
+  return frontmatter + block(body);
 }
-export function renderHarnessSkill(c: HarnessConfig) {
-  return `---\nname: phuket-harness-preview\ndescription: Coordinate scoped workspace agents and resolve cross-agent contracts.\n---\n\n# ${title}\n\n${tools}\n\nAssign a clear deliverable, workspace, owned paths and verification steps to each agent. Readonly agents inspect only. Never put credentials in briefs or bus messages. Review the diff and command results before reporting completion.\n\n${strictAntiChatterPreview(c)}\n${roster(c, Infinity)}${notes(c)}\n`;
+export function renderHarnessSkill(c: HarnessConfig, profiles: readonly HarnessProfileSummary[] = []) {
+  return `---\nname: phuket-harness-preview\ndescription: Coordinate scoped workspace agents and resolve cross-agent contracts.\n---\n\n# ${title}\n\n${tools}\n\nAssign a clear deliverable, workspace, owned paths and verification steps to each agent. Readonly agents inspect only. Never put credentials in briefs or bus messages. Review the diff and command results before reporting completion.\n\n${strictAntiChatterPreview(c)}\n${catalog(c, profiles, Infinity)}${roster(c, Infinity)}${notes(c)}\n`;
 }

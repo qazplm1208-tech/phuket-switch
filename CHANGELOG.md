@@ -1,4 +1,16 @@
-# Phuket Switch v1.3.0 · 2026-11-30
+# Phuket Switch v1.3.1 · 2026-12-01
+
+- **按任务动态派单与自由选模**：Multi-Agent Harness（预览版）彻底移除预设「职能子代理列表」。主代理按实际任务动态具名创建子代理，从已启用的模型分组中自由选模，并分别为每个子代理指定独立工作区与运行器；仅需按需为分组或模型补充一段简短可选说明。
+- **全面完善 Claude Code 与客户端适配**：Harness 运行器列表与默认运行器清晰展示 **Claude Code**，支持 GUI 启动脱离 `PATH` 时的多路径自动探测与 `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` 规范化调用；客户端部署列表清晰标示 **Claude（CLI / 桌面端）** 及双端同步路径。
+
+## 下载与更新
+
+- **Windows x64**：安装版 `Phuket.Switch.Setup.1.3.1.exe`；便携版 `Phuket.Switch.1.3.1.exe`。
+- **macOS**：Apple Silicon 选 `Phuket.Switch.1.3.1-arm64.dmg` 或 `Phuket.Switch.1.3.1-arm64.zip`；Intel 选 `Phuket.Switch.1.3.1-x64.dmg` 或 `Phuket.Switch.1.3.1-x64.zip`。请从[官方发布页](https://github.com/qazplm1208-tech/phuket-switch/releases)下载。
+
+---
+
+## Phuket Switch v1.3.0 · 2026-11-30
 
 - **独立的 Multi-Agent Harness（预览版）**：按角色为每个子代理选择运行时、连接分组和工作区，支持独立目录、Git worktree 或共享目录。子代理以描述职责的 ID 直接交换契约问题、答案和交接信息；严格沟通规则禁止可自行查证的问题、催进度和无效确认。原「子代理」部署可继续共存。
 - **主代理仅派单**：默认由主代理拆分目标、明确验收标准并指派专家，阅读代码、设计、实现和验证由专家在各自工作区完成。每轮自动记录具体实现；需要交接文档、总结或发布说明时，只按需读取一个子代理的记录，不唤醒全队。

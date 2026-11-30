@@ -877,6 +877,11 @@ export interface HarnessConflictResource {
 export interface HarnessConfig {
   preview: true;
   enabled: boolean;
+  allowedRuntimes: HarnessRuntimeType[];
+  defaultRuntime: HarnessRuntimeType;
+  defaultWorkspaceMode: HarnessWorkspaceMode;
+  defaultMode: SubagentMode;
+  modelNotes: Record<string, string>;
   dispatchOnlyCoordinator: boolean;
   autoRecordWorklog: boolean;
   enableConflictBoard: boolean;
@@ -908,6 +913,7 @@ export interface HarnessClientState {
   rulesInstalled: boolean;
   supportsRules: boolean;
   installedAgentCount: number;
+  installedRuntimeCount?: number;
   mcpPath: string;
   rulesPath: string | null;
   snippet: string;
@@ -922,6 +928,7 @@ export interface HarnessProfileSummary {
   model: string;
   models: string[];
   isDefault: boolean;
+  notes?: string;
 }
 export interface HarnessStatus {
   preview: true;
@@ -937,6 +944,11 @@ export interface HarnessStatus {
 }
 export interface SaveHarnessRequest {
   enabled?: boolean;
+  allowedRuntimes?: HarnessRuntimeType[];
+  defaultRuntime?: HarnessRuntimeType;
+  defaultWorkspaceMode?: HarnessWorkspaceMode;
+  defaultMode?: SubagentMode;
+  modelNotes?: Record<string, string>;
   dispatchOnlyCoordinator?: boolean;
   autoRecordWorklog?: boolean;
   enableConflictBoard?: boolean;

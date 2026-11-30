@@ -21,9 +21,10 @@ import time
 import unicodedata
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PureWindowsPath
 from types import FunctionType
+from urllib.parse import urlsplit
 
 SCRIPT = Path(__file__).resolve()
 if str(SCRIPT.parent) not in sys.path:  # Installed MCP servers also run under python -I -S.
@@ -31,7 +32,7 @@ if str(SCRIPT.parent) not in sys.path:  # Installed MCP servers also run under p
 import astra_mcp_server as astra
 
 SERVER_NAME = "phuket-harness"
-SERVER_VERSION = "1.3.0-preview"
+SERVER_VERSION = "1.3.1-preview"
 PLUGIN_DATA = Path(os.environ.get("PHUKET_HARNESS_DATA") or os.environ.get("PLUGIN_DATA") or
                    Path(os.environ.get("PHUKET_SWITCH_USER_HOME") or Path.home()) /
                    ".gemini" / "antigravity" / "plugin_data" / SERVER_NAME).expanduser().absolute()
@@ -42,6 +43,8 @@ _GENERIC = set("agent worker subagent bot helper assistant model llm ai task job
                "default all coordinator main primary secondary general misc other unknown user system admin".split())
 KINDS = ("contract_query", "contract_answer", "handoff", "blocker")
 RUNTIMES = ("astra-native", "claude-code", "codex", "gemini-cli", "deepseek-harness", "opencode")
+WORKSPACE_MODES = ("dedicated", "worktree", "shared")
+MODES = ("edit", "readonly")
 
 
 def validate_agent_id(value: str) -> str:
@@ -130,6 +133,10 @@ class Agent:
     allow_peer_messaging: bool
     custom_prompt: str
 
+    def spec(self):
+        """The validated, JSON-compatible dispatch settings; never contains a profile or API key field."""
+        return {k: list(v) if isinstance(v, tuple) else v for k, v in vars(self).items() if v is not None}
+
     @classmethod
     def parse(cls, entry):
         if not isinstance(entry, dict):
@@ -144,13 +151,13 @@ class Agent:
                    _enum(entry["reasoning_effort"], "reasoning_effort", astra.VALID_EFFORTS) if "reasoning_effort" in entry else None,
                    astra._required_context_limit(entry["max_context_tokens"]) if "max_context_tokens" in entry else None,
                    _text(entry.get("workspace", ""), "workspace"),
-                   _enum(entry.get("workspace_mode", "dedicated"), "workspace_mode", ("dedicated", "worktree", "shared")),
+                   _enum(entry.get("workspace_mode", "dedicated"), "workspace_mode", WORKSPACE_MODES),
                    _owned_paths(entry.get("owned_paths", [])), _enum(entry.get("harness_type", "astra-native"), "harness_type", RUNTIMES),
-                   _enum(entry.get("mode", "edit"), "mode", ("edit", "readonly")),
+                   _enum(entry.get("mode", "edit"), "mode", MODES),
                    _bool(entry.get("allow_outside_workspace", False), "allow_outside_workspace"),
-                   _bool(entry.get("allow_shell", True), "allow_shell"), _int(entry.get("max_steps", 0), "max_steps", 0, 200),
+                   _bool(entry.get("allow_shell", entry.get("mode") != "readonly"), "allow_shell"), _int(entry.get("max_steps", 0), "max_steps", 0, 200),
                    _extra_args(entry.get("extra_args", [])), _bool(entry.get("allow_peer_messaging", True), "allow_peer_messaging"),
-                   _text(entry.get("custom_prompt", ""), "custom_prompt"))
+                   _text(entry.get("custom_prompt", ""), "custom_prompt", high=8192))
 
 
 RESOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{1,63}$")
@@ -194,6 +201,12 @@ class Config:
     auto_record_worklog: bool = True
     enable_conflict_board: bool = True
     default_conflict_resources: list[dict] = field(default_factory=list)
+    allowed_runtimes: tuple[str, ...] = RUNTIMES
+    default_runtime: str = "astra-native"
+    default_workspace_mode: str = "dedicated"
+    default_mode: str = "edit"
+    model_notes: dict[str, str] = field(default_factory=dict, repr=False)
+    disabled_profiles: frozenset[str] = frozenset()
     redaction_keys: tuple[str, ...] = field(default=(), repr=False)
 
 
@@ -219,10 +232,20 @@ def _default_profile(entry):
 
 def _parse_config(data):
     if not isinstance(data, dict) or not isinstance(data.get("agents", []), list):
-        raise ValueError("harness.json must be an object with an agents array.")
+        raise ValueError("harness.json must be an object; agents, if present, must be an array.")
+    allowed = tuple(dict.fromkeys(_enum(rt, "allowed_runtimes", RUNTIMES) for rt in _strings(data.get("allowed_runtimes", list(RUNTIMES)), "allowed_runtimes")))
+    defaults = dict(harness_type=_enum(data.get("default_runtime", "astra-native"), "default_runtime", RUNTIMES),
+                    workspace_mode=_enum(data.get("default_workspace_mode", "dedicated"), "default_workspace_mode", WORKSPACE_MODES),
+                    mode=_enum(data.get("default_mode", "edit"), "default_mode", MODES))
+    notes = data.get("model_notes", {})
+    if not isinstance(notes, dict):
+        raise ValueError("model_notes must map profile IDs or model slugs to short notes.")
+    notes = {astra._validate_model(k): _text(v, "model_notes", high=200) for k, v in notes.items()}
     agents = {}
     for entry in data.get("agents", []):
-        agent = Agent.parse(entry)
+        if not isinstance(entry, dict):
+            raise ValueError("Expected an agent object.")
+        agent = Agent.parse({**defaults, **entry})
         if agent.id in agents:
             raise ValueError("Duplicate agent_id in harness.json.")
         agents[agent.id] = agent
@@ -230,9 +253,12 @@ def _parse_config(data):
     if not isinstance(entries, list):
         raise ValueError("profiles must be an array.")
     profiles = {"default": _default_profile(data["default_profile"])} if data.get("default_profile") is not None else {}
+    disabled = set()
     for entry in entries:
         try:
             if not _bool(entry.get("enabled", True), "enabled"):
+                if isinstance(entry.get("id"), str) and entry["id"].casefold() != "default":
+                    disabled.add(entry["id"].casefold())
                 continue
             p = astra._extra_profile(entry)
             if p.id.casefold() in profiles:
@@ -241,6 +267,8 @@ def _parse_config(data):
         except (ValueError, KeyError, TypeError, AttributeError):
             raise ValueError("Invalid or duplicate harness profile.") from None
     return Config(agents=agents, profiles=profiles, default_workspace=_text(data.get("default_workspace", ""), "default_workspace"),
+                  allowed_runtimes=allowed, default_runtime=defaults["harness_type"], default_mode=defaults["mode"],
+                  default_workspace_mode=defaults["workspace_mode"], model_notes=notes, disabled_profiles=frozenset(disabled),
                   strict_anti_chatter=_bool(data.get("strict_anti_chatter", True), "strict_anti_chatter"),
                   max_peer_messages_per_turn=_int(data.get("max_peer_messages_per_turn", 4), "max_peer_messages_per_turn", 0, 1000),
                   max_messages_per_pair=_int(data.get("max_messages_per_pair", 3), "max_messages_per_pair", 0, 1000),
@@ -706,7 +734,7 @@ class HarnessPeerBus:
         self.team_id = _team_id(team_id)
         self.config = load_config() if config is None else config
         fallback = astra._load_profiles()
-        self.profiles = {**fallback, **self.config.profiles}
+        self.profiles = {k: p for k, p in {**fallback, **self.config.profiles}.items() if k not in self.config.disabled_profiles}
         self.redactor = Redactor([*fallback.values(), *self.config.profiles.values()], extra_keys=self.config.redaction_keys)
         self.directory = _private_dir("bus", self.team_id, root=data_root)
         self.lock = self.directory / ".bus.lock"
@@ -739,20 +767,28 @@ class HarnessPeerBus:
             self._save("roster.json", rows)
         return rows
 
+    def _roster_entry(self, a, workspace):
+        return self.redactor.clean(dict(agent_id=a.id, id=a.id, role_name=a.role_name, responsibility=a.responsibility,
+            harness_type=a.harness_type, workspace=str(workspace or ""), workspace_mode=a.workspace_mode, owned_paths=a.owned_paths,
+            mode=a.mode, profile_id=a.profile_id, model=a.model, allow_peer_messaging=a.allow_peer_messaging))
+
     def _sync_roster(self):
         with _file_lock(self.lock):
-            old = self._rows()
-            rows = {k: dict(v, enabled=False) for k, v in old.items() if v["status"] == "running"}
+            rows = {}
+            for aid, row in self._rows().items():
+                preset = self.config.agents.get(aid)
+                dynamic = "_spec" in row
+                if row["status"] == "running" or (dynamic and preset is None):
+                    enabled = preset.enabled if preset else dynamic
+                    enabled = enabled and row["harness_type"] in self.config.allowed_runtimes
+                    rows[aid] = dict(row, enabled=enabled)
+                    if row["status"] != "running":
+                        rows[aid]["status"] = "idle" if enabled else "disabled"
             for a in self.config.agents.values():
-                if a.id in rows:  # Running turns keep their actual cwd, policy and identity until release.
-                    rows[a.id]["enabled"] = a.enabled
-                    continue
-                base = _workspace_base(self.config, a)
-                rows[a.id] = self.redactor.clean(dict(agent_id=a.id, id=a.id, role_name=a.role_name,
-                    responsibility=a.responsibility, harness_type=a.harness_type, workspace=str(base) if base else "",
-                    workspace_mode=a.workspace_mode, owned_paths=a.owned_paths, enabled=a.enabled, mode=a.mode,
-                    profile_id=a.profile_id, model=a.model, allow_peer_messaging=a.allow_peer_messaging,
-                    status="idle" if a.enabled else "disabled"))
+                if a.id not in rows:
+                    enabled = a.enabled and a.harness_type in self.config.allowed_runtimes
+                    rows[a.id] = dict(self._roster_entry(a, _workspace_base(self.config, a)), dynamic=False,
+                                      enabled=enabled, status="idle" if enabled else "disabled")
             self._save("policy.json", {k: getattr(self.config, k) for k in ("strict_anti_chatter", "max_peer_messages_per_turn", "max_messages_per_pair", "enable_conflict_board")})
             if self.config.enable_conflict_board:
                 self.board._load_locked()
@@ -760,17 +796,38 @@ class HarnessPeerBus:
 
     def roster(self):
         with _file_lock(self.lock):
-            return [{k: v for k, v in r.items() if k not in ("owner_pid", "turn_id")} for r in self._rows().values()]
+            return [{k: v for k, v in r.items() if k not in ("owner_pid", "turn_id", "_spec")} for r in self._rows().values()]
 
-    def claim(self, agent_id, workspace, turn_id):
+    def idle_agent(self, agent_id):
+        with _file_lock(self.lock):
+            row = self._rows().get(agent_id)
+            if not row or not row["enabled"] or row["status"] != "idle":
+                return None
+            if preset := self.config.agents.get(agent_id):
+                return preset
+            if "_spec" in row:
+                peer = Agent.parse(row["_spec"])
+                if peer.id != agent_id:
+                    raise ValueError("Stored peer specification does not match its roster identity.")
+                return peer
+        return None
+
+    def claim(self, agent_id, workspace, turn_id, *, agent=None):
         with _file_lock(self.lock):
             rows = self._rows()
-            row = rows.get(agent_id)
-            if not row or not row["enabled"]:
-                raise ValueError("Unknown or disabled agent.")
-            if row["status"] == "running":
+            row = rows.get(agent_id, {})
+            if row.get("status") == "running":
                 raise AgentBusy("Agent is already running in this team.")
-            row.update(status="running", owner_pid=os.getpid(), turn_id=turn_id, workspace=str(workspace))
+            if agent is not None:
+                dynamic = agent_id not in self.config.agents
+                row = rows[agent_id] = dict(self._roster_entry(agent, workspace), dynamic=dynamic, enabled=agent.enabled)
+                if dynamic:
+                    # Publish the resumable settings and running identity in ONE atomic roster write.
+                    # workspace in the spec is the source repo; the public row shows the actual checkout.
+                    row["_spec"] = self.redactor.clean(agent.spec())
+            if not row.get("enabled"):
+                raise ValueError("Unknown or disabled agent.")
+            row.update(status="running", owner_pid=os.getpid(), turn_id=turn_id, workspace=self.redactor.text(str(workspace)))
             self._save("roster.json", rows)
 
     def release(self, agent_id, turn_id):
@@ -1035,9 +1092,7 @@ class Turn:
         message = self.bus.send(from_agent=self.agent.id, **args)
         result = {"message": message}
         target = message["to_agent"]
-        if (message["expect_reply"] and self.bus.config.allow_auto_wake_peer and self.hop_depth < 1
-                and target not in self.visited_agents and target in self.bus.config.agents
-                and not any(r["agent_id"] == target and r["status"] == "running" for r in self.bus.roster())):
+        if message["expect_reply"] and self.bus.config.allow_auto_wake_peer and self.hop_depth < 1 and target not in self.visited_agents:
             try:
                 self._wake(message, result)
             except AgentBusy:
@@ -1047,11 +1102,15 @@ class Turn:
         return result
 
     def _wake(self, question, result):
-        peer = self.bus.config.agents[question["to_agent"]]
+        bus = HarnessPeerBus(self.bus.team_id, data_root=self.bus.directory.parent.parent)
+        peer = bus.idle_agent(question["to_agent"]) if bus.config.allow_auto_wake_peer else None
+        if peer is None:
+            return
         task = (f"Answer the blocking question {question['id']} from {self.agent.id} using evidence in your own workspace. "
                 f"Send a contract_answer with that reply_to or return the factual answer as your final text.\n"
                 f"{question['subject']}: {question['body']}")
-        reply = _prepare(self.bus, peer.id, task, max_steps=min(6, peer.max_steps or 6), cancel_event=self.cancel_event)
+        reply = _prepare_turn(bus, peer, task, cancel_event=self.cancel_event)
+        reply.max_steps = min(6, peer.max_steps or 6)
         reply.hop_depth, reply.visited_agents = self.hop_depth + 1, self.visited_agents | {self.agent.id}
         with _claimed(reply):
             report = _execute(reply)
@@ -1068,26 +1127,73 @@ class Turn:
 _UNSET = object()
 
 
-def _prepare(bus, agent_id, task, cwd=None, session_id=None, max_steps=None, cancel_event=None, conflict_resources=_UNSET):
-    a = bus.config.agents.get(validate_agent_id(agent_id))
-    if not bus.config.enabled or not a or not a.enabled:
-        raise ValueError("Unknown or disabled agent.")
-    if a.profile_id.casefold() not in bus.profiles:
-        raise ValueError("Unknown or disabled profile_id.")
+def _prepare(bus, agent_id, task, cwd=None, session_id=None, max_steps=None, cancel_event=None, conflict_resources=_UNSET, **settings):
+    aid = validate_agent_id(agent_id)
+    cfg = bus.config
+    preset = cfg.agents.get(aid)
+    if not cfg.enabled or (preset and not preset.enabled):
+        raise ValueError("Harness or agent is disabled.")
+    if not preset and not {"role_name", "responsibility"} <= settings.keys():
+        raise ValueError("Dynamic agents require role_name (2..60 chars) and responsibility (4..300 chars).")
+    if settings.keys() - _AGENT_SETTINGS.keys():
+        raise ValueError("Unknown dispatch setting.")
+    spec = preset.spec() if preset else dict(id=aid, harness_type=cfg.default_runtime, workspace_mode=cfg.default_workspace_mode, mode=cfg.default_mode)
+    if "mode" in settings and settings["mode"] != spec["mode"]:
+        spec.pop("allow_shell", None)  # Recompute the mode default unless explicitly supplied.
+    path = settings.pop("workspace", _UNSET)
+    if path is not _UNSET or cwd is not None:
+        paths = [Path(_text(s, "cwd/workspace", 1)) for s in (path, cwd) if s is not _UNSET and s is not None]
+        if path is None or not paths or not all(p.is_absolute() for p in paths):
+            raise ValueError("Pass an absolute cwd/workspace directory.")
+        if len(paths) == 2 and paths[0].resolve() != paths[1].resolve():
+            raise ValueError("cwd and workspace refer to different directories; pass just one.")
+        spec["workspace"] = str(paths[0])
+    selector = settings.pop("profile", _UNSET)
+    if selector is not _UNSET:
+        selector = _text(selector, "profile", 1)
+        spec.pop("model", None)  # An explicit profile without a model selects its own default.
+    else:
+        selector = None if "model" in settings else spec.get("profile_id")
+    if "model" in settings:
+        astra._validate_model(settings["model"])
+    spec.update(settings)
+    if max_steps is not None:
+        spec["max_steps"] = max_steps
+    target, model = astra._resolve_execution_target(None, selector, spec.get("model"), profiles=bus.profiles)
+    a = Agent.parse({**spec, "profile_id": target.id, "model": model})
+    return _prepare_turn(bus, a, task, session_id=session_id, cancel_event=cancel_event, conflict_resources=conflict_resources)
+
+
+def _prepare_turn(bus, a, task, *, session_id=None, cancel_event=None, conflict_resources=_UNSET):
+    if not bus.config.enabled or not a.enabled:
+        raise ValueError("Harness or agent is disabled.")
+    if a.harness_type not in bus.config.allowed_runtimes:
+        raise ValueError(f"Runtime {a.harness_type} is not in allowed_runtimes. Inspect harness_list_agents for allowed alternatives.")
+    profile = bus.profiles.get(a.profile_id.casefold())
+    if profile is None:
+        raise ValueError("Selected profile was removed or disabled. Inspect harness_list_agents.")
+    if a.harness_type == "claude-code" and profile.protocol != "anthropic-messages":
+        raise ValueError("claude-code requires an anthropic-messages profile. Select a Claude / CCMax profile or group, or use astra-native.")
+    if any(bus.redactor.text(s) != s for s in (a.id, a.profile_id, a.model or "")):
+        raise ValueError("Agent, profile and model identifiers must not contain credentials.")
     task = bus.redactor.text(_text(task, "task", 1))
     sid = astra._validate_session_id(session_id) if session_id is not None else "h-" + uuid.uuid4().hex
-    steps = a.max_steps if max_steps is None else _int(max_steps, "max_steps", 0, 200)
-    workspace = resolve_workspace(bus.config, a, cwd)
+    base = _workspace_base(bus.config, a)
+    if base is None:
+        raise ValueError("Pass an absolute cwd/workspace or configure default_workspace.")
+    a = replace(a, workspace=str(base), model=a.model or profile.default_model,
+                custom_prompt=bus.redactor.text(a.custom_prompt), extra_args=tuple(bus.redactor.clean(a.extra_args)))
+    workspace = resolve_workspace(bus.config, a)
     if _private_workspace_path(workspace, workspace if a.workspace_mode == "worktree" else None):
         raise ValueError("A private harness data directory cannot be an agent workspace.")
     if conflict_resources is not _UNSET:
         bus.board.set_catalog(conflict_resources)
-    return Turn(bus, a, workspace, task, sid, steps, cancel_event=cancel_event or threading.Event())
+    return Turn(bus, a, workspace, task, sid, a.max_steps, cancel_event=cancel_event or threading.Event())
 
 
 @contextmanager
 def _claimed(turn):
-    turn.bus.claim(turn.agent.id, turn.workspace, turn.turn_id)
+    turn.bus.claim(turn.agent.id, turn.workspace, turn.turn_id, agent=turn.agent)
     try:
         yield
     finally:
@@ -1209,49 +1315,96 @@ def _native(turn, worker):
     run.__kwdefaults__ = original.__kwdefaults__
     # User-selected session IDs are local to the agent and team, even in shared workspaces.
     sid = "harness-" + hashlib.sha256(astra.dump([bus.team_id, a.id, turn.session_id]).encode()).hexdigest()[:40]
-    cap = a.max_context_tokens
-    if cap is None and isinstance(bus.profiles[a.profile_id.casefold()], _HarnessDefaultProfile):
-        cap = bus.profiles["default"].max_context_tokens
-    return run(task=turn.task, cwd=str(turn.workspace), mode=a.mode, reasoning_effort=a.reasoning_effort,
+    profile = bus.profiles[a.profile_id.casefold()]
+    return run(task=turn.task, cwd=str(turn.workspace), mode=a.mode, reasoning_effort=a.reasoning_effort or profile.reasoning_effort,
                session_id=sid, profile=a.profile_id, model=a.model, max_steps=turn.max_steps,
-               max_context_tokens=cap, allow_outside_cwd=a.allow_outside_workspace,
+               max_context_tokens=a.max_context_tokens or profile.max_context_tokens, allow_outside_cwd=a.allow_outside_workspace,
                worker_ref=worker, cancel_event=turn.cancel_event, _profiles=bus.profiles)
 
 
 _CLI = {"claude-code": ("claude",), "codex": ("codex",), "gemini-cli": ("gemini",),
         "deepseek-harness": ("dsh", "deepseek-harness"), "opencode": ("opencode",)}
-_KEY_ENV = {"claude-code": ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"), "codex": ("OPENAI_API_KEY", "OPENAI_BASE_URL"),
-            "gemini-cli": ("GEMINI_API_KEY", None), "deepseek-harness": ("DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL"),
-            "opencode": ("OPENAI_API_KEY", "OPENAI_BASE_URL")}
+_KEY_ENV = {"claude-code": (("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"), "ANTHROPIC_BASE_URL"),
+            "codex": (("OPENAI_API_KEY",), "OPENAI_BASE_URL"), "gemini-cli": (("GEMINI_API_KEY",), None),
+            "deepseek-harness": (("DEEPSEEK_API_KEY",), "DEEPSEEK_BASE_URL"), "opencode": (("OPENAI_API_KEY",), "OPENAI_BASE_URL")}
+_NPM_PACKAGES = {"claude-code": ("@anthropic-ai/claude-code",), "codex": ("@openai/codex",), "gemini-cli": ("@google/gemini-cli",),
+                 "opencode": ("opencode-ai",), "deepseek-harness": ("@deepseek-ai/dsh", "deepseek-harness", "dsh")}
 
 
-def _executable(runtime):
+def _install_dirs(windows):
+    home = Path.home()
+    if not windows:
+        return [Path("/opt/homebrew/bin"), Path("/usr/local/bin"), home / ".local/bin", home / ".claude/local", home / ".npm-global/bin"]
+    dirs = [home / ".local/bin", home / ".claude/local"]
+    if appdata := os.environ.get("APPDATA"):
+        dirs.insert(0, Path(appdata) / "npm")
+    if local := os.environ.get("LOCALAPPDATA"):
+        dirs.append(Path(local) / "Programs/claude")
+    return dirs
+
+
+def _program_candidates(runtime, windows):
     for name in _CLI[runtime]:
-        exe = (shutil.which(name + ".exe") if os.name == "nt" else None) or shutil.which(name)
-        if exe:
-            break
-    else:
-        raise ValueError(f"Executable for {runtime} was not found on PATH.")
-    if os.name != "nt" or not exe.lower().endswith((".cmd", ".bat")):
-        return [exe]
-    # Windows implicitly invokes cmd.exe for batch files, even with shell=False. Launch
-    # an npm shim's actual bin instead, so arbitrary prompt text is never cmd syntax.
-    package = {"claude-code": "@anthropic-ai/claude-code", "codex": "@openai/codex", "gemini-cli": "@google/gemini-cli",
-               "opencode": "opencode-ai", "deepseek-harness": "@deepseek-ai/dsh"}[runtime]
-    parent = Path(exe).parent
-    root = ((parent.parent if parent.name == ".bin" else parent / "node_modules") / package).resolve()
+        names = (name + ".exe", name) if windows else (name,)
+        for binary in names:
+            if found := shutil.which(binary):
+                yield name, Path(found).absolute()
+    for directory in _install_dirs(windows):
+        for name in _CLI[runtime]:
+            for suffix in ((".exe", ".cmd", ".bat") if windows else ("",)):
+                binary = directory / (name + suffix)
+                if binary.is_absolute() and binary.is_file() and (windows or os.access(binary, os.X_OK)):
+                    yield name, binary
+
+
+def _npm_bin(runtime, name, shim):
+    # Windows invokes cmd.exe even with shell=False for batch files. Only use a package's
+    # declared bin, passing prompt/arguments directly to node or a native executable.
+    parent = shim.parent
+    modules = parent.parent if parent.name == ".bin" else parent / "node_modules"
+    packages = list(_NPM_PACKAGES[runtime])
     try:
-        bins = json.loads((root / "package.json").read_bytes())["bin"]
-        bin_path = (root / (bins[name] if isinstance(bins, dict) else bins)).resolve()
-        if bin_path.is_relative_to(root) and bin_path.is_file():
-            if bin_path.suffix.lower() == ".exe":
-                return [str(bin_path)]
-            node = shutil.which("node.exe")
-            if node and bin_path.suffix.lower() in ("", ".js", ".cjs", ".mjs"):
-                return [node, str(bin_path)]
-    except (OSError, ValueError, KeyError, TypeError):
+        with shim.open("rb") as f:
+            text = f.read(8192).decode("utf-8", "replace").replace("\\", "/")
+        # Alternate npm package names are common for dsh. Read only the package name; never evaluate the shim.
+        packages.extend(re.findall(r"node_modules/((?:@[\w-]+/)?[\w-][\w.-]*)/", text))
+    except OSError:
         pass
-    raise ValueError(f"Unrecognized Windows batch launcher for {runtime}; install its native executable or npm bin.")
+    for package in dict.fromkeys(packages):
+        try:
+            root = (modules / package).resolve()
+            bins = json.loads((root / "package.json").read_bytes())["bin"]
+            entry = (root / (bins[name] if isinstance(bins, dict) else bins)).resolve()
+            if not entry.is_relative_to(root) or not entry.is_file():
+                continue
+            if entry.suffix.lower() == ".exe":
+                return [str(entry)]
+            if entry.suffix.lower() in ("", ".js", ".cjs", ".mjs"):
+                nodes = [parent / "node.exe"]
+                if node := shutil.which("node.exe"):
+                    nodes.append(Path(node))
+                nodes.extend(Path(os.environ[k]) / "nodejs/node.exe" for k in ("ProgramFiles", "ProgramFiles(x86)") if os.environ.get(k))
+                for node in nodes:
+                    if node.is_absolute() and node.is_file() and node.suffix.lower() == ".exe":
+                        return [str(node), str(entry)]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return None
+
+
+def _executable(runtime, *, windows=None):
+    windows = os.name == "nt" if windows is None else windows
+    shim_seen = False
+    for name, path in _program_candidates(runtime, windows):
+        if not windows or path.suffix.lower() == ".exe":
+            return [str(path)]
+        if path.suffix.lower() in (".cmd", ".bat"):
+            shim_seen = True
+            if argv := _npm_bin(runtime, name, path):
+                return argv
+    if shim_seen:
+        raise ValueError(f"Unrecognized Windows batch launcher for {runtime}; install its native executable or npm bin and Node.js.")
+    raise ValueError(f"Executable for {runtime} was not found on PATH or in standard install directories.")
 
 
 def _cli_command(a, prompt, model):
@@ -1261,13 +1414,14 @@ def _cli_command(a, prompt, model):
         sandbox = ["--sandbox", "read-only"] if a.mode == "readonly" else ["--full-auto"]
         return cmd + ["exec", "--skip-git-repo-check", *sandbox, *args, "-m", model, prompt]
     if a.harness_type == "claude-code":
+        permissions = ["--permission-mode", "bypassPermissions"] if a.mode == "edit" else []
         denied = ["--disallowedTools", "Write,Edit,NotebookEdit,Bash"] if a.mode == "readonly" else ([] if a.allow_shell else ["--disallowedTools", "Bash"])
-        return cmd + ["-p", prompt, "--output-format", "text", *args, "--model", model, *denied]
+        return cmd + ["-p", prompt, "--output-format", "text", *args, "--model", model, *permissions, *denied]
     if a.harness_type == "gemini-cli":
         return cmd + ["-p", prompt, *args, "-m", model]
     if a.harness_type == "opencode":
         return cmd + ["run", prompt, *args, "-m", model]
-    return cmd + ["run", prompt, *args]
+    return cmd + ["run", prompt, *args, "--model", model]
 
 
 @contextmanager
@@ -1331,12 +1485,16 @@ def _external(turn):
     a, bus = turn.agent, turn.bus
     if a.mode == "edit" and a.workspace_mode == "shared" and a.owned_paths and not a.allow_outside_workspace:
         raise ValueError("External CLI writes cannot be restricted to shared owned_paths. Use a worktree or astra-native.")
-    profile, model = astra._resolve_execution_target(None, a.profile_id, a.model, profiles=bus.profiles)
+    profile, model = bus.profiles[a.profile_id.casefold()], a.model
     env = _child_env()
-    key_var, url_var = _KEY_ENV[a.harness_type]
-    env[key_var] = profile.api_key
+    key_vars, url_var = _KEY_ENV[a.harness_type]
+    env.update(dict.fromkeys(key_vars, profile.api_key))
     if url_var:
         env[url_var] = profile.base_url
+    if a.harness_type == "claude-code":
+        base = urlsplit(profile.base_url)
+        env[url_var] = base._replace(path=re.sub(r"/v1(?:/messages)?$", "", base.path.rstrip("/"))).geturl()
+        env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
     env.update(PHUKET_HARNESS_AGENT_ID=a.id, PHUKET_HARNESS_TEAM_ID=bus.team_id, PHUKET_HARNESS_BUS_DIR=str(bus.directory),
                PHUKET_HARNESS_SCRIPT=str(SCRIPT), PLUGIN_DATA=str(PLUGIN_DATA))
     prompt = "\n\n".join(filter(None, [turn.developer(), _bridge_help(turn), turn.inbox(), "[TASK]\n" + turn.task]))
@@ -1382,8 +1540,8 @@ def _execute(turn, worker=None):
             _record_worklog(turn, report)
 
 
-def harness_run_agent(*, agent_id, task, team_id="default", cwd=None, session_id=None, max_steps=None, cancel_event=None, conflict_resources=_UNSET):
-    turn = _prepare(HarnessPeerBus(team_id), agent_id, task, cwd, session_id, max_steps, cancel_event, conflict_resources)
+def harness_run_agent(*, agent_id, task, team_id="default", cancel_event=None, **dispatch):
+    turn = _prepare(HarnessPeerBus(team_id), agent_id, task, cancel_event=cancel_event, **dispatch)
     with _claimed(turn):
         return _execute(turn)
 
@@ -1406,10 +1564,10 @@ def _save_worker(w):
     astra._write_json_atomic(_guard_leaf(w.worker_file), _worker_report(w))
 
 
-def harness_spawn_agent(*, agent_id, task, team_id="default", cwd=None, session_id=None, max_steps=None, cancel_event=None, conflict_resources=_UNSET):
-    turn = _prepare(HarnessPeerBus(team_id), agent_id, task, cwd, session_id, max_steps, cancel_event, conflict_resources)
+def harness_spawn_agent(*, agent_id, task, team_id="default", cancel_event=None, **dispatch):
+    turn = _prepare(HarnessPeerBus(team_id), agent_id, task, cancel_event=cancel_event, **dispatch)
     a = turn.agent
-    profile, model = astra._resolve_execution_target(None, a.profile_id, a.model, profiles=turn.bus.profiles)
+    profile, model = turn.bus.profiles[a.profile_id.casefold()], a.model
     w = HarnessWorker(worker_id="hw-" + uuid.uuid4().hex[:16], worker_name=a.role_name, session_id=turn.session_id,
                       cwd=str(turn.workspace), mode=a.mode, reasoning_effort=a.reasoning_effort or profile.reasoning_effort,
                       profile=profile.id, model=model, protocol=profile.protocol, cancel_event=turn.cancel_event,
@@ -1446,7 +1604,7 @@ def harness_spawn_agent(*, agent_id, task, team_id="default", cwd=None, session_
                     _workers.pop(w.worker_id, None)
                 w.done_event.set()
 
-    turn.bus.claim(a.id, turn.workspace, turn.turn_id)  # Visible as running before the spawn response.
+    turn.bus.claim(a.id, turn.workspace, turn.turn_id, agent=a)  # Visible as running before the spawn response.
     try:
         _save_worker(w)
         with _workers_lock:
@@ -1505,7 +1663,26 @@ def harness_wait_agent(worker_id, timeout_seconds=astra.DEFAULT_WAIT_SECONDS, *,
 
 def harness_list_agents(team_id="default"):
     bus = HarnessPeerBus(team_id)
-    return {"team_id": team_id, "agents": bus.roster()}
+    cfg, redact = bus.config, bus.redactor
+    # Model slugs and profile IDs are also dictionary keys; redact both keys and values.
+    notes = {redact.text(k): redact.text(v)[:200] for k, v in cfg.model_notes.items()}
+    profiles = [dict(id=p.id, name=p.name, group_name=p.group_name, protocol=p.protocol, default_model=p.default_model,
+                     models=p.models, notes=p.notes, model_notes={k: v for k, v in notes.items() if k.casefold() == p.id.casefold() or k in p.models})
+                for p in bus.profiles.values()]
+    runtimes = []
+    for rt in RUNTIMES:
+        try:
+            executable = sys.executable if rt == "astra-native" else _executable(rt)[-1]
+        except (ValueError, OSError):
+            executable = None
+        runtimes.append(dict(id=rt, allowed=rt in cfg.allowed_runtimes, available=bool(executable), executable=executable,
+                             supports_native_peer_tools=rt == "astra-native"))
+    rows = bus.roster()
+    return redact.clean(dict(team_id=bus.team_id, preview=True, version=SERVER_VERSION, profiles=profiles, model_notes=notes, runtimes=runtimes,
+        defaults={k: getattr(cfg, k) for k in ("default_runtime", "default_workspace", "default_workspace_mode", "default_mode")},
+        policies={k: getattr(cfg, k) for k in ("dispatch_only_coordinator", "auto_record_worklog", "enable_conflict_board", "strict_anti_chatter",
+                                               "max_peer_messages_per_turn", "max_messages_per_pair", "allow_auto_wake_peer")},
+        active_peers=[r for r in rows if r.get("dynamic")], agents=[r for r in rows if r["agent_id"] in cfg.agents]))
 
 
 def harness_list_bus(team_id="default", agent_id=None, limit=50):
@@ -1527,14 +1704,29 @@ def harness_board_status(team_id="default"):
     return HarnessPeerBus(team_id).board.status()
 
 
+_AGENT_SETTINGS = {
+    "role_name": {"type": "string", "minLength": 2, "maxLength": 60, "description": "Required for a dynamic specialist."},
+    "responsibility": {"type": "string", "minLength": 4, "maxLength": 300, "description": "Required for a dynamic specialist; describe their owned scope."},
+    "profile": {"type": "string", "description": "Profile ID, display name, or unique group name. Omit for model-based routing."},
+    "model": {"type": "string", "description": "A model slug; a unique model selects its group automatically."},
+    "harness_type": {"type": "string", "enum": list(RUNTIMES)}, "workspace": {"type": "string", "description": "Absolute workspace (alias: cwd)."},
+    "workspace_mode": {"type": "string", "enum": list(WORKSPACE_MODES)}, "owned_paths": {"type": "array", "items": _STR},
+    "mode": {"type": "string", "enum": list(MODES)}, "allow_shell": {"type": "boolean"}, "allow_outside_workspace": {"type": "boolean"},
+    "allow_peer_messaging": {"type": "boolean"}, "reasoning_effort": {"type": "string", "enum": list(astra.VALID_EFFORTS)},
+    "max_context_tokens": {"type": "integer", "minimum": astra.MIN_CONTEXT_TOKENS, "maximum": astra.HARD_CONTEXT_TOKENS},
+    "extra_args": {"type": "array", "maxItems": 20, "items": _STR}, "custom_prompt": {"type": "string", "maxLength": 8192},
+}
+
+
 def _mcp_tools():
     team = {"team_id": {"type": "string", "pattern": TEAM_ID_RE.pattern, "default": "default"}}
-    run = {**team, "agent_id": _STR, "task": _STR, "cwd": _STR, "session_id": _STR,
+    run = {**team, **_AGENT_SETTINGS, "agent_id": {"type": "string", "pattern": AGENT_ID_RE.pattern, "minLength": 3, "maxLength": 48},
+           "task": {"type": "string", "minLength": 1, "description": "Self-contained goal, constraints and acceptance criteria."}, "cwd": _STR, "session_id": _STR,
            "max_steps": {"type": "integer", "minimum": 0, "maximum": 200}, "conflict_resources": _CATALOG_SCHEMA}
     wid = {"worker_id": _STR}
-    specs = [("list_agents", "List configured agents, responsibilities and live workspace ownership.", team, ()),
-             ("run_agent", "Run a task in the selected agent's workspace and harness.", run, ("agent_id", "task")),
-             ("spawn_agent", "Start a background agent and return its watch_command.", run, ("agent_id", "task")),
+    specs = [("list_agents", "Discover model/profile guidance, allowed and installed runtimes, defaults, policies, dynamic peers and optional legacy presets.", team, ()),
+             ("run_agent", "Dispatch a specialist in its own workspace. Supply role_name and responsibility unless using a configured preset.", run, ("agent_id", "task")),
+             ("spawn_agent", "Dispatch a background specialist and return its watch_command. New specialists need role_name and responsibility.", run, ("agent_id", "task")),
              ("agent_status", "Inspect one worker or list recent workers.", wid, ()),
              ("wait_agent", "Wait for a worker report; timing out does not stop the worker.", {**wid, "timeout_seconds": {"type": "integer", "minimum": 0, "maximum": 1800}}, ("worker_id",)),
              ("list_bus", "Inspect recent team messages without marking anything read.", {**team, "agent_id": _STR, "limit": {"type": "integer", "minimum": 1, "maximum": 1000}}, ()),

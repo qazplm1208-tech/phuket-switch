@@ -2,7 +2,8 @@ import { z } from 'zod';
 import { isIP } from 'node:net';
 import { directBypassModes, directDownloadModes, directDownloadTargets, harnessRuntimeTypes, harnessWorkspaceModes, paymentStatuses, subagentHarnessIds, subagentProtocols } from '../shared/types.js';
 import { apps, canonicalApp } from './db.js';
-import { DEFAULT_HARNESS_POLICIES, HARNESS_RESOURCE_ID, isDescriptiveAgentId, MODEL_SLUG, MAX_SUBAGENT_CONTEXT_TOKENS, MIN_SUBAGENT_CONTEXT_TOKENS } from '../shared/constants.js';
+import { DEFAULT_HARNESS_DISPATCH, DEFAULT_HARNESS_POLICIES, HARNESS_RESOURCE_ID, isDescriptiveAgentId, MODEL_SLUG, MAX_SUBAGENT_CONTEXT_TOKENS, MIN_SUBAGENT_CONTEXT_TOKENS } from '../shared/constants.js';
+import { scrub } from './subagentRedaction.js';
 import { httpBase, normalizeLoginEmail, normalizeLoginPassword, normalizeLoginToken } from './common.js';
 
 export const appType = z.enum(apps).transform(canonicalApp), target = z.enum(['claude','codex']);
@@ -119,7 +120,23 @@ const conflictResource = z.strictObject({
   resource: harnessText(64).regex(HARNESS_RESOURCE_ID), description: harnessText(200).trim().min(1),
   matchKeywords: z.array(harnessText(80).trim().min(2)).max(12),
 });
+const modelNoteKey = safeKey.regex(MODEL_SLUG).refine(k => !/PHUKET_SWITCH_/i.test(k));
+const modelNotes = z.preprocess((raw, ctx) => {
+  // z.record normally drops __proto__ without validating its key.
+  if (typeof raw === 'object' && raw !== null && (Object.hasOwn(raw, '__proto__') || Object.keys(raw).length > 60)) ctx.addIssue({ code: 'custom', message: 'Expected at most 60 valid model or profile IDs.' });
+  return raw;
+}, z.record(modelNoteKey, harnessText(200).refine(s => !/PHUKET_SWITCH_/i.test(s), 'Model notes cannot contain rule markers.')));
+export const harnessPublicText = (v: unknown) => typeof v === 'string' ? v
+  .replace(/\b(?:gh[pousr]_\w{12,}|github_pat_\w{12,}|AKIA[A-Z0-9]{16}|xox[baprs]-[\w-]{8,})/gi, '[REDACTED]')
+  .replace(/(\b(?:\w{1,32}[_-])?(?:api[_-]?key|(?:access[_-]?|refresh[_-]?)?token|password|secret)["']?\s*[:=]\s*|--(?:api-key|token|password|secret)\s+)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s,;}]+)/gi, '$1[REDACTED]') : '';
+// A credential pasted in place of a model ID cannot be safely renamed to another model. Omit that annotation.
+export function scrubModelNotes(notes: Record<string, string>, keys: string[]) {
+  const clean = (s: string) => harnessPublicText(scrub(s, keys));
+  return Object.fromEntries(Object.entries(notes).filter(([id]) => clean(id) === id).map(([id, note]) => [id, clean(note).slice(0, 200)]));
+}
 const harnessOptions = z.strictObject({
+  allowedRuntimes: z.array(z.enum(harnessRuntimeTypes)).min(1).transform(ids => [...new Set(ids)]), defaultRuntime: z.enum(harnessRuntimeTypes),
+  defaultWorkspaceMode: z.enum(harnessWorkspaceModes), defaultMode: z.enum(['edit', 'readonly']), modelNotes,
   dispatchOnlyCoordinator: z.boolean(), autoRecordWorklog: z.boolean(), enableConflictBoard: z.boolean(),
   defaultConflictResources: z.array(conflictResource).max(24).refine(rows => new Set(rows.map(r => r.resource.toLowerCase())).size === rows.length, 'Duplicate conflict resource.'),
   enabled: z.boolean(), strictAntiChatter: z.boolean(), maxPeerMessagesPerTurn: z.int().min(1).max(12), maxMessagesPerPair: z.int().min(1).max(10),
@@ -127,8 +144,12 @@ const harnessOptions = z.strictObject({
   agents: z.array(harnessAgent).max(16).refine(uniqueProfileIds, 'Duplicate harness agent ID.'),
 });
 const harnessTargets = z.array(z.enum(subagentHarnessIds)).min(1).max(subagentHarnessIds.length).refine(ids => new Set(ids).size === ids.length, 'Duplicate harness target.');
-export const saveHarness = harnessOptions.partial();
-export const applyHarness = saveHarness.extend({ targets: harnessTargets });
+const permittedDefault = (r: { defaultRuntime?: typeof harnessRuntimeTypes[number]; allowedRuntimes?: typeof harnessRuntimeTypes[number][] }) =>
+  !r.defaultRuntime || !r.allowedRuntimes || r.allowedRuntimes.includes(r.defaultRuntime);
+const defaultError = { path: ['defaultRuntime'], message: 'The default runtime must be in allowedRuntimes.' };
+const harnessPatch = harnessOptions.partial();
+export const saveHarness = harnessPatch.refine(permittedDefault, defaultError);
+export const applyHarness = harnessPatch.extend({ targets: harnessTargets }).refine(permittedDefault, defaultError);
 export const removeHarness = z.strictObject({ targets: harnessTargets, removeRules: z.boolean().optional() });
 export const testHarness = z.strictObject({ agentId: harnessAgentId.optional(), pythonPath: harnessText(4096).optional() });
 export const harnessBusQuery = z.strictObject({ teamId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)
@@ -138,8 +159,8 @@ export const harnessWorklogQuery = harnessBusQuery.extend({ agentId: harnessWork
   limit: z.union([z.int(), z.string().regex(/^\d{1,2}$/).transform(Number)]).pipe(z.int().min(1).max(50)).default(10),
 });
 // Apply preview policy defaults only to old stored snapshots; a partial PUT must preserve saved false values.
-export const storedHarnessConfig = z.preprocess(raw => typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? { ...DEFAULT_HARNESS_POLICIES, ...raw } : raw,
-  harnessOptions.extend({ preview: z.literal(true), targets: z.record(z.enum(subagentHarnessIds), z.boolean()), updatedAt: z.iso.datetime().nullable() }));
+export const storedHarnessConfig = z.preprocess(raw => typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? { ...DEFAULT_HARNESS_POLICIES, ...DEFAULT_HARNESS_DISPATCH, agents: [], ...raw } : raw,
+  harnessOptions.extend({ preview: z.literal(true), targets: z.record(z.enum(subagentHarnessIds), z.boolean()), updatedAt: z.iso.datetime().nullable() }).refine(permittedDefault, defaultError));
 
 export const createProvider = provider.superRefine((r, ctx) => {
   if (sourceCount(r) !== 1) ctx.addIssue({ code: 'custom', message: '请选择一种密钥来源。' });

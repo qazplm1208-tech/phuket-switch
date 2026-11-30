@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite';
-import { DEFAULT_GPT_FAST_CONFIG, DEFAULT_HARNESS_POLICIES, DEFAULT_PROXY_SETTINGS, PHUKET_BASE_URL, PHUKET_GPT_BASE_URL } from '../shared/constants.js';
+import { DEFAULT_GPT_FAST_CONFIG, DEFAULT_HARNESS_DISPATCH, DEFAULT_HARNESS_POLICIES, DEFAULT_PROXY_SETTINGS, PHUKET_BASE_URL, PHUKET_GPT_BASE_URL } from '../shared/constants.js';
 import type { DirectBypassConfig, AppSettings, AppType, ConfigBackupItem, CreatePromptRequest, CreateProviderRequest, GptFastConfig, ImagePromptConfig, ModelRouteRule, PhuketAccount, PromptPreset, Provider, ProviderView, ProxyRequestLog, ProxySettings, ProxyTakeoverState, UpdatePromptRequest, UpdateProviderRequest } from '../shared/types.js';
 import { directDownloadTargets, subagentHarnessIds, type DirectDownloadConfig, type HarnessConfig, type SubagentConfig, type SubagentProfile } from '../shared/types.js';
 import { assertNotCcSwitch, conflict, getDataDir, missing, now } from './common.js';
@@ -53,7 +53,7 @@ const defaults: State = {
     enableChunkCompaction: true, compactTriggerPct: 88, compactKeepRecentGroups: 2,
     allowModelOverride: true, keyStorage: process.platform === 'win32' ? 'user-env' : 'mcp-env', writeRules: true,
     targets: Object.fromEntries(subagentHarnessIds.map(id => [id, false])) as SubagentConfig['targets'], updatedAt: null },
-  harness: { ...DEFAULT_HARNESS_POLICIES, preview: true, enabled: false, strictAntiChatter: true, maxPeerMessagesPerTurn: 4, maxMessagesPerPair: 3, allowAutoWakePeer: true,
+  harness: { ...DEFAULT_HARNESS_DISPATCH, ...DEFAULT_HARNESS_POLICIES, preview: true, enabled: false, strictAntiChatter: true, maxPeerMessagesPerTurn: 4, maxMessagesPerPair: 3, allowAutoWakePeer: true,
     defaultWorkspace: '', teamInstructions: '', writeRules: true, agents: [], targets: Object.fromEntries(subagentHarnessIds.map(id => [id, false])) as HarnessConfig['targets'], updatedAt: null },
   imagePrompt: { enabled: false, groupId: 32, groupName: '生图-image', baseUrl: PHUKET_GPT_BASE_URL, defaultModel: 'gpt-image-2', models: [], keyId: null, keyName: '', apiKey: '', maskedKey: '', targets: { codex: true, claude: false }, updatedAt: null },
 };

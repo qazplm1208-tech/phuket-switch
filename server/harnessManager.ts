@@ -22,7 +22,7 @@ import { readAstraUserEnvKey } from './subagentEnvironment.js';
 import { detectPython } from './subagentPython.js';
 import { publicStrings, scrub, secrets } from './subagentRedaction.js';
 import { parseToml, redactToml } from './surgicalToml.js';
-import { applyHarness as applyInput, harnessBusQuery, harnessWorklogAgentId, harnessWorklogQuery, removeHarness as removeInput, saveHarness as saveInput, storedHarnessConfig, testHarness as testInput } from './validation.js';
+import { applyHarness as applyInput, harnessBusQuery, harnessPublicText as text, harnessWorklogAgentId, harnessWorklogQuery, removeHarness as removeInput, saveHarness as saveInput, scrubModelNotes, storedHarnessConfig, testHarness as testInput } from './validation.js';
 
 function connections(db: SwitchDb) {
   const sub = db.state('subagent'), userKey = readAstraUserEnvKey() || '';
@@ -31,18 +31,21 @@ function connections(db: SwitchDb) {
   return { sub, keys: secrets(db, [userKey, process.env.ASTRA_API_KEY ?? '']) };
 }
 function summaries(sub: StoredSubagentConfig): HarnessProfileSummary[] {
-  return [{ id: 'default', name: sub.groupName || sub.keyName || 'Default', groupName: sub.groupName, protocol: sub.protocol, model: sub.model, models: [sub.model], isDefault: true },
-    ...sub.profiles.filter(p => p.enabled).map(({ id, name, groupName, protocol, model, models }) => ({ id, name, groupName, protocol, model, models, isDefault: false }))];
+  return [{ id: 'default', name: sub.groupName || sub.keyName || 'Default', groupName: sub.groupName, protocol: sub.protocol, model: sub.model, models: [sub.model], isDefault: true, notes: '' },
+    ...sub.profiles.filter(p => p.enabled).map(({ id, name, groupName, protocol, model, models, notes }) => ({ id, name, groupName, protocol, model, models, isDefault: false, notes: text(notes) }))];
 }
 export function getHarnessStatus(db: SwitchDb): HarnessStatus {
-  const { sub, keys } = connections(db), config = db.state('harness'), python = detectPython(sub.pythonPath);
-  return publicStrings({ preview: true, version: HARNESS_VERSION, config, python, runtimes: detectHarnessRuntimes(python), availableProfiles: summaries(sub),
-    clients: harnessClientStates(config, python.executable ?? 'python', db.state('directBypass')), runtimeScriptPath: harnessPaths().runtimeServer,
+  const { sub, keys } = connections(db), saved = db.state('harness'), python = detectPython(sub.pythonPath);
+  const config = { ...saved, modelNotes: scrubModelNotes(saved.modelNotes, keys) }, availableProfiles = publicStrings(summaries(sub), keys);
+  return publicStrings({ preview: true, version: HARNESS_VERSION, config, python, runtimes: detectHarnessRuntimes(python), availableProfiles,
+    clients: harnessClientStates(config, python.executable ?? 'python', db.state('directBypass'), availableProfiles), runtimeScriptPath: harnessPaths().runtimeServer,
     strictPromptPreview: strictAntiChatterPreview(config), updatedAt: now() }, keys);
 }
 function settings(db: SwitchDb, options: SaveHarnessRequest, keys: string[]) {
   // Scrub before persisting, not just at display time: a rotated credential will no longer be in the redaction set.
-  const parsed = storedHarnessConfig.safeParse(publicStrings({ ...db.state('harness'), ...options }, keys));
+  const merged = { ...db.state('harness'), ...options };
+  if (!merged.allowedRuntimes.includes(merged.defaultRuntime)) throw bad('The default runtime must be in allowedRuntimes.');
+  const parsed = storedHarnessConfig.safeParse(publicStrings({ ...merged, modelNotes: scrubModelNotes(merged.modelNotes, keys) }, keys));
   if (!parsed.success) throw bad('Invalid harness configuration after credential redaction. Check IDs, paths and text lengths.');
   return parsed.data;
 }
@@ -56,7 +59,7 @@ function prepare(db: SwitchDb, req: ApplyHarnessRequest, preview: boolean) {
   if (!preview && !python.meetsMinimum) throw bad(python.error ?? 'Python 3.10 or later is required to deploy the harness.');
   const config = settings(db, { ...options, enabled: options.enabled ?? true }, keys);
   for (const id of targets) config.targets[id] = true;
-  const plan = harnessInstallPlan(targets, config, sub, python.executable ?? 'python', keys, db.state('directBypass'));
+  const plan = harnessInstallPlan(targets, config, sub, python.executable ?? 'python', keys, db.state('directBypass'), publicStrings(summaries(sub), keys));
   return { plan, config, keys, python };
 }
 function redactFields(value: unknown, keys: string[]): unknown {
@@ -150,19 +153,23 @@ function workspaceExists(c: HarnessConfig, workspace: string) {
 export async function testHarness(db: SwitchDb, req: HarnessTestRequest): Promise<HarnessTestResult> {
   const start = performance.now(), { agentId, pythonPath } = testInput.parse(req), { sub, keys } = connections(db), c = db.state('harness');
   const python = detectPython(pythonPath ?? sub.pythonPath), runtimes = detectHarnessRuntimes(python), profiles = new Set(summaries(sub).map(p => p.id.toLowerCase()));
+  const runtimeReady = runtimes.some(r => c.allowedRuntimes.includes(r.id) && r.available), workspaceReady = workspaceExists(c, c.defaultWorkspace);
   const selected = c.agents.filter(a => a.enabled && (!agentId || a.id === agentId));
   if (agentId && !selected.length) throw missing('Enabled harness agent');
   const agents = selected.map(a => {
     const workspace = a.workspace || c.defaultWorkspace, exists = workspaceExists(c, workspace), runtimeAvailable = runtimes.some(r => r.id === a.harnessType && r.available), profileFound = profiles.has(a.profileId.toLowerCase());
-    const issues = [!exists && 'Workspace directory not found.', !runtimeAvailable && 'Runtime not available.', !profileFound && 'Enabled profile not found.'].filter(Boolean);
+    const allowed = c.allowedRuntimes.includes(a.harnessType);
+    const issues = [!exists && 'Workspace directory not found.', !allowed && 'Runtime is disabled in allowedRuntimes.', !runtimeAvailable && 'Runtime not available.', !profileFound && 'Enabled profile not found.'].filter(Boolean);
     return { agentId: a.id, roleName: a.roleName, harnessType: a.harnessType, runtimeAvailable, workspace, workspaceExists: exists, profileFound, ok: !issues.length, ...(issues.length ? { issue: issues.join(' ') } : {}) };
   });
   const result: HarnessTestResult = { ok: false, preview: true, latencyMs: 0, pythonExecutable: python.executable, pythonVersion: python.version, serverVersion: null, toolsCount: 0, tools: [], agents, testedAt: now() };
   if (!python.meetsMinimum || !python.executable) result.error = python.error ?? 'Python 3.10 or later is required.';
   else try {
     const at = performance.now(); Object.assign(result, await handshake(python.executable, renderHarnessConfigFile(c, sub, true, keys)), { handshakeLatencyMs: elapsed(at) });
-    result.ok = agents.every(a => a.ok);
-    if (!result.ok) result.error = 'One or more enabled agents failed readiness checks.';
+    const issues = [!runtimeReady && 'No allowed harness runtime is available.', !workspaceReady && 'Default workspace directory not found.',
+      agents.some(a => !a.ok) && 'One or more enabled agents failed readiness checks.'].filter(Boolean);
+    result.ok = !issues.length;
+    if (issues.length) result.error = issues.join(' ');
   } catch { result.error = 'The bundled harness server did not complete its MCP handshake.'; }
   result.latencyMs = elapsed(start); return publicStrings(result, keys);
 }
@@ -202,9 +209,6 @@ function readRange(fd: number, start: number, end: number) {
   return bytes;
 }
 const busText = (file: string) => withBusFile(file, (fd, size) => readRange(fd, 0, size).toString('utf8'));
-const text = (v: unknown) => typeof v === 'string' ? v
-  .replace(/\b(?:gh[pousr]_\w{12,}|github_pat_\w{12,}|AKIA[A-Z0-9]{16}|xox[baprs]-[\w-]{8,})/gi, '[REDACTED]')
-  .replace(/(\b(?:\w{1,32}[_-])?(?:api[_-]?key|(?:access[_-]?|refresh[_-]?)?token|password|secret)["']?\s*[:=]\s*|--(?:api-key|token|password|secret)\s+)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s,;}]+)/gi, '$1[REDACTED]') : '';
 function timestamp(v: unknown) {
   const ms = typeof v === 'number' ? v * 1000 : typeof v === 'string' ? Date.parse(v) : NaN, date = new Date(ms);
   return Number.isFinite(date.getTime()) ? date.toISOString() : null;

@@ -59,6 +59,7 @@ class HarnessTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("ASTRA_", "HARNESS_", "PHUKET_HARNESS_", "GIT_"))
                and not k.upper().endswith(("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD"))}
         env.update(PHUKET_SWITCH_USER_HOME=str(self.root), PLUGIN_DATA=str(self.data), HARNESS_CONFIG_FILE=str(self.config),
+                   HOME=str(self.root), USERPROFILE=str(self.root), APPDATA=str(self.root / "Roaming"), LOCALAPPDATA=str(self.root / "Local"),
                    ASTRA_API_KEY=KEY, ASTRA_KEY_STORAGE="mcp-env")
         for p in (patch.dict(os.environ, env, clear=True), patch.object(h, "PLUGIN_DATA", self.data),
                   patch.object(h, "HARNESS_CONFIG_FILE", self.config), patch.object(h, "_config_cache", None),
@@ -110,7 +111,7 @@ class HarnessTests(unittest.TestCase):
                                   capture_output=True, text=True, timeout=15, check=True)
             init, tools = map(json.loads, proc.stdout.splitlines())
             self.assertEqual((init["id"], tools["id"]), (1, 2))
-            self.assertEqual(init["result"]["serverInfo"], {"name": "phuket-harness", "version": "1.3.0-preview"})
+            self.assertEqual(init["result"]["serverInfo"], {"name": "phuket-harness", "version": "1.3.1-preview"})
             self.assertEqual(init["result"]["_meta"], {"preview": True, "agent_count": count})
             self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
             schema = tools["result"]["tools"]
@@ -122,8 +123,11 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(read["properties"]["limit"], {"type": "integer", "minimum": 1, "maximum": 50, "default": 10})
             self.assertEqual(read["properties"]["team_id"]["default"], "default")
             run = schemas["harness_run_agent"]
-            self.assertEqual(set(run["properties"]), {"agent_id", "task", "cwd", "session_id", "max_steps", "team_id", "conflict_resources"})
+            self.assertEqual(set(run["properties"]), {"agent_id", "task", "role_name", "responsibility", "profile", "model", "harness_type",
+                "cwd", "workspace", "workspace_mode", "owned_paths", "mode", "allow_shell", "allow_outside_workspace", "allow_peer_messaging",
+                "reasoning_effort", "max_context_tokens", "max_steps", "extra_args", "custom_prompt", "conflict_resources", "team_id", "session_id"})
             self.assertEqual(run, schemas["harness_spawn_agent"])
+            self.assertEqual(run["properties"]["harness_type"]["enum"], list(h.RUNTIMES))
             self.assertEqual(schemas["harness_set_conflict_catalog"]["required"], ["conflicts"])
             self.assertEqual(run["required"], ["agent_id", "task"])
             self.assert_private(proc.stdout + proc.stderr)
@@ -171,12 +175,14 @@ class HarnessTests(unittest.TestCase):
                  "model": ["x y"], "reasoning_effort": ["always"], "max_context_tokens": [5711, 1000001, True], "workspace": [False],
                  "workspace_mode": ["git"], "owned_paths": ["src", ["../escape"], ["C:\\escape"], ["/escape"]], "harness_type": ["shell"],
                  "mode": ["auto"], "allow_outside_workspace": [1], "allow_shell": ["false"], "max_steps": [-1, 201, True],
-                 "extra_args": [["x"] * 21, [3], ["a\nb"], ["a\0b"], ["a\x7fb"]], "allow_peer_messaging": ["yes"], "custom_prompt": [{}]}
+                 "extra_args": [["x"] * 21, [3], ["a\nb"], ["a\0b"], ["a\x7fb"]], "allow_peer_messaging": ["yes"], "custom_prompt": [{}, "x" * 8193]}
         for key, values in cases.items():
             for value in values:
                 with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                     h.Agent.parse(agent(FRONT, **{key: value}))
-        for kw in ({"agents": [agent(FRONT), agent(FRONT)]}, {"agents": {}}, {"strict_anti_chatter": 0}, {"allow_auto_wake_peer": "true"}):
+        for kw in ({"agents": [agent(FRONT), agent(FRONT)]}, {"agents": {}}, {"strict_anti_chatter": 0}, {"allow_auto_wake_peer": "true"},
+                   {"allowed_runtimes": "codex"}, {"allowed_runtimes": ["mystery"]}, {"default_runtime": "shell"}, {"default_workspace_mode": "git"},
+                   {"default_mode": None}, {"model_notes": []}, {"model_notes": {"default": 1}}, {"model_notes": {"model": "x" * 201}}):
             with self.subTest(kw=kw), self.assertRaises(ValueError):
                 h._parse_config(kw)
         for n in (5712, 1000000):
@@ -218,6 +224,51 @@ class HarnessTests(unittest.TestCase):
                     h.load_config()
             self.config.unlink()
         self.assertFalse(h.load_config().agents)
+
+    def test_catalog_without_presets_redacts_notes_and_distinguishes_allowed_from_available(self):
+        doc = self.configure([], profiles=[{**profile(), "name": "Review", "group_name": "API team", "models": ["alt-model"],
+            "notes": "Use for contracts: " + OTHER}, {**profile("off"), "enabled": False}],
+            allowed_runtimes=["astra-native", "claude-code"], default_workspace_mode="shared", default_mode="readonly",
+            model_notes={"review": "Schema review " + KEY, "alt-model": "Check types", "default": "Routine edits", OTHER: "private"})
+        del doc["agents"]  # Optional, not just an empty array.
+        astra._write_json_atomic(self.config, doc)
+        def executable(runtime):
+            if runtime == "codex":
+                return [str(self.root / "codex")]
+            raise ValueError("Unavailable")
+        with patch.object(h, "_executable", side_effect=executable), patch.object(subprocess, "run", side_effect=AssertionError("discovery must not launch CLIs")):
+            result = self.tool("list_agents")
+        self.assertEqual((result["preview"], result["version"], result["agents"], result["active_peers"]), (True, "1.3.1-preview", [], []))
+        self.assertEqual(result["defaults"], dict(default_runtime="astra-native", default_workspace=str(self.front), default_workspace_mode="shared", default_mode="readonly"))
+        profiles = {p["id"]: p for p in result["profiles"]}
+        self.assertEqual(set(profiles), {"default", "review"})
+        self.assertEqual(profiles["review"]["model_notes"], {"review": "Schema review [REDACTED]", "alt-model": "Check types"})
+        self.assertEqual(profiles["default"]["model_notes"], {"default": "Routine edits"})
+        self.assertEqual(profiles["review"]["notes"], "Use for contracts: [REDACTED]")
+        runtimes = {r["id"]: r for r in result["runtimes"]}
+        self.assertEqual(set(runtimes), set(h.RUNTIMES))
+        self.assertTrue(runtimes["astra-native"]["supports_native_peer_tools"])
+        self.assertEqual({r for r in runtimes if runtimes[r]["available"]}, {"astra-native", "codex"})
+        self.assertEqual({r for r in runtimes if runtimes[r]["allowed"]}, {"astra-native", "claude-code"})
+        self.assertEqual(set(result["policies"]), set("dispatch_only_coordinator auto_record_worklog enable_conflict_board strict_anti_chatter max_peer_messages_per_turn max_messages_per_pair allow_auto_wake_peer".split()))
+        self.assert_private(result)
+
+    def test_dynamic_dispatch_validation_no_partial_registration(self):
+        self.configure([], allowed_runtimes=["astra-native"])
+        args = dict(agent_id="api-contract-owner", role_name="API contracts", responsibility="Own the schema.", task="Check schema.")
+        cases = [({**args, "agent_id": "worker1"}, "descriptive agent_id"), ({**args, "harness_type": "codex"}, "allowed_runtimes"),
+                 ({**args, "workspace": "src"}, "absolute"), ({**args, "cwd": str(self.back), "workspace": str(self.front)}, "different"),
+                 ({**args, "allow_shell": "false"}, "boolean"), ({**args, "custom_prompt": "z" * 8193}, "custom_prompt"),
+                 ({**args, "owned_paths": ["../sibling"]}, "owned_paths"), ({**args, "max_context_tokens": 5711}, "max_context_tokens"),
+                 ({**args, "extra_args": ["--one\n--two"]}, "extra_args"), ({**args, "profile": "missing-profile"}, "Unknown profile")]
+        cases.extend(({k: v for k, v in args.items() if k != missing}, missing) for missing in ("role_name", "responsibility"))
+        for method in ("run_agent", "spawn_agent"):
+            for kw, message in cases:
+                with self.subTest(method=method, message=message):
+                    text, failed = h.handle_tool_call("harness_" + method, kw)
+                    self.assertTrue(failed)
+                    self.assertIn(message, text)
+        self.assertEqual(h.HarnessPeerBus().roster(), [])
 
     def test_reject_chatter_bad_recipients_and_invalid_replies(self):
         self.configure([agent(FRONT), agent(BACK), agent(QA, enabled=False)])
@@ -266,6 +317,76 @@ class HarnessTests(unittest.TestCase):
         self.assert_clean_storage()
         self.configure(strict_anti_chatter=False, max_peer_messages_per_turn=0, max_messages_per_pair=0)
         h.HarnessPeerBus("review.3").send(from_agent=FRONT, **send_args())
+
+    def test_dynamic_specialists_free_routing_concurrent_registration_and_contract_exchange(self):
+        api, ui = "api-contract-owner", "ui-client-builder"
+        shared = dict(team_id="shipping", session_id="shared-label", max_steps=5)
+        self.configure([], profiles=[{**profile(), "models": ["schema-model"]}], model_notes={"schema-model": "Use for API contracts."})
+        (self.back / "contract.txt").write_text(ANSWER, encoding="utf-8")
+        started, query_posted, answered = (threading.Event() for _ in range(3))
+        def provider(input_items, model, api_key, tools, reasoning_effort, **kw):
+            names = [i["name"] for i in input_items if i.get("type") == "function_call"]
+            if model == "schema-model":
+                self.assertEqual((api_key, reasoning_effort, kw["base_url"]), (OTHER, "medium", "https://offline.invalid/review"))
+                if not names:
+                    started.set()
+                    self.assertTrue(query_posted.wait(10))
+                    return call("read_file", path="contract.txt")
+                if names == ["read_file"]:
+                    self.assertIn(ui, input_items[0]["content"])
+                    self.assertIn(QUESTION, input_items[-1]["content"])
+                    self.assertIn(ANSWER, input_items[-2]["output"])
+                    q = json.loads(input_items[-1]["content"].splitlines()[1])
+                    return call("send_peer_message", to_agent=ui, kind="contract_answer", subject="Item.owner", body=ANSWER, reply_to=q["id"])
+                answered.set()
+                return output("Contract published.")
+            self.assertEqual((model, api_key, reasoning_effort), ("ui-model", KEY, "low"))
+            if not names:
+                return call("list_peers")
+            if names == ["list_peers"]:
+                peers = {r["agent_id"]: r for r in json.loads(input_items[-1]["output"])["peers"]}
+                self.assertEqual(set(peers), {api, ui})
+                self.assertTrue(all(r["status"] == "running" for r in peers.values()))
+                self.assertEqual((peers[api]["workspace"], peers[api]["profile_id"], peers[api]["model"]), (str(self.back), "review", "schema-model"))
+                self.assertEqual(peers[ui]["owned_paths"], ["client.txt"])
+                return call("send_peer_message", **send_args(to_agent=api, expect_reply=True))
+            if names[-1] == "send_peer_message":
+                self.assertNotIn("answer", json.loads(input_items[-1]["output"]))  # The active owner was not woken twice.
+                query_posted.set()
+                self.assertTrue(answered.wait(10))
+                return call("list_dir", path=".")
+            if names[-1] == "list_dir":
+                self.assertIn(ANSWER, input_items[-1]["content"])
+                return call("write_file", path="client.txt", content="owner: number")
+            return output("Typed the UI contract using the owner's answer.")
+        owner = dict(agent_id=api, role_name="API contracts", responsibility="Own Item schema contracts.", workspace=str(self.back), model="schema-model")
+        with patch.object(astra, "call_subagent_api", side_effect=provider), patch.object(h, "_executable", side_effect=ValueError("offline")):
+            worker = self.tool("spawn_agent", **owner, **shared, task="Verify schema and answer the client.")
+            try:
+                self.assertTrue(started.wait(10))
+                catalog = self.tool("list_agents", team_id="shipping")
+                self.assertFalse(catalog["agents"])
+                self.assertEqual(catalog["active_peers"][0]["status"], "running")
+                self.assertEqual(catalog["model_notes"]["schema-model"], "Use for API contracts.")
+                with self.assertRaises(h.AgentBusy):
+                    h.harness_run_agent(**{**owner, "role_name": "Lost race"}, **shared, task="Duplicate admission.")
+                client = self.tool("run_agent", agent_id=ui, role_name="UI client", responsibility="Own client.txt types.", cwd=str(self.front),
+                    model="ui-model", reasoning_effort="low", max_context_tokens=12000, workspace_mode="shared", owned_paths=["client.txt"],
+                    task="Check the owner contract before typing the client.", **shared)
+            finally:
+                query_posted.set()
+                answered.set()
+                report = h.harness_wait_agent(worker["worker_id"], 12)
+        self.assertEqual(report["status"], "completed", report)
+        self.assertEqual((report["model"], report["result"]["context_limit_tokens"], client["context_limit_tokens"]), ("schema-model", 16000, 12000))
+        self.assertEqual((self.front / "client.txt").read_text(), "owner: number")
+        bus = h.HarnessPeerBus("shipping")
+        self.assertEqual([(m["from_agent"], m["to_agent"]) for m in bus.list_messages()], [(ui, api), (api, ui)])
+        raw = json.loads((bus.directory / "roster.json").read_bytes())
+        self.assertEqual(raw[api]["role_name"], "API contracts")
+        self.assertTrue(all(r["dynamic"] and r["status"] == "idle" for r in raw.values()))
+        self.assertFalse(h.HarnessPeerBus("separate").roster())
+        self.assert_clean_storage()
 
     def test_two_concurrent_native_agents_own_workspaces_direct_inboxes(self):
         self.configure([agent(FRONT, workspace=str(self.front), model="ui-model", allow_shell=False),
@@ -371,6 +492,42 @@ class HarnessTests(unittest.TestCase):
                 for aid in (FRONT, BACK):
                     self.assertEqual(self.tool("read_worklogs", team_id=team, agent_id=aid)["total_rounds"], 1)
 
+    def test_idle_dynamic_cli_peer_wakes_with_saved_spec_and_rotated_profile(self):
+        peer, client = "api-contract-owner", "ui-client-builder"
+        def config(key):
+            self.configure([], profiles=[{**profile("ccmax", key), "protocol": "anthropic-messages", "model": "claude-selected"}])
+        config(OTHER)
+        with patch.object(shutil, "which", return_value=sys.executable), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "Ready for handoff.", "")):
+            self.tool("run_agent", agent_id=peer, role_name="Contract owner", responsibility="Maintain schema.json.", workspace=str(self.back),
+                      harness_type="claude-code", model="claude-selected", mode="readonly", extra_args=["--verbose"], max_steps=20,
+                      custom_prompt="Verify schema.json before answering. " + OTHER, task="Inspect the schema.")
+        # New bus, new profile generation. Only the validated spec survives; no provider credentials were persisted.
+        config(EMBEDDED)
+        fresh = h.HarnessPeerBus()
+        self.assertEqual(fresh.idle_agent(peer).max_steps, 20)
+        self.assertTrue(all("_spec" not in r and "custom_prompt" not in r and "extra_args" not in r for r in fresh.roster()))
+        def wake(argv, cwd, env, timeout, **kw):
+            self.assertEqual((cwd, timeout), (str(self.back), 120))
+            self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], EMBEDDED)
+            self.assertIn("--verbose", argv)
+            self.assertIn("Write,Edit,NotebookEdit,Bash", argv)
+            self.assertEqual(argv[argv.index("--model") + 1], "claude-selected")
+            prompt = next(arg for arg in argv if "[TASK]" in arg)
+            self.assertIn("Verify schema.json before answering. [REDACTED]", prompt)
+            self.assertIn(QUESTION, prompt)
+            self.assert_private(prompt)
+            return subprocess.CompletedProcess(argv, 0, ANSWER, "")
+        with patch.object(shutil, "which", return_value=sys.executable), patch.object(subprocess, "run", side_effect=wake) as external, \
+             patch.object(astra, "call_subagent_api", side_effect=[call("send_peer_message", **send_args(to_agent=peer, expect_reply=True)), output("Contract obtained.")]) as native:
+            self.tool("run_agent", agent_id=client, role_name="Client builder", responsibility="Use schema.json in the UI.", task="Resolve Item.owner.")
+        external.assert_called_once()
+        tool_reply = next(i for i in native.call_args.kwargs["input_items"] if i.get("type") == "function_call_output")
+        self.assertEqual(json.loads(tool_reply["output"])["answer"], ANSWER)
+        self.assertEqual([m["from_agent"] for m in fresh.list_messages()], [client, peer])
+        self.assertEqual(fresh.idle_agent(peer).max_steps, 20, "A bounded wake must not change the registered dispatch budget.")
+        self.assertEqual(self.tool("read_worklogs", agent_id=peer)["total_rounds"], 2)
+        self.assert_clean_storage()
+
     def test_auto_wake_disabled_visited_or_depth_limited(self):
         for enabled, visited, depth in ((False, (), 0), (True, (BACK,), 0), (True, (), 1)):
             self.configure(allow_auto_wake_peer=enabled)
@@ -443,6 +600,39 @@ class HarnessTests(unittest.TestCase):
             (package / "package.json").unlink()
             with self.assertRaisesRegex(ValueError, "batch launcher"):
                 h._cli_command(a, prompt, "fixture-model")
+
+    def test_gui_install_dirs_and_npm_shims_with_empty_path(self):
+        posix_dirs = h._install_dirs(False)
+        self.assertTrue({Path("/opt/homebrew/bin"), Path("/usr/local/bin"), self.root / ".local/bin", self.root / ".claude/local",
+                         self.root / ".npm-global/bin"} <= set(posix_dirs))
+        local_bin = self.root / ".local/bin"
+        local_bin.mkdir(parents=True)
+        local = local_bin / "claude"
+        local.touch(mode=0o700)
+        local.chmod(0o700)
+        with patch.object(shutil, "which", return_value=None), patch.object(h, "_install_dirs", return_value=[local_bin]):
+            self.assertEqual(h._executable("claude-code", windows=False), [str(local)])
+        npm = Path(os.environ["APPDATA"]) / "npm"
+        npm.mkdir(parents=True)
+        node = npm / "node.exe"
+        node.touch()
+        self.assertTrue({npm, local_bin, self.root / ".claude/local", Path(os.environ["LOCALAPPDATA"]) / "Programs/claude"} <= set(h._install_dirs(True)))
+        with patch.object(shutil, "which", return_value=None):
+            for rt, name, pkg, binfile in (("claude-code", "claude", "@anthropic-ai/claude-code", "cli.js"),
+                    ("codex", "codex", "@openai/codex", "bin/codex.js"), ("deepseek-harness", "dsh", "@example/dsh-cli", "dist/dsh.cjs")):
+                shim = npm / (name + ".cmd")
+                shim.write_text('"%dp0%/node_modules/' + pkg + '/' + binfile + '" %*', encoding="utf-8")
+                root = npm / "node_modules" / pkg
+                entry = root / binfile
+                entry.parent.mkdir(parents=True)
+                entry.touch()
+                astra._write_json_atomic(root / "package.json", {"bin": {name: binfile}})
+                self.assertEqual(h._executable(rt, windows=True), [str(node), str(entry)])
+            (npm / "claude.cmd").write_text("unrecognized", encoding="utf-8")
+            (npm / "node_modules/@anthropic-ai/claude-code/package.json").unlink()
+            native = local_bin / "claude.exe"
+            native.touch()
+            self.assertEqual(h._executable("claude-code", windows=True), [str(native)])
 
     def test_workspace_order_missing_dedicated_and_named_fallback(self):
         file = self.config.parent / "profiles.json"
@@ -519,6 +709,44 @@ class HarnessTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             h.resolve_workspace(config, config.agents[BACK], str(self.back))
 
+    def test_claude_dynamic_adapter_protocol_env_permissions_and_redaction(self):
+        p = {**profile("ccmax"), "name": "Claude proxy", "group_name": "CCMax Group", "protocol": "anthropic-messages",
+             "model": "claude-default", "models": ["claude-selected"], "base_url": "https://gateway.invalid/proxy/v1/messages/"}
+        args = dict(agent_id="docs-editor", role_name="Docs editor", responsibility="Maintain the API docs.", task="Verify API docs. " + KEY)
+        self.configure([], profiles=[p], default_runtime="claude-code")
+        with patch.object(subprocess, "run", side_effect=AssertionError("A protocol mismatch must not start a child")):
+            for name in ("run_agent", "spawn_agent"):
+                result, failed = h.handle_tool_call("harness_" + name, args)
+                self.assertTrue(failed)
+                self.assertIn("anthropic-messages", result)
+                self.assertIn("astra-native", result)
+        self.assertFalse(h.HarnessPeerBus().roster())
+        for mode, shell, selector, suffix in (("edit", True, {"profile": "Claude proxy"}, "/v1/messages/"),
+                ("edit", False, {"model": "claude-selected"}, "/v1"), ("readonly", False, {"profile": "ccmax group"}, "")):
+            with self.subTest(mode=mode, shell=shell):
+                self.configure([], profiles=[{**p, "base_url": "https://gateway.invalid/proxy" + suffix}], default_runtime="claude-code")
+                with patch.object(shutil, "which", return_value=sys.executable), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "Verified " + OTHER, OTHER)) as run:
+                    result = self.tool("run_agent", **args, mode=mode, allow_shell=shell, **selector)
+                argv = run.call_args.args[0]
+                env = run.call_args.kwargs["env"]
+                self.assertFalse(run.call_args.kwargs["shell"])
+                self.assertEqual((env["ANTHROPIC_AUTH_TOKEN"], env["ANTHROPIC_API_KEY"]), (OTHER, OTHER))
+                self.assertEqual(env["ANTHROPIC_BASE_URL"], "https://gateway.invalid/proxy")
+                self.assertEqual(env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
+                self.assertEqual(argv[argv.index("--model") + 1], selector.get("model", "claude-default"))
+                if mode == "edit":
+                    self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
+                else:
+                    self.assertNotIn("bypassPermissions", argv)
+                if shell:
+                    self.assertNotIn("--disallowedTools", argv)
+                else:
+                    self.assertEqual(argv[argv.index("--disallowedTools") + 1], "Bash" if mode == "edit" else "Write,Edit,NotebookEdit,Bash")
+                self.assert_private(argv)
+                self.assert_private(result)
+                self.assertEqual(result["profile"], "ccmax")
+        self.assert_clean_storage()
+
     def test_external_argv_env_prompt_redaction_all_adapters(self):
         os.environ.update(OPENAI_API_KEY="another-host-secret", ANTHROPIC_BASE_URL="https://wrong.invalid",
                           ASTRA_PROFILES_JSON=json.dumps({"profiles": [profile("unused", "opaque-other-profile")]}))
@@ -527,14 +755,15 @@ class HarnessTests(unittest.TestCase):
             with self.subTest(runtime=runtime):
                 self.configure([agent(FRONT, workspace=str(self.front), mode="readonly", harness_type=runtime, profile_id="review",
                                       model="selected-model", extra_args=["--fixture", "a & b"], custom_prompt="Verify health endpoint contracts."), agent(BACK)],
-                               profiles=[profile()])
+                               profiles=[{**profile(), "protocol": "anthropic-messages" if runtime == "claude-code" else "openai-responses"}])
                 def run(argv, **kw):
                     env = kw["env"]
-                    keyvar, urlvar = h._KEY_ENV[runtime]
+                    keyvars, urlvar = h._KEY_ENV[runtime]
                     self.assertFalse(kw["shell"])
                     self.assertEqual(kw["cwd"], str(self.front))
                     self.assertEqual(argv[0], sys.executable)
-                    self.assertEqual(env[keyvar], OTHER)
+                    for keyvar in keyvars:
+                        self.assertEqual(env[keyvar], OTHER)
                     if urlvar:
                         self.assertEqual(env[urlvar], "https://offline.invalid/review")
                     for k in ("ASTRA_API_KEY", "ASTRA_PROFILES_FILE", "ASTRA_PROFILES_JSON", "HARNESS_CONFIG_FILE"):
@@ -1042,7 +1271,7 @@ os._exit(17)
 
     def test_mcp_dispatch_errors_and_active_settings_are_not_tool_args(self):
         self.configure()
-        for name, kw in (("harness_run_agent", {"agent_id": FRONT, "task": "run", "allow_outside_workspace": True}),
+        for name, kw in (("harness_run_agent", {"agent_id": FRONT, "task": "run", "base_url": "https://ignored.invalid"}),
                          ("harness_spawn_agent", {"agent_id": FRONT, "task": "run", "api_key": KEY}),
                          ("harness_wait_agent", {"worker_id": "../escape"}), ("harness_agent_status", {"worker_id": "missing"}),
                          ("harness_list_agents", {"team_id": "../private"}), ("harness_send_peer_message", {}), ("read_file", {})):
