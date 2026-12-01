@@ -230,6 +230,27 @@ async function exercise({ app, dialog }) {
         })()`), `DNS and adapter layout in ${theme}`);
         assert.ok(await customChevrons('.adapter-fields select'), `adapter dropdown indicator in ${theme}`);
       }
+      const silentToggle = '.software-updates [role="switch"][aria-label="后台静默更新"]';
+      assert.equal(await run('typeof phuketDesktop.updater.syncPreferences'), 'function');
+      assert.equal(await run(`${one(silentToggle)}.getAttribute('aria-checked')`), 'true');
+      const actual = await run('phuketDesktop.updater.getState()');
+      const staged = { ...actual, mode: 'nsis', latestVersion: '9.0.1' };
+      wc.send('updater:state', { ...staged, status: 'downloading', silentDownloading: true, progress: { percent: 42 } });
+      await wait(`${one('.software-updates')}.innerText.includes('正在后台静默下载 v9.0.1（42%）')`, 'silent download progress');
+      wc.send('updater:state', { ...staged, status: 'downloaded' });
+      await click('.sidebar .update-badge.ready');
+      await wait(`location.hash === '#updates' && ${one('.software-updates')}.innerText.includes('退出应用时自动静默安装')`, 'staged update destination');
+      await click(silentToggle);
+      await wait(`${one(silentToggle)}.getAttribute('aria-checked') === 'false' && !${one(silentToggle)}.disabled`, 'saved silent opt-out');
+      assert.equal((await api('settings')).autoSilentUpdate, false);
+      assert.ok(!(await run(`${one('.update-result.ready')}.textContent`)).includes('退出应用时自动静默安装'));
+      await click('.update-result.ready .primary');
+      await wait(`${one('dialog[open] h2')}?.textContent === '重启并安装更新？'`, 'explicit restart confirmation');
+      await click('dialog[open] [aria-label="关闭"]');
+      await click(silentToggle);
+      await wait(`${one(silentToggle)}.getAttribute('aria-checked') === 'true' && !${one(silentToggle)}.disabled`, 'saved silent opt-in');
+      assert.equal((await api('settings')).autoCheckUpdates, false);
+      wc.send('updater:state', actual);
       await click('[aria-label="直连模式"] button:last-child');
       await wait(`!${one(switchSelector)}.disabled && !${one('.adapter-fields')}`, 'skip-proxy mode');
       await click(switchSelector);

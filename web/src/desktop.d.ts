@@ -9,6 +9,7 @@ export interface DesktopUpdateState {
   releaseDate?: string;
   releaseUrl?: string;
   downloadUrl?: string;
+  silentDownloading?: boolean;
   progress?: { percent: number; transferred: number; total: number; bytesPerSecond: number };
   error?: string;
 }
@@ -25,6 +26,7 @@ declare global {
         check(): Promise<DesktopUpdateState>;
         download(): Promise<DesktopUpdateState>;
         install(): Promise<DesktopUpdateState>;
+        syncPreferences(prefs: { autoCheckUpdates: boolean; autoSilentUpdate: boolean }): Promise<void>;
         onStateChange(cb: (state: DesktopUpdateState) => void): () => void;
       };
       minimize(): Promise<void>;

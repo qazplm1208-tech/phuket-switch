@@ -31,8 +31,9 @@ export function createTray({ dialog, Menu, nativeImage, Tray, iconPath, isMac = 
     const port = proxy?.settings.port ?? 15722;
     const status = !proxy ? '状态未知' : proxy.running ? '运行中（停止）' : '已停止（启动）';
     const update = updater?.getState();
-    const updateLabel = update?.status === 'downloaded' ? `重启安装更新 v${update.latestVersion}`
-      : update?.status === 'available' ? `发现新版本 v${update.latestVersion}` : update?.status === 'downloading' ? '查看下载进度' : '检查更新';
+    const updateLabel = update?.status === 'downloaded' ? `静默重启安装更新 v${update.latestVersion}`
+      : update?.status === 'downloading' ? `后台下载更新 v${update.latestVersion}${update.progress?.percent ? ` (${update.progress.percent}%)` : ''}`
+      : update?.status === 'available' ? `发现新版本 v${update.latestVersion}` : '检查更新';
     tray.popUpContextMenu(Menu.buildFromTemplate([
       { label: '显示主窗口', click: showWindow },
       { type: 'separator' },

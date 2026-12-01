@@ -814,6 +814,7 @@ export interface AppSettings {
   language: 'zh-CN' | 'en';
   backupBeforeSwitch: boolean;
   autoCheckUpdates?: boolean;
+  autoSilentUpdate?: boolean;
   seenTutorialVersion?: string;
   defaultGptFastConfig: GptFastConfig;
 }

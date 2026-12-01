@@ -169,6 +169,21 @@ test('update checks default on for legacy settings and an explicit opt-out survi
   try { assert.equal(reopened.state('settings').autoCheckUpdates, false); } finally { reopened.close(); }
 });
 
+test('silent updates default on for new and legacy databases; omitted preferences survive writes and reopen', async () => {
+  const { autoSilentUpdate, ...legacy } = await api('settings');
+  assert.equal(autoSilentUpdate, true);
+  runtime.db.setState('settings', legacy);
+  assert.equal((await api('settings')).autoSilentUpdate, true);
+  const disabled = await api('settings', 'PUT', { ...legacy, autoSilentUpdate: false });
+  assert.equal(disabled.autoSilentUpdate, false); assert.equal(disabled.autoCheckUpdates, true);
+  for (const value of ['false', 0, null]) await api('settings', 'PUT', { ...legacy, autoSilentUpdate: value }, 400);
+  assert.equal((await api('settings', 'PUT', legacy)).autoSilentUpdate, false);
+  const reopened = new SwitchDb();
+  try { assert.equal(reopened.state('settings').autoSilentUpdate, false); } finally { reopened.close(); }
+  assert.equal((await api('settings', 'PUT', { ...legacy, autoSilentUpdate: true })).autoSilentUpdate, true);
+  assert.equal((await api('settings')).autoSilentUpdate, true);
+});
+
 test('the tutorial version defaults to empty, is trimmed and validated on PUT, and survives reopening', async () => {
   const { seenTutorialVersion, ...settings } = await api('settings');
   assert.equal(seenTutorialVersion, '');

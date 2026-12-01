@@ -64,6 +64,7 @@ function registerIPC() {
   handle('updater:check', () => updater.check());
   handle('updater:download', () => updater.download());
   handle('updater:install', () => updater.install());
+  handle('updater:syncPreferences', (_win, prefs) => updater.syncPreferences(prefs));
   handle('app:quit', quit);
 }
 
@@ -129,8 +130,12 @@ if (!app.requestSingleInstanceLock()) {
         { label: 'Window', submenu: [{ role: 'minimize' }, { role: 'zoom' }, { type: 'separator' }, { role: 'close' }] },
       ]));
     } else Menu.setApplicationMenu(null);
+    // A tray/manual check can run before the eight-second startup check. Honor the saved opt-out first.
+    const updatePrefs = await request('/settings').catch(() => ({ autoSilentUpdate: false }));
+    if (isQuitting) return;
     updater = createUpdater({ app, net, request, notify, prepareQuit, platform: process.platform, arch: process.arch, showInstallError: detail => dialog.showErrorBox('Phuket Switch', detail),
       currentVersion: app.getVersion(), owner: 'qazplm1208-tech', repo: 'phuket-switch' });
+    updater.syncPreferences(updatePrefs);
     registerIPC();
     const win = createWindow();
     tray = createTray({ dialog, Menu, nativeImage, Tray, iconPath, isMac, trayIconPath: isMac ? path.join(__dirname, 'trayTemplate.png') : iconPath,

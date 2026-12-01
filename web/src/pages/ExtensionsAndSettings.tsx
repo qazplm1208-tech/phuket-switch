@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArchiveRestore,
   BookOpen,
@@ -321,7 +321,10 @@ function Preferences() {
 }
 export default function ExtensionsAndSettings() {
   const s = useStudio(),
-    tab = tabs.find(([v]) => v === s.tab)?.[0] ?? 'mcp';
+    tab = s.tab === 'updates' ? 'preferences' : tabs.find(([v]) => v === s.tab)?.[0] ?? 'mcp';
+  useEffect(() => {
+    if (s.tab === 'updates') document.getElementById('software-updates')?.scrollIntoView({ block: 'start' });
+  }, [s.tab]);
   return (
     <div className="stack">
       <div className="tab-bar">

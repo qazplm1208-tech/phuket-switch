@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('phuketDesktop', {
     check: () => ipcRenderer.invoke('updater:check'),
     download: () => ipcRenderer.invoke('updater:download'),
     install: () => ipcRenderer.invoke('updater:install'),
+    syncPreferences: (prefs) => ipcRenderer.invoke('updater:syncPreferences', prefs),
     onStateChange: (cb) => subscribe('updater:state', cb),
   },
   minimize: () => ipcRenderer.invoke('window:minimize'),

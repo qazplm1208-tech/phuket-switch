@@ -26,7 +26,7 @@ Provider creation requires exactly one credential source: `apiKey`, `phuketKeyId
 
 Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalTokens` and `cacheHitRatePct` from the upstream JSON or SSE usage report, even for translated requests. Missing measurements are null or absent, not inferred cache misses. Input includes Anthropic cache reads and writes; only cache reads are hits. No message text is stored.
 
-`AppSettings.autoCheckUpdates` is an optional boolean, defaulting to `true` for new and existing databases. A settings PUT that omits it preserves the saved preference. Only the desktop main process checks GitHub on startup; downloading and restarting are separate user actions.
+`AppSettings.autoCheckUpdates` and `AppSettings.autoSilentUpdate` are independent optional booleans. Both default to `true` for new and existing databases; `PUT /api/settings` preserves either saved value when omitted. The desktop main process checks for updates after eight seconds and every four hours when automatic checks are enabled. On installed Windows (NSIS) builds, silent updates download and verify available releases in the background, then install on normal quit without relaunching. Only an explicit restart installs and relaunches immediately. With silent updates off, download and installation are manual; macOS and portable builds always use manual downloads.
 
 `AppSettings.seenTutorialVersion` is an optional string, defaulting to `''` (no tutorial seen) for new and existing databases. `PUT /api/settings` trims it, accepts at most 64 characters after trimming, and preserves the saved version when the field is omitted.
 

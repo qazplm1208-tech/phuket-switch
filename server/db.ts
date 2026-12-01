@@ -37,7 +37,7 @@ interface State {
 const defaults: State = {
   modelRoutes: [],
   fastMode: DEFAULT_GPT_FAST_CONFIG,
-  settings: { theme: 'system', language: 'zh-CN', backupBeforeSwitch: true, autoCheckUpdates: true, seenTutorialVersion: '', defaultGptFastConfig: DEFAULT_GPT_FAST_CONFIG },
+  settings: { theme: 'system', language: 'zh-CN', backupBeforeSwitch: true, autoCheckUpdates: true, autoSilentUpdate: true, seenTutorialVersion: '', defaultGptFastConfig: DEFAULT_GPT_FAST_CONFIG },
   directBypass: { enabled: false, mode: 'physical-nic', interfaceName: '', dnsServers: [] },
   directDownload: { enabled: false, mode: 'physical-nic', interfaceName: '', dnsServers: [], connections: 4, retries: 5, maxRate: '', resume: true, enableTorrent: true,
     targets: Object.fromEntries(directDownloadTargets.map(id => [id, false])) as DirectDownloadConfig['targets'] },

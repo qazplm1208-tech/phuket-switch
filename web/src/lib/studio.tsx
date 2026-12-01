@@ -33,6 +33,10 @@ function useStudioState() {
     if (location.pathname + location.hash !== url) history.pushState(null, '', url);
     setLocation({ path: p, tab: sub });
   }, []);
+  const openUpdates = useCallback(() => {
+    navigate('/extensions', 'updates');
+    document.getElementById('software-updates')?.scrollIntoView({ block: 'start' });
+  }, [navigate]);
   const selectClient = (a: AppType) => {
     setClient(a);
     navigate('/');
@@ -54,7 +58,7 @@ function useStudioState() {
   const fastResource = useResource('fast', api.fastMode);
   const proxyResource = useResource('proxy', api.proxy);
   const directBypassResource = useResource(
-    path === '/proxy' || (path === '/extensions' && tab === 'preferences') ? 'direct-bypass' : null,
+    path === '/proxy' || (path === '/extensions' && (tab === 'preferences' || tab === 'updates')) ? 'direct-bypass' : null,
     signal => api.directBypass({ refreshAdapters: false }, signal),
   );
   const sessionBase = auth.data ?? overview.data?.phuket ?? null;
@@ -97,7 +101,7 @@ function useStudioState() {
   useEffect(
     () =>
       window.phuketDesktop?.onTrayChange?.((topic) => {
-        if (topic === 'updates') { navigate('/extensions', 'preferences'); return; }
+        if (topic === 'updates') { openUpdates(); return; }
         if (topic === 'fast-mode') {
           fastResource.reload();
           prefs.reload();
@@ -105,7 +109,7 @@ function useStudioState() {
         if (topic === 'proxy') proxyResource.reload();
         overview.reload();
       }),
-    [fastResource.reload, prefs.reload, proxyResource.reload, overview.reload, navigate],
+    [fastResource.reload, prefs.reload, proxyResource.reload, overview.reload, openUpdates],
   );
   const bridge = window.phuketDesktop?.updater;
   const [updateState, setUpdateState] = useState<DesktopUpdateState | null>(null);
@@ -162,6 +166,9 @@ function useStudioState() {
         const result = await api.updateSettings({ ...current, ...patch });
         prefs.replace(result);
         fastResource.replace(result.defaultGptFastConfig);
+        if (patch.autoCheckUpdates !== undefined || patch.autoSilentUpdate !== undefined) {
+          await bridge?.syncPreferences?.({ autoCheckUpdates: result.autoCheckUpdates !== false, autoSilentUpdate: result.autoSilentUpdate !== false });
+        }
       });
     } finally {
       if (patch.theme) setPendingTheme(null);
@@ -226,7 +233,7 @@ function useStudioState() {
     saveFast,
     preference,
     theme,
-    updateState, checkUpdates, downloadUpdate, installUpdate,
+    updateState, openUpdates, checkUpdates, downloadUpdate, installUpdate,
     saveSettings,
     themeBusy: pendingTheme !== null,
     refreshProviders,

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { APP_VERSION, GITHUB_REPO_OWNER as owner, GITHUB_REPO_NAME as repo, GITHUB_REPO_URL as repoUrl } from '../shared/constants.js';
 
@@ -92,7 +92,7 @@ test('manual portable and dev checks use public GitHub metadata, handle 404 and 
 });
 
 test('startup waits 8 seconds, respects opt-out and settings failures, and stays idle on offline errors', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   let auto = false, availableSettings = true, reads = 0, calls = 0; const statuses: string[] = [];
   const u = createUpdater({ ...opts, request: async (path: string) => { assert.equal(path, '/settings'); reads++; if (!availableSettings) throw Error(); return { autoCheckUpdates: auto }; },
     net: { fetch: async () => { calls++; throw Error('fixture-secret'); } }, notify: (channel: string, s: { status: string }) => { assert.equal(channel, 'updater:state'); statuses.push(s.status); } });
@@ -102,6 +102,16 @@ test('startup waits 8 seconds, respects opt-out and settings failures, and stays
   availableSettings = true; u.scheduleStartupCheck(); t.mock.timers.tick(8000); await nextTurn();
   assert.equal(calls, 1); assert.deepEqual(statuses, ['checking', 'idle']); assert.equal(u.getState().error, undefined);
   u.scheduleStartupCheck(); u.cancelStartupCheck(); t.mock.timers.tick(8000); assert.equal(reads, 3);
+});
+
+test('default schedule checks after eight seconds, then at the four-hour interval', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const fetch = t.mock.fn(async () => Response.json(release));
+  const u = createUpdater({ ...opts, net: { fetch } });
+  u.scheduleStartupCheck(); t.after(u.cancelStartupCheck);
+  t.mock.timers.tick(8000); await nextTurn(); assert.equal(fetch.mock.callCount(), 1);
+  t.mock.timers.tick(4 * 60 * 60 * 1000 - 8001); await nextTurn(); assert.equal(fetch.mock.callCount(), 1);
+  t.mock.timers.tick(1); await nextTurn(); assert.equal(fetch.mock.callCount(), 2);
 });
 
 test('packaged windows ignore PHUKET_DEV_URL; dev windows accept only local HTTP(S) origins', async () => {
@@ -169,11 +179,126 @@ test('install failures after cleanup are reported without secrets and quit once,
   }
 });
 
-test('NSIS native events drive download state and installation waits for cleanup', async t => {
+function nativeFixture(t: TestContext) {
   const previous = process.env.PORTABLE_EXECUTABLE_DIR; delete process.env.PORTABLE_EXECUTABLE_DIR;
   t.after(() => { if (previous !== undefined) process.env.PORTABLE_EXECUTABLE_DIR = previous; });
-  const native = Object.assign(new EventEmitter(), { autoDownload: true, autoInstallOnAppQuit: false, allowPrerelease: true,
+  return Object.assign(new EventEmitter(), { autoDownload: true, autoInstallOnAppQuit: false, allowPrerelease: true,
     checkForUpdates: t.mock.fn(async () => {}), downloadUpdate: t.mock.fn(async () => {}), quitAndInstall: t.mock.fn() });
+}
+const patchInfo = { version: '1.0.1', releaseName: 'Patch', releaseNotes: '<p>Fix</p>' };
+
+test('NSIS auto-download is independent of scheduled checks; live preferences also control installation on quit', async t => {
+  const native = nativeFixture(t);
+  const u = createUpdater({ ...opts, app: { isPackaged: true }, nativeUpdater: native });
+  u.syncPreferences({ autoCheckUpdates: false, autoSilentUpdate: false });
+  native.emit('update-available', patchInfo);
+  assert.equal(u.getState().status, 'available'); assert.equal(native.autoInstallOnAppQuit, false);
+  assert.equal(native.downloadUpdate.mock.callCount(), 0);
+  u.syncPreferences({ autoSilentUpdate: true });
+  assert.equal(native.downloadUpdate.mock.callCount(), 1); assert.equal(native.autoInstallOnAppQuit, true);
+  native.emit('download-progress', { percent: 30 });
+  assert.equal(u.getState().silentDownloading, true); assert.equal(u.getState().progress.percent, 30);
+  u.syncPreferences({ autoSilentUpdate: false }); u.syncPreferences({ autoSilentUpdate: true });
+  assert.equal(native.downloadUpdate.mock.callCount(), 1);
+  native.emit('update-downloaded', patchInfo);
+  u.syncPreferences({ autoSilentUpdate: false }); assert.equal(native.autoInstallOnAppQuit, false);
+  u.syncPreferences({ autoSilentUpdate: true }); assert.equal(native.autoInstallOnAppQuit, true);
+  assert.equal(native.quitAndInstall.mock.callCount(), 0, 'no background event may restart the app');
+});
+
+test('normal NSIS quit honors the latest opt-in, even for a download staged while opted out', async t => {
+  const prior = process.env.PORTABLE_EXECUTABLE_DIR; delete process.env.PORTABLE_EXECUTABLE_DIR;
+  t.after(() => { if (prior !== undefined) process.env.PORTABLE_EXECUTABLE_DIR = prior; });
+  const { NsisUpdater } = await import('electron-updater');
+  for (const enabledAtQuit of [false, true]) {
+    let onQuit: ((code: number) => void) | undefined;
+    const adapter = { version, onQuit: (cb: (code: number) => void) => { onQuit = cb; } };
+    const native = new NsisUpdater(null, adapter as ConstructorParameters<typeof NsisUpdater>[1]);
+    // Exercise BaseUpdater's actual quit hook; never launch an installer in the test process.
+    const hooks = native as unknown as { install(silent: boolean, relaunch: boolean): boolean; addQuitHandler(): void };
+    const install = t.mock.method(hooks, 'install', () => true);
+    const u = createUpdater({ ...opts, app: { isPackaged: true }, nativeUpdater: native });
+    u.syncPreferences({ autoSilentUpdate: false });
+    native.emit('update-downloaded', { ...patchInfo, downloadedFile: 'test.exe', files: [], path: 'test.exe', sha512: '', releaseDate: release.published_at });
+    hooks.addQuitHandler();
+    assert.equal(typeof onQuit, 'undefined');
+    u.syncPreferences({ autoSilentUpdate: true });
+    if (!enabledAtQuit) u.syncPreferences({ autoSilentUpdate: false });
+    assert.equal(install.mock.callCount(), 0); assert.ok(onQuit); onQuit(0);
+    assert.deepEqual(install.mock.calls.map(call => call.arguments), enabledAtQuit ? [[true, false]] : []);
+  }
+});
+
+test('NSIS silent failure restores the exact offer; a manual retry reports a sanitized error', async t => {
+  const native = nativeFixture(t), statuses: string[] = []; let offer: unknown;
+  const u = createUpdater({ ...opts, app: { isPackaged: true }, nativeUpdater: native,
+    notify: (_: string, state: { status: string }) => { statuses.push(state.status); if (state.status === 'available') offer ??= state; } });
+  native.downloadUpdate.mock.mockImplementation(async () => {
+    native.emit('download-progress', { percent: 12 }); native.emit('error', Error('private download detail'));
+    throw Error('private download detail');
+  });
+  native.checkForUpdates.mock.mockImplementation(async () => { native.emit('update-available', patchInfo); });
+  await u.check(); await nextTurn();
+  assert.equal(native.downloadUpdate.mock.callCount(), 1);
+  assert.deepEqual(statuses, ['available', 'downloading', 'downloading', 'available']);
+  assert.deepEqual(u.getState(), offer); assert.ok(u.getState().checkedAt);
+  assert.equal(u.getState().releaseNotes, 'Fix'); assert.equal(u.getState().releaseUrl, release.html_url);
+  await u.download(); assert.equal(u.getState().status, 'error');
+  assert.ok(!u.getState().error.includes('private')); assert.equal(statuses.filter(s => s === 'error').length, 1);
+});
+
+test('periodic checks refresh both preferences, retry a silent rejection, and skip busy/ready updates', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  const native = nativeFixture(t);
+  const prefs = { autoCheckUpdates: true, autoSilentUpdate: false };
+  const request = t.mock.fn(async () => ({ ...prefs }));
+  const u = createUpdater({ ...opts, request, periodicIntervalMs: 100, app: { isPackaged: true }, nativeUpdater: native });
+  const tick = async () => { t.mock.timers.tick(100); await nextTurn(); };
+  u.scheduleStartupCheck(); t.after(u.cancelStartupCheck);
+  let finish!: () => void;
+  native.checkForUpdates.mock.mockImplementationOnce(() => new Promise<void>(r => { finish = r; }));
+  await tick(); assert.equal(native.autoInstallOnAppQuit, false); assert.equal(native.checkForUpdates.mock.callCount(), 1);
+  await tick(); assert.equal(request.mock.callCount(), 1); finish(); await nextTurn();
+  prefs.autoSilentUpdate = true;
+  native.checkForUpdates.mock.mockImplementation(async () => { native.emit('update-available', patchInfo); });
+  native.downloadUpdate.mock.mockImplementationOnce(async () => { throw Error('offline'); });
+  await tick(); assert.equal(native.autoInstallOnAppQuit, true); assert.equal(u.getState().status, 'available');
+  await tick(); assert.equal(native.downloadUpdate.mock.callCount(), 2); assert.equal(u.getState().status, 'downloading');
+  await tick(); native.emit('update-downloaded', patchInfo); await tick();
+  assert.equal(request.mock.callCount(), 3); assert.equal(native.quitAndInstall.mock.callCount(), 0);
+});
+
+test('live opt-out stops periodic checks, enabling starts just one interval, cancellation clears both timers', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  const prefs = { autoCheckUpdates: true }, request = t.mock.fn(async () => ({ ...prefs }));
+  const fetch = t.mock.fn(async () => Response.json(release));
+  const u = createUpdater({ ...opts, periodicIntervalMs: 100, request, net: { fetch } });
+  const tick = async (ms: number) => { t.mock.timers.tick(ms); await nextTurn(); };
+  u.scheduleStartupCheck(); t.after(u.cancelStartupCheck);
+  prefs.autoCheckUpdates = false; await tick(100); assert.equal(fetch.mock.callCount(), 0);
+  await tick(300); assert.equal(request.mock.callCount(), 1);
+  prefs.autoCheckUpdates = true; u.syncPreferences(prefs); u.syncPreferences(prefs);
+  await tick(99); assert.equal(fetch.mock.callCount(), 0); await tick(1); assert.equal(fetch.mock.callCount(), 1);
+  u.syncPreferences({ autoCheckUpdates: false }); await tick(300); assert.equal(request.mock.callCount(), 2);
+  u.syncPreferences(prefs); u.cancelStartupCheck(); await tick(9000);
+  assert.equal(fetch.mock.callCount(), 1); assert.equal(request.mock.callCount(), 2);
+});
+
+test('cancel or live opt-out during a settings read prevents a stale background check', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  for (const cancel of [true, false]) {
+    let resolve!: (v: object) => void;
+    const fetch = t.mock.fn(async () => Response.json(release));
+    const u = createUpdater({ ...opts, request: () => new Promise(r => { resolve = r; }), net: { fetch } });
+    u.scheduleStartupCheck(); t.mock.timers.tick(8000);
+    if (cancel) u.cancelStartupCheck(); else u.syncPreferences({ autoCheckUpdates: false });
+    resolve({ autoCheckUpdates: true }); await nextTurn(); assert.equal(fetch.mock.callCount(), 0); assert.equal(u.getState().status, 'idle');
+    u.cancelStartupCheck();
+  }
+});
+
+test('NSIS manual native events drive download state and explicit silent restart waits for cleanup', async t => {
+  const native = nativeFixture(t);
   let finishCleanup!: () => void;
   const states: string[] = [], cleanup = new Promise<void>(resolve => { finishCleanup = resolve; });
   const u = createUpdater({ ...opts, app: { isPackaged: true }, nativeUpdater: native, prepareQuit: () => cleanup,
@@ -184,13 +309,14 @@ test('NSIS native events drive download state and installation waits for cleanup
   assert.equal((await u.check()).status, 'not-available');
   native.checkForUpdates.mock.mockImplementation(async () => { native.emit('error', Error('fixture-secret')); throw Error('fixture-secret'); });
   assert.equal((await u.check({ silent: true })).status, 'idle'); assert.equal((await u.check()).status, 'error'); assert.ok(!JSON.stringify(u.getState()).includes('fixture-secret'));
-  const info = { version: '1.0.1', releaseName: 'Patch', releaseNotes: '<p>Fix</p>' };
+  const info = patchInfo;
+  u.syncPreferences({ autoSilentUpdate: false });
   native.checkForUpdates.mock.mockImplementation(async () => { native.emit('checking-for-update'); native.emit('update-available', info); });
   assert.equal((await u.check()).status, 'available'); assert.equal(native.downloadUpdate.mock.callCount(), 0);
   native.downloadUpdate.mock.mockImplementation(async () => { native.emit('download-progress', { percent: 42, transferred: 42, total: 100, bytesPerSecond: 3 }); });
   await u.download(); assert.equal(u.getState().progress.percent, 42); assert.equal((await u.check()).status, 'downloading');
   await assert.rejects(u.install()); native.emit('update-downloaded', info); assert.equal((await u.check()).status, 'downloaded');
   const installing = u.install(); await assert.rejects(u.install()); assert.equal(native.quitAndInstall.mock.callCount(), 0);
-  finishCleanup(); await installing; assert.deepEqual(native.quitAndInstall.mock.calls[0].arguments, [false, true]);
+  finishCleanup(); await installing; assert.deepEqual(native.quitAndInstall.mock.calls[0].arguments, [true, true]);
   assert.ok(states.includes('downloading') && states.includes('downloaded')); assert.equal(u.getState().releaseNotes, 'Fix');
 });
