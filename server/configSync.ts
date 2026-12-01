@@ -8,8 +8,6 @@ import type { AppType, ConfigDiffPreview, GptFastConfig, LiveCliState, ModelRout
 import { apps, canonicalApp, type SwitchDb } from './db.js';
 import { conflict, isRecord, normalizeV1Base, notApplied, now, own, redactRecognizable, secretField, stripV1, stripV1Beta } from './common.js';
 import { CLAUDE_DESKTOP_PROFILE_ID, CLAUDE_DESKTOP_PROFILE_NAME, cliPaths, commitFiles, desktopConfigText, jsonText, managedText, parseJson, readBackupPlan, textFile, type Plan } from './configFiles.js';
-import { checkUserKeyDestinations, planTouchesMcp } from './subagentHarnesses.js';
-import { readAstraUserEnvKey } from './subagentEnvironment.js';
 import { astraDedicatedModels, codexConfigTier, effectiveSpeedMode, fallbackCodexModels as fallbackModels, fastModel, missingUltraFastMessage, parseVirtualSpeedModel, resolveAstraOnlyProvider, resolveUltraFastProvider, speedMenuModels } from './fastMode.js';
 import { parseToml, redactToml, replaceTomlSubtree, updateTomlFields } from './surgicalToml.js';
 
@@ -186,16 +184,6 @@ function hasInteractiveAuth(doc: Record<string, any>) {
 }
 export function restoreBackup(db: SwitchDb, id: string): SystemApplyResult {
   const { plan, entry } = readBackupPlan(db, id), authPath = cliPaths().auth;
-  const sub = plan.subagent;
-  if (process.platform === 'win32' && (sub?.userKey !== undefined || planTouchesMcp(plan))) {
-    // A snapshot can restore a user key, or just restore an MCP entry that inherits the current one.
-    const writesKey = sub?.userKey !== undefined, key = writesKey ? sub.userKey : readAstraUserEnvKey();
-    if (key) {
-      const source = writesKey ? sub.config : db.state('subagent');
-      const bound = source.apiKey === key || (!source.apiKey && source.keySource === 'user-env');
-      checkUserKeyDestinations(bound ? source.baseUrl : null, plan, writesKey);
-    }
-  }
   if (plan.has(authPath)) {
     const text = textFile(authPath);
     let auth: Record<string, any> | undefined;
@@ -378,7 +366,7 @@ export function getLiveCliStates(providers: Provider[], proxy?: ProxyStatus, app
         s.baseUrl = state.base ?? null; s.model = state.model ?? null; key = state.key;
         if (state.warning) s.warnings.push(state.warning);
       } else if (appType === 'deepseek-harness') {
-        s.detected ||= fs.existsSync(path.dirname(f.dshGlobalPatch));
+        s.detected ||= fs.existsSync(path.dirname(f.dshCredentials));
         const state = readDshState(f); s.baseUrl = state.base; s.model = state.model; key = state.key; api = state.api;
       } else {
         const t = parseToml(textFile(f.codex) ?? ''), custom = own(own(t.model_providers)[String(t.model_provider || 'custom')]);

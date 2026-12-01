@@ -8,11 +8,11 @@ import { directDownloadTargets, type ApplyDirectDownloadRequest, type ApplyDirec
   type DirectDownloadDiffPreview, type DirectDownloadStatus, type DirectDownloadTarget as Id, type DirectDownloadTestRequest,
   type DirectDownloadTestResult, type RemoveDirectDownloadRequest } from '../shared/types.js';
 import { bad, conflict, elapsed, getUserHome, now, redactRecognizable } from './common.js';
-import { cliPaths, commitFiles, directDownloadPaths, jsonText, managedBytes, managedText, parseJson, subagentPaths, type Plan } from './configFiles.js';
+import { cliPaths, commitFiles, directDownloadPaths, jsonText, managedBytes, managedText, parseJson, type Plan } from './configFiles.js';
 import type { SwitchDb } from './db.js';
 import { directDownloadBlock, downloadRouteArgs, editDirectDownloadBlock, effectiveDownloadRoute, renderDirectDownloadRule } from './directDownloadRules.js';
 import { bundledDirectFile, childEnv, routeInfo } from './directFiles.js';
-import { detectPython } from './subagentPython.js';
+import { detectPython } from './pythonEnv.js';
 import { isLoopbackUrl } from './upstreamTransport.js';
 import { testDirectDownload as testInput } from './validation.js';
 
@@ -23,24 +23,20 @@ function perTarget<T>(value: (id: Id) => T): Record<Id, T> {
   return Object.fromEntries(directDownloadTargets.map(id => [id, value(id)])) as Record<Id, T>;
 }
 function targetFiles() {
-  const cli = cliPaths(), sub = subagentPaths(), dd = directDownloadPaths();
-  const files: Record<Id, string> = { codex: cli.codexPrompt, 'claude-code': cli.claudePrompt, 'gemini-cli': sub.geminiRules,
-    antigravity: dd.antigravityRules, 'deepseek-harness': cli.dshRules, windsurf: sub.windsurfRules, opencode: sub.opencodeRules, cline: dd.clineRules };
+  const cli = cliPaths(), dd = directDownloadPaths();
+  const files: Record<Id, string> = { codex: cli.codexPrompt, 'claude-code': cli.claudePrompt, 'gemini-cli': dd.geminiRules,
+    antigravity: dd.antigravityRules, 'deepseek-harness': cli.dshRules, windsurf: dd.windsurfRules, opencode: dd.opencodeRules, cline: dd.clineRules };
   return perTarget(id => ({ path: files[id], src: managedText(files[id]) }));
 }
 function liveTargets(files: ReturnType<typeof targetFiles>) {
-  const sub = subagentPaths();
+  const home = getUserHome();
   return perTarget(id => {
     const { path: file, src } = files[id];
-    const root = id === 'antigravity' ? path.join(getUserHome(), '.gemini', 'config') : id === 'windsurf' ? path.dirname(sub.windsurfMcp)
-      : id === 'cline' ? path.join(getUserHome(), '.cline') : path.dirname(file);
+    const root = id === 'antigravity' ? path.join(home, '.gemini', 'config') : id === 'windsurf' ? path.join(home, '.codeium', 'windsurf')
+      : id === 'cline' ? path.join(home, '.cline') : path.dirname(file);
     return { id, name: names[id], path: file, exists: src !== null, detected: src !== null || fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory() === true,
-      injected: directDownloadBlock(src ?? '') !== null || (id === 'antigravity' && directDownloadBlock(managedText(sub.pluginRules) ?? '') !== null) };
+      injected: directDownloadBlock(src ?? '') !== null };
   });
-}
-function stripLegacyDownloadRule(plan: Plan) {
-  const file = subagentPaths().pluginRules, src = managedText(file);
-  if (src && directDownloadBlock(src)) plan.set(file, editDirectDownloadBlock(src, null));
 }
 const pluginRule = './rules/AGENTS.md';
 const pluginManifest = { name: 'phuket-direct-download', version: '1.0.0', displayName: 'Phuket Direct Download', rules: [pluginRule] };
@@ -56,12 +52,11 @@ function registerPlugin(plan: Plan, file: string, install: boolean) {
   } else if (src === jsonText(pluginManifest)) plan.set(file, null);
   else if (manifest.rules.includes(pluginRule)) plan.set(file, jsonText({ ...manifest, rules: manifest.rules.filter(r => r !== pluginRule) }));
 }
-const pythonFor = (db: SwitchDb) => detectPython(db.state('subagent').pythonPath);
 function rule(db: SwitchDb, config: DirectDownloadConfig, python: ReturnType<typeof detectPython>) {
   return renderDirectDownloadRule(config, directDownloadPaths(), effectiveDownloadRoute(config, db.state('directBypass')), python.meetsMinimum ? python.executable : null);
 }
 export function getDirectDownloadStatus(db: SwitchDb): DirectDownloadStatus {
-  const config = db.state('directDownload'), f = directDownloadPaths(), python = pythonFor(db);
+  const config = db.state('directDownload'), f = directDownloadPaths(), python = detectPython();
   return { config, python, runtimeDir: f.dir, scriptPath: f.script, cmdPath: f.cmd,
     scriptInstalled: runtimeKeys.every(key => managedBytes(f[key]) !== null), liveTargets: liveTargets(targetFiles()), previewMarkdown: rule(db, config, python), updatedAt: now() };
 }
@@ -76,7 +71,7 @@ export function renderDownloadLauncher(executable: string | null, script: string
   return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"${exe.replaceAll('%', '%%')}" -I -S -B -u "%~dp0direct_download.py" %*\r\n`;
 }
 function installPlan(db: SwitchDb, req: ApplyDirectDownloadRequest, preview: boolean) {
-  const python = pythonFor(db), { targets, ...settings } = req;
+  const python = detectPython(), { targets, ...settings } = req;
   if (!preview && (!python.meetsMinimum || !python.executable)) throw bad('Python 3.10 or later is required to deploy the downloader.');
   const files = targetFiles(), live = liveTargets(files), f = directDownloadPaths(), plan: Plan = new Map();
   const config = { ...db.state('directDownload'), ...settings, enabled: true, targets: perTarget(id => targets.includes(id) || live[id].injected) };
@@ -84,7 +79,7 @@ function installPlan(db: SwitchDb, req: ApplyDirectDownloadRequest, preview: boo
   // Interface and path strings also appear in the block. Verify the delimiters before any commit.
   if (directDownloadBlock(block) !== block) throw bad('Invalid generated rule markers.');
   for (const id of targets) {
-    if (id === 'antigravity') { stripLegacyDownloadRule(plan); registerPlugin(plan, f.antigravityPluginManifest, true); }
+    if (id === 'antigravity') registerPlugin(plan, f.antigravityPluginManifest, true);
     const after = editDirectDownloadBlock(files[id].src ?? '', block);
     if (id === 'windsurf' && after.length > 12000) throw conflict('Windsurf global rules would exceed 12,000 characters; shorten the instructions or the existing file.');
     plan.set(files[id].path, after);
@@ -94,7 +89,7 @@ function installPlan(db: SwitchDb, req: ApplyDirectDownloadRequest, preview: boo
 }
 function previewText(db: SwitchDb) {
   const session = db.state('phuketSession');
-  const keys = [db.state('imagePrompt').apiKey, db.state('subagent').apiKey, session?.token, session?.refreshToken,
+  const keys = [db.state('imagePrompt').apiKey, session?.token, session?.refreshToken,
     ...db.providers().map(p => p.apiKey)].filter((s): s is string => !!s).sort((a, b) => b.length-a.length);
   return (file: string, data: string | Buffer | null) => data === null ? null : file.endsWith('.py')
     ? `# Python script; ${Buffer.byteLength(data)} bytes; SHA-256 ${createHash('sha256').update(data).digest('hex')}`
@@ -122,7 +117,6 @@ export function applyDirectDownload(db: SwitchDb, req: ApplyDirectDownloadReques
 export function removeDirectDownload(db: SwitchDb, req: RemoveDirectDownloadRequest) {
   const files = targetFiles(), live = liveTargets(files), f = directDownloadPaths(), plan: Plan = new Map();
   for (const id of req.targets) {
-    if (id === 'antigravity') stripLegacyDownloadRule(plan);
     const src = files[id].src;
     if (src === null || !directDownloadBlock(src)) continue;
     const rest = editDirectDownloadBlock(src, null), empty = !rest.trim();
@@ -139,7 +133,7 @@ const selfCheck = z.object({ ok: z.literal(true), version: z.string().max(64).re
 const httpInfo = z.object({ ok: z.literal(true), finalUrl: testInput.shape.url.unwrap(), filename: z.string().max(255).optional(),
   totalSize: z.int().nonnegative().nullable().optional(), acceptRanges: z.boolean().optional(), contentType: z.string().max(4096).nullish(), route: routeInfo.nullish() });
 export async function testDirectDownload(db: SwitchDb, req: DirectDownloadTestRequest): Promise<DirectDownloadTestResult> {
-  const start = performance.now(), python = pythonFor(db), exe = python.executable;
+  const start = performance.now(), python = detectPython(), exe = python.executable;
   const result: DirectDownloadTestResult = { ok: false, latencyMs: 0, pythonExecutable: exe, pythonVersion: python.version, scriptVersion: null, capabilities: [], testedAt: now() };
   if (!python.meetsMinimum || !exe) result.error = 'Python 3.10 or later is required.';
   else try {

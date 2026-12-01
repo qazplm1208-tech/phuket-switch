@@ -119,7 +119,7 @@ export function Choices<T extends string>({
   className = '',
 }: {
   label: string;
-  items: ReadonlyArray<readonly [T, string]>;
+  items: ReadonlyArray<readonly [T, ReactNode]>;
   value: string;
   change: (v: T) => void;
   tabs?: boolean;
@@ -243,12 +243,18 @@ export function Modal({
   children,
   wide,
   busy = false,
+  eyebrow,
+  className = '',
+  footer,
 }: {
   title: string;
   close: () => void;
   children: ReactNode;
   wide?: boolean;
   busy?: boolean;
+  eyebrow?: string;
+  className?: string;
+  footer?: ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null),
     id = useId();
@@ -264,7 +270,7 @@ export function Modal({
   return createPortal(
     <dialog
       ref={ref}
-      className={`modal ${wide ? 'wide' : ''}`}
+      className={`modal ${wide ? 'wide' : ''} ${className}`}
       aria-labelledby={id}
       onCancel={(e) => {
         e.preventDefault();
@@ -277,10 +283,11 @@ export function Modal({
       }}
     >
       <header className="modal-head">
-        <h2 id={id}>{title}</h2>
+        <div>{eyebrow && <div className="eyebrow">{eyebrow}</div>}<h2 id={id}>{title}</h2></div>
         <IconBtn icon={X} label="关闭" disabled={busy} onClick={close} />
       </header>
       <div className="modal-body">{children}</div>
+      {footer && <footer className="modal-footer">{footer}</footer>}
     </dialog>,
     document.body,
   );

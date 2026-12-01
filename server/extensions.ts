@@ -3,11 +3,9 @@ import path from 'node:path';
 import type { AppType, McpServerItem, McpTarget, McpTransport, SkillItem, UpsertMcpRequest } from '../shared/types.js';
 import type { SwitchDb } from './db.js';
 import { bad, conflict, getUserHome, isRecord, missing, own, secretField } from './common.js';
-import { cliPaths, commitFiles, jsonText, parseJson, textFile } from './configFiles.js';
+import { cliPaths, commitFiles, jsonText, managedText, parseJson, textFile } from './configFiles.js';
 import { parseToml, replaceTomlSubtree } from './surgicalToml.js';
-import { editSubagentBlock, subagentBlock } from './subagentRules.js';
 import { directDownloadBlock, editDirectDownloadBlock } from './directDownloadRules.js';
-import { managedText } from './configFiles.js';
 import { hasImagePromptBlock, mergeImagePromptBlock, renderImagePromptBlock } from './imagePrompt.js';
 
 const mask = '[REDACTED]';
@@ -57,9 +55,8 @@ export function applyPrompt(db: SwitchDb, id: string) {
     ? mergeImagePromptBlock(p.content, renderImagePromptBlock(img))
     : p.content;
   const file = p.appType === 'claude' ? f.claudePrompt : f.codexPrompt;
-  const src = managedText(file) ?? '', sub = subagentBlock(src), download = directDownloadBlock(src);
-  const withSubagent = sub ? editSubagentBlock(content, sub) : content;
-  const result = commitFiles(db, p.appType, 'Apply prompt preset', new Map([[file, download ? editDirectDownloadBlock(withSubagent, download) : withSubagent]])); db.enablePrompt(p); return result;
+  const download = directDownloadBlock(managedText(file) ?? '');
+  const result = commitFiles(db, p.appType, 'Apply prompt preset', new Map([[file, download ? editDirectDownloadBlock(content, download) : content]])); db.enablePrompt(p); return result;
 }
 function frontmatter(content: string) {
   const block = /^\uFEFF?---\s*\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content)?.[1] ?? '';

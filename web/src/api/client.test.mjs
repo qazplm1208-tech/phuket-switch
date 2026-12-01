@@ -45,22 +45,6 @@ test('transport encodes path segments, preserves wire names and omits NoBody', a
   assert.ok(seen.every((v) => !new Headers(v.headers).has('Authorization')));
 });
 
-test('harness reads use queries; clearing selects exactly one team in the JSON body', async (t) => {
-  const seen = [];
-  t.mock.method(globalThis, 'fetch', async (url, init) => {
-    seen.push([init.method, url, init.body]);
-    return init.method === 'DELETE' ? new Response(null, { status: 204 }) : Response.json({});
-  });
-  await api.harnessBus({ teamId: 'release' });
-  await api.harnessWorklogs({ teamId: 'release', agentId: 'backend-api-dev', limit: 15 });
-  assert.equal(await api.clearHarnessBus({ teamId: 'release' }), undefined);
-  assert.deepEqual(seen, [
-    ['GET', '/api/harness/bus?teamId=release', undefined],
-    ['GET', '/api/harness/worklogs?teamId=release&agentId=backend-api-dev&limit=15', undefined],
-    ['DELETE', '/api/harness/bus', JSON.stringify({ teamId: 'release' })],
-  ]);
-});
-
 test('non-success responses expose ApiErrorResponse status, code and message', async (t) => {
   t.mock.method(globalThis, 'fetch', async () =>
     Response.json({ error: { code: 'LOGIN_REQUIRED', message: '请登录' } }, { status: 401 }),

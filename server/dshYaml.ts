@@ -49,9 +49,7 @@ export function redactDshYaml(text: string, kind: 'credentials' | 'patch'): stri
     if (Array.isArray(value)) return value.map(v => visit(v, privateTree));
     if (isDshMap(value)) return Object.fromEntries(Object.entries(value).map(([k, v]) => {
       if (privateTree || (kind === 'credentials' && (k === 'records' || k === 'refs'))) return [k, visit(v, true)];
-      const budget = ['ASTRA_MAX_CONTEXT_TOKENS', 'ASTRA_COMPACT_TRIGGER_TOKENS'].includes(k) &&
-        (typeof v === 'number' || typeof v === 'string') && /^\d{1,7}$/.test(String(v));
-      return [k, !budget && (secretField(k) || /headers/i.test(k)) ? '[REDACTED]' : visit(v)];
+      return [k, secretField(k) || /headers/i.test(k) ? '[REDACTED]' : visit(v)];
     }));
     if (privateTree) return '[REDACTED]';
     if (value instanceof DshJsExpr) return new DshJsExpr(redactRecognizable(value.source));

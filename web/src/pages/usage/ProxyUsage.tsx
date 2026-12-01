@@ -30,8 +30,10 @@ function ProxyReport({ rows }: { rows: ProxyRequestLog[] }) {
   const all = summarize(rows), ttft = mean(rows.map(l => l.ttftMs));
   // Cache reads are a subset of input. Only paired counters belong in either side of the ratio.
   let cacheInput = 0, cacheReads = 0, cacheReports = 0;
-  const groups = new Map<string, ProxyRequestLog[]>();
+  const groups = new Map<string, ProxyRequestLog[]>(), clients = new Map<string, number>();
   for (const l of rows) {
+    const client = clientOf(l);
+    clients.set(client, (clients.get(client) ?? 0) + 1);
     if (l.cachedTokens != null && l.inputTokens != null && l.inputTokens > 0) {
       cacheInput += l.inputTokens; cacheReads += Math.min(l.cachedTokens, l.inputTokens); cacheReports++;
     }
@@ -50,6 +52,13 @@ function ProxyReport({ rows }: { rows: ProxyRequestLog[] }) {
         <Metric label="缓存命中率" value={pct(cacheInput ? 100 * cacheReads / cacheInput : null)} detail={`已上报 ${num(cacheReports)} 次`} />
         <Metric label="平均延迟" value={ms(all.latency)} detail={`平均首字延迟 (TTFT) ${ms(ttft)}`} />
       </div>
+      {clients.size > 0 && <section className="stack">
+        <Section title="客户端请求分布" />
+        <ul className="usage-distribution">{[...clients].sort((a, b) => b[1] - a[1]).map(([client, count]) => (
+          <li key={client}><span>{client}</span><progress aria-label={`${client} 请求占比`} max={rows.length} value={count} />
+            <code>{num(count)} 次 · {pct(100 * count / rows.length)}</code></li>
+        ))}</ul>
+      </section>}
       <section className="stack">
         <Section title="按模型与客户端汇总" count={groups.size} />
         {groups.size ? (

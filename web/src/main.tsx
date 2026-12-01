@@ -7,6 +7,7 @@ import { StudioProvider } from './lib/studio';
 import './index.css';
 import './styles.css';
 import './views.css';
+import './styles/workbench.css';
 import './responsive.css';
 class FaultBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
   override state = { failed: false };

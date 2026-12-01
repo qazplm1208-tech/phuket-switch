@@ -8,12 +8,11 @@ import path from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
 import { directDownloadTargets as ids, type DirectDownloadDiffPreview, type DirectDownloadStatus, type DirectDownloadTestResult } from '../shared/types.js';
 import { createManagementApp, createRuntime } from './app.js';
-import { cliPaths, directDownloadPaths, managedText, subagentPaths } from './configFiles.js';
+import { cliPaths, directDownloadPaths, managedText } from './configFiles.js';
 import { DIRECT_DOWNLOAD_END as end, DIRECT_DOWNLOAD_START as start, directDownloadBlock, renderDirectDownloadRule } from './directDownloadRules.js';
 import { renderDownloadLauncher } from './directDownloadManager.js';
 import { bundledDirectFile } from './directFiles.js';
 import { IMAGE_PROMPT_START, IMAGE_PROMPT_END } from './imagePrompt.js';
-import { SUBAGENT_END, SUBAGENT_START } from './subagentRules.js';
 
 let runtime: ReturnType<typeof createRuntime>, root: string, home: string, base: string, servers: http.Server[], saved: NodeJS.ProcessEnv;
 const read = (p: string) => fs.readFileSync(p, 'utf8');
@@ -25,7 +24,7 @@ async function listen(handler: http.RequestListener) {
 }
 beforeEach(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'phuket-dl-')); home = path.join(root, 'user home'); fs.mkdirSync(home);
-  saved = { PHUKET_SWITCH_HOME: process.env.PHUKET_SWITCH_HOME, PHUKET_SWITCH_USER_HOME: process.env.PHUKET_SWITCH_USER_HOME };
+  saved = { PHUKET_SWITCH_HOME: process.env.PHUKET_SWITCH_HOME, PHUKET_SWITCH_USER_HOME: process.env.PHUKET_SWITCH_USER_HOME, PHUKET_SWITCH_PYTHON: process.env.PHUKET_SWITCH_PYTHON };
   Object.assign(process.env, { PHUKET_SWITCH_HOME: path.join(root, 'db'), PHUKET_SWITCH_USER_HOME: home });
   servers = []; runtime = createRuntime(); base = (await listen(createManagementApp(root, runtime))) + '/api/';
 });
@@ -109,7 +108,7 @@ test('defaults, target detection, summarized preview and validation have no pers
 
 test('apply deploys five exact runtime files and preserves notes and other marker blocks for all eight targets', async () => {
   const before: DirectDownloadStatus = await dd(), f = directDownloadPaths();
-  const original = `Personal $& notes\r\n${SUBAGENT_START}\r\nsub\r\n${SUBAGENT_END}\r\n${IMAGE_PROMPT_START}\r\nimg\r\n${IMAGE_PROMPT_END}\r\n`;
+  const original = `Personal $& notes\r\n${IMAGE_PROMPT_START}\r\nimg\r\n${IMAGE_PROMPT_END}\r\n`;
   for (const t of Object.values(before.liveTargets)) write(t.path, original);
   const { status, system } = await dd('/apply', req); assert.equal(system.applied, true); assert.equal(system.changedPaths.length, ids.length + 6);
   assert.equal(runtime.db.backups(system.backupId)[0].reason, 'Apply direct downloader'); assert.ok(status.scriptInstalled && status.config.enabled);
@@ -128,62 +127,38 @@ test('apply deploys five exact runtime files and preserves notes and other marke
   assert.ok(read(cliPaths().claudePrompt).includes('--bt-info')); assert.ok(read(cliPaths().codexPrompt).includes('--system-route'));
 });
 
-test('DeepSeek Harness subagent and direct download coexist in AGENTS.md and restore independently', async () => {
+test('DeepSeek Harness download rules preserve personal policy and restore a backup without the newer target flag', async () => {
   const f = cliPaths(), targets = ['deepseek-harness'], original = '# Personal policy\r\n';
   write(f.dshRules, original);
-  await api('subagent/apply', { targets, keyStorage: 'mcp-env', apiKey: 'fixture' });
-  const sub = read(f.dshRules);
   const result = await dd('/apply', { targets }); assert.ok(result.status.liveTargets[targets[0]].injected);
-  assert.ok(read(f.dshRules).includes(SUBAGENT_START)); assert.ok(directDownloadBlock(read(f.dshRules)));
+  assert.ok(read(f.dshRules).startsWith(original)); assert.ok(directDownloadBlock(read(f.dshRules)));
   const backup = path.join(process.env.PHUKET_SWITCH_HOME!, 'backups', result.system.backupId, 'direct-download.json');
   const old = JSON.parse(read(backup)); delete old.config.targets['deepseek-harness']; write(backup, JSON.stringify(old));
-  await api(`backups/${result.system.backupId}/restore`, {}); assert.equal(read(f.dshRules), sub);
+  await api(`backups/${result.system.backupId}/restore`, {}); assert.equal(read(f.dshRules), original);
   assert.equal(runtime.db.state('directDownload').targets['deepseek-harness'], false);
-  await dd('/apply', { targets }); await api('subagent/remove', { targets });
-  assert.ok(directDownloadBlock(read(f.dshRules))); assert.ok(!read(f.dshRules).includes(SUBAGENT_START));
-  await dd('/remove', { targets }); assert.equal(read(f.dshRules), original);
+  await dd('/apply', { targets }); await dd('/remove', { targets }); assert.equal(read(f.dshRules), original);
 });
 
-test('Antigravity downloader is registered standalone; subagent rule toggles and removal cannot unlink it', async () => {
-  const f = directDownloadPaths(), sub = subagentPaths(), targets = ['antigravity'];
+test('Antigravity downloader registers and removes its standalone plugin without modifying other plugins', async () => {
+  const f = directDownloadPaths(), targets = ['antigravity'];
+  const other = path.join(path.dirname(path.dirname(f.antigravityPluginManifest)), 'other-plugin', 'rules', 'AGENTS.md');
+  write(other, 'Unrelated plugin rules\n');
   const { status } = await dd('/apply', { targets });
-  const manifest = read(f.antigravityPluginManifest), rules = read(f.antigravityRules), m = JSON.parse(manifest);
-  assert.equal(m.name, 'phuket-direct-download'); assert.deepEqual(m.rules, ['./rules/AGENTS.md']);
-  assert.equal(path.resolve(path.dirname(f.antigravityPluginManifest), m.rules[0]), status.liveTargets.antigravity.path);
-  assert.ok(rules.includes(`${process.platform === 'win32' ? '& ' : ''}"${status.python.executable}" -u "${f.script}"`));
-  assert.equal(fs.existsSync(sub.pluginManifest), false); assert.equal(fs.existsSync(sub.pluginRules), false);
-  for (const writeRules of [true, false]) await api('subagent/apply', { targets, keyStorage: 'mcp-env', apiKey: 'fixture', writeRules });
-  await api('subagent/remove', { targets }); assert.equal(fs.existsSync(sub.pluginManifest), false);
-  assert.equal(read(f.antigravityPluginManifest), manifest); assert.equal(read(f.antigravityRules), rules);
-  await api('subagent/apply', { targets, keyStorage: 'mcp-env', apiKey: 'fixture' });
-  const other = [sub.pluginManifest, sub.pluginRules, sub.pluginMcp, sub.pluginSkill].map(read);
+  const manifest = JSON.parse(read(f.antigravityPluginManifest));
+  assert.equal(manifest.name, 'phuket-direct-download'); assert.deepEqual(manifest.rules, ['./rules/AGENTS.md']);
+  assert.equal(path.resolve(path.dirname(f.antigravityPluginManifest), manifest.rules[0]), status.liveTargets.antigravity.path);
+  assert.ok(read(f.antigravityRules).includes(`${process.platform === 'win32' ? '& ' : ''}"${status.python.executable}" -u "${f.script}"`));
   await dd('/remove', { targets }); assert.equal(fs.existsSync(f.antigravityPluginManifest), false); assert.equal(fs.existsSync(f.antigravityRules), false);
-  assert.deepEqual([sub.pluginManifest, sub.pluginRules, sub.pluginMcp, sub.pluginSkill].map(read), other);
-});
-
-test('legacy Antigravity download rule migrates only on explicit selection and is restorable', async () => {
-  const sub = subagentPaths(), f = directDownloadPaths(), notes = `personal notes\r\n${SUBAGENT_START}\r\nkeep\r\n${SUBAGENT_END}\r\n`;
-  const legacy = notes + `\r\n${start}\r\nlegacy command\r\n${end}\r\n`, manifest = '{"name":"gpt-astra-subagent","rules":["./rules/AGENTS.md"],"other":true}';
-  write(sub.pluginRules, legacy); write(sub.pluginManifest, manifest);
-  assert.equal((await dd()).liveTargets.antigravity.injected, true);
-  await dd('/apply', { targets: ['codex'] }); assert.equal(read(sub.pluginRules), legacy);
-  const params = { targets: ['antigravity'] }, preview = await dd('/preview-diff', params);
-  assert.ok(preview.files.some((v: { path: string }) => v.path === sub.pluginRules)); assert.equal(read(sub.pluginRules), legacy);
-  const { system } = await dd('/apply', params);
-  assert.equal(directDownloadBlock(read(sub.pluginRules)), null); assert.ok(read(sub.pluginRules).startsWith(notes)); assert.equal(read(sub.pluginManifest), manifest);
-  await api(`backups/${system.backupId}/restore`, {}); assert.equal(read(sub.pluginRules), legacy); assert.equal(fs.existsSync(f.antigravityPluginManifest), false);
-  await dd('/remove', params); assert.equal(directDownloadBlock(read(sub.pluginRules)), null); assert.ok(read(sub.pluginRules).startsWith(notes)); assert.equal(read(sub.pluginManifest), manifest);
+  assert.equal(read(other), 'Unrelated plugin rules\n');
 });
 
 test('applying Codex and Claude presets preserves all active managed instructions', async () => {
   runtime.db.setState('imagePrompt', { ...runtime.db.state('imagePrompt'), apiKey: 'test-value', enabled: true, targets: { claude: true, codex: true } });
-  const sub = `${SUBAGENT_START}\nkeep $&\n${SUBAGENT_END}`;
-  for (const file of [cliPaths().codexPrompt, cliPaths().claudePrompt]) write(file, sub+'\n');
   await dd('/apply', { targets: ['codex','claude-code'] });
   for (const [id,file] of [['codex',cliPaths().codexPrompt],['claude',cliPaths().claudePrompt]] as const) {
     const block = directDownloadBlock(read(file)), preset = runtime.db.createPrompt({ appType: id, name: 'preset', content: 'New prompt\n' });
     await api(`extensions/prompts/${preset.id}/apply`, {});
-    const text = read(file); assert.equal(directDownloadBlock(text), block); assert.ok(text.includes(sub) && text.includes(IMAGE_PROMPT_START) && text.startsWith('New prompt'));
+    const text = read(file); assert.equal(directDownloadBlock(text), block); assert.ok(text.includes(IMAGE_PROMPT_START) && text.startsWith('New prompt'));
   }
 });
 
@@ -200,11 +175,11 @@ test('restoring a backup restores original bytes, missing files and the previous
 test('remove is surgical and consults live unselected markers before removing shared files', async () => {
   const f = directDownloadPaths(), cli = cliPaths(); write(cli.codexPrompt, 'user notes\n');
   const applied = await dd('/apply', { targets: ['codex','cline'] }); const block = directDownloadBlock(read(f.clineRules))!;
-  write(subagentPaths().geminiRules, 'outside\n'+block+'\n'); // Simulate an existing injection not recorded in the database.
+  write(f.geminiRules, 'outside\n'+block+'\n'); // Simulate an existing injection not recorded in the database.
   const one = await dd('/remove', { targets: ['codex','cline'] }); assert.ok(one.status.config.enabled && one.status.config.targets['gemini-cli'] && one.status.scriptInstalled);
   assert.equal(read(cli.codexPrompt), 'user notes\n'); assert.equal(fs.existsSync(f.clineRules), false);
   const keep = await dd('/remove', { targets: ['gemini-cli'], removeScripts: false }); assert.equal(keep.status.config.enabled, false); assert.ok(keep.status.scriptInstalled);
-  assert.equal(read(subagentPaths().geminiRules), 'outside\n'); write(path.join(f.dir,'keep.txt'), 'not managed');
+  assert.equal(read(f.geminiRules), 'outside\n'); write(path.join(f.dir,'keep.txt'), 'not managed');
   const last = await dd('/remove', { targets: ['cline'] }); assert.equal(last.status.scriptInstalled, false); assert.deepEqual(fs.readdirSync(f.dir), ['keep.txt']);
   assert.equal(runtime.db.backups(last.system.backupId)[0].reason, 'Remove direct downloader'); assert.notEqual(last.system.backupId, applied.system.backupId);
   await api(`backups/${last.system.backupId}/restore`, {}); assert.ok((await dd()).scriptInstalled);
@@ -212,12 +187,12 @@ test('remove is surgical and consults live unselected markers before removing sh
 });
 
 test('ambiguous markers, Windsurf overflow and missing Python fail before deployment', async () => {
-  const sub = subagentPaths(), f = directDownloadPaths(), baseConfig = runtime.db.state('directDownload');
+  const f = directDownloadPaths(), codex = cliPaths().codexPrompt, baseConfig = runtime.db.state('directDownload');
   for (const text of [start, end+'\n'+start, start+start+end]) {
-    write(sub.codexRules, text); await dd('/apply', req, 409); assert.equal(read(sub.codexRules), text);
+    write(codex, text); await dd('/apply', req, 409); assert.equal(read(codex), text);
   }
-  write(sub.codexRules, 'ok'); write(sub.windsurfRules, 'x'.repeat(11990)); await dd('/preview-diff', req, 409); await dd('/apply', req, 409);
-  write(sub.windsurfRules, 'ok'); runtime.db.setState('subagent', { ...runtime.db.state('subagent'), pythonPath: path.join(home,'missing','python') });
+  write(codex, 'ok'); write(f.windsurfRules, 'x'.repeat(11990)); await dd('/preview-diff', req, 409); await dd('/apply', req, 409);
+  write(f.windsurfRules, 'ok'); process.env.PHUKET_SWITCH_PYTHON = path.join(home, 'missing', 'python');
   assert.ok((await dd('/preview-diff', req)).warnings.length); await dd('/apply', req, 400); const check = await dd('/test', {}); assert.equal(check.ok, false); assert.ok(check.error);
   assert.equal(fs.existsSync(f.dir), false); assert.deepEqual(runtime.db.backups(), []); assert.deepEqual(runtime.db.state('directDownload'), baseConfig);
 });
@@ -244,16 +219,11 @@ test('real isolated Python self-check and read-only loopback HTTP probe run agai
   fs.unlinkSync(f.torrent); const broken = await dd('/test', {}); assert.equal(broken.ok, false); assert.ok(broken.error);
 });
 
-test('follow-bypass renders the effective route and the subagent env hook changes only on explicit subagent Apply', async () => {
+test('follow-bypass previews and applies the effective download route', async () => {
   const follow = { mode: 'follow-bypass', targets: ['codex'] };
   assert.match((await dd('/preview-diff', follow)).previewMarkdown, /--system-route\b/);
-  runtime.db.setState('directBypass', { enabled: true, applyToSubagent: false, mode: 'physical-nic', interfaceName: 'Fixture NIC', dnsServers: ['192.0.2.1'] });
+  runtime.db.setState('directBypass', { enabled: true, mode: 'physical-nic', interfaceName: 'Fixture NIC', dnsServers: ['192.0.2.1'] });
   const preview = await dd('/preview-diff', follow); assert.ok(preview.previewMarkdown.includes('--interface="Fixture NIC"') && preview.previewMarkdown.includes('--dns 192.0.2.1'));
-  const sub = subagentPaths(), f = directDownloadPaths(); const params = { targets: ['claude-code'], apiKey: 'fixture-only', keyStorage: 'mcp-env' };
-  const mcp = () => JSON.parse(read(sub.claudeMcp)).mcpServers['gpt-astra-subagent'].env;
-  await api('subagent/apply', params); assert.equal(mcp().ASTRA_DIRECT_DOWNLOAD_SCRIPT, undefined);
-  await dd('/apply', follow); assert.equal(mcp().ASTRA_DIRECT_DOWNLOAD_SCRIPT, undefined);
-  await api('subagent/apply', params); assert.equal(mcp().ASTRA_DIRECT_DOWNLOAD_SCRIPT, f.script);
-  await dd('/remove', { targets: ['codex'] }); assert.equal(mcp().ASTRA_DIRECT_DOWNLOAD_SCRIPT, f.script);
-  await api('subagent/apply', params); assert.equal(mcp().ASTRA_DIRECT_DOWNLOAD_SCRIPT, undefined);
+  await dd('/apply', follow);
+  assert.equal(directDownloadBlock(read(cliPaths().codexPrompt))?.replaceAll('\r\n','\n'), preview.previewMarkdown);
 });

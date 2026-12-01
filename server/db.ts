@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite';
-import { DEFAULT_GPT_FAST_CONFIG, DEFAULT_HARNESS_DISPATCH, DEFAULT_HARNESS_POLICIES, DEFAULT_PROXY_SETTINGS, PHUKET_BASE_URL, PHUKET_GPT_BASE_URL } from '../shared/constants.js';
+import { DEFAULT_GPT_FAST_CONFIG, DEFAULT_PROXY_SETTINGS, PHUKET_BASE_URL, PHUKET_GPT_BASE_URL } from '../shared/constants.js';
 import type { DirectBypassConfig, AppSettings, AppType, ConfigBackupItem, CreatePromptRequest, CreateProviderRequest, GptFastConfig, ImagePromptConfig, ModelRouteRule, PhuketAccount, PromptPreset, Provider, ProviderView, ProxyRequestLog, ProxySettings, ProxyTakeoverState, UpdatePromptRequest, UpdateProviderRequest } from '../shared/types.js';
-import { directDownloadTargets, subagentHarnessIds, type DirectDownloadConfig, type HarnessConfig, type SubagentConfig, type SubagentProfile } from '../shared/types.js';
+import { directDownloadTargets, type DirectDownloadConfig } from '../shared/types.js';
 import { assertNotCcSwitch, conflict, getDataDir, missing, now } from './common.js';
 export { getDataDir } from './common.js';
 
@@ -19,8 +19,6 @@ export const apps = ['claude', 'codex', 'gpt-native', 'claude-desktop', 'gemini'
 export const canonicalApp = (app: AppType) => app === 'claude-desktop' ? 'claude' : app;
 /** Private local state, not a management response DTO. Older sessions contain only token and account. */
 export interface PhuketSession { token: string; refreshToken?: string; expiresAt?: number; account: PhuketAccount }
-export type StoredSubagentProfile = SubagentProfile & { apiKey: string };
-export type StoredSubagentConfig = Omit<SubagentConfig, 'profiles'> & { apiKey: string; profiles: StoredSubagentProfile[] };
 interface State {
   modelRoutes: ModelRouteRule[];
   fastMode: GptFastConfig;
@@ -34,27 +32,18 @@ interface State {
   antigravityModelBindings: Record<string, string>;
   codexIncludeRoutedModels: boolean;
   codexCatalogRouteSlugs: string[];
-  subagent: StoredSubagentConfig;
-  harness: HarnessConfig;
   imagePrompt: ImagePromptConfig & { apiKey: string };
 }
 const defaults: State = {
   modelRoutes: [],
   fastMode: DEFAULT_GPT_FAST_CONFIG,
-  settings: { theme: 'system', language: 'zh-CN', backupBeforeSwitch: true, autoCheckUpdates: true, defaultGptFastConfig: DEFAULT_GPT_FAST_CONFIG },
-  directBypass: { enabled: false, mode: 'physical-nic', interfaceName: '', dnsServers: [], applyToSubagent: true },
+  settings: { theme: 'system', language: 'zh-CN', backupBeforeSwitch: true, autoCheckUpdates: true, seenTutorialVersion: '', defaultGptFastConfig: DEFAULT_GPT_FAST_CONFIG },
+  directBypass: { enabled: false, mode: 'physical-nic', interfaceName: '', dnsServers: [] },
   directDownload: { enabled: false, mode: 'physical-nic', interfaceName: '', dnsServers: [], connections: 4, retries: 5, maxRate: '', resume: true, enableTorrent: true,
     targets: Object.fromEntries(directDownloadTargets.map(id => [id, false])) as DirectDownloadConfig['targets'] },
   proxySettings: DEFAULT_PROXY_SETTINGS,
   proxyTakeover: { claude: false, codex: false, 'gpt-native': false, 'claude-desktop': false, gemini: false, antigravity: false, 'deepseek-harness': false },
   phuketSession: null, proxyOriginalConfigs: {}, antigravityModelBindings: {}, codexIncludeRoutedModels: false, codexCatalogRouteSlugs: [],
-  subagent: { profiles: [], apiKey: '', keySource: 'manual', providerId: null, groupId: null, groupName: '', keyId: null, keyName: '', maskedKey: '',
-    model: 'gpt-6.2-astra', protocol: 'openai-responses', baseUrl: PHUKET_GPT_BASE_URL, reasoningEffort: 'max', defaultMode: 'edit', maxContextTokens: 272000,
-    enableChunkCompaction: true, compactTriggerPct: 88, compactKeepRecentGroups: 2,
-    allowModelOverride: true, keyStorage: process.platform === 'win32' ? 'user-env' : 'mcp-env', writeRules: true,
-    targets: Object.fromEntries(subagentHarnessIds.map(id => [id, false])) as SubagentConfig['targets'], updatedAt: null },
-  harness: { ...DEFAULT_HARNESS_DISPATCH, ...DEFAULT_HARNESS_POLICIES, preview: true, enabled: false, strictAntiChatter: true, maxPeerMessagesPerTurn: 4, maxMessagesPerPair: 3, allowAutoWakePeer: true,
-    defaultWorkspace: '', teamInstructions: '', writeRules: true, agents: [], targets: Object.fromEntries(subagentHarnessIds.map(id => [id, false])) as HarnessConfig['targets'], updatedAt: null },
   imagePrompt: { enabled: false, groupId: 32, groupName: '生图-image', baseUrl: PHUKET_GPT_BASE_URL, defaultModel: 'gpt-image-2', models: [], keyId: null, keyName: '', apiKey: '', maskedKey: '', targets: { codex: true, claude: false }, updatedAt: null },
 };
 const columns = {
@@ -88,25 +77,9 @@ function migratePhuketBaseUrls(sql: DatabaseSync) {
     const migrated = migratedPhuketBaseUrl(baseUrl);
     if (migrated !== undefined) setProvider.run(migrated, id);
   }
-  const setConfig = sql.prepare('UPDATE kv_state SET value=json_set(value,?,?) WHERE key=?');
-  const configs = sql.prepare(`SELECT key,json_extract(value,'$.baseUrl') AS baseUrl FROM kv_state
-    WHERE key IN ('imagePrompt','subagent') AND json_valid(value)`);
-  for (const { key, baseUrl } of configs.all()) {
-    const migrated = migratedPhuketBaseUrl(baseUrl);
-    if (migrated !== undefined) setConfig.run('$.baseUrl', migrated, key);
-  }
-  const profiles = sql.prepare(`SELECT p.key AS idx,json_extract(p.value,'$.baseUrl') AS baseUrl
-    FROM kv_state s,json_each(s.value,'$.profiles') p WHERE s.key='subagent' AND json_valid(s.value)
-    AND json_type(s.value,'$.profiles')='array' AND p.type='object'`);
-  for (const { idx, baseUrl } of profiles.all()) {
-    const migrated = migratedPhuketBaseUrl(baseUrl);
-    if (migrated !== undefined) setConfig.run(`$.profiles[${idx}].baseUrl`, migrated, 'subagent');
-  }
-}
-
-export function normalizeSubagentTargets(targets: Partial<SubagentConfig['targets']> & { 'claude-desktop'?: boolean }) {
-  const { 'claude-desktop': desktop, ...rest } = targets;
-  return { ...defaults.subagent.targets, ...rest, 'claude-code': Boolean(rest['claude-code'] || desktop), 'deepseek-harness': rest['deepseek-harness'] ?? false };
+  const image = sql.prepare("SELECT json_extract(value,'$.baseUrl') AS baseUrl FROM kv_state WHERE key='imagePrompt' AND json_valid(value)").get();
+  const migrated = migratedPhuketBaseUrl(image?.baseUrl);
+  if (migrated !== undefined) sql.prepare("UPDATE kv_state SET value=json_set(value,'$.baseUrl',?) WHERE key='imagePrompt'").run(migrated);
 }
 function migrateClientState(sql: DatabaseSync) {
   sql.exec(`UPDATE providers SET isCurrent=0 WHERE appType='claude-desktop' AND isCurrent=1
@@ -133,7 +106,7 @@ function migrateClientState(sql: DatabaseSync) {
       covered.add(r.sourceModel); return [{ ...r, sourceClient: 'claude' }];
     });
   });
-  migrate<StoredSubagentConfig>('subagent', c => ({ ...c, targets: normalizeSubagentTargets(c.targets ?? {}) }));
+  migrate<DirectBypassConfig>('directBypass', ({ enabled, mode, interfaceName, dnsServers }) => ({ enabled, mode, interfaceName, dnsServers }));
   migrate<DirectDownloadConfig>('directDownload', c => ({ ...c, targets: { ...c.targets, 'deepseek-harness': c.targets?.['deepseek-harness'] ?? false } }));
 }
 
@@ -169,9 +142,6 @@ export class SwitchDb {
   state<K extends keyof State>(key: K): State[K] {
     const stored = JSON.parse(String(this.sql.prepare('SELECT value FROM kv_state WHERE key=?').get(key)!.value));
     if (key === 'settings') return { ...defaults.settings, ...stored };
-    if (key === 'subagent') return { ...defaults.subagent, ...stored, profiles: stored.profiles ?? [], targets: { ...defaults.subagent.targets, ...stored.targets } };
-    if (key === 'harness') return { ...defaults.harness, ...stored, preview: true, agents: Array.isArray(stored?.agents) ? stored.agents : [],
-      targets: Object.fromEntries(subagentHarnessIds.map(id => [id, stored?.targets?.[id] === true])) };
     return key === 'proxyTakeover' ? { ...defaults.proxyTakeover, ...stored } : stored;
   }
   setState<K extends keyof State>(key: K, value: State[K]) { this.sql.prepare('UPDATE kv_state SET value=? WHERE key=?').run(JSON.stringify(value), key); }

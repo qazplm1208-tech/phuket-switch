@@ -1,9 +1,8 @@
 import { z } from 'zod';
 import { isIP } from 'node:net';
-import { directBypassModes, directDownloadModes, directDownloadTargets, harnessRuntimeTypes, harnessWorkspaceModes, paymentStatuses, subagentHarnessIds, subagentProtocols } from '../shared/types.js';
+import { directBypassModes, directDownloadModes, directDownloadTargets, paymentStatuses } from '../shared/types.js';
 import { apps, canonicalApp } from './db.js';
-import { DEFAULT_HARNESS_DISPATCH, DEFAULT_HARNESS_POLICIES, HARNESS_RESOURCE_ID, isDescriptiveAgentId, MODEL_SLUG, MAX_SUBAGENT_CONTEXT_TOKENS, MIN_SUBAGENT_CONTEXT_TOKENS } from '../shared/constants.js';
-import { scrub } from './subagentRedaction.js';
+import { MODEL_SLUG } from '../shared/constants.js';
 import { httpBase, normalizeLoginEmail, normalizeLoginPassword, normalizeLoginToken } from './common.js';
 
 export const appType = z.enum(apps).transform(canonicalApp), target = z.enum(['claude','codex']);
@@ -46,7 +45,7 @@ export const removeImagePrompt = z.strictObject({
 });
 export const updateDirectBypass = z.strictObject({
   enabled: z.boolean(), mode: z.enum(directBypassModes), interfaceName: z.string().max(128).regex(/^[^\x00-\x1f\x7f-\x9f]*$/).transform(s => s.trim()),
-  dnsServers: z.array(z.string().max(64).refine(s => !!isIP(s) && !s.includes('%'), 'DNS 服务器必须是 IPv4 或 IPv6 地址。')).max(4, '最多可指定 4 个 DNS 服务器。'), applyToSubagent: z.boolean(),
+  dnsServers: z.array(z.string().max(64).refine(s => !!isIP(s) && !s.includes('%'), 'DNS 服务器必须是 IPv4 或 IPv6 地址。')).max(4, '最多可指定 4 个 DNS 服务器。'),
 }).partial();
 export const directBypassProbe = z.strictObject({ url: z.string().max(4096).refine(s => {
   const url = URL.parse(s);
@@ -65,102 +64,6 @@ export const applyDirectDownload = downloadOptions.partial().extend({ targets: d
 export const removeDirectDownload = z.strictObject({ targets: downloadTargets, removeScripts: z.boolean().optional() });
 export const testDirectDownload = directBypassProbe;
 export const directDownloadConfig = downloadOptions.extend({ enabled: z.boolean(), targets: z.record(z.enum(directDownloadTargets), z.boolean()), updatedAt: z.iso.datetime().optional() });
-
-const subagentTargets = z.array(z.enum([...subagentHarnessIds, 'claude-desktop'])).min(1).max(subagentHarnessIds.length + 1)
-  .transform(ids => [...new Set(ids.map(id => id === 'claude-desktop' ? 'claude-code' as const : id))]);
-const subagentFields = {
-  pythonPath: z.string().trim().max(4096).regex(/^[^\r\n\0]*$/).optional(), model: model.regex(MODEL_SLUG).optional(),
-  protocol: z.enum(subagentProtocols).optional(), baseUrl: provider.shape.baseUrl.optional(), providerId: text.optional(), apiKey: provider.shape.apiKey,
-};
-const subagentProfileId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/).refine(id => id.toLowerCase() !== 'default', 'The default profile ID is reserved.');
-const subagentEffort = z.enum(['none','low','medium','high','xhigh','max']);
-const subagentContext = z.int().min(MIN_SUBAGENT_CONTEXT_TOKENS).max(MAX_SUBAGENT_CONTEXT_TOKENS);
-const profileText = (s: string) => !/[\x00-\x1f\x7f-\x9f]|PHUKET_SWITCH_SUBAGENT_/i.test(s);
-const profileSettings = z.strictObject({
-  id: subagentProfileId, name: z.string().min(1).max(80).refine(s => !!s.trim() && profileText(s)), enabled: z.boolean(),
-  protocol: z.enum(subagentProtocols), baseUrl: provider.shape.baseUrl, model: z.string().regex(MODEL_SLUG),
-  models: z.array(z.string().regex(MODEL_SLUG)), reasoningEffort: subagentEffort, maxContextTokens: subagentContext, notes: z.string().max(200).refine(profileText).optional(),
-});
-const subagentSource = (r: Parameters<typeof sourceCount>[0] & { providerId?: string; groupId?: number }) =>
-  sourceCount(r) + Number(!!r.providerId) <= 1 && (!r.autoCreatePhuketKey || !!r.groupId);
-const sourceMessage = 'Choose one credential source; creating a key requires a group.';
-const profileInput = profileSettings.partial({ enabled: true, reasoningEffort: true, maxContextTokens: true }).extend({
-  models: profileSettings.shape.models.max(100).optional(), ...dedicatedKeyFields, providerId: text.optional(), keepExistingKey: z.boolean().optional(),
-}).refine(subagentSource, sourceMessage);
-const uniqueProfileIds = (rows: { id: string }[]) => new Set(rows.map(p => p.id.toLowerCase())).size === rows.length;
-export const storedSubagentProfiles = z.array(profileSettings.extend({
-  keySource: z.enum(['manual','provider','phuket-group']), apiKey: provider.shape.apiKey.unwrap(), maskedKey: z.string(),
-  providerId: z.string().nullable(), groupId: z.int().positive().nullable(), groupName: z.string(), keyId: z.int().positive().nullable(), keyName: z.string(),
-})).max(20).refine(uniqueProfileIds);
-export const testSubagent = z.strictObject({ ...subagentFields, profileId: subagentProfileId.optional(), testUpstream: z.boolean().optional() }).refine(
-  r => !r.profileId || [r.model, r.protocol, r.baseUrl, r.providerId, r.apiKey].every(v => v === undefined), 'Use either a saved profile or inline connection settings.');
-export const removeSubagent = z.strictObject({ targets: subagentTargets, removeRules: z.boolean().optional() });
-export const applySubagent = z.strictObject({
-  ...subagentFields, targets: subagentTargets, groupId: z.int().positive().optional(), phuketKeyId: provider.shape.phuketKeyId,
-  autoCreatePhuketKey: z.boolean().optional(), keepExistingKey: z.boolean().optional(),
-  profiles: z.array(profileInput).max(20).refine(uniqueProfileIds, 'Duplicate subagent profile ID.').optional(),
-  reasoningEffort: subagentEffort.optional(), defaultMode: z.enum(['edit','readonly']).optional(),
-  enableChunkCompaction: z.boolean().optional(), compactTriggerPct: z.number().int().min(40).max(95).optional(), compactKeepRecentGroups: z.number().int().min(0).max(20).optional(),
-  maxContextTokens: subagentContext.optional(), allowModelOverride: z.boolean().optional(),
-  keyStorage: z.enum(['user-env','mcp-env']).optional(), writeRules: z.boolean().optional(),
-  customInstructions: z.string().max(8192).refine(s => !s.includes('PHUKET_SWITCH_SUBAGENT_')).optional(),
-}).refine(subagentSource, sourceMessage);
-// Validate controls before trimming: a trailing newline in a path or CLI argument must not be accepted.
-const harnessText = (max: number) => z.string().max(max).refine(s => !/[\x00-\x1f\x7f-\x9f\u2028\u2029]|PHUKET_SWITCH_(?:HARNESS_|[A-Z_]+_(?:START|END))/i.test(s), 'Invalid harness text or rule marker.');
-const harnessAgentId = z.string().refine(isDescriptiveAgentId, 'Use a descriptive lowercase role ID, not a generic agent name.');
-const harnessAgent = z.strictObject({
-  id: harnessAgentId, roleName: harnessText(60).trim().min(2), responsibility: harnessText(300).trim().min(4), enabled: z.boolean(),
-  profileId: harnessText(64).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/), model: harnessText(256).regex(MODEL_SLUG).optional(),
-  reasoningEffort: subagentEffort, maxContextTokens: subagentContext, workspace: harnessText(4096), workspaceMode: z.enum(harnessWorkspaceModes),
-  ownedPaths: z.array(harnessText(4096).min(1).refine(s => !!s.trim() && !/^[\\/]|:/.test(s) && !s.split(/[\\/]/).includes('..'), 'Expected a workspace-relative path without traversal.')).max(30),
-  harnessType: z.enum(harnessRuntimeTypes), mode: z.enum(['edit', 'readonly']), allowOutsideWorkspace: z.boolean(), allowShell: z.boolean(),
-  maxSteps: z.int().min(0).max(200), extraArgs: z.array(harnessText(4096)).max(20), allowPeerMessaging: z.boolean(), customPrompt: harnessText(8192).optional(),
-});
-const conflictResource = z.strictObject({
-  resource: harnessText(64).regex(HARNESS_RESOURCE_ID), description: harnessText(200).trim().min(1),
-  matchKeywords: z.array(harnessText(80).trim().min(2)).max(12),
-});
-const modelNoteKey = safeKey.regex(MODEL_SLUG).refine(k => !/PHUKET_SWITCH_/i.test(k));
-const modelNotes = z.preprocess((raw, ctx) => {
-  // z.record normally drops __proto__ without validating its key.
-  if (typeof raw === 'object' && raw !== null && (Object.hasOwn(raw, '__proto__') || Object.keys(raw).length > 60)) ctx.addIssue({ code: 'custom', message: 'Expected at most 60 valid model or profile IDs.' });
-  return raw;
-}, z.record(modelNoteKey, harnessText(200).refine(s => !/PHUKET_SWITCH_/i.test(s), 'Model notes cannot contain rule markers.')));
-export const harnessPublicText = (v: unknown) => typeof v === 'string' ? v
-  .replace(/\b(?:gh[pousr]_\w{12,}|github_pat_\w{12,}|AKIA[A-Z0-9]{16}|xox[baprs]-[\w-]{8,})/gi, '[REDACTED]')
-  .replace(/(\b(?:\w{1,32}[_-])?(?:api[_-]?key|(?:access[_-]?|refresh[_-]?)?token|password|secret)["']?\s*[:=]\s*|--(?:api-key|token|password|secret)\s+)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s,;}]+)/gi, '$1[REDACTED]') : '';
-// A credential pasted in place of a model ID cannot be safely renamed to another model. Omit that annotation.
-export function scrubModelNotes(notes: Record<string, string>, keys: string[]) {
-  const clean = (s: string) => harnessPublicText(scrub(s, keys));
-  return Object.fromEntries(Object.entries(notes).filter(([id]) => clean(id) === id).map(([id, note]) => [id, clean(note).slice(0, 200)]));
-}
-const harnessOptions = z.strictObject({
-  allowedRuntimes: z.array(z.enum(harnessRuntimeTypes)).min(1).transform(ids => [...new Set(ids)]), defaultRuntime: z.enum(harnessRuntimeTypes),
-  defaultWorkspaceMode: z.enum(harnessWorkspaceModes), defaultMode: z.enum(['edit', 'readonly']), modelNotes,
-  dispatchOnlyCoordinator: z.boolean(), autoRecordWorklog: z.boolean(), enableConflictBoard: z.boolean(),
-  defaultConflictResources: z.array(conflictResource).max(24).refine(rows => new Set(rows.map(r => r.resource.toLowerCase())).size === rows.length, 'Duplicate conflict resource.'),
-  enabled: z.boolean(), strictAntiChatter: z.boolean(), maxPeerMessagesPerTurn: z.int().min(1).max(12), maxMessagesPerPair: z.int().min(1).max(10),
-  allowAutoWakePeer: z.boolean(), defaultWorkspace: harnessText(4096), teamInstructions: harnessText(8192).optional(), writeRules: z.boolean(),
-  agents: z.array(harnessAgent).max(16).refine(uniqueProfileIds, 'Duplicate harness agent ID.'),
-});
-const harnessTargets = z.array(z.enum(subagentHarnessIds)).min(1).max(subagentHarnessIds.length).refine(ids => new Set(ids).size === ids.length, 'Duplicate harness target.');
-const permittedDefault = (r: { defaultRuntime?: typeof harnessRuntimeTypes[number]; allowedRuntimes?: typeof harnessRuntimeTypes[number][] }) =>
-  !r.defaultRuntime || !r.allowedRuntimes || r.allowedRuntimes.includes(r.defaultRuntime);
-const defaultError = { path: ['defaultRuntime'], message: 'The default runtime must be in allowedRuntimes.' };
-const harnessPatch = harnessOptions.partial();
-export const saveHarness = harnessPatch.refine(permittedDefault, defaultError);
-export const applyHarness = harnessPatch.extend({ targets: harnessTargets }).refine(permittedDefault, defaultError);
-export const removeHarness = z.strictObject({ targets: harnessTargets, removeRules: z.boolean().optional() });
-export const testHarness = z.strictObject({ agentId: harnessAgentId.optional(), pythonPath: harnessText(4096).optional() });
-export const harnessBusQuery = z.strictObject({ teamId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)
-  .refine(s => !s.endsWith('.') && !/^(?:con|nul|aux|prn|com[1-9]|lpt[1-9])(?:\.|$)/i.test(s), 'Invalid team ID.').optional() });
-export const harnessWorklogAgentId = harnessAgentId.refine(s => !/^(?:con|prn|aux|nul|com\d|lpt\d)$/i.test(s), 'Unsafe worklog filename.');
-export const harnessWorklogQuery = harnessBusQuery.extend({ agentId: harnessWorklogAgentId,
-  limit: z.union([z.int(), z.string().regex(/^\d{1,2}$/).transform(Number)]).pipe(z.int().min(1).max(50)).default(10),
-});
-// Apply preview policy defaults only to old stored snapshots; a partial PUT must preserve saved false values.
-export const storedHarnessConfig = z.preprocess(raw => typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? { ...DEFAULT_HARNESS_POLICIES, ...DEFAULT_HARNESS_DISPATCH, agents: [], ...raw } : raw,
-  harnessOptions.extend({ preview: z.literal(true), targets: z.record(z.enum(subagentHarnessIds), z.boolean()), updatedAt: z.iso.datetime().nullable() }).refine(permittedDefault, defaultError));
 
 export const createProvider = provider.superRefine((r, ctx) => {
   if (sourceCount(r) !== 1) ctx.addIssue({ code: 'custom', message: '请选择一种密钥来源。' });
@@ -220,7 +123,7 @@ export const mcp = z.strictObject({ name: safeKey, target, enabled: z.boolean().
 export const mcpName = safeKey;
 export const prompt = z.strictObject({ name: text, appType: target, content: z.string().min(1).max(512 * 1024) });
 export const updatePrompt = prompt.omit({ appType: true }).partial();
-export const settings = z.strictObject({ theme: z.enum(['system','light','dark']), language: z.enum(['en','zh-CN']), backupBeforeSwitch: z.boolean(), autoCheckUpdates: z.boolean().optional(), defaultGptFastConfig: fast });
+export const settings = z.strictObject({ theme: z.enum(['system','light','dark']), language: z.enum(['en','zh-CN']), backupBeforeSwitch: z.boolean(), autoCheckUpdates: z.boolean().optional(), seenTutorialVersion: z.string().trim().max(64).optional(), defaultGptFastConfig: fast });
 export const importCc = z.strictObject({ sourceIds: z.array(text).max(10000).optional() });
 export const numericId = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(z.int().positive());
 export const workbenchModels = z.strictObject({ keyId: numericId });

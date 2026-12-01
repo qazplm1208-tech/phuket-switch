@@ -17,7 +17,9 @@ const opts = { owner, repo, platform: 'win32', currentVersion: version, app: { i
 test('stable release configuration agrees with the lockfile, updater feed and Windows identity', () => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const lock = JSON.parse(readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'));
-  assert.equal(APP_VERSION, manifest.version); assert.equal(lock.packages[''].version, APP_VERSION);
+  assert.equal(APP_VERSION, manifest.version);
+  assert.equal(lock.version, APP_VERSION);
+  assert.equal(lock.packages[''].version, APP_VERSION);
   assert.equal(manifest.homepage, repoUrl); assert.equal(manifest.repository.url, repoUrl + '.git');
   assert.equal(manifest.build.appId, 'com.phuketcore.switch');
   assert.deepEqual(manifest.build.publish, [{ provider: 'github', owner, repo, releaseType: 'release' }]);

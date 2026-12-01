@@ -2,13 +2,14 @@ import { useState } from 'react';
 import { ArrowRight, Bot, Cable, Copy, Play, RefreshCw, Square, Terminal, Trash2 } from 'lucide-react';
 import type { ProxySettings, ProxyStatus } from '@shared/types';
 import { api } from '../api/client';
-import { appName, ms, systemNote, time } from '../lib/display';
+import { appName, ms, num, systemNote, time } from '../lib/display';
 import { copyText, useAction, useFeedback } from '../lib/feedback';
 import { usePoll, useResource } from '../lib/resource';
 import { useStudio } from '../lib/studio';
 import { DirectBypassBadge } from '../components/DirectBypassPanel';
+import FastModeBar from '../components/FastModeBar';
 import RouteManager from '../components/RouteManager';
-import { Badge, Btn, Choices, Empty, IconBtn, Notice, Section, Skeleton, Table, Toggle } from '../components/ui';
+import { Badge, Btn, Choices, Empty, IconBtn, Metric, Notice, Section, Skeleton, Table, Toggle } from '../components/ui';
 
 function SettingsForm({ proxy }: { proxy: ProxyStatus }) {
   const s = useStudio(),
@@ -207,6 +208,11 @@ function ProxyControls() {
               {p.running ? '停止' : '启动'}
             </Btn>
           </div>
+          <div className="proxy-metrics metrics">
+            <Metric label="接管客户端" value={Object.values(p.takeover).filter(Boolean).length} />
+            <Metric label="请求数" value={num(p.requestCount)} />
+            <Metric label="启动时间" value={time(p.startedAt)} />
+          </div>
           <SettingsForm proxy={p} key={JSON.stringify(p.settings)} />
           {p.lastError && <Notice tone="bad">{p.lastError}</Notice>}
         </section>
@@ -270,11 +276,11 @@ function ProxyControls() {
   );
 }
 export default function LocalProxyView() {
-  const tabs = [['', '代理与接管'], ['routes', '跨协议路由'], ['logs', '请求日志']] as const;
+  const tabs = [['', '代理与接管'], ['speed', '极速模式'], ['routes', '跨协议路由'], ['logs', '请求日志']] as const;
   const s = useStudio();
   const tab = tabs.find(([key]) => key === s.tab)?.[0] ?? '';
   return <div className="stack page-sections">
     <Choices tabs label="本地代理" items={tabs} value={tab} change={key => s.navigate('/proxy', key)} />
-    {tab === 'routes' ? <RouteManager /> : tab === 'logs' ? <Logs /> : <ProxyControls />}
+    {tab === 'routes' ? <RouteManager /> : tab === 'logs' ? <Logs /> : tab === 'speed' ? <FastModeBar /> : <ProxyControls />}
   </div>;
 }

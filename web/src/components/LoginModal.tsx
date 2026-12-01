@@ -24,12 +24,14 @@ export default function LoginModal() {
   const webLogin = window.phuketDesktop?.webLogin;
   const [error, setError] = useState('');
   const [mode, setMode] = useState<LoginMode>('password');
-  const [showPassword, setShowPassword] = useState(false);
+  const [showPassword, setShowPassword] = useState(false), [showToken, setShowToken] = useState(false);
   const [twoFactor, setTwoFactor] = useState<TwoFactorState | null>(null);
   const secret = useRef<HTMLInputElement>(null);
 
   function changeMode(next: LoginMode) {
     setMode(next);
+    setShowToken(false);
+    setShowPassword(false);
     setTwoFactor(null);
     setError('');
   }
@@ -96,8 +98,8 @@ export default function LoginModal() {
   return (
     <Modal title="登录 PhuketAI" close={() => setLogin(false)} busy={busy}>
       <div className="login-target">
-        <KeyRound size={21} />
-        <code>{baseUrl}</code>
+        <span className="symbol-tile"><KeyRound size={20} /></span>
+        <div className="grow"><b>PhuketAI 账户</b><code>{baseUrl}</code></div>
         <ShieldCheck size={16} />
       </div>
       <form onSubmit={submit} className="form-stack" autoComplete="off">
@@ -119,7 +121,10 @@ export default function LoginModal() {
             <div className="dialog-copy">适用于 LinuxDo、GitHub、Google 等第三方登录账号：请在浏览器打开 <code>{PHUKET_BASE_URL}</code> 登录后，从控制台或开发者工具的 <code>localStorage.auth_token</code> 复制 JWT Token 粘贴到这里。Token 不是以 <code>sk-</code> 开头的 API 密钥。</div>
             <Btn kind="ghost" icon={ExternalLink} onClick={() => void openPhuketLogin()} disabled={busy}>在浏览器打开 PhuketAI</Btn>
             <Field label="Token">
-              <input name="token" type="text" autoComplete="off" autoFocus required />
+              <div className="inline">
+                <input name="token" type={showToken ? 'text' : 'password'} autoComplete="off" autoFocus required />
+                <IconBtn icon={showToken ? EyeOff : Eye} label={showToken ? '隐藏 Token' : '显示 Token'} onClick={() => setShowToken(v => !v)} />
+              </div>
             </Field>
             {failureNotice}
             <div className="modal-foot">

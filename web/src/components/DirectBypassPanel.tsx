@@ -93,10 +93,6 @@ export default function DirectBypassPanel() {
           </div>}
         </>}
         <div className="setting-row">
-          <div className="grow"><b>同步用于子代理（Astra MCP）</b><small>开启后，前往「子代理」页重新应用即可为子代理同步直连参数。</small></div>
-          <Toggle label="同步用于子代理（Astra MCP）" on={config.applyToSubagent} disabled={busy} change={() => save({ applyToSubagent: !config.applyToSubagent })} />
-        </div>
-        <div className="setting-row">
           <div className="grow"><b>AI 文件直连下载（断点续传 / 并行 / 种子）</b><small>可部署内置直连脚本并写入 AI 客户端规则，让 AI 下载文件不走代理。</small></div>
           <Btn icon={ArrowRight} onClick={() => s.navigate('/extensions', 'direct-download')}>前往配置</Btn>
         </div>

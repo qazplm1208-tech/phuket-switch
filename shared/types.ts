@@ -588,7 +588,7 @@ export interface ProxyLogsPage { items: ProxyRequestLog[]; total: number }
 export const directBypassModes = ['physical-nic', 'skip-proxy'] as const;
 export type DirectBypassMode = typeof directBypassModes[number];
 export interface DirectBypassConfig {
-  enabled: boolean; mode: DirectBypassMode; interfaceName: string; dnsServers: string[]; applyToSubagent: boolean;
+  enabled: boolean; mode: DirectBypassMode; interfaceName: string; dnsServers: string[];
 }
 export interface DirectBypassRouteInfo {
   name: string; description: string; index: number | null; ipv4: string | null; ipv6: string | null;
@@ -607,8 +607,9 @@ export interface DirectDownloadConfig {
   targets: Record<DirectDownloadTarget, boolean>; customInstructions?: string; updatedAt?: string;
 }
 export interface DirectDownloadTargetState { id: DirectDownloadTarget; name: string; path: string; detected: boolean; exists: boolean; injected: boolean }
+export interface PythonRuntimeInfo { available: boolean; executable: string | null; version: string | null; meetsMinimum: boolean; error?: string }
 export interface DirectDownloadStatus {
-  config: DirectDownloadConfig; python: SubagentPythonInfo; runtimeDir: string; scriptPath: string; cmdPath: string;
+  config: DirectDownloadConfig; python: PythonRuntimeInfo; runtimeDir: string; scriptPath: string; cmdPath: string;
   scriptInstalled: boolean; liveTargets: Record<DirectDownloadTarget, DirectDownloadTargetState>; previewMarkdown: string; updatedAt: string;
 }
 export interface ApplyDirectDownloadRequest extends Partial<Omit<DirectDownloadConfig, 'enabled' | 'targets' | 'updatedAt'>> { targets: DirectDownloadTarget[] }
@@ -773,285 +774,6 @@ export interface ApplyImagePromptRequest {
 export interface RemoveImagePromptRequest { targets: ImagePromptTarget[]; }
 export interface ApplyImagePromptResult { status: ImagePromptStatus; system: SystemApplyResult; }
 
-
-export const subagentHarnessIds = ['antigravity', 'claude-code', 'codex', 'gemini-cli', 'deepseek-harness', 'cursor', 'windsurf', 'opencode', 'cline'] as const;
-export type SubagentHarnessId = typeof subagentHarnessIds[number];
-export const subagentProtocols = ['openai-responses', 'openai-chat', 'anthropic-messages', 'gemini-native'] as const;
-export type SubagentProtocol = typeof subagentProtocols[number];
-export type SubagentReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
-export type SubagentMode = 'edit' | 'readonly';
-export type SubagentKeyStorage = 'user-env' | 'mcp-env';
-export type SubagentKeySource = 'provider' | 'phuket-group' | 'manual' | 'user-env';
-export interface SubagentProfile {
-  id: string; name: string; enabled: boolean; keySource: Exclude<SubagentKeySource, 'user-env'>;
-  providerId: string | null; groupId: number | null; groupName: string; keyId: number | null; keyName: string; maskedKey: string;
-  protocol: SubagentProtocol; baseUrl: string; model: string; models: string[]; reasoningEffort: SubagentReasoningEffort; maxContextTokens: number; notes?: string;
-}
-export interface SubagentProfileInput {
-  id: string; name: string; enabled?: boolean; protocol: SubagentProtocol; baseUrl: string; model: string; models?: string[];
-  reasoningEffort?: SubagentReasoningEffort; maxContextTokens?: number; notes?: string;
-  providerId?: string; groupId?: number; phuketKeyId?: number; autoCreatePhuketKey?: boolean; apiKey?: string; keepExistingKey?: boolean;
-}
-export interface SubagentConfig {
-  profiles: SubagentProfile[];
-  keySource: SubagentKeySource; providerId: string | null; groupId: number | null; groupName: string;
-  keyId: number | null; keyName: string; maskedKey: string;
-  protocol: SubagentProtocol; baseUrl: string; model: string; reasoningEffort: SubagentReasoningEffort;
-  enableChunkCompaction: boolean; compactTriggerPct: number; compactKeepRecentGroups: number;
-  defaultMode: SubagentMode; maxContextTokens: number; allowModelOverride: boolean; keyStorage: SubagentKeyStorage;
-  writeRules: boolean; pythonPath?: string; customInstructions?: string; targets: Record<SubagentHarnessId, boolean>; updatedAt: string | null;
-}
-export interface SubagentPythonInfo { available: boolean; executable: string | null; version: string | null; meetsMinimum: boolean; error?: string }
-export interface SubagentHarnessState {
-  id: SubagentHarnessId; name: string; detected: boolean; installed: boolean; rulesInstalled: boolean; supportsRules: boolean;
-  installedModel: string | null; installedProtocol: SubagentProtocol | null; installedProfileCount?: number; mcpPath: string; rulesPath: string | null;
-  snippet: string; rulesSnippet: string; notes: string[];
-}
-export interface SubagentStatus { config: SubagentConfig; python: SubagentPythonInfo; userEnvHasKey: boolean; runtimeScriptPath: string; harnesses: SubagentHarnessState[]; updatedAt: string }
-export interface SubagentTokenUsage {
-  inputTokens: number; cachedTokens: number; outputTokens: number; reasoningTokens: number; totalTokens: number; cacheHitRatePct: number;
-}
-export interface SubagentSessionUsage extends SubagentTokenUsage {
-  profile?: string | null;
-  sessionId: string; cwd: string; mode: SubagentMode | null; reasoningEffort: SubagentReasoningEffort | null; model: string; protocol: SubagentProtocol | null;
-  turns: number; lastInputTokens: number; maxContextTokens: number; compactions: number; chunkCompactions: number; filesChangedCount: number; updatedAt: string | null;
-}
-export interface SubagentWorkerUsage {
-  profile?: string | null;
-  workerId: string; workerName: string; sessionId: string; status: 'running' | 'completed' | 'failed' | 'unknown'; model: string; protocol: SubagentProtocol | null;
-  stepsUsed: number; elapsedSeconds: number | null; startedAt: string | null; finishedAt: string | null; usage: SubagentTokenUsage | null;
-}
-export interface SubagentUsageTotals extends SubagentTokenUsage { sessionCount: number; turns: number }
-export interface SubagentUsageByModel extends SubagentUsageTotals { model: string; protocol: SubagentProtocol | null }
-/** Session counters are cumulative. Workers are metadata only, never added to totals. */
-export interface SubagentUsageResponse {
-  totals: SubagentUsageTotals; byModel: SubagentUsageByModel[]; sessions: SubagentSessionUsage[]; workers: SubagentWorkerUsage[]; updatedAt: string;
-}
-export interface ApplySubagentRequest extends Partial<Pick<SubagentConfig, 'protocol' | 'baseUrl' | 'model' | 'reasoningEffort' | 'defaultMode' | 'maxContextTokens' | 'enableChunkCompaction' | 'compactTriggerPct' | 'compactKeepRecentGroups' | 'allowModelOverride' | 'keyStorage' | 'writeRules' | 'pythonPath' | 'customInstructions'>> {
-  profiles?: SubagentProfileInput[];
-  providerId?: string; groupId?: number; phuketKeyId?: number; autoCreatePhuketKey?: boolean; apiKey?: string; keepExistingKey?: boolean; targets: SubagentHarnessId[];
-}
-export interface ApplySubagentResult { status: SubagentStatus; system: SystemApplyResult }
-export interface RemoveSubagentRequest { targets: SubagentHarnessId[]; removeRules?: boolean }
-export interface SubagentDiffPreview { files: ConfigDiffFile[]; warnings: string[] }
-export interface SubagentTestRequest { profileId?: string; pythonPath?: string; model?: string; protocol?: SubagentProtocol; baseUrl?: string; providerId?: string; apiKey?: string; testUpstream?: boolean }
-export interface SubagentTestResult {
-  ok: boolean; latencyMs: number; handshakeLatencyMs?: number; pythonExecutable: string | null; pythonVersion: string | null; serverVersion: string | null;
-  toolsCount: number; tools: string[]; effectiveModel: string; effectiveProtocol: SubagentProtocol;
-  upstreamOk?: boolean | null; upstreamError?: string; error?: string; testedAt: string;
-}
-
-export const harnessRuntimeTypes = ['astra-native', 'claude-code', 'codex', 'gemini-cli', 'deepseek-harness', 'opencode'] as const;
-export type HarnessRuntimeType = typeof harnessRuntimeTypes[number];
-export const harnessWorkspaceModes = ['dedicated', 'worktree', 'shared'] as const;
-export type HarnessWorkspaceMode = typeof harnessWorkspaceModes[number];
-export const harnessPeerMessageKinds = ['contract_query', 'contract_answer', 'handoff', 'blocker'] as const;
-export type HarnessPeerMessageKind = typeof harnessPeerMessageKinds[number];
-
-export interface HarnessAgentConfig {
-  id: string;
-  roleName: string;
-  responsibility: string;
-  enabled: boolean;
-  profileId: string;
-  model?: string;
-  reasoningEffort: SubagentReasoningEffort;
-  maxContextTokens: number;
-  workspace: string;
-  workspaceMode: HarnessWorkspaceMode;
-  ownedPaths: string[];
-  harnessType: HarnessRuntimeType;
-  mode: SubagentMode;
-  allowOutsideWorkspace: boolean;
-  allowShell: boolean;
-  maxSteps: number;
-  extraArgs: string[];
-  allowPeerMessaging: boolean;
-  customPrompt?: string;
-}
-export interface HarnessConflictResource {
-  resource: string;
-  description: string;
-  matchKeywords: string[];
-}
-export interface HarnessConfig {
-  preview: true;
-  enabled: boolean;
-  allowedRuntimes: HarnessRuntimeType[];
-  defaultRuntime: HarnessRuntimeType;
-  defaultWorkspaceMode: HarnessWorkspaceMode;
-  defaultMode: SubagentMode;
-  modelNotes: Record<string, string>;
-  dispatchOnlyCoordinator: boolean;
-  autoRecordWorklog: boolean;
-  enableConflictBoard: boolean;
-  defaultConflictResources: HarnessConflictResource[];
-  strictAntiChatter: boolean;
-  maxPeerMessagesPerTurn: number;
-  maxMessagesPerPair: number;
-  allowAutoWakePeer: boolean;
-  defaultWorkspace: string;
-  teamInstructions?: string;
-  writeRules: boolean;
-  agents: HarnessAgentConfig[];
-  targets: Record<SubagentHarnessId, boolean>;
-  updatedAt: string | null;
-}
-export interface HarnessRuntimeInfo {
-  id: HarnessRuntimeType;
-  name: string;
-  available: boolean;
-  executable: string | null;
-  supportsNativePeerTools: boolean;
-  note: string;
-}
-export interface HarnessClientState {
-  id: SubagentHarnessId;
-  name: string;
-  detected: boolean;
-  installed: boolean;
-  rulesInstalled: boolean;
-  supportsRules: boolean;
-  installedAgentCount: number;
-  installedRuntimeCount?: number;
-  mcpPath: string;
-  rulesPath: string | null;
-  snippet: string;
-  rulesSnippet: string;
-  notes: string[];
-}
-export interface HarnessProfileSummary {
-  id: string;
-  name: string;
-  groupName: string;
-  protocol: SubagentProtocol;
-  model: string;
-  models: string[];
-  isDefault: boolean;
-  notes?: string;
-}
-export interface HarnessStatus {
-  preview: true;
-  version: string;
-  config: HarnessConfig;
-  python: SubagentPythonInfo;
-  runtimes: HarnessRuntimeInfo[];
-  availableProfiles: HarnessProfileSummary[];
-  clients: HarnessClientState[];
-  runtimeScriptPath: string;
-  strictPromptPreview: string;
-  updatedAt: string;
-}
-export interface SaveHarnessRequest {
-  enabled?: boolean;
-  allowedRuntimes?: HarnessRuntimeType[];
-  defaultRuntime?: HarnessRuntimeType;
-  defaultWorkspaceMode?: HarnessWorkspaceMode;
-  defaultMode?: SubagentMode;
-  modelNotes?: Record<string, string>;
-  dispatchOnlyCoordinator?: boolean;
-  autoRecordWorklog?: boolean;
-  enableConflictBoard?: boolean;
-  defaultConflictResources?: HarnessConflictResource[];
-  strictAntiChatter?: boolean;
-  maxPeerMessagesPerTurn?: number;
-  maxMessagesPerPair?: number;
-  allowAutoWakePeer?: boolean;
-  defaultWorkspace?: string;
-  teamInstructions?: string;
-  writeRules?: boolean;
-  agents?: HarnessAgentConfig[];
-}
-export interface ApplyHarnessRequest extends SaveHarnessRequest { targets: SubagentHarnessId[] }
-export interface RemoveHarnessRequest { targets: SubagentHarnessId[]; removeRules?: boolean }
-export interface HarnessDiffPreview { preview: true; files: ConfigDiffFile[]; warnings: string[] }
-export interface ApplyHarnessResult { status: HarnessStatus; system: SystemApplyResult }
-export interface HarnessTestRequest { agentId?: string; pythonPath?: string }
-export interface HarnessTestAgentCheck {
-  agentId: string;
-  roleName: string;
-  harnessType: HarnessRuntimeType;
-  runtimeAvailable: boolean;
-  workspace: string;
-  workspaceExists: boolean;
-  profileFound: boolean;
-  ok: boolean;
-  issue?: string;
-}
-export interface HarnessTestResult {
-  ok: boolean;
-  preview: true;
-  latencyMs: number;
-  handshakeLatencyMs?: number;
-  pythonExecutable: string | null;
-  pythonVersion: string | null;
-  serverVersion: string | null;
-  toolsCount: number;
-  tools: string[];
-  agents: HarnessTestAgentCheck[];
-  error?: string;
-  testedAt: string;
-}
-export interface HarnessBusQuery { teamId?: string }
-export interface HarnessBusPeer {
-  agentId: string;
-  roleName: string;
-  responsibility: string;
-  harnessType: HarnessRuntimeType;
-  workspace: string;
-  ownedPaths: string[];
-  mode: SubagentMode;
-  status: 'idle' | 'running' | 'completed' | 'failed';
-  updatedAt: string | null;
-}
-export interface HarnessBusMessage {
-  id: string;
-  fromAgent: string;
-  fromRole: string;
-  toAgent: string;
-  kind: HarnessPeerMessageKind;
-  subject: string;
-  body: string;
-  replyTo?: string | null;
-  expectReply: boolean;
-  createdAt: string;
-}
-export interface HarnessBoardNotice {
-  noticeId: string; resource: string; holderAgent: string; holderRole: string;
-  commandSummary: string; executed: boolean; postedAt: string;
-}
-export interface HarnessBoardWaiter { agentId: string; roleName: string; commandSummary: string; enqueuedAt: string }
-export interface HarnessBoardPendingTurn { agentId: string; roleName: string; notifiedAt: string }
-export interface HarnessBoardEvent { id: string; type: string; resource: string; agentId: string; detail: string; createdAt: string }
-export interface HarnessBoardSnapshot {
-  potentialConflicts: HarnessConflictResource[];
-  activeNotices: HarnessBoardNotice[];
-  queues: Record<string, HarnessBoardWaiter[]>;
-  pendingTurns: Record<string, HarnessBoardPendingTurn>;
-  recentEvents: HarnessBoardEvent[];
-}
-export interface HarnessWorklogAgentSummary { agentId: string; roleName: string; roundsCount: number; latestAt: string | null }
-export interface HarnessWorklogQuery { teamId?: string; agentId: string; limit?: number }
-export interface HarnessWorklogEntry {
-  id: string; roundNumber: number; agentId: string; roleName: string; harnessType: HarnessRuntimeType;
-  workspace: string; model: string; taskSummary: string; howImplemented: string;
-  filesChanged: string[]; commandsRun: { command: string; exitCode: number | null }[];
-  status: string; createdAt: string;
-}
-export interface HarnessWorklogResponse {
-  preview: true; teamId: string; agentId: string; totalRounds: number; entries: HarnessWorklogEntry[]; updatedAt: string;
-}
-export interface HarnessBusSnapshot {
-  preview: true;
-  teamId: string;
-  teams: string[];
-  peers: HarnessBusPeer[];
-  messages: HarnessBusMessage[];
-  board: HarnessBoardSnapshot;
-  worklogAgents: HarnessWorklogAgentSummary[];
-  updatedAt: string;
-}
-
 export interface PromptPreset {
   id: string;
   name: string;
@@ -1092,6 +814,7 @@ export interface AppSettings {
   language: 'zh-CN' | 'en';
   backupBeforeSwitch: boolean;
   autoCheckUpdates?: boolean;
+  seenTutorialVersion?: string;
   defaultGptFastConfig: GptFastConfig;
 }
 
@@ -1168,21 +891,6 @@ export interface ApiContract {
   'POST /api/direct-download/apply': Route<ApplyDirectDownloadRequest, ApplyDirectDownloadResult>;
   'POST /api/direct-download/remove': Route<RemoveDirectDownloadRequest, ApplyDirectDownloadResult>;
   'POST /api/direct-download/test': Route<DirectDownloadTestRequest, DirectDownloadTestResult>;
-  'GET /api/subagent': Route<NoBody, SubagentStatus>;
-  'GET /api/subagent/usage': Route<NoBody, SubagentUsageResponse>;
-  'POST /api/subagent/preview-diff': Route<ApplySubagentRequest, SubagentDiffPreview>;
-  'POST /api/subagent/apply': Route<ApplySubagentRequest, ApplySubagentResult>;
-  'POST /api/subagent/remove': Route<RemoveSubagentRequest, ApplySubagentResult>;
-  'POST /api/subagent/test': Route<SubagentTestRequest, SubagentTestResult>;
-  'GET /api/harness': Route<NoBody, HarnessStatus>;
-  'PUT /api/harness': Route<SaveHarnessRequest, HarnessStatus>;
-  'POST /api/harness/preview-diff': Route<ApplyHarnessRequest, HarnessDiffPreview>;
-  'POST /api/harness/apply': Route<ApplyHarnessRequest, ApplyHarnessResult>;
-  'POST /api/harness/remove': Route<RemoveHarnessRequest, ApplyHarnessResult>;
-  'POST /api/harness/test': Route<HarnessTestRequest, HarnessTestResult>;
-  'GET /api/harness/bus': Route<HarnessBusQuery, HarnessBusSnapshot>;
-  'GET /api/harness/worklogs': Route<HarnessWorklogQuery, HarnessWorklogResponse>;
-  'DELETE /api/harness/bus': Route<HarnessBusQuery, NoBody, 204>;
   'GET /api/image-prompt': Route<NoBody, ImagePromptStatus>;
   'POST /api/image-prompt/apply': Route<ApplyImagePromptRequest, ApplyImagePromptResult>;
   'POST /api/image-prompt/remove': Route<RemoveImagePromptRequest, ApplyImagePromptResult>;

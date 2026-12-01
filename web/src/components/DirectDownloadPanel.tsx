@@ -49,7 +49,7 @@ function fileSize(bytes?: number | null) {
 }
 function TestReport({ result }: { result: DirectDownloadTestResult }) {
   const { probe } = result;
-  return <div className="subagent-result" role="status">
+  return <div className="download-result" role="status">
     <div className="tags">
       <Badge dot tone={result.ok ? 'good' : 'bad'}>{result.ok ? probe ? '探测成功' : '自检通过' : '检查失败'}</Badge>
       <span>脚本 {result.scriptVersion ?? '未知'} · Python {result.pythonVersion ?? '未知'} · {ms(result.latencyMs)}</span>

@@ -9,7 +9,7 @@ import type { DirectBypassConfig, DirectBypassProbeRequest, DirectBypassProbeRes
 import { ApiError, elapsed, now } from './common.js';
 import type { SwitchDb } from './db.js';
 import { bundledDirectFile, childEnv, routeInfo } from './directFiles.js';
-import { detectPython } from './subagentPython.js';
+import { detectPython } from './pythonEnv.js';
 import { adaptiveFetch, connectAuthority, isLoopbackUrl, setDirectBypassResolver, type DirectPolicy } from './upstreamTransport.js';
 
 export interface DirectBypassOptions { /** Exercise the real bridge without requiring Windows hardware in tests. */ systemRoute?: boolean }
@@ -77,7 +77,7 @@ export class DirectBypassManager {
     return job;
   }
   private command() {
-    const python = detectPython(this.db.state('subagent').pythonPath);
+    const python = detectPython();
     if (!python.meetsMinimum || !python.executable) throw unavailable('Direct transport requires Python 3.10 or later.');
     const script = bundledDirectFile('direct_bridge.py');
     return { exe: python.executable, args: ['-I', '-S', '-B', '-u', script], cwd: dirname(script) };
@@ -106,7 +106,7 @@ export class DirectBypassManager {
   }
   private async apply(config: DirectBypassConfig) {
     if (!config.enabled || config.mode === 'skip-proxy') { await this.stopBridge(); this.error = null; return; }
-    const args = argsFor(config), signature = JSON.stringify([this.db.state('subagent').pythonPath, args]);
+    const args = argsFor(config), signature = JSON.stringify([process.env.PHUKET_SWITCH_PYTHON, args]);
     if (this.bridge?.signature === signature) return;
     await this.stopBridge();
     this.shutdown.signal.throwIfAborted();

@@ -176,8 +176,6 @@ function Import() {
   );
 }
 const reasons: Record<string, string> = {
-  'Apply subagent': '部署子代理插件与配置',
-  'Remove subagent': '移除子代理配置',
   'Apply provider configuration': '写入供应商配置',
   'Enable proxy takeover': '启用代理接管',
   'Apply prompt preset': '应用系统提示词',
@@ -214,7 +212,7 @@ function Backups() {
                 <div className="inline">
                   <b>{reasons[b.reason] || b.reason || '配置备份'}</b>
                   <Badge>{['Apply direct downloader', 'Remove direct downloader'].includes(b.reason) ? 'AI 直连下载'
-                      : ['Apply subagent', 'Remove subagent'].includes(b.reason) ? '子代理' : appName[b.appType]}</Badge>
+                      : appName[b.appType]}</Badge>
                 </div>
                 <details>
                   <summary>{b.files.length} 个文件</summary>
@@ -275,7 +273,7 @@ function Preferences() {
             label="主题"
             items={
               [
-                ['system', '默认（浅色）'],
+                ['system', '跟随系统'],
                 ['light', '浅色'],
                 ['dark', '深色'],
               ] as const

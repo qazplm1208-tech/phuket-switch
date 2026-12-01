@@ -46,7 +46,7 @@ jobs:
           if ($env:RELEASE_TAG -cne "v$version" -or $version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Tag must match the stable package version.' }
           # Keep fixture paths in the runner's native TEMP spelling (which can be an 8.3 alias).
           $root = Join-Path $env:TEMP "phuket-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          foreach ($entry in @{PHUKET_SWITCH_USER_HOME='home'; PHUKET_SWITCH_HOME='db'; PLUGIN_DATA='plugin-data'}.GetEnumerator()) {
+          foreach ($entry in @{PHUKET_SWITCH_USER_HOME='home'; PHUKET_SWITCH_HOME='db'}.GetEnumerator()) {
             $dir = Join-Path $root $entry.Value
             New-Item -ItemType Directory -Force $dir | Out-Null
             "$($entry.Key)=$dir" >> $env:GITHUB_ENV
@@ -54,9 +54,8 @@ jobs:
       - run: npm ci
       - run: node scripts/api-contract.mjs --check
       - run: npm run typecheck
-      - run: python -m py_compile direct/direct_dns.py direct/direct_net.py direct/direct_bridge.py direct/direct_torrent.py direct/direct_download.py subagent/astra_mcp_server.py subagent/harness_mcp_server.py
+      - run: python -m py_compile direct/direct_dns.py direct/direct_net.py direct/direct_bridge.py direct/direct_torrent.py direct/direct_download.py
       - run: python -m unittest discover -s direct -p "test_*.py" -v
-      - run: python -m unittest discover -s subagent -p "test_*.py" -v
       - run: npm test
       - name: Build Windows installers and update metadata
         run: npm run dist:win
@@ -108,20 +107,18 @@ jobs:
             echo 'Tag must match the stable package version.' >&2; exit 1
           fi
           root="$RUNNER_TEMP/phuket-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          mkdir -p "$root/home" "$root/db" "$root/plugin-data" "$root/tmp"
+          mkdir -p "$root/home" "$root/db" "$root/tmp"
           root=$(cd "$root" && pwd -P)
           {
             echo "PHUKET_SWITCH_USER_HOME=$root/home"
             echo "PHUKET_SWITCH_HOME=$root/db"
-            echo "PLUGIN_DATA=$root/plugin-data"
             echo "TMPDIR=$root/tmp"
           } >> "$GITHUB_ENV"
       - run: npm ci
       - run: node scripts/api-contract.mjs --check
       - run: npm run typecheck
-      - run: python3 -m py_compile direct/direct_dns.py direct/direct_net.py direct/direct_bridge.py direct/direct_torrent.py direct/direct_download.py subagent/astra_mcp_server.py subagent/harness_mcp_server.py
+      - run: python3 -m py_compile direct/direct_dns.py direct/direct_net.py direct/direct_bridge.py direct/direct_torrent.py direct/direct_download.py
       - run: python3 -m unittest discover -s direct -p "test_*.py" -v
-      - run: python3 -m unittest discover -s subagent -p "test_*.py" -v
       - run: npm test
       - name: Build macOS disk images and archives
         run: npm run dist:mac

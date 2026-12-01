@@ -169,6 +169,40 @@ test('update checks default on for legacy settings and an explicit opt-out survi
   try { assert.equal(reopened.state('settings').autoCheckUpdates, false); } finally { reopened.close(); }
 });
 
+test('the tutorial version defaults to empty, is trimmed and validated on PUT, and survives reopening', async () => {
+  const { seenTutorialVersion, ...settings } = await api('settings');
+  assert.equal(seenTutorialVersion, '');
+  const version = 'v'.repeat(64);
+  assert.equal((await api('settings', 'PUT', { ...settings, seenTutorialVersion: ` ${version} ` })).seenTutorialVersion, version);
+  for (const invalid of [version + '1', 42, null]) await api('settings', 'PUT', { ...settings, seenTutorialVersion: invalid }, 400);
+  assert.equal((await api('settings', 'PUT', settings)).seenTutorialVersion, version);
+  const reopened = new SwitchDb();
+  try { assert.equal(reopened.state('settings').seenTutorialVersion, version); } finally { reopened.close(); }
+  assert.equal((await api('settings', 'PUT', { ...settings, seenTutorialVersion: '' })).seenTutorialVersion, '');
+});
+
+test('legacy database opens with retired state rows; active settings survive and retired routes return 404', async () => {
+  const sql = new DatabaseSync(path.join(data, 'phuket-switch.db'));
+  const { seenTutorialVersion: _version, ...settings } = runtime.db.state('settings');
+  const direct = { ...runtime.db.state('directBypass'), mode: 'skip-proxy', interfaceName: 'saved NIC' };
+  try {
+    const insert = sql.prepare('INSERT INTO kv_state(key,value) VALUES(?,?)'); // Fresh databases no longer seed either key.
+    insert.run('subagent', JSON.stringify({ profiles: [], baseUrl: 'https://ai.phuketcore.com/v1' }));
+    insert.run('harness', JSON.stringify({ enabled: true, agents: [] }));
+    const update = sql.prepare('UPDATE kv_state SET value=? WHERE key=?');
+    update.run(JSON.stringify({ ...settings, theme: 'dark' }), 'settings');
+    update.run(JSON.stringify({ ...direct, applyToSubagent: true }), 'directBypass');
+  } finally { sql.close(); }
+  const reopened = new SwitchDb();
+  try {
+    assert.deepEqual(reopened.state('settings'), { ...settings, theme: 'dark', seenTutorialVersion: '' });
+    assert.deepEqual(reopened.state('directBypass'), direct);
+  } finally { reopened.close(); }
+  for (const route of ['subagent', 'subagent/usage', 'harness', 'harness/bus']) {
+    assert.equal((await api(route, 'GET', undefined, 404)).error.code, 'NOT_FOUND');
+  }
+});
+
 test('startup migrates only the legacy Phuket origin in saved provider and tool base URLs', () => {
   const db = runtime.db, legacy = 'https://ai.phuketcore.com', current = 'https://ai.pukitcore.com';
   const thirdParty = 'https://api.example.com/v1', lookalike = `${legacy}.evil.test/antigravity`;
@@ -180,18 +214,12 @@ test('startup migrates only the legacy Phuket origin in saved provider and tool 
     return { ...p, baseUrl: expected };
   });
   const image = { ...db.state('imagePrompt'), apiKey: rawKey, groupName: legacy };
-  const agent = { ...db.state('subagent'), apiKey: rawKey, customInstructions: legacy };
-  for (const [imageUrl, expectedImage, agentUrl, expectedAgent] of [
-    [`${legacy}/v1`, `${current}/v1`, `${legacy.toUpperCase()}/antigravity`, `${current}/antigravity`],
-    [thirdParty, thirdParty, lookalike, lookalike],
-  ]) {
+  for (const [imageUrl, expectedImage] of [[`${legacy}/v1`, `${current}/v1`], [thirdParty, thirdParty], [lookalike, lookalike]]) {
     db.setState('imagePrompt', { ...image, baseUrl: imageUrl });
-    db.setState('subagent', { ...agent, baseUrl: agentUrl });
     const reopened = new SwitchDb();
     try {
       for (const p of providers) assert.deepEqual(reopened.provider(p.id), p);
       assert.deepEqual(reopened.state('imagePrompt'), { ...image, baseUrl: expectedImage });
-      assert.deepEqual(reopened.state('subagent'), { ...agent, baseUrl: expectedAgent });
     } finally { reopened.close(); }
   }
 });
@@ -1041,8 +1069,8 @@ test('DeepSeek config fails closed on unexpected structures and aliases; safe to
     assert.ok(!JSON.stringify(error).includes('private-value')); assert.equal(read(f.dshCredentials), original); assert.equal(read(f.dshDesktopPatch), patch);
   }
   assert.deepEqual(await api('backups'), []); assert.equal(runtime.db.current(dshType), null);
-  const redacted = redactDshYaml(dumpDshYaml([{ env: { ASTRA_API_KEY: 'opaque', ASTRA_MAX_CONTEXT_TOKENS: '272000', ASTRA_COMPACT_TRIGGER_TOKENS: 64000 }, headers: { custom: 'opaque' }, description: 'Bearer unlisted' }]), 'patch');
-  assert.ok(redacted.includes('272000') && redacted.includes('64000')); assert.doesNotMatch(redacted, /opaque|unlisted/);
+  const redacted = redactDshYaml(dumpDshYaml([{ env: { API_KEY: 'opaque', MODEL: 'user-model' }, headers: { custom: 'opaque' }, description: 'Bearer unlisted' }]), 'patch');
+  assert.match(redacted, /user-model/); assert.doesNotMatch(redacted, /opaque|unlisted/);
 });
 
 test('Gemini CLI direct sync preserves .env lines and nested settings; diff and live detection protect secrets', async () => {
@@ -1096,7 +1124,6 @@ for (const hasCurrent of [true, false]) test(`legacy Claude migration is idempot
     const set = (key: string, val: unknown) => sql.prepare('UPDATE kv_state SET value=? WHERE key=?').run(JSON.stringify(val), key);
     set('modelRoutes', [legacy, base, { ...legacy, sourceModel: '*' }, { ...legacy, sourceModel: '*', id: 'duplicate' }]);
     set('proxyTakeover', { 'claude-desktop': true, claude: false, gemini: true }); set('proxyOriginalConfigs', { 'claude-desktop': original });
-    set('subagent', { ...db.state('subagent'), targets: { 'claude-code': false, 'claude-desktop': true, cursor: true } });
     set('directDownload', { ...db.state('directDownload'), targets: { codex: true } });
   } finally { sql.close(); }
   for (let i = 0; i < 2; ++i) {
@@ -1105,9 +1132,8 @@ for (const hasCurrent of [true, false]) test(`legacy Claude migration is idempot
     assert.equal(db.providers().filter(p => p.isCurrent).length, 1); assert.equal(db.current('claude-desktop'), null);
     assert.deepEqual(db.state('modelRoutes'), [base, { ...legacy, sourceClient: 'claude', sourceModel: '*' }]);
     assert.equal(db.prompt('old-prompt').appType, 'claude'); assert.deepEqual(db.state('proxyOriginalConfigs'), { claude: original });
-    const t = db.state('proxyTakeover'), a = db.state('subagent').targets, d = db.state('directDownload').targets;
+    const t = db.state('proxyTakeover'), d = db.state('directDownload').targets;
     assert.ok(t.claude && t.gemini && !t['claude-desktop'] && !t['deepseek-harness']);
-    assert.ok(a['claude-code'] && a.cursor && !('claude-desktop' in a)); assert.equal(a['deepseek-harness'], false);
     assert.ok(d.codex); assert.equal(d['deepseek-harness'], false);
   }
   assert.deepEqual(await api('providers?appType=claude-desktop'), await api('providers?appType=claude'));

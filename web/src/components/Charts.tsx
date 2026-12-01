@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, Tooltip, XAxis, YAxis } from 'recharts';
 import type { PhuketUsageTrendPoint, SpeedCompareSample } from '@shared/types';
 const tooltip = {
-  background: 'var(--surface)',
+  background: 'var(--bg-card)',
   color: 'var(--text)',
   border: '1px solid var(--border)',
   borderRadius: 5,

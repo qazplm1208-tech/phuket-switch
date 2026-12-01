@@ -6,17 +6,14 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, test } from 'node:test';
 import { createManagementApp, createRuntime } from './app.js';
-import { subagentPaths } from './configFiles.js';
 import { SwitchDb } from './db.js';
 import { checkInference } from './diagnosticTransport.js';
-import { bundledDirectFile } from './directFiles.js';
 import { adaptiveFetch, isLoopbackUrl, setDirectBypassResolver } from './upstreamTransport.js';
 
-const defaults = { enabled: false, mode: 'physical-nic', interfaceName: '', dnsServers: [], applyToSubagent: true };
+const defaults = { enabled: false, mode: 'physical-nic', interfaceName: '', dnsServers: [] };
 const route = '/api/network/direct-bypass';
-const envKeys = ['PHUKET_SWITCH_HOME', 'PHUKET_SWITCH_USER_HOME', 'HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy', 'NODE_USE_ENV_PROXY'];
+const envKeys = ['PHUKET_SWITCH_HOME', 'PHUKET_SWITCH_USER_HOME', 'PHUKET_SWITCH_PYTHON', 'HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy', 'NODE_USE_ENV_PROXY'];
 let oldEnv: NodeJS.ProcessEnv, root: string, runtime: ReturnType<typeof createRuntime>, management: string, servers: http.Server[];
-const read = (f: string) => fs.readFileSync(f, 'utf8');
 const deadline = () => AbortSignal.timeout(5000);
 async function listen(listener: http.RequestListener, host = '127.0.0.1') {
   const server = http.createServer((req, res) => {
@@ -34,8 +31,8 @@ function localAddress() {
   assert.ok(nic, 'live network test needs a local non-loopback IPv4 address');
   return nic.address;
 }
-async function api(method: string, body?: unknown, suffix = '', status = 200, resource = route) {
-  const res = await fetch(management + resource + suffix, { method, signal: AbortSignal.timeout(12000),
+async function api(method: string, body?: unknown, suffix = '', status = 200) {
+  const res = await fetch(management + route + suffix, { method, signal: AbortSignal.timeout(12000),
     ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }) });
   assert.equal(res.status, status); return await res.json() as any;
 }
@@ -64,8 +61,8 @@ test('direct-bypass GET and partial PUT validate and persist across a database r
   assert.deepEqual((await api('GET')).config, defaults);
   const patch = { enabled: true, mode: 'skip-proxy', interfaceName: 'Ethernet', dnsServers: ['192.0.2.53', '2001:db8::53'] };
   assert.deepEqual((await api('PUT', patch)).config, { ...defaults, ...patch });
-  const saved = await api('PUT', { applyToSubagent: false }); assert.equal(saved.bridgeRunning, false);
-  const other = new SwitchDb(); try { assert.deepEqual(other.state('directBypass'), { ...defaults, ...patch, applyToSubagent: false }); } finally { other.close(); }
+  const saved = await api('PUT', { interfaceName: 'Wi-Fi' }); assert.equal(saved.bridgeRunning, false);
+  const other = new SwitchDb(); try { assert.deepEqual(other.state('directBypass'), { ...defaults, ...patch, interfaceName: 'Wi-Fi' }); } finally { other.close(); }
 });
 
 test('skip-proxy bypasses an actual env HTTP proxy; disabled control uses the proxy', async () => {
@@ -139,13 +136,13 @@ test('loopback requests skip physical policy, use the native fetch connection po
 });
 
 test('configuration changes serialize; unavailable physical transport fails closed and a later sync recovers', async () => {
-  const manager = runtime.directBypass, config = runtime.db.state('subagent');
-  runtime.db.setState('subagent', { ...config, pythonPath: 'unavailable-interpreter' });
+  const manager = runtime.directBypass;
+  process.env.PHUKET_SWITCH_PYTHON = 'unavailable-interpreter';
   const status = await manager.updateConfig({ enabled: true }); assert.equal(status.config.enabled, true); assert.equal(status.bridgeRunning, false); assert.ok(status.error);
   const target = new URL('https://fixture.invalid'); let sends = 0;
   await assert.rejects(adaptiveFetch(target, { signal: deadline() }, async () => { sends++; return new Response(); }), { code: 'DIRECT_BYPASS_UNAVAILABLE', status: 502 }); assert.equal(sends, 0);
   const probe = await api('POST', { url: target.href }, '/probe'); assert.equal(probe.ok, false); assert.equal(probe.statusCode, null); assert.equal(probe.bypassUsed, false);
-  runtime.db.setState('subagent', config); assert.equal((await manager.syncFromConfig()).bridgeRunning, true);
+  delete process.env.PHUKET_SWITCH_PYTHON; assert.equal((await manager.syncFromConfig()).bridgeRunning, true);
   const [first, last] = await Promise.all([manager.updateConfig({ interfaceName: 'new' }), manager.updateConfig({ mode: 'skip-proxy' })]);
   assert.equal(first.bridgeRunning, true); assert.equal(last.bridgeRunning, false); assert.equal(last.config.interfaceName, 'new');
 });
@@ -189,28 +186,7 @@ test('diagnostic inference uses the selected transport and never falls back from
   for (const mode of ['skip-proxy', 'physical-nic'] as const) {
     await runtime.directBypass.updateConfig({ enabled: true, mode }); assert.equal((await check()).previewText, 'OK');
   }
-  runtime.db.setState('subagent', { ...runtime.db.state('subagent'), pythonPath: 'missing-interpreter' });
+  process.env.PHUKET_SWITCH_PYTHON = 'missing-interpreter';
   const denied = await check(); assert.equal(denied.ok, false); assert.equal(denied.error?.code, 'DIRECT_BYPASS_UNAVAILABLE');
   assert.equal(hits, 2); assert.equal(unscoped, 0); assert.ok(!JSON.stringify(denied).includes('diagnostic-fixture'));
-});
-
-test('only explicit subagent Apply writes direct env and sibling files, and removal respects a shared runtime', async () => {
-  const f = subagentPaths(), helpers = [f.runtimeDirectDns, f.runtimeDirectNet, f.pluginDirectDns, f.pluginDirectNet];
-  const req = { targets: ['cursor', 'claude-code', 'antigravity'], keyStorage: 'mcp-env', apiKey: 'fixture-install-key', baseUrl: 'https://relay.invalid' };
-  const post = (action: string, body: unknown) => api('POST', body, '/' + action, 200, '/api/subagent');
-  await post('apply', req); const previous = read(f.cursorMcp);
-  await api('PUT', { enabled: true, mode: 'physical-nic', interfaceName: 'test-adapter', dnsServers: ['192.0.2.2', '2001:db8::53'] });
-  assert.equal(read(f.cursorMcp), previous); assert.ok(helpers.every(file => !fs.existsSync(file)));
-  const diff = await post('preview-diff', req); assert.ok(helpers.every(file => diff.files.some((entry: { path: string }) => entry.path === file)));
-  assert.ok(helpers.every(file => !fs.existsSync(file))); await post('apply', req);
-  for (const file of [f.cursorMcp, f.claudeMcp, f.pluginMcp]) {
-    const env = JSON.parse(read(file)).mcpServers['gpt-astra-subagent'].env;
-    assert.deepEqual([env.ASTRA_DIRECT_BYPASS, env.ASTRA_DIRECT_INTERFACE, env.ASTRA_DIRECT_DNS], ['physical-nic', 'test-adapter', '192.0.2.2,2001:db8::53']);
-    assert.equal(env.DIRECT_BRIDGE_TOKEN, undefined);
-  }
-  for (const file of helpers) assert.equal(read(file), read(bundledDirectFile(file.endsWith('direct_dns.py') ? 'direct_dns.py' : 'direct_net.py')));
-  const installed = read(f.cursorMcp); await api('PUT', { applyToSubagent: false }); assert.equal(read(f.cursorMcp), installed);
-  await post('apply', { ...req, targets: ['cursor'] }); assert.equal(read(f.cursorMcp).includes('ASTRA_DIRECT_'), false);
-  await post('remove', { targets: ['cursor', 'antigravity'] }); assert.ok(fs.existsSync(f.runtimeDirectDns)); assert.ok(fs.existsSync(f.runtimeDirectNet)); assert.ok(!fs.existsSync(f.pluginDirectDns) && !fs.existsSync(f.pluginDirectNet));
-  await post('remove', { targets: ['claude-code'] }); assert.ok(helpers.every(file => !fs.existsSync(file)));
 });

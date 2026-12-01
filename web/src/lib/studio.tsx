@@ -47,7 +47,7 @@ function useStudioState() {
   }, [path]);
 
   const overview = useResource('overview', api.overview);
-  const backups = useResource(path === '/subagent' || (path === '/extensions' && tab === 'backups') ? 'backups' : null, api.backups);
+  const backups = useResource(path === '/extensions' && tab === 'backups' ? 'backups' : null, api.backups);
   const prefs = useResource('settings', api.settings);
   const auth = useResource('session', api.auth);
   const providers = useResource('providers', (s) => api.providers(undefined, s));
@@ -79,6 +79,13 @@ function useStudioState() {
     },
     path === '/proxy' ? 6000 : 30000,
   );
+  usePoll(() => {
+    if (!fastResource.loading) fastResource.reload();
+    if (path === '/') {
+      if (!overview.loading) overview.reload();
+      if (!providers.loading) providers.reload();
+    }
+  }, 30000);
   usePoll(
     () => {
       if (!auth.loading) auth.reload();
@@ -121,15 +128,20 @@ function useStudioState() {
   const fast = pendingFast ?? storedFast ?? DEFAULT_GPT_FAST_CONFIG;
   const [pendingTheme, setPendingTheme] = useState<AppSettings['theme'] | null>(null);
   const preference = pendingTheme ?? prefs.data?.theme ?? 'system';
-  const theme = preference === 'dark' ? 'dark' : 'light';
+  const [systemDark, setSystemDark] = useState(() => matchMedia('(prefers-color-scheme: dark)').matches);
+  useEffect(() => {
+    const media = matchMedia('(prefers-color-scheme: dark)');
+    const sync = () => setSystemDark(media.matches);
+    sync();
+    media.addEventListener('change', sync);
+    return () => media.removeEventListener('change', sync);
+  }, []);
+  const theme = preference === 'dark' || (preference === 'system' && systemDark) ? 'dark' : 'light';
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
-    document
-      .querySelector('meta[name="theme-color"]')
-      ?.setAttribute('content', theme === 'dark' ? '#16181C' : '#F2F4F7');
-    if (prefs.data || pendingTheme)
-      void window.phuketDesktop?.setTheme(theme).catch((e) => notify('窗口主题未更新', messageOf(e), true));
-  }, [theme, !!prefs.data, notify]);
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'dark' ? '#121316' : '#F7F8FA');
+    void window.phuketDesktop?.setTheme(theme).catch((e) => notify('窗口主题未更新', messageOf(e), true));
+  }, [theme, notify]);
 
   // Both PUT routes update the Fast preset. Serialize writes so a theme change can't undo a Fast toggle.
   const writes = useRef(Promise.resolve());

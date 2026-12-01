@@ -1,4 +1,4 @@
-import { Activity, BarChart3, Bot, Cable, Gauge, KeyRound, Layers2, Settings2, Workflow } from 'lucide-react';
+import { Activity, BarChart3, Cable, Gauge, KeyRound, Layers2, Settings2 } from 'lucide-react';
 import type {
   AppType,
   ChannelMonitorStatus,
@@ -19,28 +19,25 @@ export const nicLabels = (mac: boolean) => mac
   : { field: '物理网卡', auto: '自动选择（优先 IPv4、按跃点数）', rank: '跃点数' };
 
 export const NAV = [
-  { path: '/', name: '供应商', icon: Layers2 },
-  { path: '/groups', name: '分组与密钥', icon: KeyRound },
-  { path: '/usage', name: '用量', icon: BarChart3 },
-  { path: '/monitor', name: '渠道状态', icon: Activity },
-  { path: '/proxy', name: '本地代理', icon: Cable },
-  { path: '/lab', name: '检测与测速', icon: Gauge },
-  { path: '/subagent', name: '子代理', icon: Bot },
-  { path: '/harness', name: 'Harness', badge: '预览版', icon: Workflow },
-  { path: '/extensions', name: '扩展与设置', icon: Settings2 },
+  { path: '/', name: '供应商', section: 'Providers', icon: Layers2 },
+  { path: '/groups', name: '分组与密钥', section: 'Credentials', icon: KeyRound },
+  { path: '/usage', name: '用量', section: 'Usage', icon: BarChart3 },
+  { path: '/monitor', name: '通道监控', section: 'Channels', icon: Activity },
+  { path: '/proxy', name: '本地代理', section: 'Local proxy', icon: Cable },
+  { path: '/lab', name: '测速实验', section: 'Speed lab', icon: Gauge },
+  { path: '/extensions', name: '扩展与设置', section: 'Preferences', icon: Settings2 },
 ] as const;
 export type PagePath = (typeof NAV)[number]['path'];
-export const APPS: AppType[] = ['claude', 'codex', 'gemini', 'antigravity', 'deepseek-harness', 'gpt-native'];
+export const APPS: AppType[] = ['claude', 'codex', 'gpt-native', 'gemini', 'antigravity', 'deepseek-harness'];
 export const appName: Record<AppType, string> = {
-  claude: 'Claude',
+  claude: 'Claude Code',
   codex: 'Codex',
-  'gpt-native': 'Grok · 国产',
+  'gpt-native': 'GPT Native',
   'claude-desktop': 'Claude Desktop',
-  gemini: 'Gemini',
-  antigravity: '反重力',
+  gemini: 'Gemini CLI',
+  antigravity: 'Antigravity',
   'deepseek-harness': 'DeepSeek Harness',
 };
-export const appTabName = (app: AppType) => app === 'deepseek-harness' ? 'DeepSeek' : appName[app];
 export const isClaude = (app: AppType) => app === 'claude' || app === 'claude-desktop';
 export const hasCliConfig = (app: AppType) => app !== 'gpt-native';
 export const protocolName = (p?: ProtocolType | null) =>

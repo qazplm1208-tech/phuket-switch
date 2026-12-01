@@ -250,7 +250,7 @@ export default function SpeedLabView() {
       <div className="tab-bar">
         <Choices
           tabs
-          label="检测与测速"
+          label="测速实验"
           items={tabs}
           value={checkMode ? 'check' : chatMode ? 'chat' : 'compare'}
           change={(v) => s.navigate('/lab', v)}

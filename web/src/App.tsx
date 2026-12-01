@@ -1,117 +1,85 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
-import { Search } from 'lucide-react';
-import { NAV } from './lib/display';
+import { CornerDownLeft, Search } from 'lucide-react';
+import { APP_VERSION } from '@shared/constants';
+import { isMacElectron, NAV } from './lib/display';
 import { useStudio } from './lib/studio';
 import Titlebar from './components/Titlebar';
 import Sidebar from './components/Sidebar';
 import LoginModal from './components/LoginModal';
-import { Badge, Btn, Empty, Modal, Skeleton } from './components/ui';
+import TutorialModal from './components/TutorialModal';
+import { Btn, Empty, Modal, Skeleton } from './components/ui';
 import SwitchHub from './pages/SwitchHub';
 const Groups = lazy(() => import('./pages/GroupsAndKeys'));
 const UsageView = lazy(() => import('./pages/UsageView'));
 const Monitors = lazy(() => import('./pages/ChannelMonitor'));
 const ProxyView = lazy(() => import('./pages/LocalProxyView'));
 const Lab = lazy(() => import('./pages/SpeedLabView'));
-const SubagentView = lazy(() => import('./pages/SubagentView'));
-const HarnessView = lazy(() => import('./pages/HarnessView'));
 const Extensions = lazy(() => import('./pages/ExtensionsAndSettings'));
 
 function Jump({ close }: { close: () => void }) {
-  const s = useStudio(),
-    [q, set] = useState('');
-  const rows = NAV.filter((n) => n.name.includes(q.trim()));
-  return (
-    <Modal title="前往页面" close={close}>
-      <div className="jump">
-        <label className="inline">
-          <Search size={15} />
-          <input
-            autoFocus
-            type="search"
-            aria-label="搜索页面"
-            value={q}
-            onChange={(e) => set(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && rows[0]) {
-                s.navigate(rows[0].path);
-                close();
-              }
-            }}
-          />
-        </label>
-        {rows.map(({ icon: Icon, name, path }) => (
-          <Btn
-            kind="ghost"
-            key={path}
-            icon={Icon}
-            onClick={() => {
-              s.navigate(path);
-              close();
-            }}
-          >
-            {name}
-          </Btn>
-        ))}
-        {!rows.length && <p>没有匹配的页面</p>}
-      </div>
-    </Modal>
-  );
+  const s = useStudio(), [q, set] = useState('');
+  const rows = NAV.filter(n => `${n.name} ${n.section} ${n.path}`.toLowerCase().includes(q.trim().toLowerCase()));
+  const go = (n: typeof NAV[number]) => { s.navigate(n.path); close(); };
+  return <Modal title="快速跳转" close={close}>
+    <div className="jump" onKeyDown={e => {
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+      const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('.jump-row'));
+      if (!buttons.length) return;
+      e.preventDefault();
+      const i = buttons.indexOf(document.activeElement as HTMLButtonElement);
+      buttons[(i < 0 ? (e.key === 'ArrowDown' ? 0 : buttons.length - 1)
+        : (i + (e.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length)].focus();
+    }}>
+      <label className="inline"><Search size={16} /><input autoFocus type="search" placeholder="搜索页面或路径…" aria-label="搜索页面" value={q}
+        onChange={e => set(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && rows[0]) go(rows[0]); }} /></label>
+      {rows.map(n => <button type="button" className="jump-row" key={n.path} onClick={() => go(n)}>
+        <n.icon size={15} /><b>{n.name}</b><code>{n.path}</code><CornerDownLeft size={13} /></button>)}
+      {!rows.length && <p className="muted">没有匹配的页面</p>}
+    </div>
+  </Modal>;
 }
+
 export default function App() {
-  const s = useStudio(),
-    [jump, setJump] = useState(false);
+  const s = useStudio(), [jump, setJump] = useState(false), [manual, setManual] = useState(false);
+  const version = window.phuketDesktop?.appVersion || APP_VERSION;
+  const settings = s.prefs.data;
+  // Wait for the database: a browser mirror may belong to a restored or previous install.
+  const tutorial = settings && settings.seenTutorialVersion !== version
+    ? settings.seenTutorialVersion ? 'update' : 'welcome' : manual ? 'manual' : null;
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (
-        (e.ctrlKey || e.metaKey) &&
-        e.key.toLowerCase() === 'k' &&
-        !document.querySelector('dialog[open]')
-      ) {
-        e.preventDefault();
-        setJump(true);
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !document.querySelector('dialog[open]')) {
+        e.preventDefault(); setJump(true);
       }
     };
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
   }, []);
-  const page = NAV.find((n) => n.path === s.path);
+  const page = NAV.find(n => n.path === s.path);
   return (
-    <div className="shell">
-      <a className="skip-link" href="#main-content">
-        跳到主要内容
-      </a>
-      <Titlebar recharge={() => s.navigate('/groups', 'recharge')} />
-      <Sidebar />
+    <div className={`shell${isMacElectron() ? ' platform-mac' : ''}`}>
+      <a className="skip-link" href="#main-content">跳到主要内容</a>
+      <Sidebar version={version} tutorial={() => setManual(true)} />
+      <Titlebar openJump={() => setJump(true)} />
       <main id="main-content" tabIndex={-1} key={s.path}>
         <div className="page">
-          {s.path !== '/' && page && <h1 className={'badge' in page ? 'page-title inline' : 'page-title'}>{page.name}{'badge' in page && <Badge tone="amber">{page.badge}</Badge>}</h1>}
+          {page && <header className="page-heading"><span className="symbol-tile"><page.icon size={22} /></span>
+            <div><div className="eyebrow" lang="en">{page.section}</div><h1>{page.name}</h1></div></header>}
           <Suspense fallback={<Skeleton rows={3} />}>
-            {s.path === '/' ? (
-              <SwitchHub key={s.client} />
-            ) : s.path === '/groups' ? (
-              <Groups key={s.identity} />
-            ) : s.path === '/usage' ? (
-              <UsageView key={s.identity} />
-            ) : s.path === '/monitor' ? (
-              <Monitors />
-            ) : s.path === '/proxy' ? (
-              <ProxyView />
-            ) : s.path === '/lab' ? (
-              <Lab />
-            ) : s.path === '/subagent' ? (
-              <SubagentView key={s.identity} />
-            ) : s.path === '/harness' ? (
-              <HarnessView key={s.identity} />
-            ) : s.path === '/extensions' ? (
-              <Extensions />
-            ) : (
-              <Empty title="找不到此页面" action={<Btn onClick={() => s.navigate('/')}>返回供应商</Btn>} />
-            )}
+            {s.path === '/' ? <SwitchHub />
+              : s.path === '/groups' ? <Groups key={s.identity} />
+              : s.path === '/usage' ? <UsageView key={s.identity} />
+              : s.path === '/monitor' ? <Monitors />
+              : s.path === '/proxy' ? <ProxyView />
+              : s.path === '/lab' ? <Lab />
+              : s.path === '/extensions' ? <Extensions />
+              : <Empty title="找不到此页面" action={<Btn onClick={() => s.navigate('/')}>返回供应商</Btn>} />}
           </Suspense>
         </div>
       </main>
       {s.loginOpen && <LoginModal />}
       {jump && <Jump close={() => setJump(false)} />}
+      {tutorial && !s.loginOpen && !jump && <TutorialModal mode={tutorial} version={version} close={() => setManual(false)} />}
     </div>
   );
 }

@@ -119,15 +119,15 @@ function Channels() {
       return { values, failed };
     },
   );
-  const good = channels.every((m) => m.primary_status === 'operational'),
-    known = channels.length > 0 && !r.error;
+  const operational = channels.filter(m => m.primary_status === 'operational').length;
+  const healthy = channels.length > 0 && operational === channels.length;
   return (
     <>
       <div className="monitor-bar spread">
         <div className="actions">
           <Choices label="可用率时间范围" items={periods} value={period} change={setPeriod} />
-          <Badge tone={!known ? 'muted' : good ? 'good' : 'amber'} dot>
-            {!known ? '暂无状态' : good ? '全部正常' : '部分波动'}
+          <Badge tone={r.error || !channels.length ? 'muted' : healthy ? 'good' : 'amber'} dot>
+            {r.error || !channels.length ? '暂无状态' : `正常 ${operational} / ${channels.length}`}
           </Badge>
         </div>
         <div className="actions">
@@ -279,7 +279,7 @@ export default function ChannelMonitor() {
   const s = useStudio();
   return (
     <div className="stack">
-      <div className="actions"><Btn icon={ScanLine} onClick={() => s.navigate('/lab', 'check')}>连接检测</Btn></div>
+      <Section title="实时通道" actions={<Btn icon={ScanLine} onClick={() => s.navigate('/lab', 'check')}>连接检测</Btn>} />
       {!s.session && s.auth.loading ? (
         <Skeleton />
       ) : s.session?.authenticated ? (

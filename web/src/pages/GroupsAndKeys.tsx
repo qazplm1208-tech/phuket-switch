@@ -12,7 +12,7 @@ import AccountOverview from '../components/AccountOverview';
 import KeyManager from '../components/KeyManager';
 import LoginGate from '../components/LoginGate';
 import ProviderFormModal from '../components/ProviderFormModal';
-import { Badge, Btn, Choices, Disclosure, Empty, IconBtn, Notice, Skeleton, Table } from '../components/ui';
+import { Badge, Btn, Choices, Disclosure, Empty, IconBtn, Notice, Section, Skeleton, Table } from '../components/ui';
 
 const categories = [
   ['all', '全部可用'],
@@ -222,7 +222,10 @@ export default function GroupsAndKeys() {
       </div>
       {tab === 'plaza' ? (
         <>
-          <div className="toolbar">
+          <div className="catalog-toolbar">
+            <Section title="分组目录" count={r.data || groups.length ? shown.length : undefined} actions={
+              <Badge tone={logged ? 'blue' : 'muted'}>{offline ? '离线目录' : logged ? '账户目录' : '公开目录'}</Badge>
+            } />
             <Choices items={categories} label="分组分类" value={category} change={setCategory} />
           </div>
           {offline && <Notice retry={r.reload}>当前为离线参考目录，倍率与权限以账户实时数据为准。</Notice>}

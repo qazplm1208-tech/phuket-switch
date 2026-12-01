@@ -1,4 +1,19 @@
-# Phuket Switch v1.3.1 · 2026-12-01
+# Phuket Switch
+
+## 1.4.0 · 2026-12-01
+
+- **全新极简桌面工作台**：钴蓝亮、暗双主题共用顶部状态条，可随时查看本地代理、极速模式和账户状态。首页集中展示六个客户端的当前供应商和模型，可直接切源。
+- **交互式使用教程**：首次安装和每次更新后首次启动时自动弹出。看过的版本保存在 `seenTutorialVersion` 中；需要重看时，点击左侧边栏左下角的「使用教程」。
+- **代理工具独立**：单子代理（`gpt-astra-subagent`）与多代理编排（`phuket-harness`）已移至独立项目 Phuket Agent。Phuket Switch 专注供应商切源、分组与密钥、本地代理与极速模式、直链下载、通道监控和用量分析；旧版数据库可直接打开，无需手动迁移。
+
+### 下载与更新
+
+- **Windows x64**：安装版 `Phuket.Switch.Setup.1.4.0.exe`；便携版 `Phuket.Switch.1.4.0.exe`。
+- **macOS**：Apple Silicon 选 `Phuket.Switch.1.4.0-arm64.dmg` 或 `Phuket.Switch.1.4.0-arm64.zip`；Intel 选 `Phuket.Switch.1.4.0-x64.dmg` 或 `Phuket.Switch.1.4.0-x64.zip`。请从[官方发布页](https://github.com/qazplm1208-tech/phuket-switch/releases)下载。
+
+---
+
+## Phuket Switch v1.3.1 · 2026-12-01
 
 - **按任务动态派单与自由选模**：Multi-Agent Harness（预览版）彻底移除预设「职能子代理列表」。主代理按实际任务动态具名创建子代理，从已启用的模型分组中自由选模，并分别为每个子代理指定独立工作区与运行器；仅需按需为分组或模型补充一段简短可选说明。
 - **全面完善 Claude Code 与客户端适配**：Harness 运行器列表与默认运行器清晰展示 **Claude Code**，支持 GUI 启动脱离 `PATH` 时的多路径自动探测与 `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` 规范化调用；客户端部署列表清晰标示 **Claude（CLI / 桌面端）** 及双端同步路径。
