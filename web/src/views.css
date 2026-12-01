@@ -11,7 +11,9 @@
   align-items: start;
 }
 .group-card {
-  display: grid;
+  display: flex;
+  flex-direction: column;
+  align-self: stretch;
   gap: 11px;
   padding: 14px 16px;
   min-width: 0;
@@ -45,8 +47,11 @@
 .group-card td:first-child {
   max-width: 180px;
 }
-.group-card .actions {
-  flex-wrap: wrap;
+.group-card > .actions {
+  margin-top: auto;
+}
+.login-gate-actions {
+  justify-content: center;
 }
 .group-card .actions .btn {
   font-size: 12px;
@@ -216,6 +221,12 @@
   box-shadow: 0 3px 10px rgba(15, 23, 42, 0.09);
   font-size: 11px;
 }
+.local-probes :is(th, td):nth-child(4),
+.channel-detail :is(th, td):nth-child(n + 3) {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .framed {
   overflow: hidden;
 }
@@ -298,8 +309,16 @@
   display: grid;
   grid-template-columns: minmax(250px, 0.72fr) minmax(0, 1.28fr);
   gap: 14px;
-  align-items: start;
+  align-items: stretch;
 }
+.lab-grid > .card {
+  align-self: stretch;
+  height: 100%;
+  margin-block: 0;
+}
+.lab-actions { margin-top: auto; flex-wrap: wrap; }
+.lab-result { display: flex; flex-direction: column; }
+.lab-result > .empty { flex: 1; }
 .lab-result > .section-head {
   margin-bottom: 10px;
 }

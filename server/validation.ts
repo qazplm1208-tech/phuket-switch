@@ -43,6 +43,7 @@ export const applyImagePrompt = z.strictObject({
 export const removeImagePrompt = z.strictObject({
   targets: z.array(target).min(1).max(2).transform(a => [...new Set(a)]),
 });
+export const directBypassQuery = z.strictObject({ refreshAdapters: z.enum(['true', 'false']).transform(v => v === 'true').optional() });
 export const updateDirectBypass = z.strictObject({
   enabled: z.boolean(), mode: z.enum(directBypassModes), interfaceName: z.string().max(128).regex(/^[^\x00-\x1f\x7f-\x9f]*$/).transform(s => s.trim()),
   dnsServers: z.array(z.string().max(64).refine(s => !!isIP(s) && !s.includes('%'), 'DNS 服务器必须是 IPv4 或 IPv6 地址。')).max(4, '最多可指定 4 个 DNS 服务器。'),

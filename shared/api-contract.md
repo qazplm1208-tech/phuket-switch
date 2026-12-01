@@ -32,6 +32,8 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 
 `directBypass` is off by default. `physical-nic` binds connections and DNS to the selected Windows adapter and fails closed if that route is unavailable. `skip-proxy` skips HTTP proxies but uses normal OS routing (including VPN routes). Loopback URLs are exempt. A probe makes a single unauthenticated HTTP request; HTTP statuses below 500 indicate reachability, not successful API authentication. App settings are updated without rewriting installed downloader rules.
 
+`GET /api/network/direct-bypass?refreshAdapters=false` reads the current config, bridge state and last known adapters without starting or waiting for adapter discovery. Omit the parameter (or pass `true`) to refresh the physical adapter inventory.
+
 <!-- Generated route tables -->
 
 ## Management
@@ -39,7 +41,7 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 | Method and path | Input | Status | Response |
 | --- | --- | --- | --- |
 | `GET /api/health` | `NoBody` | 200 | `HealthResponse` |
-| `GET /api/network/direct-bypass` | `NoBody` | 200 | `DirectBypassStatus` |
+| `GET /api/network/direct-bypass` | `{ refreshAdapters?: boolean }` | 200 | `DirectBypassStatus` |
 | `PUT /api/network/direct-bypass` | `UpdateDirectBypassRequest` | 200 | `DirectBypassStatus` |
 | `POST /api/network/direct-bypass/probe` | `DirectBypassProbeRequest` | 200 | `DirectBypassProbeResult` |
 | `GET /api/direct-download` | `NoBody` | 200 | `DirectDownloadStatus` |

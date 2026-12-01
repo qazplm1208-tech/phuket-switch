@@ -30,7 +30,7 @@ function WindowButtons() {
 const speeds = { standard: '标准', fast: '⚡ Fast', ultrafast: '⚡⚡ UltraFast' } as const;
 export default function Titlebar({ openJump }: { openJump: () => void }) {
   const s = useStudio(), { run } = useAction();
-  const account = s.session?.account, logged = !!s.session?.authenticated;
+  const account = s.session?.account, logged = s.authenticated;
   const identity = account?.username || account?.email || 'PhuketAI';
   const proxyState = !s.proxy || s.proxyResource.error ? '状态未知' : s.proxy.running ? '运行中' : '已停止';
   const speed = s.fastReady ? speeds[effectiveSpeedMode(s.fast)] : '读取中';
@@ -54,7 +54,7 @@ export default function Titlebar({ openJump }: { openJump: () => void }) {
         <button type="button" className="jump-trigger" aria-label="快速跳转" title={`快速跳转 (${shortcut})`} onClick={openJump}>
           <Search size={14} /><kbd>{shortcut}</kbd>
         </button>
-        <IconBtn icon={s.theme === 'dark' ? Sun : Moon} label={s.theme === 'dark' ? '切换到浅色' : '切换到深色'} disabled={s.themeBusy}
+        <IconBtn className="theme-toggle" icon={s.theme === 'dark' ? Sun : Moon} label={s.theme === 'dark' ? '切换到浅色' : '切换到深色'} disabled={s.themeBusy}
           onClick={() => void run('theme', () => s.saveSettings({ theme: s.theme === 'dark' ? 'light' : 'dark' }))} />
         <WindowButtons />
       </div>

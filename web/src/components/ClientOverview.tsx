@@ -1,10 +1,6 @@
-import { Asterisk, Boxes, Orbit, Sparkles, SquareTerminal, Waypoints } from 'lucide-react';
 import type { AppType, LiveCliState, ProviderView } from '@shared/types';
-import { APPS, appName, hasCliConfig } from '../lib/display';
+import { APPS, appIcon, appName, hasCliConfig } from '../lib/display';
 import { useStudio } from '../lib/studio';
-
-const marks = { claude: Asterisk, 'claude-desktop': Asterisk, codex: SquareTerminal, 'gpt-native': Boxes,
-  gemini: Sparkles, antigravity: Orbit, 'deepseek-harness': Waypoints };
 export const providerModel = (p?: ProviderView) => p?.model || p?.claudeModelMap?.defaultModel || p?.availableModels?.[0];
 export function liveState(app: AppType, live?: LiveCliState) {
   if (!live) return { tone: 'idle', text: '状态未知' };
@@ -19,7 +15,7 @@ export default function ClientOverview() {
     {APPS.map(app => {
       const current = providers?.find(p => p.appType === app && p.isCurrent);
       const live = s.overview.data?.liveCliStates.find(l => l.appType === app);
-      const state = liveState(app, live), Mark = marks[app];
+      const state = liveState(app, live), Mark = appIcon[app];
       const model = live?.model || providerModel(current) || '未指定模型';
       const takeover = s.proxy?.takeover[app];
       const route = !s.proxy ? '状态未知' : !hasCliConfig(app) ? '虚拟路由' : takeover ? '代理接管' : '未接管';

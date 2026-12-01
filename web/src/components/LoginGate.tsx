@@ -1,7 +1,8 @@
+import type { ReactNode } from 'react';
 import { UserRound } from 'lucide-react';
 import { useStudio } from '../lib/studio';
 import { Btn, Empty } from './ui';
-export default function LoginGate({ title, detail }: { title: string; detail?: string }) {
+export default function LoginGate({ title, detail, children }: { title: string; detail?: string; children?: ReactNode }) {
   const { setLogin } = useStudio();
   return (
     <Empty
@@ -9,9 +10,10 @@ export default function LoginGate({ title, detail }: { title: string; detail?: s
       title={title}
       note={detail}
       action={
-        <Btn kind="primary" onClick={() => setLogin(true)}>
-          登录
-        </Btn>
+        <div className="actions login-gate-actions">
+          <Btn kind="primary" onClick={() => setLogin(true)}>登录</Btn>
+          {children}
+        </div>
       }
     />
   );

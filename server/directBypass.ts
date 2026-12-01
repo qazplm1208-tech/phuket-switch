@@ -85,18 +85,19 @@ export class DirectBypassManager {
   private snapshot(): DirectBypassStatus {
     return { config: this.db.state('directBypass'), bridgeRunning: !!this.bridge, selected: this.bridge?.route ?? this.selected, adapters: this.adapters, error: this.error };
   }
-  getStatus({ refreshAdapters = false } = {}) {
+  async getStatus({ refreshAdapters = false } = {}) {
+    this.shutdown.signal.throwIfAborted();
+    // The current switch and bridge state don't depend on completing an inventory scan.
+    if (!refreshAdapters || this.options.systemRoute) return this.snapshot();
     return this.exclusive(async () => {
-      if (refreshAdapters && !this.options.systemRoute) {
-        try {
-          const cmd = this.command();
-          const { stdout } = await run(cmd.exe, [...cmd.args, '--inspect-routes', ...argsFor(this.db.state('directBypass'))],
-            { cwd: cmd.cwd, env: childEnv(), windowsHide: true, timeout, signal: this.shutdown.signal, maxBuffer: outputLimit, encoding: 'utf8' });
-          const data = inventory.parse(JSON.parse(stdout));
-          this.selected = data.selected; this.adapters = data.adapters;
-          if (this.bridge || !this.db.state('directBypass').enabled) this.error = null;
-        } catch (err) { this.selected = null; this.adapters = []; this.error = safeError(err).message; }
-      }
+      try {
+        const cmd = this.command();
+        const { stdout } = await run(cmd.exe, [...cmd.args, '--inspect-routes', ...argsFor(this.db.state('directBypass'))],
+          { cwd: cmd.cwd, env: childEnv(), windowsHide: true, timeout, signal: this.shutdown.signal, maxBuffer: outputLimit, encoding: 'utf8' });
+        const data = inventory.parse(JSON.parse(stdout));
+        this.selected = data.selected; this.adapters = data.adapters;
+        if (this.bridge || !this.db.state('directBypass').enabled) this.error = null;
+      } catch (err) { this.selected = null; this.adapters = []; this.error = safeError(err).message; }
       return this.snapshot();
     });
   }

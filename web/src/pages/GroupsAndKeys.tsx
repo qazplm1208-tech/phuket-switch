@@ -1,5 +1,5 @@
 import { Fragment, useState } from 'react';
-import { Boxes, Image as ImageIcon, Plus, RefreshCw, UserRound } from 'lucide-react';
+import { Boxes, Image as ImageIcon, Plus, RefreshCw } from 'lucide-react';
 import { FALLBACK_PHUKET_GROUPS, isOnlyAstraGroup, isUltraFastGroup } from '@shared/constants';
 import type { PhuketGroup, PhuketModelPricing, PhuketPricingInterval } from '@shared/types';
 import { api } from '../api/client';
@@ -168,13 +168,13 @@ export default function GroupsAndKeys() {
   const s = useStudio(),
     { notify, confirm } = useFeedback(),
     { pending, run } = useAction();
-  const r = useResource('groups:' + s.identity, api.groups);
+  const tab = s.tab === 'keys' || s.tab === 'usage' || s.tab === 'recharge' ? s.tab : 'plaza';
+  const logged = s.authenticated;
+  const r = useResource(tab === 'plaza' || (tab === 'keys' && logged) ? 'groups:' + s.identity : null, api.groups);
   const [category, setCategory] = useState<string>('all'),
     [manual, setManual] = useState<PhuketGroup | null>(null),
     [issueGroup, setIssue] = useState<PhuketGroup | null>(null),
     [revision, bump] = useState(0);
-  const tab = s.tab === 'keys' || s.tab === 'usage' || s.tab === 'recharge' ? s.tab : 'plaza',
-    logged = !!s.session?.authenticated;
   const groups = r.data?.groups ?? (r.error ? FALLBACK_PHUKET_GROUPS : []);
   const plazaGroups = groups.filter((g) => supportedGroup(g) || g.adapterCategory === 'image_prompt');
   const blocked = (g: PhuketGroup) =>
@@ -208,13 +208,9 @@ export default function GroupsAndKeys() {
           }}
         />
         <div className="actions">
-          {logged ? (
+          {logged && (
             <Btn kind="ghost" className="account-balance" title="余额充值" onClick={() => s.navigate('/groups', 'recharge')}>
               {credits(s.session?.account?.balance)} · 充值
-            </Btn>
-          ) : (
-            <Btn kind="ghost" icon={UserRound} onClick={() => s.setLogin(true)}>
-              登录 PhuketAI
             </Btn>
           )}
           <IconBtn label="刷新账户与分组" icon={RefreshCw} onClick={refresh} />
@@ -275,27 +271,27 @@ export default function GroupsAndKeys() {
         )
       ) : tab === 'recharge' ? (
         <RechargeView />
+      ) : !logged ? (
+        <LoginGate title="登录 PhuketAI 查看账户与用量" />
       ) : (
         <>
           <AccountOverview />
-          {logged && (
-            <div className="actions end">
-              <Btn
-                kind="ghost"
-                disabled={!!pending}
-                onClick={() =>
-                  void run('logout', async () => {
-                    if (!(await confirm('退出 PhuketAI？', '已保存的本地供应商不受影响。', '退出登录'))) return;
-                    await api.logout();
-                    s.sessionChanged({ authenticated: false, account: null, baseUrl: s.baseUrl });
-                    notify('已退出登录');
-                  })
-                }
-              >
-                退出登录
-              </Btn>
-            </div>
-          )}
+          <div className="actions end">
+            <Btn
+              kind="ghost"
+              disabled={!!pending}
+              onClick={() =>
+                void run('logout', async () => {
+                  if (!(await confirm('退出 PhuketAI？', '已保存的本地供应商不受影响。', '退出登录'))) return;
+                  await api.logout();
+                  s.sessionChanged({ authenticated: false, account: null, baseUrl: s.baseUrl });
+                  notify('已退出登录');
+                })
+              }
+            >
+              退出登录
+            </Btn>
+          </div>
         </>
       )}
       {manual && (

@@ -40,7 +40,12 @@
 .direct-bypass .segments, .direct-bypass .section-head, .direct-bypass .actions, .direct-shortcut .setting-row { flex-wrap: wrap; }
 .direct-bypass .direct-fields { align-items: end; flex-wrap: wrap; }
 .direct-fields .field { flex: 1 1 14rem; }
-.direct-fields .field + .field { flex: 2 1 20rem; }
+.direct-bypass { container-type: inline-size; }
+.direct-bypass .adapter-fields { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 12px 16px; align-items: start; }
+.adapter-fields > .btn { grid-column: 1 / -1; justify-self: end; }
+@container (max-width: 700px) {
+  .direct-bypass .adapter-fields { grid-template-columns: minmax(0, 1fr); }
+}
 .direct-fields .btn { margin-inline-start: auto; }
 .direct-bypass .grow, .direct-shortcut .grow { overflow-wrap: anywhere; }
 .direct-shortcut .grow { flex-basis: 12rem; }
@@ -358,9 +363,17 @@
   border-radius: 7px;
   background: var(--soft);
 }
-.image-prompt-status-target code {
+.image-prompt-path {
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  align-self: start;
+  padding: 3px 6px;
+  border: 1px solid var(--divider);
+  border-radius: 4px;
+  background: var(--bg-canvas);
   color: var(--muted);
-  font-size: 11px;
+  font: 11.5px/1.4 var(--mono);
   overflow-wrap: anywhere;
 }
 .image-prompt-status-meta {
@@ -497,15 +510,12 @@
 }
 .image-prompt-targets label > span {
   display: grid;
-  gap: 1px;
+  gap: 4px;
   min-width: 0;
 }
 .image-prompt-targets b {
   color: var(--text);
   font-weight: 500;
-}
-.image-prompt-targets small {
-  overflow-wrap: anywhere;
 }
 .image-prompt-actions {
   justify-content: flex-end;

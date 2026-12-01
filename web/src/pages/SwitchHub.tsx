@@ -2,6 +2,8 @@ import { useState } from 'react';
 import { FolderInput, Layers2, Plus, Route, ShieldCheck } from 'lucide-react';
 import type { AppType, LiveCliState } from '@shared/types';
 import { appName, isMacPlatform, num, protocolName } from '../lib/display';
+import { api } from '../api/client';
+import { useResource } from '../lib/resource';
 import { useStudio } from '../lib/studio';
 import ClientOverview, { liveState, providerModel } from '../components/ClientOverview';
 import ProviderCard from '../components/ProviderCard';
@@ -33,9 +35,11 @@ export default function SwitchHub() {
     .sort((x, y) => Number(y.isCurrent) - Number(x.isCurrent) || x.priority - y.priority);
   const current = s.providers.data ? items.find(p => p.isCurrent) : s.overview.data?.currentProviders.find(p => p.appType === a);
   const count = s.providers.data ? items.length : s.overview.data?.providerCounts[a];
+  const imports = useResource(count === 0 && s.providers.data ? 'empty-client-imports' : null, api.detectCc);
+  const canImport = imports.data?.providers.some(p => p.appType === a);
   return <div className="hub">
     <section className="hub-section" aria-label="客户端切换">
-      <Section title="客户端总览" actions={<Btn kind="ghost" icon={Route} onClick={() => s.navigate('/proxy', 'routes')}>跨协议路由</Btn>} />
+      <Section title="客户端总览" actions={<Btn icon={Route} onClick={() => s.navigate('/proxy', 'routes')}>跨协议路由</Btn>} />
       <ClientOverview />
     </section>
     <section className="active-summary" aria-label="当前供应商">
@@ -55,7 +59,7 @@ export default function SwitchHub() {
       {s.providers.loading && !s.providers.data ? <Skeleton /> : items.length ? <div className="provider-grid">
         {items.map(p => <ProviderCard key={p.id} p={p} syncHint={hint} />)}
       </div> : !s.providers.error && <Empty icon={Layers2} title={`还没有 ${appName[a]} 供应商`}
-        action={<Btn icon={FolderInput} onClick={() => s.navigate('/extensions', 'import')}>从 CC-Switch 导入</Btn>} />}
+        action={canImport && <Btn kind="ghost" icon={FolderInput} onClick={() => s.navigate('/extensions', 'import')}>从 CC-Switch 导入</Btn>} />}
       <div className="hub-footnote"><ShieldCheck size={14} /><span>{s.prefs.data?.backupBeforeSwitch ? '切换前自动备份' : s.prefs.data ? '自动备份已关闭' : '正在读取备份设置'}{hint && ` · ${hint}`}</span>
         <small>{num(count)} 项配置</small></div>
     </section>

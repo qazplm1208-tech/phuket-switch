@@ -168,6 +168,10 @@ function AccountRecharge() {
 }
 
 export default function RechargeView() {
-  const { session } = useStudio();
-  return session?.authenticated ? <AccountRecharge /> : <div className="stack"><LoginGate title="登录 PhuketAI 进行余额充值、兑换码充值与订单查询" /><div className="actions end"><ExternalButton url={purchase} label="前往官网充值" /></div></div>;
+  const { authenticated } = useStudio();
+  return authenticated ? <AccountRecharge /> : (
+    <LoginGate title="登录 PhuketAI 进行余额充值、兑换码充值与订单查询">
+      <ExternalButton url={purchase} label="前往官网充值" />
+    </LoginGate>
+  );
 }

@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 const root = path.resolve(import.meta.dirname, '..');
 const { version } = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
 const pages = [
-  ['/', '供应商', '客户端总览'], ['/groups', '分组与密钥', 'Smoke catalog'], ['/usage', '用量', '账户概览'],
+  ['/', '供应商', '客户端总览'], ['/groups', '分组与密钥', 'Smoke catalog'], ['/usage', '用量', '登录 PhuketAI 查看账户与调用明细'],
   ['/monitor', '通道监控', '本地端点探活'], ['/proxy', '本地代理', '客户端一键代理接管'],
   ['/lab', '测速实验', '常见错误码排查指南'], ['/extensions', '扩展与设置', '尚未配置 MCP 服务器'],
 ];
@@ -32,8 +32,19 @@ async function launch() {
         if (endpoint.pathname === '/v1/models') return Response.json({ data: [{ id: 'smoke-chat' }] });
         if (endpoint.pathname === '/v1/usage') return Response.json({ balance: 4 });
       }
+      const accountFixtures = {
+        '/api/v1/user/agreement': { required: false }, '/api/v1/auth/me': { id: 42, email: 'audit@example.invalid', balance: 12 },
+        '/api/v1/groups/available': [], '/api/v1/groups/rates': {},
+        '/api/v1/usage/dashboard/stats': { today_requests: 17 }, '/api/v1/usage/dashboard/models': [],
+        '/api/v1/usage/dashboard/trend': [], '/api/v1/usage': [], '/api/v1/keys': { items: [], total: 0 },
+      };
+      if (Object.hasOwn(accountFixtures, endpoint.pathname)) return Response.json({ data: accountFixtures[endpoint.pathname] });
       assert.equal(endpoint.pathname, '/api/v1/model-plaza');
-      return Response.json({ data: { groups: [{ id: 7, name: 'Smoke catalog', platform: 'openai', models: [] }] } });
+      return Response.json({ data: { groups: [
+        { id: 7, name: 'Smoke catalog', platform: 'openai', models: [] },
+        { id: 153, name: 'Pro500 UltraFast', platform: 'openai', models: [] },
+        { id: 32, name: 'Image', platform: 'openai', models: [{ name: 'gpt-image-2' }] },
+      ] } });
     } });
     runtime.db.setState('settings', { ...runtime.db.state('settings'), autoCheckUpdates: false });
     server = createManagementApp(undefined, runtime).listen(0, '127.0.0.1');
@@ -63,7 +74,8 @@ async function launch() {
 }
 
 async function exercise({ app, dialog }) {
-  const errors = [];
+  const errors = [], usageReads = [];
+  let adapterScans = 0;
   // Attach before the renderer's first script. CDP observes uncaught exceptions, rejected promises,
   // console.error, and Chromium resource errors across full reloads, without patching the page.
   app.on('web-contents-created', (_event, wc) => {
@@ -71,11 +83,16 @@ async function exercise({ app, dialog }) {
     wc.on('render-process-gone', (_e, details) => errors.push(details.reason));
     wc.debugger.attach('1.3');
     wc.debugger.on('message', (_e, method, p) => {
+      if (method === 'Network.requestWillBeSent' && p.request.method === 'GET') {
+        const url = new URL(p.request.url);
+        if (url.pathname === '/api/phuket/usage') usageReads.push(url.search);
+        if (url.pathname === '/api/network/direct-bypass' && url.searchParams.get('refreshAdapters') !== 'false') adapterScans++;
+      }
       if (method === 'Runtime.exceptionThrown') errors.push(p.exceptionDetails.exception?.description || p.exceptionDetails.text);
       if (method === 'Runtime.consoleAPICalled' && ['error', 'assert'].includes(p.type)) errors.push(p.args.map(a => a.value ?? a.description).join(' '));
       if (method === 'Log.entryAdded' && p.entry.level === 'error') errors.push(`${p.entry.text} ${p.entry.url || ''}`);
     });
-    void Promise.all(['Runtime.enable', 'Log.enable'].map(m => wc.debugger.sendCommand(m))).catch(e => errors.push(e.message));
+    void Promise.all(['Runtime.enable', 'Log.enable', 'Network.enable'].map(m => wc.debugger.sendCommand(m))).catch(e => errors.push(e.message));
   });
   dialog.showErrorBox = (title, text) => { console.error(title, text); app.exit(1); };
   process.once('disconnect', () => app.exit(1));
@@ -115,7 +132,23 @@ async function exercise({ app, dialog }) {
     await wait(`location.pathname === ${js(route)} && ${one('main h1')}?.textContent === ${js(name)} &&
       ${one('main')}?.innerText.includes(${js(marker)}) && !${one('main .skeleton')}`, `render ${route}`);
   }
+  const viewport = (width, height) => wc.debugger.sendCommand('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+  const customChevrons = selector => run(`(() => {
+    const selects = [...document.querySelectorAll(${js(selector)})];
+    return selects.length > 0 && selects.every(el => {
+      const s = getComputedStyle(el);
+      if (matchMedia('(forced-colors: active)').matches) return s.appearance === 'auto' && s.backgroundImage === 'none';
+      return s.appearance === 'none' && s.backgroundImage.includes('data:image/svg+xml') &&
+        (!CSS.supports('selector(select::picker-icon)') || getComputedStyle(el, '::picker-icon').display === 'none');
+    });
+  })()`);
+  const sameRowEdge = (selector, edge) => run(`(() => {
+    const nodes = document.querySelectorAll(${js(selector)});
+    return nodes.length >= 2 && Math.abs(nodes[0].getBoundingClientRect()[${js(edge)}] - nodes[1].getBoundingClientRect()[${js(edge)}]) < 1;
+  })()`);
   await heading('欢迎使用 Phuket Switch · 新手使用教程');
+  await viewport(1280, 800);
+  assert.equal(await run(`document.activeElement === ${one(guide)}`), true, 'guide focuses its dialog, not its close button');
   assert.equal(await run('phuketDesktop.isElectron && typeof require === "undefined"'), true);
   assert.equal(win.isVisible(), false);
   assert.ok(!(await api('settings')).seenTutorialVersion);
@@ -158,12 +191,56 @@ async function exercise({ app, dialog }) {
       assert.deepEqual(await texts('.client-heading b'), ['Claude Code', 'Codex', 'GPT Native', 'Gemini CLI', 'Antigravity', 'DeepSeek Harness']);
       await click('.client-tile[aria-label="DeepSeek Harness"]');
       await wait(`${one('main')}.innerText.includes('还没有 DeepSeek Harness 供应商')`, 'select DeepSeek Harness');
+    } else if (page[0] === '/groups') {
+      assert.ok(await sameRowEdge('.group-card > .actions', 'bottom'), 'catalog actions share a baseline');
+      for (const [index, title] of [[3, '查看账户与用量'], [2, '查看和管理密钥'], [4, '余额充值']]) {
+        await click(`main [role="tab"]:nth-child(${index})`);
+        await wait(`${one('main .empty')}?.innerText.includes(${js(title)}) && !${one('main .skeleton, main .notice')}`, 'clean guest gate');
+        assert.equal((await texts('main button')).filter(t => t.startsWith('登录')).length, 1);
+      }
+      assert.deepEqual(await texts('main .empty .actions button'), ['登录', '前往官网充值']);
     } else if (page[0] === '/usage') {
       assert.deepEqual(await texts('main [role="tab"]'), ['PhuketAI 账户', '本地代理']);
+      assert.deepEqual(await texts('main .empty strong'), ['登录 PhuketAI 查看账户与调用明细']);
       await click('main [role="tab"]:last-child');
       await wait(`${one('main')}.innerText.includes('暂无本地代理请求')`, 'proxy usage');
+      const kpiCols = () => run(`(() => { const cells = Array.from(${one('.proxy-kpis')}.children, e => e.getBoundingClientRect());
+        return cells.filter(r => Math.abs(r.top - cells[0].top) < 1).length; })()`);
+      for (const [width, columns] of [[1280, 5], [920, 3], [390, 2]]) {
+        await viewport(width, 800);
+        assert.equal(await kpiCols(), columns);
+      }
+      await viewport(1280, 800);
+    } else if (page[0] === '/proxy') {
+      const switchSelector = '[role="switch"][aria-label="启用绕过代理直连"]';
+      await wait(`!${one(switchSelector)}.disabled && ${one('.direct-shortcut')}.innerText.includes('未启用')`, 'proxy bypass status');
+      assert.equal(adapterScans, 0, 'proxy shortcut must not wait for NIC discovery');
+      assert.deepEqual(await texts('.setting-row:has([aria-label^="接管 "]) b'), ['Claude Code', 'Codex', 'Gemini CLI', 'Antigravity', 'DeepSeek Harness']);
+      await click('.direct-shortcut .btn');
+      await wait(`${one('.direct-bypass')}?.innerText.includes('直连桥未运行') && !${one(switchSelector)}.disabled`, 'preferences bypass status');
+      for (const theme of ['light', 'dark']) {
+        await click(`[aria-label="主题"] button:nth-child(${theme === 'light' ? 2 : 3})`);
+        await wait(`document.documentElement.dataset.theme === ${js(theme)} && !${one('.theme-toggle')}.disabled`, 'preferences theme');
+        assert.ok(await run(`(() => {
+          const f = ${one('.adapter-fields')}, input = f.querySelector('input'), select = f.querySelector('select');
+          const style = getComputedStyle(input), ctx = document.createElement('canvas').getContext('2d');
+          ctx.font = style.font;
+          return input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) >= ctx.measureText(input.placeholder).width &&
+            select.getBoundingClientRect().top === input.getBoundingClientRect().top && f.querySelector('button').getBoundingClientRect().top >= input.getBoundingClientRect().bottom;
+        })()`), `DNS and adapter layout in ${theme}`);
+        assert.ok(await customChevrons('.adapter-fields select'), `adapter dropdown indicator in ${theme}`);
+      }
+      await click('[aria-label="直连模式"] button:last-child');
+      await wait(`!${one(switchSelector)}.disabled && !${one('.adapter-fields')}`, 'skip-proxy mode');
+      await click(switchSelector);
+      await wait(`${one(switchSelector)}.getAttribute('aria-checked') === 'true' && !${one(switchSelector)}.disabled`, 'enable shared switch');
+      await click('.proxy-pill');
+      await wait(`${one('.direct-shortcut [role="switch"]')}?.getAttribute('aria-checked') === 'true'`, 'proxy reflects saved preference');
+      await click('.direct-shortcut [role="switch"]');
+      await wait(`${one('.direct-shortcut')}?.innerText.includes('未启用')`, 'disable shared switch');
     }
   }
+  assert.deepEqual(usageReads, [], 'guest account, keys, recharge and proxy usage tabs make no account usage reads');
   await click('.proxy-pill');
   await wait(`location.pathname === '/proxy'`, 'proxy status jump');
   await click('.speed-pill');
@@ -182,28 +259,68 @@ async function exercise({ app, dialog }) {
 
   await api('providers', { appType: 'deepseek-harness', name: 'Smoke upstream', protocol: 'openai-responses',
     baseUrl: 'https://upstream.invalid/v1', model: 'smoke-chat', apiKey: 'sk-smoke-only' }, 'POST');
+  await api('providers', { appType: 'deepseek-harness', name: 'Pro500 UltraFast', protocol: 'openai-responses',
+    baseUrl: 'https://upstream.invalid/v1', model: 'smoke-chat-long-model-with-wrapping-badges', apiKey: 'sk-smoke-second',
+    phuketGroupId: 153, phuketGroupName: 'VIP专属分组 Pro 500 UltraFast', rateMultiplier: 1.5 }, 'POST');
   await reload();
   await click('.client-tile[aria-label="DeepSeek Harness"]');
   const card = 'article.provider[aria-label="Smoke upstream"]';
+  await wait(`document.querySelectorAll('article.provider').length === 2`, 'provider comparison cards');
+  assert.ok(await sameRowEdge('.provider-settings', 'top') && await sameRowEdge('.provider-actions', 'top'), 'provider card baselines');
+  const splitGap = await run(`(() => { const [activate, options] = ${one(`${card} .split`)}.children;
+    return options.getBoundingClientRect().left - activate.getBoundingClientRect().right; })()`);
+  assert.ok(Math.abs(splitGap) < 0.01, `split button gap: ${splitGap}px`);
+  await click(`${card} [aria-label="切换选项"]`);
+  await wait(`${one('dialog[open] h2')}?.textContent === '切换供应商'`, 'split button options');
+  await click('dialog[open] [aria-label="关闭"]');
   await click(`${card} [role="switch"]`);
   await wait(`${one(`${card} [role="switch"]`)}?.getAttribute('aria-checked') === 'true'`, 'persist failover');
   await click(`${card} .provider-tools .btn`);
   await wait(`${one(`${card} .provider-latency`)}?.textContent.includes('ms')`, 'latency result');
-  await click(`${card} .provider-actions > .primary`);
+  await click(`${card} .provider-switch > .primary`);
   await wait(`${one('.active-summary strong')}?.textContent === 'Smoke upstream' &&
     ${one('.client-tile[aria-pressed="true"] .dot')}?.title === '已检测本地配置'`, 'switch and observe CLI write');
   assert.match(await run(`${one('.client-tile[aria-pressed="true"]')}.innerText`), /smoke-chat/);
-  const [provider] = await api('providers');
+  const provider = (await api('providers')).find(p => p.name === 'Smoke upstream');
   assert.ok(provider.isCurrent && provider.inFailoverQueue && provider.lastTestOk);
   assert.ok((await api('backups')).some(b => b.appType === 'deepseek-harness'));
   console.log('PASS: real provider activation, backup, latency, failover and observed DeepSeek CLI state.');
+  await wc.loadURL(new URL('/lab#fast', wc.getURL()).href);
+  const lab = 'main div:not([hidden]) > .lab-grid';
+  for (const title of ['对比结果', '对话响应']) {
+    if (title === '对话响应') await click('main [role="tab"]:last-child');
+    await wait(`${one(`${lab} .lab-result h2`)}?.textContent === ${js(title)}`, title);
+    const [form, result] = await run(`Array.from(${one(lab)}.children, el => {
+      const { top, bottom } = el.getBoundingClientRect(); return [top, bottom];
+    })`);
+    assert.deepEqual(form, result, `${title}: card borders align`);
+    assert.ok(await customChevrons(`${lab} select`), `${title}: single dropdown indicators`);
+  }
+  await navigate(pages[6]);
+  await click('main [role="tab"]:nth-child(3)');
+  await wait(`!!${one('.image-prompt-config select')} && !!${one('.image-prompt-path')}`, 'image prompt fields and paths');
+  assert.equal(await run(`getComputedStyle(${one('.image-prompt-config select')}).appearance`), 'none');
+  assert.ok(await run(`Array.from(document.querySelectorAll('.image-prompt-path')).every(p => getComputedStyle(p).overflowWrap === 'anywhere' && p.scrollWidth <= p.clientWidth + 1)`));
+  await navigate(pages[3]);
+  assert.equal(await run(`getComputedStyle(${one('.local-probes td:nth-child(4)')}).textAlign`), 'right');
+  await navigate(pages[2]);
+  assert.deepEqual(usageReads, [], 'a current provider still does not unlock account usage');
+  await navigate(pages[0]);
   for (const [width, height] of [[920, 620], [390, 780]]) {
-    await wc.debugger.sendCommand('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+    await viewport(width, height);
     await wait(`innerWidth === ${width} && (() => { const b = ${one(footer)}.getBoundingClientRect();
       return b.left < 40 && b.width > 0 && b.top > innerHeight / 2 && b.bottom <= innerHeight && ${one('main')}.scrollWidth <= ${one('main')}.clientWidth + 1; })()`, `sidebar footer and layout at ${width}px`);
   }
+  await api('phuket/login', { token: 'smoke-account-session' }, 'POST');
+  await reload();
+  await navigate(['/usage', '用量', '账户概览']);
+  await wait(`${one('.usage-view .metric:nth-child(4) strong')}?.textContent === '17'`, 'signed-in dashboard');
+  await navigate(pages[1]);
+  await click('main [role="tab"]:nth-child(3)');
+  await wait(`${one('main .metric:nth-child(4) strong')}?.textContent === '17'`, 'signed-in group usage');
+  assert.ok(usageReads.length >= 2, 'both account dashboards read usage after login');
   assert.deepEqual(errors, []);
-  console.log('PASS: seven routes, both usage sources, six clients, live strip, login, palette, theme, responsive footer; zero renderer errors.');
+  console.log('PASS: zero guest usage reads, both signed-in dashboards, shared bypass controls, 1280x800 card and DNS layout, responsive KPIs; zero renderer errors.');
 }
 
 if (process.versions.electron) {

@@ -246,6 +246,7 @@ export function Modal({
   eyebrow,
   className = '',
   footer,
+  focusDialog = false,
 }: {
   title: string;
   close: () => void;
@@ -255,6 +256,7 @@ export function Modal({
   eyebrow?: string;
   className?: string;
   footer?: ReactNode;
+  focusDialog?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null),
     id = useId();
@@ -262,14 +264,16 @@ export function Modal({
     const el = ref.current,
       before = document.activeElement;
     el?.showModal();
+    if (focusDialog) el?.focus({ preventScroll: true });
     return () => {
       el?.close();
       if (before instanceof HTMLElement && before.isConnected) before.focus({ preventScroll: true });
     };
-  }, []);
+  }, [focusDialog]);
   return createPortal(
     <dialog
       ref={ref}
+      tabIndex={focusDialog ? -1 : undefined}
       className={`modal ${wide ? 'wide' : ''} ${className}`}
       aria-labelledby={id}
       onCancel={(e) => {

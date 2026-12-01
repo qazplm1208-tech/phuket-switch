@@ -1,4 +1,4 @@
-import { Activity, BarChart3, Cable, Gauge, KeyRound, Layers2, Settings2 } from 'lucide-react';
+import { Activity, Asterisk, BarChart3, Boxes, Cable, Gauge, KeyRound, Layers2, Orbit, Settings2, Sparkles, SquareTerminal, Waypoints } from 'lucide-react';
 import type {
   AppType,
   ChannelMonitorStatus,
@@ -29,6 +29,8 @@ export const NAV = [
 ] as const;
 export type PagePath = (typeof NAV)[number]['path'];
 export const APPS: AppType[] = ['claude', 'codex', 'gpt-native', 'gemini', 'antigravity', 'deepseek-harness'];
+export const appIcon = { claude: Asterisk, 'claude-desktop': Asterisk, codex: SquareTerminal, 'gpt-native': Boxes,
+  gemini: Sparkles, antigravity: Orbit, 'deepseek-harness': Waypoints };
 export const appName: Record<AppType, string> = {
   claude: 'Claude Code',
   codex: 'Codex',

@@ -20,6 +20,7 @@ export default function ProviderCard({ p, syncHint }: { p: ProviderView; syncHin
     s.refreshProviders(); setDialog(null);
     notify(r.system.applied ? '已同步写入客户端' : '已启用供应商', apply ? [systemNote(r.system), syncHint].filter(Boolean).join(' · ') : p.name);
   });
+  const split = !p.isCurrent && writable;
   const options = () => { setWrite(writable); setDialog('activate'); };
   const mappings = p.claudeModelMap;
   const models = (['opus', 'sonnet', 'haiku', 'defaultModel'] as const).filter(k => mappings?.[k] &&
@@ -54,11 +55,13 @@ export default function ProviderCard({ p, syncHint }: { p: ProviderView; syncHin
           })} /></span></div>
     </div>
     <div className="provider-actions">
-      {(!p.isCurrent || writable) && <Btn kind={p.isCurrent ? 'secondary' : 'primary'} icon={ArrowLeftRight} busy={pending === 'switch'} disabled={!!pending}
-        title={writable ? '切换并写入本地客户端配置' : '启用此供应商'}
-        onClick={() => writable && !s.prefs.data?.backupBeforeSwitch ? options() : activate(writable)}>
-        {p.isCurrent ? '同步写入' : '切换启用'}</Btn>}
-      {!p.isCurrent && writable && <IconBtn icon={ChevronDown} label="切换选项" disabled={!!pending} onClick={options} />}
+      {(!p.isCurrent || writable) && <div className={split ? 'provider-switch split' : 'provider-switch'}>
+        <Btn kind={p.isCurrent ? 'secondary' : 'primary'} icon={ArrowLeftRight} busy={pending === 'switch'} disabled={!!pending}
+          title={writable ? '切换并写入本地客户端配置' : '启用此供应商'}
+          onClick={() => writable && !s.prefs.data?.backupBeforeSwitch ? options() : activate(writable)}>
+          {p.isCurrent ? '同步写入' : '切换启用'}</Btn>
+        {split && <Btn kind="primary" icon={ChevronDown} className="switch-options" aria-label="切换选项" title="切换选项" aria-haspopup="dialog" disabled={!!pending} onClick={options} />}
+      </div>}
       <div className="provider-tools"><Btn kind="ghost" icon={Gauge} busy={pending === 'test'} disabled={!!pending} onClick={test}>测速</Btn>
         <IconBtn icon={FileDiff} label="配置 Diff 预览" onClick={() => setDialog('diff')} />
         <IconBtn icon={Pencil} label="编辑" onClick={() => setDialog('edit')} />

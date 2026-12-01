@@ -54,16 +54,17 @@ function useStudioState() {
   const fastResource = useResource('fast', api.fastMode);
   const proxyResource = useResource('proxy', api.proxy);
   const directBypassResource = useResource(
-    path === '/proxy' || (path === '/extensions' && (tab === 'preferences' || tab === 'direct-download')) ? 'direct-bypass' : null,
-    api.directBypass,
+    path === '/proxy' || (path === '/extensions' && tab === 'preferences') ? 'direct-bypass' : null,
+    signal => api.directBypass({ refreshAdapters: false }, signal),
   );
   const sessionBase = auth.data ?? overview.data?.phuket ?? null;
   const identity = `${epoch}:${sessionBase?.authenticated ? (sessionBase.account?.id ?? 'account') : 'guest'}`;
   const account = useResource(sessionBase?.authenticated ? 'account:' + identity : null, api.account);
   const session =
     sessionBase?.authenticated && account.data ? { ...sessionBase, account: account.data } : sessionBase;
+  const authenticated = !!(session?.authenticated && session.account);
   const usage = useResource(
-    path === '/groups' && (tab === 'usage' || tab === 'keys') && session ? 'usage:' + identity : null,
+    authenticated && path === '/groups' && (tab === 'usage' || tab === 'keys') ? 'usage:' + identity : null,
     (s) => api.usage(lastWeek(), s),
   );
   usePoll(
@@ -207,6 +208,7 @@ function useStudioState() {
     identity,
     sessionChanged,
     session,
+    authenticated,
     overview,
     backups,
     prefs,

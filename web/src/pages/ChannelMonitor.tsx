@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Activity, Cable, RefreshCw, ScanLine } from 'lucide-react';
+import { Activity, Cable, Radar, RefreshCw, Wifi } from 'lucide-react';
 import type { ChannelMonitorItem, LocalProbeResult } from '@shared/types';
 import { api } from '../api/client';
 import LoginGate from '../components/LoginGate';
@@ -34,7 +34,7 @@ async function pool<T>(items: T[], fn: (item: T) => Promise<void>) {
 function Detail({ item, close }: { item: ChannelMonitorItem; close: () => void }) {
   const r = useResource(String(item.id), (sig) => api.monitorDetail(item.id, sig));
   return (
-    <Modal title={item.name} wide close={close}>
+    <Modal title={item.name} className="channel-detail" wide close={close}>
       <div className="stack">
         <div className="inline">
           <Badge>{item.provider}</Badge>
@@ -224,12 +224,12 @@ function LocalProbes() {
     if (mounted.current) notify('本地探活完成', `${good} / ${providers.length} 个端点正常`);
   }
   return (
-    <section className="card framed">
+    <section className="card framed local-probes">
       <Section
         title="本地端点探活"
         actions={
           <Btn
-            icon={ScanLine}
+            icon={Radar}
             busy={!!pending}
             disabled={!providers.length}
             onClick={() => void run('probe', probe)}
@@ -279,7 +279,7 @@ export default function ChannelMonitor() {
   const s = useStudio();
   return (
     <div className="stack">
-      <Section title="实时通道" actions={<Btn icon={ScanLine} onClick={() => s.navigate('/lab', 'check')}>连接检测</Btn>} />
+      <Section title="实时通道" actions={<Btn icon={Wifi} onClick={() => s.navigate('/lab', 'check')}>连接检测</Btn>} />
       {!s.session && s.auth.loading ? (
         <Skeleton />
       ) : s.session?.authenticated ? (

@@ -1,8 +1,8 @@
 import { useState } from 'react';
-import { ArrowRight, Bot, Cable, Copy, Play, RefreshCw, Square, Terminal, Trash2 } from 'lucide-react';
+import { ArrowRight, Cable, Copy, Play, RefreshCw, Square, Trash2 } from 'lucide-react';
 import type { ProxySettings, ProxyStatus } from '@shared/types';
 import { api } from '../api/client';
-import { appName, ms, num, systemNote, time } from '../lib/display';
+import { appIcon, appName, ms, num, systemNote, time } from '../lib/display';
 import { copyText, useAction, useFeedback } from '../lib/feedback';
 import { usePoll, useResource } from '../lib/resource';
 import { useStudio } from '../lib/studio';
@@ -227,7 +227,7 @@ function ProxyControls() {
               ? `当前网卡：${status.selected.name}` : `物理网卡 · ${status.config.interfaceName || '自动选择'}`}</small>
           </div>
           {status && <span role="status"><DirectBypassBadge status={status} /></span>}
-          <Toggle label="启用绕过代理直连" on={!!status?.config.enabled} disabled={!status || direct.loading || !!pending}
+          <Toggle label="启用绕过代理直连" on={!!status?.config.enabled} disabled={!status || !!pending}
             change={() => status && void run('direct', async () => {
               direct.replace(await api.updateDirectBypass({ enabled: !status.config.enabled }));
             })} />
@@ -242,8 +242,7 @@ function ProxyControls() {
           {(['claude', 'codex', 'gemini', 'antigravity', 'deepseek-harness'] as const).map((a) => {
             const on = !!p?.takeover[a],
               current = s.providers.data?.some((v) => v.appType === a && v.isCurrent),
-              label = a === 'gemini' ? 'Gemini CLI' : a === 'antigravity' ? '反重力 (Antigravity CLI)' : appName[a],
-              Icon = a === 'deepseek-harness' ? Bot : Terminal;
+              label = appName[a], Icon = appIcon[a];
             const restart = a === 'deepseek-harness' ? '重启 DeepSeek Harness 生效' : a === 'antigravity' ? '请重新打开终端运行 agy' : '';
             const hint = a === 'claude' ? '启用与关闭接管均应用于已安装的 Claude Code CLI 或 Claude Desktop；两者共存时同时更新。' : restart;
             return (

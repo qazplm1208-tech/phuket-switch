@@ -1,3 +1,4 @@
+import LoginGate from '../components/LoginGate';
 import { Choices } from '../components/ui';
 import { useStudio } from '../lib/studio';
 import PhuketUsage from './usage/PhuketUsage';
@@ -13,7 +14,7 @@ export default function UsageView() {
     <div className="usage-view stack page-sections">
       <Choices tabs label="用量来源" items={sources} value={source} change={id => s.navigate('/usage', id)} />
       <section role="tabpanel" aria-label={name} className="stack page-sections">
-        {source === 'proxy' ? <ProxyUsage /> : <PhuketUsage />}
+        {source === 'proxy' ? <ProxyUsage /> : s.authenticated ? <PhuketUsage /> : <LoginGate title="登录 PhuketAI 查看账户与调用明细" />}
       </section>
     </div>
   );

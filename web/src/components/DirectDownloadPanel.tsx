@@ -7,7 +7,6 @@ import { api } from '../api/client';
 import { isMacPlatform, ms, nicLabels, num, systemNote } from '../lib/display';
 import { copyText, useAction, useFeedback } from '../lib/feedback';
 import { useResource } from '../lib/resource';
-import { useStudio } from '../lib/studio';
 import { DiffPane } from './DiffPreviewModal';
 import { Badge, Btn, Choices, Disclosure, Field, IconBtn, Modal, Notice, Section, Skeleton, Toggle } from './ui';
 
@@ -90,7 +89,7 @@ export default function DirectDownloadPanel() {
   const { notify, confirm } = useFeedback(), { pending, run } = useAction();
   const [draft, setDraft] = useState<Form | null>(null), form = draft ?? (status && savedForm(status));
   const physical = form?.mode === 'physical-nic';
-  const network = useStudio().directBypassResource;
+  const network = useResource(physical ? 'download-adapters' : null, signal => api.directBypass({ refreshAdapters: true }, signal));
   const [diff, setDiff] = useState<DirectDownloadDiffPreview | null>(null), [ruleDraft, setRuleDraft] = useState<string | null>(null);
   const [probeUrl, setProbeUrl] = useState(''), [result, setResult] = useState<DirectDownloadTestResult | null>(null);
   if (!status || !form) return r.error ? <Notice retry={r.reload}>{r.error}</Notice> : <Skeleton rows={3} />;

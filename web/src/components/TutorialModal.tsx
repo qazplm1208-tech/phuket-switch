@@ -35,9 +35,8 @@ export default function TutorialModal({ mode, version, close }: { mode: Tutorial
       setError(`未能保存教程进度：${messageOf(e)}`);
     } finally { lock.current = false; setSaving(false); }
   }
-  return <Modal className="tutorial-modal" eyebrow={`工作台指南  /  v${version}`} title={title} close={() => void finish()} busy={saving}
-    footer={<><span className="guide-progress"><BookOpen size={15} />第 {chapter + 1} 章 / 共 4 章</span>
-      <Btn kind="primary" icon={Check} busy={saving} onClick={() => void finish()}>{mode === 'welcome' ? '开始使用' : '我知道了'}</Btn></>}>
+  return <Modal className="tutorial-modal" focusDialog eyebrow={`工作台指南  /  v${version}`} title={title} close={() => void finish()} busy={saving}
+    footer={<Btn kind="primary" icon={Check} busy={saving} onClick={() => void finish()}>{mode === 'welcome' ? '开始使用' : '我知道了'}</Btn>}>
     {mode === 'update' && <div className="guide-highlight"><Sparkles size={19} /><div><b>新版亮点</b>
       <p>六个客户端现在共用一个切源总览，可直接检查模型、代理接管状态和故障转移队列。</p></div></div>}
     <ol className="guide-chapters">{chapters.map((c, i) => <li key={c.path + c.tab}>

@@ -54,6 +54,9 @@ afterEach(async () => {
 });
 
 test('direct-bypass GET and partial PUT validate and persist across a database reopen', async () => {
+  await api('GET', undefined, '?refreshAdapters=unknown', 400);
+  const snapshot = await api('GET', undefined, '?refreshAdapters=false');
+  assert.deepEqual(snapshot.config, defaults); assert.equal(snapshot.bridgeRunning, false);
   const initial = await api('GET'); assert.deepEqual(initial.config, defaults); assert.equal(initial.bridgeRunning, false);
   for (const patch of [{ mode: 'system-route' }, { interfaceName: 'x'.repeat(129) }, { interfaceName: 'x\ny' }, { dnsServers: ['dns.invalid'] },
     { dnsServers: Array(5).fill('192.0.2.1') }, { enabled: 'true' }, { token: 'unexpected' }]) await api('PUT', patch, '', 400);

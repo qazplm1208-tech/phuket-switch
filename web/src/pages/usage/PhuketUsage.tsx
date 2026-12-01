@@ -3,7 +3,6 @@ import { RefreshCw } from 'lucide-react';
 import type { PhuketModelUsage, PhuketUsageLog } from '@shared/types';
 import { api } from '../../api/client';
 import { UsageTrend } from '../../components/AccountOverview';
-import LoginGate from '../../components/LoginGate';
 import { Choices, Empty, IconBtn, Metric, Notice, Section, Skeleton, Table } from '../../components/ui';
 import { credits, ms, num, pct, recentDays, time } from '../../lib/display';
 import { useResource } from '../../lib/resource';
@@ -57,45 +56,41 @@ function RecentCalls({ logs, keyNames }: { logs: PhuketUsageLog[]; keyNames: Map
 }
 
 export default function PhuketUsage() {
-  const s = useStudio(), logged = !!s.session?.authenticated;
+  const s = useStudio();
   const [period, setPeriod] = useState<WindowId>('7d');
   const r = useResource(`phuket-usage:${s.identity}:${period}`, signal => api.usage(recentDays(parseInt(period, 10)), signal));
-  const keys = useResource(logged ? `usage-keys:${s.identity}` : null, signal => api.keys({ page: 1, pageSize: 100 }, signal));
+  const keys = useResource(`usage-keys:${s.identity}`, signal => api.keys({ page: 1, pageSize: 100 }, signal));
   const keyNames = new Map(keys.data?.items.filter(k => k.status === 'active').map(k => [k.id, k.name]));
-  const d = r.data?.dashboard, stats = d?.stats, key = r.data?.keyUsage, account = s.session?.account;
+  const d = r.data?.dashboard, stats = d?.stats, account = s.session?.account;
   const fallback = d?.keyUsageFallback;
   const cost = (field: 'today_actual_cost' | 'total_actual_cost') =>
     credits(stats?.[field] ?? (fallback?.length ? fallback.reduce((sum, k) => sum + k[field], 0) : null));
-  const keyAmount = (v?: number | null) => v == null ? '—' : `${num(v)} ${key?.unit ?? ''}`;
   const input = stats?.total_input_tokens, cached = stats?.total_cache_read_tokens;
   function refresh() {
     r.reload();
     s.account.reload();
-    s.usage.reload();
-    if (logged) keys.reload();
+    keys.reload();
   }
   return (
     <>
-      <Section title={key ? 'API 密钥用量快照' : '账户概览'} actions={<>
-        {logged && <Choices label="统计时段" items={windows} value={period} change={setPeriod} />}
+      <Section title="账户概览" actions={<>
+        <Choices label="统计时段" items={windows} value={period} change={setPeriod} />
         <IconBtn label="刷新账户用量" icon={RefreshCw} disabled={r.loading} onClick={refresh} />
       </>} />
       {s.account.error && <Notice retry={s.account.reload}>{s.account.error}</Notice>}
       {r.error && <Notice retry={refresh}>{r.error}</Notice>}
       {r.loading && !r.data && <Skeleton />}
-      {!logged && !key && !r.loading && <LoginGate title="登录 PhuketAI 查看账户与调用明细" />}
-      {r.data && (logged || key) && (
+      {r.data && (
         <div className="metrics strip">
-          <Metric label="可用余额" value={key ? keyAmount(key.balance ?? key.remaining) : credits(account?.balance)} />
-          <Metric label="今日消耗" value={key ? keyAmount(key.todayActualCost) : cost('today_actual_cost')} />
-          <Metric label="累计消耗" value={key ? keyAmount(key.totalActualCost) : cost('total_actual_cost')}
-            detail={logged ? `累计充值 ${credits(account?.total_recharged)}` : undefined} />
-          <Metric label="今日请求" value={num(stats?.today_requests ?? key?.todayRequests)} detail={`总请求 ${num(stats?.total_requests ?? key?.totalRequests)}`} />
-          <Metric label="今日 Token" value={num(stats?.today_tokens ?? key?.todayTokens)} detail={`累计 Token ${num(stats?.total_tokens ?? key?.totalTokens)}`} />
+          <Metric label="可用余额" value={credits(account?.balance)} />
+          <Metric label="今日消耗" value={cost('today_actual_cost')} />
+          <Metric label="累计消耗" value={cost('total_actual_cost')} detail={`累计充值 ${credits(account?.total_recharged)}`} />
+          <Metric label="今日请求" value={num(stats?.today_requests)} detail={`总请求 ${num(stats?.total_requests)}`} />
+          <Metric label="今日 Token" value={num(stats?.today_tokens)} detail={`累计 Token ${num(stats?.total_tokens)}`} />
           <Metric label="缓存读取" value={num(cached)} detail={input != null && cached != null && input + cached > 0 ? `占输入 ${pct(100 * cached / (input + cached))}` : undefined} />
         </div>
       )}
-      {logged && d && <>
+      {d && <>
         <UsageTrend points={d.trend} period={windows.find(([id]) => id === period)![1]} />
         <ModelCosts models={d.models} />
         {keys.error && <Notice retry={keys.reload}>未能读取密钥名称，调用明细将显示密钥 ID。</Notice>}

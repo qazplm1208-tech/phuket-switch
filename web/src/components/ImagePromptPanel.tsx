@@ -181,7 +181,7 @@ export default function ImagePromptPanel() {
                           {injected ? '已写入' : '未写入'}
                         </Badge>
                       </div>
-                      <code>{liveTargets?.[id].path || path}</code>
+                      <code className="image-prompt-path">{liveTargets?.[id].path || path}</code>
                     </div>
                   );
                 })}
@@ -315,7 +315,7 @@ export default function ImagePromptPanel() {
                   />
                   <span>
                     <b>{name}</b>
-                    <small>{liveTargets?.[id].path || path}</small>
+                    <code className="image-prompt-path">{liveTargets?.[id].path || path}</code>
                   </span>
                 </label>
               ))}

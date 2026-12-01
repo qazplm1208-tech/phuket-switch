@@ -191,8 +191,8 @@ function Runner({ chatMode, providers, groups }: { chatMode: boolean; providers:
           )}
         </fieldset>
         {probe?.providerId === p.id && <Notice tone={probe.ok ? 'good' : 'bad'}>{probe.ok ? `模型列表可用 · ${ms(probe.latencyMs)}` : `模型列表探测失败 · ${probe.statusCode ?? '连接异常'}`}</Notice>}
-        <div className="spread">
-          {chatMode ? <Btn icon={Gauge} kind="ghost" disabled={busy} busy={probing} onClick={() => void probeModels()}>探测模型列表</Btn> : <small>共 {runs * 2} 次请求</small>}
+        <div className="spread lab-actions">
+          {chatMode ? <Btn icon={Gauge} disabled={busy} busy={probing} onClick={() => void probeModels()}>探测模型列表</Btn> : <small>共 {runs * 2} 次请求</small>}
           <Btn
             type="submit"
             kind="primary"
@@ -242,7 +242,7 @@ function Runner({ chatMode, providers, groups }: { chatMode: boolean; providers:
 }
 export default function SpeedLabView() {
   const s = useStudio(),
-    chatMode = s.tab === 'chat', checkMode = !chatMode && s.tab !== 'compare';
+    chatMode = s.tab === 'chat', checkMode = !chatMode && s.tab !== 'compare' && s.tab !== 'fast';
   const catalog = useResource(checkMode ? null : 'groups:' + s.identity, api.groups);
   const groups = catalog.data?.groups ?? [];
   return (

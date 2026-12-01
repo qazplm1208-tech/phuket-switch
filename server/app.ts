@@ -67,7 +67,7 @@ export function createManagementApp(webRoot = defaultWebRoot, runtime = createRu
   const num = v.numericId.parse.bind(v.numericId);
 
   route('GET /api/health', 200, null, () => ({ ok: true, app: 'phuket-switch', apiVersion: 1 }));
-  route('GET /api/network/direct-bypass', 200, null, () => runtime.directBypass.getStatus({ refreshAdapters: true }));
+  route('GET /api/network/direct-bypass', 200, v.directBypassQuery, q => runtime.directBypass.getStatus({ refreshAdapters: q.refreshAdapters ?? true }));
   route('PUT /api/network/direct-bypass', 200, v.updateDirectBypass, req => runtime.directBypass.updateConfig(req));
   route('POST /api/network/direct-bypass/probe', 200, v.directBypassProbe, req => runtime.directBypass.probe(req));
   route('GET /api/direct-download', 200, null, () => getDirectDownloadStatus(db));

@@ -5,6 +5,7 @@ import type { DirectBypassProbeResult, DirectBypassStatus, UpdateDirectBypassReq
 import { api } from '../api/client';
 import { isMacPlatform, ms, nicLabels } from '../lib/display';
 import { useAction } from '../lib/feedback';
+import { useResource } from '../lib/resource';
 import { useStudio } from '../lib/studio';
 import { Badge, Btn, Choices, Field, Notice, Section, Skeleton, Toggle } from './ui';
 
@@ -22,18 +23,28 @@ export function DirectBypassBadge({ status }: { status: DirectBypassStatus }) {
 export default function DirectBypassPanel() {
   const s = useStudio();
   const r = s.directBypassResource, status = r.data, config = status?.config;
-  const { pending, run } = useAction(), busy = r.loading || !!pending;
+  const inventory = useResource(config?.mode === 'physical-nic' ? `adapters:${JSON.stringify([config.interfaceName, config.dnsServers])}` : null,
+    signal => api.directBypass({ refreshAdapters: true }, signal));
+  const { pending, run } = useAction(), busy = !!pending;
+  function refresh() {
+    r.reload();
+    inventory.reload();
+  }
   // A null draft follows the saved value. Refreshes and unrelated PUTs leave an edit in progress alone.
   const [nicDraft, setNic] = useState<string | null>(null), [dnsDraft, setDns] = useState<string | null>(null);
   const [url, setUrl] = useState(''), [result, setResult] = useState<DirectBypassProbeResult | null>(null);
   const nic = nicDraft ?? config?.interfaceName ?? '', dns = dnsDraft ?? config?.dnsServers.join(', ') ?? '';
-  const missing = [...new Set([config?.interfaceName, nic])].filter(name => name && !status?.adapters.some(a => a.name === name));
+  const adapters = inventory.data?.adapters ?? status?.adapters ?? [];
+  const missing = [...new Set([config?.interfaceName, nic])].filter(name => name && !adapters.some(a => a.name === name));
   const labels = nicLabels(isMacPlatform());
-  const selected = status?.selected;
+  const selected = status?.bridgeRunning ? status.selected : (inventory.data ?? status)?.selected;
+  const statusError = (config?.enabled && !status?.bridgeRunning && status?.error) || (inventory.data ?? status)?.error;
 
   function save(patch: UpdateDirectBypassRequest) {
     void run('save', async () => {
-      r.replace(await api.updateDirectBypass(patch));
+      const saved = await api.updateDirectBypass(patch);
+      r.replace(saved);
+      if (config?.mode === 'physical-nic') inventory.replace(saved); // Discard any pre-save scan.
       if (patch.interfaceName !== undefined) setNic(null);
       if (patch.dnsServers !== undefined) setDns(null);
       setResult(null);
@@ -45,19 +56,20 @@ export default function DirectBypassPanel() {
       const probeResult = await api.probeDirectBypass({ url: url.trim() || undefined });
       setResult(probeResult);
       // A probe can restart a previously unavailable physical bridge.
-      if (config?.enabled && config.mode === 'physical-nic') r.reload();
+      if (config?.enabled && config.mode === 'physical-nic') refresh();
     });
   }
 
   return <section className="stack direct-bypass" aria-label="网络直连（绕过代理）">
     <Section title="网络直连（绕过代理）" actions={<>
       {status && <span role="status"><DirectBypassBadge status={status} /></span>}
-      <Btn icon={RefreshCw} busy={r.loading} disabled={!!pending} onClick={r.reload}>刷新网卡</Btn>
+      <Btn icon={RefreshCw} busy={r.loading || inventory.loading} disabled={busy} onClick={refresh}>刷新网卡</Btn>
     </>} />
     {r.error && <Notice tone="bad" retry={r.reload}>{r.error}</Notice>}
+    {inventory.error && <Notice tone="bad" retry={inventory.reload}>{inventory.error}</Notice>}
     {!status && r.loading && <Skeleton />}
     {status && config && <>
-      {status.error && <Notice tone="bad">{status.error}{config.mode === 'physical-nic'
+      {statusError && <Notice tone="bad">{statusError}{config.mode === 'physical-nic'
         ? ' 可改用「仅跳过系统代理」，无需 Python 或物理网卡。' : ' 网卡检测不影响「仅跳过系统代理」模式。'}</Notice>}
       <div className="grouped-list">
         <div className="setting-row">
@@ -69,28 +81,29 @@ export default function DirectBypassPanel() {
           <Choices label="直连模式" items={modes} value={config.mode} disabled={busy} change={mode => { if (mode !== config.mode) save({ mode }); }} />
         </div>
         {config.mode === 'physical-nic' && <>
-          <form className="setting-row direct-fields" onSubmit={e => {
+          <form className="setting-row adapter-fields" onSubmit={e => {
             e.preventDefault();
             save({ interfaceName: nic.trim(), dnsServers: dns.trim().split(/[,，\s]+/).filter(Boolean) });
           }}>
             <Field label={labels.field}><select value={nic} disabled={busy} onChange={e => setNic(e.target.value)}>
               <option value="">{labels.auto}</option>
               {missing.map(name => <option key={name} value={name}>{name}（未检测到）</option>)}
-              {status.adapters.map(a => <option key={a.index ?? a.name} value={a.name}>
+              {adapters.map(a => <option key={a.index ?? a.name} value={a.name}>
                 {[a.name, a.ipv4 || a.ipv6, a.metric != null && `${labels.rank} ${a.metric}`].filter(Boolean).join(' · ')}
               </option>)}
             </select></Field>
-            <Field label="DNS 服务器（可选）"><input value={dns} disabled={busy} onChange={e => setDns(e.target.value)}
-              placeholder="留空自动使用物理网卡 DNS，例如 223.5.5.5, 119.29.29.29" /></Field>
+            <Field label="DNS 服务器（可选）" hint="留空时自动使用物理网卡 DNS。"><input value={dns} disabled={busy} onChange={e => setDns(e.target.value)}
+              placeholder="例如 223.5.5.5, 119.29.29.29" /></Field>
             <Btn type="submit" icon={Save} disabled={busy || (nicDraft === null && dnsDraft === null)}>保存网卡与 DNS</Btn>
           </form>
-          {selected && <div className="setting-row">
-            <div className="grow"><b>{status.bridgeRunning ? '当前网卡' : '候选网卡'}：{selected.name}</b>
+          <div className="setting-row">
+            <div className="grow">{selected ? <>
+              <b>{status.bridgeRunning ? '当前网卡' : '候选网卡'}：{selected.name}</b>
               <small>IPv4：{selected.ipv4 || '—'} · IPv6：{selected.ipv6 || '—'}</small>
               <small>网关：{selected.gateway || '—'} · DNS：{selected.dnsServers.join(', ') || '—'}</small>
-            </div>
+            </> : <small>{inventory.loading ? '正在检测物理网卡…' : '未检测到候选网卡'}</small>}</div>
             <Badge tone={status.bridgeRunning ? 'good' : 'muted'}>{status.bridgeRunning ? '直连桥运行中' : '直连桥未运行'}</Badge>
-          </div>}
+          </div>
         </>}
         <div className="setting-row">
           <div className="grow"><b>AI 文件直连下载（断点续传 / 并行 / 种子）</b><small>可部署内置直连脚本并写入 AI 客户端规则，让 AI 下载文件不走代理。</small></div>

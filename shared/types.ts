@@ -883,7 +883,7 @@ type Route<Input, Output, Status extends number = 200> = {
 
 export interface ApiContract {
   'GET /api/health': Route<NoBody, HealthResponse>;
-  'GET /api/network/direct-bypass': Route<NoBody, DirectBypassStatus>;
+  'GET /api/network/direct-bypass': Route<{ refreshAdapters?: boolean }, DirectBypassStatus>;
   'PUT /api/network/direct-bypass': Route<UpdateDirectBypassRequest, DirectBypassStatus>;
   'POST /api/network/direct-bypass/probe': Route<DirectBypassProbeRequest, DirectBypassProbeResult>;
   'GET /api/direct-download': Route<NoBody, DirectDownloadStatus>;

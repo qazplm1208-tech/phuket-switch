@@ -132,7 +132,7 @@ export const api = {
   applyDirectDownload: (body: Input<'POST /api/direct-download/apply'>) => send('POST /api/direct-download/apply', body),
   removeDirectDownload: (body: Input<'POST /api/direct-download/remove'>) => send('POST /api/direct-download/remove', body),
   testDirectDownload: (body: Input<'POST /api/direct-download/test'> = {}) => send('POST /api/direct-download/test', body),
-  directBypass: (s?: AbortSignal) => send('GET /api/network/direct-bypass', undefined, {}, s),
+  directBypass: (q: Input<'GET /api/network/direct-bypass'>, s?: AbortSignal) => send('GET /api/network/direct-bypass', q, {}, s),
   updateDirectBypass: (body: Input<'PUT /api/network/direct-bypass'>) => send('PUT /api/network/direct-bypass', body),
   probeDirectBypass: (body: Input<'POST /api/network/direct-bypass/probe'> = {}) => send('POST /api/network/direct-bypass/probe', body),
   proxy: (s?: AbortSignal) => send('GET /api/proxy/status', undefined, {}, s),

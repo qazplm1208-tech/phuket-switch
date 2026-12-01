@@ -40,8 +40,13 @@ export function useResource<T>(
     const controller = new AbortController();
     const id = ++version.current;
     set((old) => ({ key, data: old.key === key ? old.data : null, loading: true, error: '' }));
-    void loader
-      .current(controller.signal)
+    const load = loader.current;
+    // A StrictMode setup/cleanup replay (or an immediate key change) shouldn't start a discarded read.
+    void Promise.resolve()
+      .then(() => {
+        controller.signal.throwIfAborted();
+        return load(controller.signal);
+      })
       .then((data) => {
         if (id === version.current && !controller.signal.aborted)
           set({ key, data, loading: false, error: '' });

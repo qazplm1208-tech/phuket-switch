@@ -45,7 +45,7 @@ function ProxyReport({ rows }: { rows: ProxyRequestLog[] }) {
   const recent = rows.slice(0, 50);
   return (
     <>
-      <div className="metrics strip">
+      <div className="metrics strip proxy-kpis">
         <Metric label="记录请求数" value={num(rows.length)} />
         <Metric label="成功率" value={pct(rows.length ? 100 * all.successes / rows.length : null)} detail={`成功 ${num(all.successes)} 次`} />
         <Metric label="总 Token" value={num(all.total)} detail={`输入 ${num(all.input)} · 输出 ${num(all.output)}`} />
