@@ -177,10 +177,12 @@ function Import() {
 }
 const reasons: Record<string, string> = {
   'Apply provider configuration': '写入供应商配置',
+  'Disable proxy takeover': '关闭代理接管',
   'Enable proxy takeover': '启用代理接管',
   'Apply prompt preset': '应用系统提示词',
   'Apply image generation prompt': '写入生图系统提示词',
   'Remove image generation prompt': '移除生图系统提示词',
+  'Clean up legacy Codex image prompt': '清理旧版 Codex 生图提示词',
   'Apply direct downloader': '部署 AI 直连下载脚本与规则',
   'Remove direct downloader': '移除 AI 直连下载规则',
   'Save MCP server': '保存 MCP 服务器',

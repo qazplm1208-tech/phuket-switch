@@ -1,6 +1,6 @@
 # Phuket Switch
 
-**v1.4.2 · Windows x64 / macOS arm64（Apple Silicon）与 x64（Intel）**　[下载正式版](https://github.com/qazplm1208-tech/phuket-switch/releases/latest) · [更新日志](CHANGELOG.md) · [本地 API](shared/api-contract.md)
+**v1.4.3 · Windows x64 / macOS arm64（Apple Silicon）与 x64（Intel）**　[下载正式版](https://github.com/qazplm1208-tech/phuket-switch/releases/latest) · [更新日志](CHANGELOG.md) · [本地 API](shared/api-contract.md)
 
 Phuket Switch 是面向 [PhuketAI](https://ai.pukitcore.com) 的 Windows 和 macOS 桌面工作台。在本机管理供应商、切换客户端、接管代理、检查分组额度与渠道状态；也可为不同工具配置自己的兼容端点。
 
@@ -10,10 +10,10 @@ Phuket Switch 是面向 [PhuketAI](https://ai.pukitcore.com) 的 Windows 和 mac
 
 | 发行包 | 首次使用 | 之后怎样更新 |
 | --- | --- | --- |
-| `Phuket.Switch.Setup.1.4.2.exe`（NSIS 安装版） | 运行安装向导，选择目录，使用开始菜单或桌面快捷方式启动 | 默认在后台下载并校验更新，正常退出应用时静默安装。也可在「偏好设置 → 软件更新」确认立即重启安装，或关闭「后台静默更新」改为手动下载和安装。 |
-| `Phuket.Switch.1.4.2.exe`（便携版） | 将单文件放到可写目录，直接运行，无需安装 | 同一面板会显示新版说明和下载入口。下载后退出旧程序，再手动替换；不会自动覆盖运行中的文件。 |
-| `Phuket.Switch.1.4.2-arm64.dmg` / `Phuket.Switch.1.4.2-x64.dmg`（macOS） | Apple Silicon 选 `arm64`，Intel 选 `x64`。打开磁盘映像，将 Phuket Switch 拖到「应用程序」。 | 「软件更新」会在浏览器中打开对应架构的新版下载；退出旧版后手动替换应用。 |
-| `Phuket.Switch.1.4.2-arm64.zip` / `Phuket.Switch.1.4.2-x64.zip`（macOS） | 选择同架构的 ZIP，解压后把 `.app` 移到「应用程序」。 | 与 DMG 相同，不会在后台安装。 |
+| `Phuket.Switch.Setup.1.4.3.exe`（NSIS 安装版） | 运行安装向导，选择目录，使用开始菜单或桌面快捷方式启动 | 默认在后台下载并校验更新，正常退出应用时静默安装。也可在「偏好设置 → 软件更新」确认立即重启安装，或关闭「后台静默更新」改为手动下载和安装。 |
+| `Phuket.Switch.1.4.3.exe`（便携版） | 将单文件放到可写目录，直接运行，无需安装 | 同一面板会显示新版说明和下载入口。下载后退出旧程序，再手动替换；不会自动覆盖运行中的文件。 |
+| `Phuket.Switch.1.4.3-arm64.dmg` / `Phuket.Switch.1.4.3-x64.dmg`（macOS） | Apple Silicon 选 `arm64`，Intel 选 `x64`。打开磁盘映像，将 Phuket Switch 拖到「应用程序」。 | 「软件更新」会在浏览器中打开对应架构的新版下载；退出旧版后手动替换应用。 |
+| `Phuket.Switch.1.4.3-arm64.zip` / `Phuket.Switch.1.4.3-x64.zip`（macOS） | 选择同架构的 ZIP，解压后把 `.app` 移到「应用程序」。 | 与 DMG 相同，不会在后台安装。 |
 
 macOS 应用包包含完整的 ad-hoc 签名，但未做 Developer ID 签名或公证。若从浏览器下载后因隔离标记无法打开，先核实应用来自上述官方 Release，再运行 `xattr -cr "/Applications/Phuket Switch.app"` 并重新打开即可。无需自行重签名或关闭系统 Gatekeeper。
 
@@ -32,7 +32,7 @@ macOS 应用包包含完整的 ad-hoc 签名，但未做 Developer ID 签名或�
 | AI 直连下载 | 在「扩展与设置 → AI 直连下载」部署可选脚本，向八种 AI 客户端写入可单独移除的标记规则。支持 HTTP(S) 断点续传、并行分片、批量并发、`.torrent` / `magnet:`、哈希校验、限速、安全解压与元数据探测；可预览变更并从配置备份恢复。 |
 | PhuketAI 账号 | 密码 / Token / 桌面网页登录、双重认证、分组与密钥、余额与用量、充值与订单、兑换、渠道状态及连通性 / 测速诊断。 |
 | 用量 | 左侧「用量」页可按时段查看 PhuketAI 账户消耗与调用明细，以及本地代理请求的 Token 和延迟。 |
-| 扩展与生图 | MCP 服务、提示词预设、Skills 浏览；Codex / Claude 生图提示词适配；配置备份恢复和 CC-Switch 只读导入。 |
+| 扩展与生图 | MCP 服务、提示词预设、Skills 浏览；Codex 原生生图与编辑，Claude Code / 旧版 Codex 生图提示词适配；配置备份恢复和 CC-Switch 只读导入。 |
 | 软件更新 | 标题栏与托盘展示更新状态；NSIS 支持分块下载、校验及重启安装。便携版、macOS 与 Electron 开发模式在浏览器中下载新版，找不到对应安装包时打开发布页；普通浏览器不调用本机安装接口。 |
 
 ## Claude 与 DeepSeek Harness
@@ -90,4 +90,4 @@ npm.cmd run build
 
 本地打包请在对应系统上运行 `npm run dist:win` 或 `npm run dist:mac`（均为 `--publish never`，无需 `GH_TOKEN`）。Windows 的 `release/` 下应有两个 `.exe`、安装包的 `.blockmap` 和 `latest.yml`；macOS 会生成 `arm64` 和 `x64` 各一份 DMG 与 ZIP。`win-unpacked/resources/app-update.yml` 是内嵌更新源配置，不单独上传。完成测试并退出应用后，可删除临时测试目录；上述 macOS 终端退出时会自动清理。
 
-维护者发版时同步 `package.json`、锁文件、`shared/constants.ts` 中的版本与变更记录，验证后推送对应的稳定标签（如 `v1.4.2`）。[发布工作流](.github/workflows/release.yml) 在 Windows 和 macOS 分别检查标签、运行测试并打包；两端均成功后才将八个文件上传至该标签的同一个 GitHub Release。也可对已有标签手动运行。不要把发布令牌写入应用或配置文件。
+维护者发版时同步 `package.json`、锁文件、`shared/constants.ts` 中的版本与变更记录，验证后推送对应的稳定标签（如 `v1.4.3`）。[发布工作流](.github/workflows/release.yml) 在 Windows 和 macOS 分别检查标签、运行测试并打包；两端均成功后才将八个文件上传至该标签的同一个 GitHub Release。也可对已有标签手动运行。不要把发布令牌写入应用或配置文件。

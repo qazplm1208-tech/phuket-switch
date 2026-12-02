@@ -746,6 +746,7 @@ export interface UpdatePromptRequest { name?: string; content?: string }
 
 export interface ImagePromptConfig {
   enabled: boolean;
+  codexNative?: boolean;
   groupId: number | null;
   groupName: string;
   baseUrl: string;
@@ -760,19 +761,36 @@ export interface ImagePromptConfig {
 }
 export type ImagePromptTarget = 'codex' | 'claude';
 export interface ImagePromptTargetState { path: string; exists: boolean; injected: boolean; }
-export interface ImagePromptStatus { config: ImagePromptConfig; liveTargets: Record<ImagePromptTarget, ImagePromptTargetState>; previewMarkdown: string; }
+export interface CodexNativeImageState {
+  enabled: boolean;
+  configuredInCodex: boolean;
+  proxyTakeover: boolean;
+  proxyRunning: boolean;
+  hasApiKey: boolean;
+  ready: boolean;
+  configPath: string;
+  proxyBaseUrl: string | null;
+}
+export interface ImagePromptStatus {
+  config: ImagePromptConfig;
+  codexNative: CodexNativeImageState;
+  liveTargets: Record<ImagePromptTarget, ImagePromptTargetState>;
+  previewMarkdown: string;
+}
 export interface ApplyImagePromptRequest {
   groupId?: number;
   defaultModel?: string;
   models?: string[];
-  targets: ImagePromptTarget[];
+  targets?: ImagePromptTarget[];
+  codexNative?: boolean;
+  cleanupLegacyCodexPrompt?: boolean;
   phuketKeyId?: number;
   autoCreatePhuketKey?: boolean;
   apiKey?: string;
   customInstructions?: string;
 }
-export interface RemoveImagePromptRequest { targets: ImagePromptTarget[]; }
-export interface ApplyImagePromptResult { status: ImagePromptStatus; system: SystemApplyResult; }
+export interface RemoveImagePromptRequest { targets?: ImagePromptTarget[]; removeCodexNative?: boolean; }
+export interface ApplyImagePromptResult { status: ImagePromptStatus; system: SystemApplyResult; proxy?: ProxyStatus; }
 
 export interface PromptPreset {
   id: string;
@@ -966,6 +984,8 @@ export type ApiResponse<R extends keyof ApiContract> = ApiContract[R]['response'
 
 /** Successful inference returns protocol JSON or an incremental SSE stream. */
 type InferenceJson = Record<string, unknown>;
+type ImageInput = InferenceJson | FormData;
+type ImageOutput = { created: number; data: Array<{ b64_json: string; generation_id?: string }>; background?: string; quality?: string; size?: string };
 type InferenceOutput = InferenceJson | string;
 export interface InferenceContract {
   'POST /deepseek-harness/v1/messages': Route<InferenceJson, InferenceOutput>;
@@ -983,6 +1003,8 @@ export interface InferenceContract {
   'GET /claude-desktop/v1/models': Route<NoBody, InferenceJson>;
   'POST /v1/messages': Route<InferenceJson, InferenceOutput>;
   'POST /v1/messages/count_tokens': Route<InferenceJson, { input_tokens: number }>;
+  'POST /v1/images/generations': Route<ImageInput, ImageOutput>;
+  'POST /v1/images/edits': Route<ImageInput, ImageOutput>;
   'POST /v1/responses': Route<InferenceJson, InferenceOutput>;
   'POST /v1/chat/completions': Route<InferenceJson, InferenceOutput>;
   'GET /v1/models': Route<NoBody, InferenceJson>;

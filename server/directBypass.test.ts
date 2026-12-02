@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import dns from 'node:dns/promises';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, test } from 'node:test';
 import { createManagementApp, createRuntime } from './app.js';
@@ -86,6 +87,21 @@ test('skip-proxy bypasses an actual env HTTP proxy; disabled control uses the pr
   } finally { restore(); }
 });
 
+test('public asset GET pins the checked DNS address through a proxy and retains the original Host', async t => {
+  let dest = '', inner = '';
+  const proxy = await listen((_req, res) => res.writeHead(405).end());
+  proxy.server.on('connect', (req, socket) => {
+    dest = req.url!; socket.on('error', () => {}); socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    socket.once('data', chunk => { inner = chunk.toString(); socket.end('HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nimage'); });
+  });
+  Object.assign(process.env, { HTTP_PROXY: proxy.url, NODE_USE_ENV_PROXY: '1' });
+  // No public connection: only the loopback tunnel fixture sees the numeric CONNECT destination.
+  const lookup = t.mock.method(dns, 'lookup', async () => [{ family: 4, address: '1.1.1.1' }]);
+  const res = await adaptiveFetch('http://asset.cdn.invalid/asset.png', { method: 'GET', signal: deadline(), publicOnly: true });
+  assert.equal(await res.text(), 'image'); assert.equal(lookup.mock.callCount(), 1); assert.equal(dest, '1.1.1.1:80');
+  assert.match(inner, /\r\nhost: asset\.cdn\.invalid\r\n/i); assert.doesNotMatch(inner, /authorization|x-phuket|x-codex/i);
+});
+
 test('live authenticated system-route bridge carries a byte POST and incremental SSE, and probes without leaking credentials', async () => {
   let release!: () => void, posts = 0, redirects = 0;
   const nextEvent = new Promise<void>(resolve => { release = resolve; });
@@ -107,6 +123,10 @@ test('live authenticated system-route bridge carries a byte POST and incremental
   const unregister = setDirectBypassResolver(async () => ({ ...policy, proxyUrl: bad }));
   try { await assert.rejects(adaptiveFetch(target.url + '/echo', { signal: deadline() }), { code: 'UPSTREAM_PROXY' }); assert.equal(posts, 0); } finally { unregister(); }
   const payload = JSON.stringify({ model: 'fixture', n: 3 });
+  if (target.url.startsWith('http://192.168.') || target.url.startsWith('http://10.') || /^http:\/\/172\.(1[6-9]|2\d|3[01])\./.test(target.url)) {
+    await assert.rejects(adaptiveFetch(target.url + '/echo', { signal: deadline(), publicOnly: true }), { code: 'UPSTREAM_PROXY' });
+    assert.equal(posts, 0, 'public-only asset downloads must not reach a private host through the bridge');
+  }
   const res = await adaptiveFetch(target.url + '/echo', { method: 'POST', body: Buffer.from(payload), headers: { authorization: 'Bearer fixture', 'content-type': 'application/json' }, signal: deadline() });
   const echo = await res.json() as any; assert.equal(posts, 1); assert.equal(echo.method, 'POST'); assert.equal(echo.data, payload); assert.equal(echo.headers.authorization, 'Bearer fixture');
   assert.equal(echo.headers['proxy-authorization'], undefined); assert.equal(echo.headers['x-phuket-direct-target'], undefined);

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import dns from 'node:dns';
+import { buffer as bodyBytes } from 'node:stream/consumers';
 import { EventEmitter } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
@@ -713,8 +714,20 @@ function imageAccount(listed: Record<string, unknown>[] = []) {
 }
 
 test('image prompt status defaults safely and rejects empty or non-image requests', async () => {
+  const { codexNative: migrated, targets: oldTargets, ...legacy } = runtime.db.state('imagePrompt');
+  assert.equal(migrated, false);
+  // Simulate an older row missing both native mode and one target preference.
+  runtime.db.setState('imagePrompt', { ...legacy, targets: { claude: true } as typeof oldTargets });
+  assert.deepEqual(runtime.db.state('imagePrompt').targets, { codex: oldTargets.codex, claude: true });
   const status = await api('image-prompt');
   assert.equal(status.config.enabled, false); assert.equal(status.liveTargets.codex.injected, false);
+  assert.equal(status.config.codexNative, false);
+  assert.deepEqual(status.codexNative, { enabled: false, configuredInCodex: false, proxyTakeover: false, proxyRunning: false,
+    hasApiKey: false, ready: false, configPath: cliPaths().codex, proxyBaseUrl: null });
+  await api('image-prompt/remove', 'POST', { targets: [] }, 400);
+  await api('image-prompt/remove', 'POST', {}, 400);
+  await api('image-prompt/apply', 'POST', { codexNative: true, apiKey: imageExistingKey }, 409);
+  assert.equal(runtime.db.state('imagePrompt').apiKey, '');
   assert.ok(status.previewMarkdown.includes(IMAGE_PROMPT_START)); assert.ok(status.previewMarkdown.includes(IMAGE_PROMPT_END));
   assert.ok(status.previewMarkdown.includes('/v1/images/generations'));
   await api('image-prompt/apply', 'POST', { targets: [] }, 400);
@@ -771,6 +784,225 @@ test('image prompt remove strips only its marker block and backup restore brings
   assert.equal(read(f.codexPrompt), original); assert.equal(removed.status.liveTargets.codex.injected, false); assert.equal(removed.status.config.enabled, false); assert.ok(removed.system.backupId);
   await api(`backups/${removed.system.backupId}/restore`, 'POST');
   assert.ok(read(f.codexPrompt).includes(IMAGE_PROMPT_START)); assert.equal((await api('image-prompt')).liveTargets.codex.injected, true);
+});
+
+function liveCodexConfig() {
+  const doc = TOML.parse(read(cliPaths().codex));
+  return { doc, features: doc.features as Record<string, unknown>, custom: (doc.model_providers as any).custom };
+}
+const actor = 'x-openai-actor-authorization', actorToken = 'phuket-switch-image';
+const enableNativeImages = () => api('image-prompt/apply', 'POST', { codexNative: true, defaultModel: 'gpt-image-2.5', apiKey: imageExistingKey });
+
+test('native images start Codex takeover, sync feature and actor, and remove only the old Codex prompt', async () => {
+  const f = cliPaths(), original = 'Keep my instructions.\n', port = await proxyPort();
+  file(f.codex, '[features]\nmy_feature = true # keep comment\n'); file(f.codexPrompt, original);
+  await api('image-prompt/apply', 'POST', { targets: ['codex', 'claude'], apiKey: imageExistingKey });
+  assert.ok(read(f.codexPrompt).includes(imageExistingKey));
+  await activate((await create('codex')).id);
+  const applied = await enableNativeImages();
+  assert.deepEqual(applied.status.codexNative, { enabled: true, configuredInCodex: true, proxyTakeover: true, proxyRunning: true,
+    ready: true, hasApiKey: true, configPath: f.codex, proxyBaseUrl: `http://127.0.0.1:${port}/v1` });
+  assert.ok(applied.proxy.running && applied.proxy.takeover.codex && applied.status.config.enabled);
+  assert.deepEqual(applied.status.config.targets, { claude: true, codex: false });
+  const { doc, custom, features } = liveCodexConfig();
+  assert.equal(doc.model_provider, 'custom'); assert.equal(custom.base_url, applied.status.codexNative.proxyBaseUrl);
+  assert.equal(custom.requires_openai_auth, false); assert.equal(custom.http_headers[actor], actorToken);
+  assert.equal(features.image_generation, true); assert.match(read(f.codex), /my_feature = true # keep comment/);
+  assert.ok(JSON.parse(read(f.catalog)).models.find((m: any) => m.slug === doc.model).input_modalities.includes('image'));
+  assert.equal(read(f.codexPrompt), original); assert.ok(read(f.claudePrompt).includes(IMAGE_PROMPT_START));
+  assert.ok(applied.system.changedPaths.includes(f.codex) && applied.system.changedPaths.includes(f.codexPrompt));
+  assert.equal(applied.system.backupId, (await api('backups'))[0].id);
+  for (const text of [JSON.stringify(applied), JSON.stringify(await api('image-prompt')), read(f.codex), read(f.auth), read(f.codexPrompt)]) assert.ok(!text.includes(imageExistingKey));
+  const removed = await api('image-prompt/remove', 'POST', { removeCodexNative: true, targets: ['claude'] });
+  assert.equal(removed.status.config.enabled, false); assert.equal(removed.status.codexNative.configuredInCodex, false);
+  assert.equal(removed.proxy.takeover.codex, true); assert.equal(removed.status.liveTargets.claude.injected, false);
+});
+
+test('native images resync a stopped takeover and survive provider and Fast changes; direct mode and removal strip only the actor', async () => {
+  await activate((await create('codex')).id); await proxyPort();
+  const takeover = (enable: boolean) => api('proxy/takeover', 'POST', { appType: 'codex', enable });
+  const original = (await takeover(true)).system.backupId, f = cliPaths();
+  file(f.codex, read(f.codex) + '\n[model_providers.custom.http_headers]\nX-Client = "user-header"\nX-OpenAI-Actor-Authorization = "stale"\n[features]\nimage_generation = false\nother = false\n');
+  await api('proxy/stop', 'POST');
+  assert.ok((await enableNativeImages()).status.codexNative.ready);
+  assert.equal(runtime.db.state('proxyOriginalConfigs').codex?.backupId, original);
+  const check = (native: boolean) => {
+    const { features, custom } = liveCodexConfig();
+    assert.deepEqual(custom.http_headers, { 'X-Client': 'user-header', ...(native ? { [actor]: actorToken } : {}) });
+    assert.deepEqual(features, { image_generation: true, other: false });
+  };
+  check(true);
+  const second = await create('codex', { name: 'Another chat group' }); await activate(second.id, true);
+  assert.equal(liveCodexConfig().custom.name, second.name); check(true);
+  await api('fast-mode', 'PUT', { config: { ...DEFAULT_GPT_FAST_CONFIG, speedMode: 'standard' }, applyToCodex: true }); check(true);
+  await takeover(false); check(false);
+  const paused = (await api('image-prompt')).codexNative;
+  assert.ok(paused.enabled && !paused.ready && !paused.configuredInCodex);
+  await takeover(true); check(true);
+  const removed = await api('image-prompt/remove', 'POST', { removeCodexNative: true }); check(false);
+  assert.equal(removed.status.codexNative.enabled, false); assert.equal(removed.proxy.takeover.codex, true);
+  assert.ok(removed.status.codexNative.hasApiKey); assert.equal(removed.status.config.enabled, false);
+});
+
+test('native images support explicit legacy opt-in and non-destructive cleanup opt-out', async () => {
+  await activate((await create('codex')).id); await proxyPort();
+  const f = cliPaths();
+  await api('image-prompt/apply', 'POST', { codexNative: true, targets: ['codex'], apiKey: imageExistingKey });
+  const legacyPrompt = read(f.codexPrompt); assert.ok(legacyPrompt.includes(imageExistingKey));
+  const kept = await api('image-prompt/apply', 'POST', { codexNative: true, cleanupLegacyCodexPrompt: false });
+  assert.equal(read(f.codexPrompt), legacyPrompt); assert.ok(kept.status.codexNative.ready);
+  const disabled = await api('image-prompt/apply', 'POST', { codexNative: false, targets: ['claude'] });
+  assert.equal(disabled.status.codexNative.configuredInCodex, false); assert.equal(disabled.status.codexNative.enabled, false);
+  assert.equal(liveCodexConfig().custom.http_headers, undefined); assert.equal(disabled.status.liveTargets.claude.injected, true);
+});
+
+test('native image status safely inspects the live config and failed sync does not enable native mode', async () => {
+  const f = cliPaths(), port = await proxyPort(), base = `http://127.0.0.1:${port}/v1`;
+  await activate((await create('codex')).id);
+  const config = (url: string, auth: boolean, header: string, feature?: boolean) => `model_provider = "custom"\n[model_providers.custom]\nbase_url = "${url}"\nrequires_openai_auth = ${auth}\nhttp_headers = { X-OpenAI-Actor-Authorization = "${header}" }\n${feature === undefined ? '' : `[features]\nimage_generation = ${feature}\n`}`;
+  for (const [text, expected] of [[config(base, false, 'actor'), true], [config(base, false, 'actor', false), false], [config(base, false, '  '), false],
+    [config(base, true, 'actor', true), false], [config('https://example.invalid/v1', false, 'actor'), false], ['invalid [', false]] as const) {
+    file(f.codex, text);
+    assert.equal((await api('image-prompt')).codexNative.configuredInCodex, expected);
+  }
+  await api('image-prompt/apply', 'POST', { codexNative: true, apiKey: imageExistingKey }, 409);
+  assert.equal(read(f.codex), 'invalid ['); assert.equal(runtime.db.state('imagePrompt').codexNative, false);
+});
+
+async function startImageProxy(imageBase?: string) {
+  const db = runtime.db;
+  if (imageBase) db.setState('imagePrompt', { ...db.state('imagePrompt'), apiKey: imageExistingKey, defaultModel: 'gpt-image-2.5', baseUrl: `${imageBase}/v1/` });
+  await proxyPort(); return (await api('proxy/start', 'POST')).baseUrl as string;
+}
+const imageHeaders = { 'X-OpenAI-Actor-Authorization': actorToken, 'X-Codex-Image-Turn-Id': 'turn-fixture', 'X-Codex-Other': 'local-only' };
+const postJson = (url: string, body: unknown, headers: Record<string, string> = {}) => fetch(url, { method: 'POST',
+  headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body), signal: AbortSignal.timeout(6000) });
+function assertNoCodexHeaders(headers: http.IncomingHttpHeaders) {
+  assert.equal(headers[actor], undefined); assert.ok(!Object.keys(headers).some(h => h.startsWith('x-codex-')));
+}
+
+test('native image calls use the dedicated image group; chat keeps its own key and neither forwards Codex headers', async () => {
+  const calls: { path: string; headers: http.IncomingHttpHeaders; body?: any }[] = [];
+  const bytes = Buffer.from([137, 80, 78, 71, 0, 255]), prompt = 'private image prompt', inline = Buffer.from('already inline').toString('base64');
+  const chat = await mock(async (req, res) => { calls.push({ path: req.url!, headers: req.headers, body: await bodyOf(req) }); sendJson(res, { output: [] }); });
+  const images = await mock(async (req, res) => {
+    calls.push({ path: req.url!, headers: req.headers, body: req.method === 'POST' ? await bodyOf(req) : undefined });
+    if (req.method === 'GET') res.writeHead(200, { 'content-type': 'image/png' }).end(bytes);
+    else sendJson(res, { background: 'opaque', size: 'auto', quality: 'auto', data: [{ url: `${images}/output.png`, generation_id: 'id-1' }, { b64_json: inline }] });
+  });
+  await activate((await create('codex', { baseUrl: chat })).id);
+  const base = await startImageProxy(images), nativeBody = { prompt, background: 'opaque', model: 'gpt-image-2', quality: 'auto', size: 'auto' };
+  const messages = await postJson(base + '/v1/responses', { model: 'gpt-6-astra', input: 'hello' }, imageHeaders);
+  assert.equal(messages.status, 200); await messages.text();
+  const result = await postJson(base + '/v1/images/generations', nativeBody, { ...imageHeaders, Authorization: 'Bearer local-chat-key' });
+  assert.equal(result.status, 200);
+  const { created, ...json } = await responseJson(result);
+  assert.ok(Number.isInteger(created) && Math.abs(Date.now() / 1000 - created) < 30);
+  assert.deepEqual(json, { background: 'opaque', size: 'auto', quality: 'auto', data: [{ generation_id: 'id-1', b64_json: bytes.toString('base64') }, { b64_json: inline }] });
+  assert.deepEqual(calls.map(c => c.path), ['/v1/responses', '/v1/images/generations', '/output.png']);
+  assert.deepEqual(calls.map(c => c.headers.authorization), [`Bearer ${rawKey}`, `Bearer ${imageExistingKey}`, undefined]);
+  calls.forEach(c => assertNoCodexHeaders(c.headers));
+  assert.deepEqual(calls[1].body, { ...nativeBody, model: 'gpt-image-2.5' });
+  const logs = await api('proxy/logs'), { id, createdAt, latencyMs, ...metadata } = logs.items[0];
+  assert.match(id, uuid); assert.ok(createdAt && latencyMs >= 0);
+  assert.deepEqual(metadata, { protocol: 'openai-responses', appType: 'codex', providerId: null, providerName: '生图-image · 生图',
+    model: 'gpt-image-2', effectiveModel: 'gpt-image-2.5', statusCode: 200, failoverCount: 0, fastFallback: false });
+  for (const value of [imageExistingKey, rawKey, prompt, inline, bytes.toString('base64'), 'turn-fixture']) assert.ok(!JSON.stringify(logs).includes(value));
+  assert.equal((await api('proxy/status')).requestCount, 2);
+  for (const [requested, expected] of [['manual-model', 'manual-model'], ['imagegen_premium', 'gpt-image-2.5'], ['', 'gpt-image-2.5']]) {
+    const r = await postJson(base + '/v1/images/generations', { prompt, model: requested });
+    assert.equal(r.status, 200); await r.text(); assert.equal(calls.at(-2)!.body.model, expected);
+  }
+});
+
+test('image proxy rejects a missing key or a self-loop; upstream errors preserve status and bounded, redacted detail', async () => {
+  const base = await startImageProxy(), db = runtime.db, generate = () => postJson(base + '/v1/images/generations', { model: 'gpt-image-2', prompt: 'test' });
+  const missing = await generate(); assert.equal(missing.status, 503); assert.equal((await responseJson(missing)).error.code, 'IMAGE_PROVIDER_MISSING');
+  const configure = (url: string) => db.setState('imagePrompt', { ...db.state('imagePrompt'), baseUrl: url, apiKey: 'opaque-image-secret' });
+  configure(base + '/v1'); assert.equal((await generate()).status, 409);
+  let text = false;
+  const upstream = await mock((_req, res) => {
+    if (text) res.writeHead(429, { 'content-type': 'text/plain' }).end(`quota: opaque-image-secret ${'z'.repeat(20000)}`);
+    else sendJson(res, { error: { code: 'invalid_size', message: 'bad size for opaque-image-secret or sk-other-fixture' } }, 422);
+  });
+  configure(upstream); const invalid = await generate(); assert.equal(invalid.status, 422);
+  assert.deepEqual(await invalid.json(), { error: { code: 'invalid_size', message: 'bad size for [REDACTED] or [REDACTED]' } });
+  text = true; const quota = await generate(); assert.equal(quota.status, 429);
+  const detail = await quota.text(); assert.match(detail, /^quota: \[REDACTED\]/); assert.ok(Buffer.byteLength(detail) <= 16384);
+  const logs = (await api('proxy/logs')).items; assert.deepEqual(logs.map((l: any) => l.statusCode), [429, 422, 409, 503]);
+  assert.ok(!JSON.stringify(logs).includes('opaque-image-secret') && !JSON.stringify(logs).includes('bad size'));
+});
+
+test('image proxy will not fetch private or non-HTTP asset URLs or follow redirects to another origin', async () => {
+  let asset = '', privateReads = 0;
+  const other = await mock((_req, res) => { privateReads++; res.end('unexpected'); });
+  const upstream = await mock((req, res) => {
+    if (req.url === '/redirect') res.writeHead(302, { location: other + '/asset' }).end();
+    else sendJson(res, { data: [{ url: asset }] });
+  });
+  const base = await startImageProxy(upstream);
+  for (const url of [other + '/asset', 'http://localhost/im', 'http://[::1]/im', 'http://0.0.0.0/im', 'http://169.254.1.1/im', 'http://10.0.0.1/im',
+    'http://192.168.2.1/im', 'http://172.31.255.255/im', 'data:image/png;base64,AA==', upstream + '/redirect']) {
+    asset = url;
+    const res = await postJson(base + '/v1/images/generations', { prompt: 'test' }); assert.equal(res.status, 502); await res.text();
+  }
+  assert.equal(privateReads, 0);
+});
+
+test('image edits accept Codex JSON directly or retry exactly once with all images and supported multipart fields', async () => {
+  const png = Buffer.from([137, 80, 78, 71, 0, 1]), webp = Buffer.from('WEBP');
+  const ok = { created: 123, data: [{ b64_json: png.toString('base64'), generation_id: 'edited' }] };
+  const fields = { model: 'gpt-image-2', prompt: 'test edit', size: 'auto', quality: 'auto', background: 'transparent', n: 1, output_format: 'png', input_fidelity: 'high' };
+  let rejectJson = 0, rejectMultipart = false;
+  const calls: { path: string; headers: http.IncomingHttpHeaders; bytes: Buffer<ArrayBuffer> }[] = [];
+  const upstream = await mock(async (req, res) => {
+    calls.push({ path: req.url!, headers: req.headers, bytes: await bodyBytes(req) });
+    const reject = req.headers['content-type']?.startsWith('application/json') ? rejectJson : rejectMultipart ? 415 : 0;
+    sendJson(res, reject ? { error: { message: 'format not supported' } } : ok, reject || 200);
+  });
+  const base = await startImageProxy(upstream), edit = (images: unknown[]) => postJson(base + '/v1/images/edits', { ...fields, images }, { 'X-Codex-Image-Turn-Id': 'edits' });
+  const first = { image_url: 'data:image/png;base64,' + png.toString('base64') }, second = { b64_json: 'data:image/webp;base64,' + webp.toString('base64') };
+  const direct = await edit([first]); assert.equal(direct.status, 200); assert.deepEqual(await direct.json(), ok); assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(calls[0].bytes.toString()), { ...fields, images: [first], model: 'gpt-image-2.5' });
+  for (const code of [415, 400, 422]) {
+    rejectJson = code; const multi = code !== 400, before: number = calls.length;
+    const retry = await edit(multi ? [first, second] : [first]); assert.equal(retry.status, 200); assert.deepEqual(await retry.json(), ok);
+    assert.equal(calls.length - before, 2); assert.equal(calls[before].headers['content-type'], 'application/json');
+    const { bytes, headers } = calls.at(-1)!;
+    const type = headers['content-type']!; assert.match(type, /^multipart\/form-data; boundary=/);
+    const form = await new Response(bytes, { headers: { 'content-type': type } }).formData();
+    for (const [field, value] of Object.entries(fields)) assert.equal(form.get(field), field === 'model' ? 'gpt-image-2.5' : String(value));
+    const parts = form.getAll(multi ? 'image[]' : 'image'); assert.equal(parts.length, multi ? 2 : 1);
+    for (const [i, part] of parts.entries()) {
+      assert.ok(part instanceof File); assert.equal(part.type, i ? 'image/webp' : 'image/png'); assert.equal(part.name, `image-${i}.${i ? 'webp' : 'png'}`);
+      assert.deepEqual(Buffer.from(await part.arrayBuffer()), i ? webp : png);
+    }
+  }
+  const before = calls.length;
+  const undecodable = await edit([{ image_url: 'data:image/png;base64,***' }]); assert.equal(undecodable.status, 422); assert.equal(calls.length, before + 1);
+  rejectMultipart = true; const failed = await edit([first]); assert.equal(failed.status, 415); assert.equal(calls.length, before + 3);
+  rejectMultipart = false;
+  const original = new FormData(); original.append('image', new Blob([png], { type: 'image/png' }), 'input.png'); original.append('model', 'manual-model');
+  const raw = new Response(original), type = raw.headers.get('content-type')!, bytes = Buffer.from(await raw.arrayBuffer());
+  const passthrough = await fetch(base + '/v1/images/edits', { method: 'POST', headers: { ...imageHeaders, 'content-type': type }, body: bytes });
+  assert.equal(passthrough.status, 200); assert.deepEqual(await passthrough.json(), ok);
+  assert.equal(calls.at(-1)!.headers['content-type'], type); assert.deepEqual(calls.at(-1)!.bytes, bytes);
+  for (const c of calls) { assertNoCodexHeaders(c.headers); assert.equal(c.path, '/v1/images/edits'); assert.equal(c.headers.authorization, `Bearer ${imageExistingKey}`); }
+  const logs = JSON.stringify(await api('proxy/logs')); assert.ok(!logs.includes('test edit') && !logs.includes(png.toString('base64')) && !logs.includes(imageExistingKey));
+});
+
+test('image edits use their own body limit and five-minute minimum timeout without changing chat limits or disabled logs', async t => {
+  let received = 0;
+  const images = await mock(async (req, res) => { for await (const chunk of req) received += chunk.length; sendJson(res, { data: [{ b64_json: 'AA==' }] }); });
+  const base = await startImageProxy(images), settings = runtime.proxy.getStatus().settings;
+  const deadlines = t.mock.method(AbortSignal, 'timeout');
+  const payload = { images: [{ image_url: 'data:image/png;base64,' + 'A'.repeat(16 * 1024 * 1024) }], model: 'gpt-image-2' };
+  await api('proxy/settings', 'PUT', { ...settings, logRequests: false });
+  const image = await postJson(base + '/v1/images/edits', payload, imageHeaders);
+  assert.equal(image.status, 200); await image.text(); assert.ok(received > 16 * 1024 * 1024);
+  assert.ok(deadlines.mock.calls.some(c => c.arguments[0] === 300_000));
+  const chat = await postJson(base + '/v1/responses', payload); assert.equal(chat.status, 413); await chat.text();
+  assert.deepEqual((await api('proxy/logs')).items, []);
 });
 
 test('image keys cannot be imported as direct chat providers', async () => {

@@ -10,6 +10,7 @@ import type { SwitchDb } from './db.js';
 import { ApiError, bad, conflict, elapsed, isRecord, loopbackRequest, notApplied, now, redactRecognizable, stripV1, stripV1Beta, withPhuketResponsesIdentity } from './common.js';
 import { applyProvider, desktopModelNames, restoreBackup } from './configSync.js';
 import { astraDedicatedModels, fallbackCodexModels, hybridBase, missingAstraOnlyMessage, missingUltraFastMessage, parseVirtualSpeedModel, resolveAstraOnlyProvider, resolveRequestSpeedMode, resolveUltraFastProvider, rewriteResponses, speedMenuModels } from './fastMode.js';
+import { forwardImage, IMAGE_ROUTES } from './imageProxy.js';
 import { readJson } from './httpClient.js';
 import { StreamMetrics } from './streamMetrics.js';
 import { anthropicToResponsesRequest, responsesToAnthropicRequest, responsesToAnthropicResponse, anthropicToResponsesResponse, streamResponsesToAnthropicSse, streamAnthropicToResponsesSse } from './protocolTranslator.js';
@@ -78,11 +79,13 @@ export class ProxyServer {
       if (!loopbackRequest(req)) return next(new ApiError(403, 'LOOPBACK_ONLY', 'Local clients only.'));
       next();
     });
-    app.use(express.json({ limit: '16mb' }));
-    const handler = (req: Request, res: LocalResponse) => {
-      const job = this.forward(req, res);
+    const track = (job: Promise<void>) => {
       this.pending.add(job); void job.finally(() => this.pending.delete(job)).catch(() => {}); return job;
     };
+    app.use(IMAGE_ROUTES, express.json({ limit: '64mb' }), express.raw({ type: 'multipart/form-data', limit: '64mb' }));
+    app.post(IMAGE_ROUTES, (req, res) => { this.count++; return track(forwardImage(this.db, req, res)); });
+    app.use(express.json({ limit: '16mb' }));
+    const handler = (req: Request, res: LocalResponse) => track(this.forward(req, res));
     const posts = ['/v1/messages', '/v1/messages/count_tokens', '/v1/responses', '/v1/chat/completions'];
     app.post([...posts, ...posts.map(path => `/deepseek-harness${path}`), '/claude-desktop/v1/messages', '/claude-desktop/v1/messages/count_tokens'], handler);
     app.all(geminiRoute, handler);

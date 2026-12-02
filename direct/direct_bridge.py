@@ -112,6 +112,11 @@ def bridge_server(route, resolver, token, allowed, timeout):
                 return self.reject(403)
             try:
                 addresses = resolver(host, port)
+                # Untrusted asset URLs: validate the actual addresses selected by this route's DNS.
+                if self.headers.get('X-Phuket-Public-Only') == '1':
+                    ips = [ipaddress.ip_address(a) for a in addresses]
+                    if not ips or any(not ip.is_global or ip.is_multicast for ip in ips):
+                        return self.reject(403)
                 deadline = time.monotonic() + timeout
                 for i, address in enumerate(addresses):
                     left = deadline - time.monotonic()

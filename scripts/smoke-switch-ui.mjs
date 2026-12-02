@@ -320,6 +320,18 @@ async function exercise({ app, dialog }) {
   await navigate(pages[6]);
   await click('main [role="tab"]:nth-child(3)');
   await wait(`!!${one('.image-prompt-config select')} && !!${one('.image-prompt-path')}`, 'image prompt fields and paths');
+  const readyForNative = `document.querySelectorAll('.image-prompt-status-target').length === 3 && ${one('.image-prompt-targets input')}?.checked &&
+    ${one('main')}.innerText.includes('去激活 Codex 供应商') && ${one('.image-prompt-preview details')}?.open === false`;
+  await wait(readyForNative, 'native-only image setup, provider prerequisite and collapsed script preview');
+  for (const [width, columns] of [[1280, 3], [390, 1]]) {
+    await viewport(width, 800);
+    await wait(`innerWidth === ${width} && ['.image-prompt-status-target', '.image-prompt-targets label'].every(s => {
+      const cards = [...document.querySelectorAll(s)].map(el => el.getBoundingClientRect());
+      return cards.length === 3 && new Set(cards.map(r => Math.round(r.left))).size === ${columns} &&
+        new Set(cards.map(r => Math.round(r.top))).size === ${3 / columns};
+    }) && ${one('main')}.scrollWidth <= ${one('main')}.clientWidth + 1`, `native image layout at ${width}px`);
+  }
+  await viewport(1280, 800);
   assert.equal(await run(`getComputedStyle(${one('.image-prompt-config select')}).appearance`), 'none');
   assert.ok(await run(`Array.from(document.querySelectorAll('.image-prompt-path')).every(p => getComputedStyle(p).overflowWrap === 'anywhere' && p.scrollWidth <= p.clientWidth + 1)`));
   await navigate(pages[3]);

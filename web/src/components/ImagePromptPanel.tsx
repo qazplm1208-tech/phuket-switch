@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Copy, Image as ImageIcon, RefreshCw, Trash2 } from 'lucide-react';
-import { sortModelsNewestFirst } from '@shared/constants';
+import { DEFAULT_PROXY_SETTINGS, sortModelsNewestFirst } from '@shared/constants';
 import type { ApplyImagePromptRequest, ImagePromptTarget } from '@shared/types';
 import { api } from '../api/client';
 import { copyText, useAction, useFeedback } from '../lib/feedback';
@@ -11,10 +11,10 @@ import { Badge, Btn, Disclosure, Field, IconBtn, Notice, Section, Skeleton } fro
 
 type KeyChoice = '__auto__' | '__create__' | '__saved__' | '__manual__' | `key:${number}`;
 type TargetState = Record<ImagePromptTarget, boolean>;
-const targetOptions: ReadonlyArray<{ id: ImagePromptTarget; name: string; path: string }> = [
-  { id: 'codex', name: 'Codex', path: '~/.codex/AGENTS.md' },
-  { id: 'claude', name: 'Claude Code', path: '~/.claude/CLAUDE.md' },
-];
+const targetOptions = [
+  { id: 'claude', name: 'Claude Code 提示词', choice: 'Claude Code 系统提示词', path: '~/.claude/CLAUDE.md' },
+  { id: 'codex', name: 'Codex 提示词（备选）', choice: 'Codex 系统提示词（旧版脚本备选）', path: '~/.codex/AGENTS.md' },
+] as const;
 function preferredModel(models: string[], saved?: string | null) {
   return (saved && models.includes(saved) ? saved : undefined) ??
     (models.includes('gpt-image-2') ? 'gpt-image-2' : models[0] ?? '');
@@ -37,7 +37,8 @@ export default function ImagePromptPanel() {
   const [groupId, setGroupId] = useState<number | null>(null),
     [defaultModel, setDefaultModel] = useState(''),
     [selectedModels, setSelectedModels] = useState<string[]>([]),
-    [targetState, setTargetState] = useState<TargetState>({ codex: true, claude: false }),
+    [codexNative, setCodexNative] = useState(true),
+    [targetState, setTargetState] = useState<TargetState>({ codex: false, claude: false }),
     [customInstructions, setCustomInstructions] = useState(''),
     [keyChoice, setKeyChoice] = useState<KeyChoice>('__auto__'),
     [manualKey, setManualKey] = useState('');
@@ -66,27 +67,12 @@ export default function ImagePromptPanel() {
     if (preferred && !next.includes(preferred)) next.push(preferred);
     setSelectedModels(next.length ? next : modelNames);
   }, [modelKey, savedDefaultModel, savedModelsKey]);
+  const native = status.data?.codexNative;
+  const configured = Boolean(config?.updatedAt || config?.enabled);
   useEffect(() => {
-    const configured = Boolean(
-      config?.updatedAt ||
-        config?.enabled ||
-        config?.groupId != null ||
-        liveTargets?.codex.injected ||
-        liveTargets?.claude.injected,
-    );
-    setTargetState({
-      codex: configured ? Boolean(config?.targets.codex || liveTargets?.codex.injected) : true,
-      claude: configured ? Boolean(config?.targets.claude || liveTargets?.claude.injected) : false,
-    });
-  }, [
-    config?.updatedAt,
-    config?.enabled,
-    config?.groupId,
-    config?.targets.codex,
-    config?.targets.claude,
-    liveTargets?.codex.injected,
-    liveTargets?.claude.injected,
-  ]);
+    setCodexNative(!configured || Boolean(native?.enabled));
+    setTargetState({ codex: Boolean(liveTargets?.codex.injected), claude: Boolean(liveTargets?.claude.injected) });
+  }, [configured, config?.updatedAt, native?.enabled, liveTargets?.codex.injected, liveTargets?.claude.injected]);
   useEffect(() => {
     setCustomInstructions(config?.customInstructions ?? '');
   }, [config?.customInstructions]);
@@ -107,12 +93,19 @@ export default function ImagePromptPanel() {
       : keyChoice;
   const selectedTargets = targetOptions.filter(({ id }) => targetState[id]).map(({ id }) => id);
   const injectedTargets = targetOptions.filter(({ id }) => liveTargets?.[id].injected).map(({ id }) => id);
+  const nativeConfigured = Boolean(native?.enabled || native?.configuredInCodex);
+  const canRemove = nativeConfigured || injectedTargets.length > 0;
+  const hasChat = Boolean(s.overview.data?.currentProviders.some(p => p.appType === 'codex'));
+  const proxySettings = s.proxy?.settings ?? DEFAULT_PROXY_SETTINGS;
+  const proxyEndpoint = native?.proxyBaseUrl ?? `http://${proxySettings.host}:${proxySettings.port}/v1`;
+  const nativeOnly = codexNative && selectedTargets.length === 0;
   const manualMissing = selectedKeyChoice === '__manual__' && !manualKey.trim();
   const canApply =
     !!activeGroup &&
     !!defaultModel &&
     selectedModels.length > 0 &&
-    selectedTargets.length > 0 &&
+    (codexNative || selectedTargets.length > 0) &&
+    (!codexNative || hasChat) &&
     !manualMissing;
   const keyName = config?.keyName && maskedKey ? `${config.keyName} · ${maskedKey}` : maskedKey || '未配置';
   function reloadAll() {
@@ -132,6 +125,7 @@ export default function ImagePromptPanel() {
       groupId: activeGroup.id,
       defaultModel,
       models: modelNames.filter((model) => selectedModels.includes(model)),
+      codexNative,
       targets: selectedTargets,
       customInstructions: customInstructions.trim(),
     };
@@ -140,26 +134,40 @@ export default function ImagePromptPanel() {
     else if (selectedKeyChoice.startsWith('key:')) body.phuketKeyId = Number(selectedKeyChoice.slice(4));
     const out = await api.applyImagePrompt(body);
     status.replace(out.status);
+    setManualKey('');
+    s.refreshAll();
     reloadAll();
-    notify('已写入生图系统提示词', systemNote(out.system));
+    notify('已应用生图适配', systemNote(out.system));
   }
   async function remove() {
-    if (!injectedTargets.length) return;
-    if (!(await confirm('移除生图区块？', '仅移除标记区块，不影响文件中的其他系统提示词。', '移除'))) return;
-    const out = await api.removeImagePrompt({ targets: injectedTargets });
+    if (!canRemove) return;
+    if (!(await confirm('移除生图适配？', '移除 Codex 原生生图配置与已写入的生图提示词区块，保留其他提示词、对话代理接管与已保存的密钥。', '移除'))) return;
+    const out = await api.removeImagePrompt({ targets: injectedTargets, removeCodexNative: nativeConfigured });
     status.replace(out.status);
+    s.refreshAll();
     reloadAll();
-    notify('已移除生图区块', systemNote(out.system));
+    notify('已移除生图适配', systemNote(out.system));
   }
+  const legacyPreview = (
+    <>
+      <div className="spread image-prompt-card-heading">
+        <p>已保存的系统提示词预览，密钥已打码。</p>
+        <Btn icon={Copy} disabled={!status.data?.previewMarkdown} onClick={() => void copyText(status.data?.previewMarkdown ?? '', notify)}>复制预览</Btn>
+      </div>
+      <pre className="skill-preview mono">{status.data?.previewMarkdown || '暂无预览内容。'}</pre>
+      <p className="footnote">仅所选的系统提示词文件会写入完整生图密钥。</p>
+    </>
+  );
   const loading = (status.loading && !status.data) || (groups.loading && !groups.data);
   return (
     <div className="image-prompt-panel stack">
       <Section
-        title="生图分组系统提示词适配"
+        title="生图模型适配（Codex 原生接入）"
         actions={<IconBtn icon={RefreshCw} label="刷新生图适配状态" onClick={reloadAll} />}
       />
       <p className="image-prompt-intro">
-        生图分组不能直接作为 Codex 对话模型接入，需先使用 Codex 普通对话模型，并将 OpenAI 兼容生图端口、可用模型与生图专用密钥写入系统提示词。
+        Codex CLI 和桌面端通过本地代理的 <code>/v1/images/generations</code> 与 <code>/v1/images/edits</code> 调用内置 <code>image_gen</code>。
+        图片在对话中预览，并保存到 <code>~/.codex/generated_images/</code>；无需脚本，也无需在提示词中写入密钥。Claude Code 仍可使用系统提示词。
       </p>
       {status.error && <Notice retry={status.reload}>{status.error}</Notice>}
       {groups.error && <Notice retry={groups.reload}>{groups.error}</Notice>}
@@ -171,6 +179,16 @@ export default function ImagePromptPanel() {
           {status.data && (
             <section className="card padded image-prompt-status">
               <div className="image-prompt-status-targets">
+                <div className="image-prompt-status-target">
+                  <div className="spread">
+                    <b>Codex 原生接入</b>
+                    <Badge dot tone={native?.ready ? 'good' : nativeConfigured ? 'amber' : 'muted'}>
+                      {native?.ready ? '已原生接入' : nativeConfigured ? '待同步代理' : '未接入'}
+                    </Badge>
+                  </div>
+                  <code className="image-prompt-path" title={native?.configPath}>~/.codex/config.toml</code>
+                  <code className="image-prompt-path">{proxyEndpoint.replace(/^https?:\/\//, '')}/images/*</code>
+                </div>
                 {targetOptions.map(({ id, name, path }) => {
                   const injected = liveTargets?.[id].injected ?? false;
                   return (
@@ -181,7 +199,7 @@ export default function ImagePromptPanel() {
                           {injected ? '已写入' : '未写入'}
                         </Badge>
                       </div>
-                      <code className="image-prompt-path">{liveTargets?.[id].path || path}</code>
+                      <code className="image-prompt-path" title={liveTargets?.[id].path}>{path}</code>
                     </div>
                   );
                 })}
@@ -191,13 +209,19 @@ export default function ImagePromptPanel() {
                   生图密钥 <b className="mono">{keyName}</b>
                 </span>
                 <span>
-                  默认模型 <b className="mono">{config?.defaultModel || '未配置'}</b>
+                  默认生图模型 <b className="mono">{config?.defaultModel || '未配置'}</b>
                 </span>
                 <span>
                   最近更新 <b>{time(config?.updatedAt, true)}</b>
                 </span>
               </div>
             </section>
+          )}
+          {codexNative && s.overview.data && !hasChat && (
+            <Notice>
+              原生生图需要一个已激活的 Codex 对话供应商。{' '}
+              <Btn onClick={() => s.selectClient('codex')}>去激活 Codex 供应商</Btn>
+            </Notice>
           )}
           {!logged && (
             <Notice>
@@ -213,8 +237,8 @@ export default function ImagePromptPanel() {
           <section className="card padded image-prompt-config">
             <div className="image-prompt-card-heading">
               <div>
-                <h3>配置写入内容</h3>
-                <p>选择生图分组、模型与写入目标，系统会生成可直接调用的本地提示词。</p>
+                <h3>配置生图适配</h3>
+                <p>生图分组与对话供应商分别使用自己的密钥。</p>
               </div>
               {activeGroup && <Badge tone="blue">{activeGroup.name}</Badge>}
             </div>
@@ -265,7 +289,7 @@ export default function ImagePromptPanel() {
               </Field>
             </div>
             <div className="form-grid">
-              <Field label="默认生图模型">
+              <Field label="默认生图模型" hint="Codex 原生调用 image_gen 时会自动映射为此模型">
                 <select value={defaultModel} onChange={(event) => {
                   const model = event.target.value;
                   setDefaultModel(model);
@@ -279,12 +303,12 @@ export default function ImagePromptPanel() {
                 </select>
               </Field>
               <div className="image-prompt-model-count">
-                <span>当前写入模型</span>
+                <span>已选生图模型</span>
                 <b>{selectedModels.length} / {modelNames.length}</b>
               </div>
             </div>
             <fieldset className="image-prompt-model-fieldset">
-              <legend>写入提示词的可选模型</legend>
+              <legend>可选生图模型</legend>
               <div className="model-chips">
                 {modelNames.map((model) => {
                   const selected = selectedModels.includes(model);
@@ -305,25 +329,26 @@ export default function ImagePromptPanel() {
               </div>
             </fieldset>
             <fieldset className="image-prompt-targets">
-              <legend>写入目标</legend>
-              {targetOptions.map(({ id, name, path }) => (
+              <legend>接入方式</legend>
+              <label>
+                <input type="checkbox" checked={codexNative} onChange={({ target: { checked } }) => {
+                  setCodexNative(checked);
+                  if (checked) setTargetState(old => ({ ...old, codex: false }));
+                }} />
+                <span><b>Codex 原生接入（推荐）</b><code className="image-prompt-path">~/.codex/config.toml</code></span>
+              </label>
+              {targetOptions.map(({ id, choice, path }) => (
                 <label key={id}>
-                  <input
-                    type="checkbox"
-                    checked={targetState[id]}
-                    onChange={(event) => setTargetState((old) => ({ ...old, [id]: event.target.checked }))}
-                  />
-                  <span>
-                    <b>{name}</b>
-                    <code className="image-prompt-path">{liveTargets?.[id].path || path}</code>
-                  </span>
+                  <input type="checkbox" checked={targetState[id]}
+                    onChange={({ target: { checked } }) => setTargetState(old => ({ ...old, [id]: checked }))} />
+                  <span><b>{choice}</b><code className="image-prompt-path" title={liveTargets?.[id].path}>{path}</code></span>
                 </label>
               ))}
             </fieldset>
             <p className="footnote">
-              仅更新 &lt;!-- PHUKET_SWITCH_IMAGE_GEN_START/END --&gt; 标记区块，完整保留原有系统提示词，并在写入前自动备份。
+              {codexNative ? '原生接入会启动本地代理并接管 Codex；除非同时勾选旧版脚本，否则将清理 AGENTS.md 中的旧生图区块。' : '系统提示词只更新带标记的生图区块，保留文件中的其他内容。'}
             </p>
-            <Disclosure title="补充要求（可选）">
+            {selectedTargets.length > 0 && <Disclosure title="系统提示词补充要求（可选）">
               <Field label="补充要求">
                 <textarea
                   value={customInstructions}
@@ -331,7 +356,7 @@ export default function ImagePromptPanel() {
                   placeholder="例如：生成图片默认保存到 ./assets/images/ 目录"
                 />
               </Field>
-            </Disclosure>
+            </Disclosure>}
             <div className="actions image-prompt-actions">
               <Btn
                 kind="primary"
@@ -340,9 +365,9 @@ export default function ImagePromptPanel() {
                 disabled={!canApply || !!pending}
                 onClick={() => void run('apply', apply)}
               >
-                写入系统提示词
+                {codexNative ? '应用 Codex 原生生图' : '应用生图适配'}
               </Btn>
-              {!!injectedTargets.length && (
+              {canRemove && (
                 <Btn
                   kind="ghost"
                   className="danger-hover"
@@ -351,27 +376,19 @@ export default function ImagePromptPanel() {
                   disabled={!!pending}
                   onClick={() => void run('remove', remove)}
                 >
-                  移除生图区块
+                  移除生图适配
                 </Btn>
               )}
             </div>
           </section>
           <section className="card padded image-prompt-preview">
-            <div className="spread image-prompt-card-heading">
-              <div>
-                <h3>生图系统提示词预览</h3>
-                <p>实时显示打码后的待写入内容。</p>
-              </div>
-              <Btn
-                icon={Copy}
-                disabled={!status.data?.previewMarkdown}
-                onClick={() => void copyText(status.data?.previewMarkdown ?? '', notify)}
-              >
-                复制预览
-              </Btn>
-            </div>
-            <pre className="skill-preview mono">{status.data?.previewMarkdown || '暂无预览内容。'}</pre>
-            <p className="footnote">预览中密钥已自动打码；点击「写入系统提示词」时会将真实生图密钥写入本地文件。</p>
+            <h3>{nativeOnly ? 'Codex 原生配置预览' : '生图系统提示词预览'}</h3>
+            {nativeOnly ? (
+              <>
+                <pre className="image-prompt-native-preview">{`[features]\nimage_generation = true\n\n[model_providers.custom.http_headers]\nx-openai-actor-authorization = "[本地标记]"\n\nPOST ${proxyEndpoint}/images/generations → ${defaultModel}\nPOST ${proxyEndpoint}/images/edits → ${defaultModel}`}</pre>
+                <Disclosure title="系统提示词预览（Claude Code / 旧版脚本）">{legacyPreview}</Disclosure>
+              </>
+            ) : legacyPreview}
           </section>
         </>
       )}

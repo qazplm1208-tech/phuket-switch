@@ -5,6 +5,7 @@ import { isIP, type Socket } from 'node:net';
 import { Readable } from 'node:stream';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { publicConnectTarget } from './publicAddress.js';
 import { ApiError, isRecord } from './common.js';
 
 const runFile = promisify(execFile);
@@ -138,10 +139,11 @@ export function isPreDeliveryNetworkError(error: unknown): boolean {
   }
   return confirmed(error);
 }
-function tunnel(target: URL, proxy: URL, signal: AbortSignal, authorityGrant?: string) {
+function tunnel(target: URL, proxy: URL, signal: AbortSignal, authorityGrant?: string, publicOnlyBridge = false) {
   return new Promise<Socket>((resolve, reject) => {
     const authority = connectAuthority(target);
     const headers: Record<string, string> = { host: authority };
+    if (publicOnlyBridge) headers['x-phuket-public-only'] = '1';
     if (authorityGrant) headers['x-phuket-direct-target'] = authorityGrant;
     if (proxy.username || proxy.password) headers['proxy-authorization'] = 'Basic ' + Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString('base64');
     const connect = (proxy.protocol === 'https:' ? https : http).request({ hostname: unbracket(proxy.hostname), port: portOf(proxy), method: 'CONNECT', path: authority, headers, signal, agent: false });
@@ -156,17 +158,27 @@ function tunnel(target: URL, proxy: URL, signal: AbortSignal, authorityGrant?: s
     connect.end();
   });
 }
-async function nodeRequest(url: URL, init: RequestInit, signal: AbortSignal, proxy?: URL | null, authorityGrant?: string): Promise<Response> {
+type DialRoute = { target: URL; publicOnlyBridge: boolean };
+async function nodeRequest(url: URL, init: RequestInit, signal: AbortSignal, proxy?: URL | null, authorityGrant?: string, dial?: DialRoute): Promise<Response> {
   signal.throwIfAborted();
   const secure = url.protocol === 'https:', headers = new Headers(init.headers);
   headers.delete('proxy-authorization'); headers.set('accept-encoding', 'identity');
-  if (init.body != null && typeof init.body !== 'string' && !(init.body instanceof Uint8Array)) throw new TypeError('Expected a string or byte request body');
-  const socket = proxy ? await tunnel(url, proxy, signal, authorityGrant) : undefined;
+  let body = init.body;
+  if (body instanceof FormData) {
+    // Use fetch's multipart encoder (including its boundary) on the Node/bridge path too.
+    const encoded = new Response(body);
+    headers.set('content-type', encoded.headers.get('content-type')!);
+    body = new Uint8Array(await encoded.arrayBuffer());
+  }
+  if (body != null && typeof body !== 'string' && !(body instanceof Uint8Array)) throw new TypeError('Expected a string or byte request body');
+  const target = dial?.target ?? url, host = unbracket(url.hostname);
+  if (target !== url) headers.set('host', url.host);
+  const socket = proxy ? await tunnel(target, proxy, signal, authorityGrant, dial?.publicOnlyBridge) : undefined;
   try {
     signal.throwIfAborted();
-    const host = unbracket(url.hostname);
     return await new Promise<Response>((resolve, reject) => {
       const req = (secure ? https : http).request(url, { method: init.method, headers: Object.fromEntries(headers), signal,
+        ...(target !== url ? { hostname: unbracket(target.hostname), servername: isIP(host) ? undefined : host } : {}),
         ...(socket ? { createConnection: () => secure ? tls.connect({ socket, host, servername: isIP(host) ? undefined : host, rejectUnauthorized: true }) : socket } : { agent: false }),
       }, res => {
         const fields = new Headers();
@@ -175,22 +187,25 @@ async function nodeRequest(url: URL, init: RequestInit, signal: AbortSignal, pro
         if (empty) res.resume();
         resolve(new Response(empty ? null : Readable.toWeb(res), { status, headers: fields }));
       });
-      req.once('error', reject); req.end(init.body ?? undefined);
+      req.once('error', reject); req.end(body ?? undefined);
     });
   } catch (e) { socket?.destroy(); throw e; }
 }
 
 // Shared bounded reader: a login retry must not buffer an arbitrary proxy/HTML response.
-export async function readBodyBytes(response: Response, limit: number) {
+export async function readBodyBytes(response: Response, limit: number, truncate = false) {
   const reader = response.body?.getReader();
   if (!reader) return Buffer.alloc(0);
   let length = 0; const chunks: Uint8Array[] = [];
   try {
     for (;;) {
       const { done, value } = await reader.read(); if (done) break;
-      length += value.length;
-      if (length > limit) { await reader.cancel(); throw new ApiError(502, 'UPSTREAM_ERROR', '上游响应过大。'); }
-      chunks.push(value);
+      if (length + value.length > limit) {
+        await reader.cancel();
+        if (!truncate) throw new ApiError(502, 'UPSTREAM_ERROR', '上游响应过大。');
+        chunks.push(value.subarray(0, limit - length)); length = limit; break;
+      }
+      chunks.push(value); length += value.length;
     }
     return Buffer.concat(chunks, length);
   } finally { reader.releaseLock(); }
@@ -222,7 +237,7 @@ async function directLoginAfterProxyError(url: URL, init: RequestInit, signal: A
   } catch { signal.throwIfAborted(); return fallback; }
 }
 
-export async function adaptiveFetch(input: string | URL, init: RequestInit & { signal: AbortSignal }, send: typeof fetch = fetch, policyForRequest?: PolicyResolver): Promise<Response> {
+export async function adaptiveFetch(input: string | URL, init: RequestInit & { signal: AbortSignal; publicOnly?: boolean }, send: typeof fetch = fetch, policyForRequest?: PolicyResolver): Promise<Response> {
   let url = new URL(input), retried = false;
   const { signal } = init;
   if (!/^https?:$/.test(url.protocol) || url.username || url.password) throw new ApiError(502, 'UPSTREAM_URL', '上游服务地址无效。');
@@ -232,21 +247,25 @@ export async function adaptiveFetch(input: string | URL, init: RequestInit & { s
     const local = isLoopbackUrl(url), resolver = policyForRequest ?? [...resolvers].at(-1);
     const policy = !local && resolver ? await resolver(url, signal) : undefined;
     signal.throwIfAborted();
-    if (!policy && send !== fetch) return send(url, init);
+    if (!policy && send !== fetch && !init.publicOnly) return send(url, init);
+    // Pin public asset connections, including CONNECT tunnels, to the checked address. The
+    // physical bridge validates its own DNS result so lookups never escape the selected NIC.
+    const dial = init.publicOnly ? { target: policy?.kind === 'bridge' ? url : await publicConnectTarget(url), publicOnlyBridge: policy?.kind === 'bridge' } : undefined;
+    const viaNode = (proxy?: URL | null, grant?: string) => nodeRequest(url, init, signal, proxy, grant, dial);
     const bypass = bypassesProxy(url, [process.env.no_proxy, process.env.NO_PROXY].join(','));
     const loginProxy = !policy && !bypass && !retried && !redirects && init.method?.toUpperCase() === 'POST' && url.pathname === '/api/v1/auth/login' && typeof init.body === 'string' ? nativeEnvProxy(url) : undefined;
-    if (policy?.kind === 'bridge') response = await nodeRequest(url, init, signal, policy.proxyUrl, policy.authorityGrant);
-    else if (policy?.kind === 'skip-proxy') response = await nodeRequest(url, init, signal, null);
-    else if (local && !nativeEnvProxy(url)) response = await send(url, { ...init, redirect: 'manual' });
-    else if (bypass) response = await nodeRequest(url, init, signal);
-    else try { response = await send(url, { ...init, redirect: 'manual' }); }
+    if (policy?.kind === 'bridge') response = await viaNode(policy.proxyUrl, policy.authorityGrant);
+    else if (policy?.kind === 'skip-proxy') response = await viaNode();
+    else if (local && !dial && !nativeEnvProxy(url)) response = await send(url, { ...init, redirect: 'manual' });
+    else if (bypass) response = await viaNode();
+    else try { response = dial ? await viaNode(nativeEnvProxy(url)) : await send(url, { ...init, redirect: 'manual' }); }
     catch (e) {
       signal.throwIfAborted();
       const mayReplay = /^(?:GET|HEAD)$/i.test(init.method ?? 'GET') || url.pathname === '/api/v1/auth/login' || isPreDeliveryNetworkError(e);
       if (retried || !mayReplay || (init.body != null && typeof init.body !== 'string')) throw e;
       const alternate = await alternateRoute(url);
       if (alternate === undefined) throw e;
-      retried = true; response = await nodeRequest(url, init, signal, alternate);
+      retried = true; response = await viaNode(alternate);
     }
     if (loginProxy && !retried && proxyCannotConnect(response, loginProxy)) {
       return directLoginAfterProxyError(url, init, signal, response);

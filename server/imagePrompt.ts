@@ -1,10 +1,11 @@
-import fs from 'node:fs';
-import type { ApplyImagePromptRequest, ImagePromptConfig, ImagePromptStatus, ImagePromptTarget, ImagePromptTargetState, PhuketGroup, PhuketApiKeyView, RemoveImagePromptRequest, SystemApplyResult } from '../shared/types.js';
+import type { ApplyImagePromptRequest, ApplyImagePromptResult, ImagePromptConfig, ImagePromptStatus, ImagePromptTarget, ImagePromptTargetState, PhuketGroup, PhuketApiKeyView, RemoveImagePromptRequest, SystemApplyResult } from '../shared/types.js';
 import { allowedGroupModels, canCreateGroupKey, FALLBACK_PHUKET_GROUPS, PHUKET_GPT_BASE_URL, sortModelsNewestFirst } from '../shared/constants.js';
 import type { SwitchDb } from './db.js';
 import { maskApiKey } from './db.js';
-import { bad, now } from './common.js';
-import { cliPaths, commitFiles, textFile } from './configFiles.js';
+import { bad, conflict, now } from './common.js';
+import { applyProvider, inspectCodexNativeImageConfig } from './configSync.js';
+import type { ProxyServer } from './proxyServer.js';
+import { cliPaths, commitFiles, managedText, textFile } from './configFiles.js';
 import type { PhuketClient } from './phuketClient.js';
 
 export const IMAGE_PROMPT_START = '<!-- PHUKET_SWITCH_IMAGE_GEN_START -->';
@@ -118,7 +119,7 @@ async function resolveGroup(phuket: PhuketClient, token: string | null, requeste
   let groups: PhuketGroup[] = [];
   try { groups = await phuket.getMergedGroups(token); } catch { /* Offline manual and saved-key mode can use the reference group. */ }
   const group = groups.find(g => g.id === (requestedId ?? 32)) ?? (requestedId === undefined ? groups.find(g => g.adapterCategory === 'image_prompt') : null) ?? fallbackImageGroup(requestedId);
-  if (!isImageGroup(group)) throw bad('所选分组不是可用于系统提示词的生图分组。');
+  if (!isImageGroup(group)) throw bad('所选分组不是可用的生图分组。');
   return group;
 }
 function selectedModels(group: PhuketGroup, stored: StoredImagePrompt, req: ApplyImagePromptRequest) {
@@ -131,20 +132,27 @@ function selectedModels(group: PhuketGroup, stored: StoredImagePrompt, req: Appl
 }
 function stored(db: SwitchDb) { return db.state('imagePrompt') as StoredImagePrompt; }
 function apiKeyForConfig(key: string) { return key ? maskApiKey(key) : ''; }
-function publicStatus(db: SwitchDb): ImagePromptStatus {
-  const value = stored(db), liveTargets = Object.fromEntries(targets.map(target => {
-    const file = targetFiles(target), content = textFile(file);
-    return [target, { path: file, exists: fs.existsSync(file), injected: hasImagePromptBlock(content) } satisfies ImagePromptTargetState];
-  })) as Record<ImagePromptTarget, ImagePromptTargetState>;
+function readPromptTarget(target: ImagePromptTarget): ImagePromptTargetState {
+  const path = targetFiles(target), content = textFile(path);
+  return { path, exists: content !== null, injected: hasImagePromptBlock(content) };
+}
+const livePromptTargets = () => ({ codex: readPromptTarget('codex'), claude: readPromptTarget('claude') });
+export function getImagePromptStatus(db: SwitchDb, proxy: ProxyServer, liveTargets = livePromptTargets()): ImagePromptStatus {
+  const value = stored(db);
+  const { settings, takeover, running, baseUrl } = proxy.getStatus();
+  const enabled = Boolean(value.codexNative), hasApiKey = Boolean(value.apiKey);
+  const configuredInCodex = inspectCodexNativeImageConfig(settings), proxyTakeover = Boolean(takeover.codex);
+  const codexNative = { enabled, configuredInCodex, proxyTakeover, proxyRunning: running, hasApiKey,
+    ready: enabled && configuredInCodex && proxyTakeover && running && hasApiKey,
+    configPath: cliPaths().codex, proxyBaseUrl: baseUrl ? `${baseUrl}/v1` : null };
   const config: ImagePromptConfig = {
-    enabled: Object.values(liveTargets).some(target => target.injected), groupId: value.groupId, groupName: value.groupName,
+    enabled: enabled || Object.values(liveTargets).some(target => target.injected), codexNative: enabled, groupId: value.groupId, groupName: value.groupName,
     baseUrl: value.baseUrl, defaultModel: value.defaultModel, models: value.models, keyId: value.keyId,
     keyName: value.keyName, maskedKey: apiKeyForConfig(value.apiKey), targets: value.targets,
     ...(value.customInstructions ? { customInstructions: value.customInstructions } : {}), updatedAt: value.updatedAt,
   };
-  return { config, liveTargets, previewMarkdown: renderImagePromptBlock({ ...config, apiKey: config.maskedKey || PLACEHOLDER_KEY }) };
+  return { config, codexNative, liveTargets, previewMarkdown: renderImagePromptBlock({ ...config, apiKey: config.maskedKey || PLACEHOLDER_KEY }) };
 }
-export function getImagePromptStatus(db: SwitchDb) { return publicStatus(db); }
 
 async function keyFromListed(phuket: PhuketClient, token: string, groupId: number, previous: number | null) {
   const found: PhuketApiKeyView[] = [];
@@ -163,9 +171,10 @@ async function keyFromListed(phuket: PhuketClient, token: string, groupId: numbe
 }
 async function acquireKey(db: SwitchDb, phuket: PhuketClient, token: string | null, group: PhuketGroup, req: ApplyImagePromptRequest) {
   const current = stored(db), allowed = db.state('phuketSession')?.account.allowed_groups;
+  const savedKey = current.groupId === group.id && current.apiKey ? { key: current.apiKey, keyId: current.keyId, keyName: current.keyName } : null;
   if (req.apiKey) return { key: req.apiKey, keyId: null, keyName: '手动填写' };
   if (!token) {
-    if (current.apiKey) return { key: current.apiKey, keyId: current.keyId, keyName: current.keyName };
+    if (savedKey) return savedKey;
     throw bad('请先登录 PhuketAI 账号以自动获取生图分组密钥，或手动填写生图 API 密钥。');
   }
   const t = token;
@@ -187,45 +196,77 @@ async function acquireKey(db: SwitchDb, phuket: PhuketClient, token: string | nu
       return { key: result.key, keyId: result.item.id, keyName: result.item.name };
     } catch { /* A saved key remains a usable offline fallback. */ }
   }
-  if (current.apiKey) return { key: current.apiKey, keyId: current.keyId, keyName: current.keyName };
+  if (savedKey) return savedKey;
   throw bad('无法自动获取生图分组密钥，请检查账户权限，或手动填写生图 API 密钥。');
 }
 
-export async function applyImagePrompt(db: SwitchDb, phuket: PhuketClient, token: string | null, req: ApplyImagePromptRequest): Promise<{ status: ImagePromptStatus; system: SystemApplyResult }> {
-  if (!Array.isArray(req.targets) || req.targets.length === 0) throw bad('至少选择一个系统提示词目标。');
-  if (req.targets.some(target => !targets.includes(target))) throw bad('系统提示词目标无效。');
+function stripPrompt(plan: Map<string, string>, target: ImagePromptTarget) {
+  const file = targetFiles(target), content = managedText(file);
+  if (hasImagePromptBlock(content)) plan.set(file, stripImagePromptBlock(content));
+}
+function finishImageApply(db: SwitchDb, proxy: ProxyServer, results: SystemApplyResult[]): ApplyImagePromptResult {
+  const live = livePromptTargets(), current = stored(db), flags = { codex: live.codex.injected, claude: live.claude.injected };
+  db.setState('imagePrompt', { ...current, enabled: Boolean(current.codexNative || flags.claude || flags.codex), targets: flags });
+  const warnings = [...new Set(results.flatMap(r => r.warnings ?? []))];
+  return { status: getImagePromptStatus(db, proxy, live), proxy: proxy.getStatus(), system: {
+    applied: results.some(r => r.applied), backupId: results.findLast(r => r.backupId)?.backupId ?? null,
+    changedPaths: [...new Set(results.flatMap(r => r.changedPaths))], ...(warnings.length ? { warnings } : {}),
+  } };
+}
+export async function applyImagePrompt(db: SwitchDb, phuket: PhuketClient, proxy: ProxyServer, token: string | null, req: ApplyImagePromptRequest): Promise<ApplyImagePromptResult> {
+  const current = stored(db), codexNative = req.codexNative ?? Boolean(current.codexNative), reqTargets = req.targets ?? [];
+  if (!codexNative && !reqTargets.length) throw bad('请至少启用 Codex 原生生图或选择一个系统提示词目标。');
+  if (reqTargets.some(target => !targets.includes(target))) throw bad('系统提示词目标无效。');
   if (req.groupId !== undefined && (!Number.isInteger(req.groupId) || req.groupId <= 0)) throw bad('生图分组无效。');
-  const current = stored(db), group = await resolveGroup(phuket, token, req.groupId), { models, defaultModel } = selectedModels(group, current, req);
+  const currentCodex = db.current('codex');
+  if (codexNative && !currentCodex) throw conflict('请先在「客户端切换 → Codex」选择并激活一个 Codex 对话供应商，再开启 Codex 原生生图接入。');
+  const group = await resolveGroup(phuket, token, req.groupId), { models, defaultModel } = selectedModels(group, current, req);
   const key = await acquireKey(db, phuket, token, group, req);
   const config: StoredImagePrompt = {
-    enabled: true, groupId: group.id, groupName: group.name, baseUrl: PHUKET_GPT_BASE_URL, defaultModel, models,
-    keyId: key.keyId, keyName: key.keyName, apiKey: key.key, maskedKey: maskApiKey(key.key),
-    targets: { codex: req.targets.includes('codex'), claude: req.targets.includes('claude') },
+    enabled: true, codexNative, groupId: group.id, groupName: group.name, baseUrl: PHUKET_GPT_BASE_URL, defaultModel, models,
+    keyId: key.keyId, keyName: key.keyName, apiKey: key.key, maskedKey: maskApiKey(key.key), targets: current.targets,
     ...(req.customInstructions?.trim() ? { customInstructions: req.customInstructions.trim() } : {}), updatedAt: now(),
   };
-  const block = renderImagePromptBlock(config), plan = new Map<string, string>();
-  for (const target of req.targets) {
-    const file = targetFiles(target);
-    plan.set(file, mergeImagePromptBlock(textFile(file) ?? '', block));
+  const plan = new Map<string, string>(), results: SystemApplyResult[] = [];
+  if (codexNative && req.cleanupLegacyCodexPrompt !== false && !reqTargets.includes('codex')) stripPrompt(plan, 'codex');
+  if (reqTargets.length) {
+    const block = renderImagePromptBlock(config);
+    for (const target of reqTargets) {
+      const file = targetFiles(target);
+      plan.set(file, mergeImagePromptBlock(managedText(file), block));
+    }
   }
-  const primary: 'codex' | 'claude' = req.targets.includes('codex') ? 'codex' : 'claude';
-  const system = commitFiles(db, primary, 'Apply image generation prompt', plan);
-  const liveTargets = Object.fromEntries(targets.map(target => [target, hasImagePromptBlock(textFile(targetFiles(target)))])) as Record<ImagePromptTarget, boolean>;
-  db.setState('imagePrompt', { ...config, targets: liveTargets });
-  return { status: publicStatus(db), system };
+  // Provider sync reads native enablement and the dedicated key from the DB, never from the prompt.
+  db.setState('imagePrompt', config);
+  try {
+    if (codexNative) {
+      // Passing the current Fast config also restarts/resyncs an existing takeover without replacing its undo snapshot.
+      results.push((await proxy.takeover('codex', true, db.current('codex')?.codexFastConfig ?? db.state('fastMode'))).system);
+    } else if (req.codexNative === false && currentCodex && inspectCodexNativeImageConfig(proxy.getStatus().settings)) {
+      results.push(applyProvider(db, currentCodex, { proxyRoot: proxy.configRoot('codex') }));
+    }
+    if (plan.size) results.push(commitFiles(db, plan.has(targetFiles('codex')) ? 'codex' : 'claude',
+      reqTargets.length ? 'Apply image generation prompt' : 'Clean up legacy Codex image prompt', plan));
+  } catch (e) {
+    if (!results.some(r => r.applied)) db.setState('imagePrompt', current);
+    throw e;
+  }
+  return finishImageApply(db, proxy, results);
 }
 
-export function removeImagePrompt(db: SwitchDb, req: RemoveImagePromptRequest): { status: ImagePromptStatus; system: SystemApplyResult } {
-  const current = stored(db), plan = new Map<string, string>();
-  for (const target of req.targets) {
-    const file = targetFiles(target), content = textFile(file);
-    if (content !== null) plan.set(file, stripImagePromptBlock(content));
+export function removeImagePrompt(db: SwitchDb, proxy: ProxyServer, req: RemoveImagePromptRequest): ApplyImagePromptResult {
+  const current = stored(db), plan = new Map<string, string>(), results: SystemApplyResult[] = [];
+  for (const target of req.targets ?? []) stripPrompt(plan, target);
+  db.setState('imagePrompt', { ...current, codexNative: req.removeCodexNative ? false : current.codexNative, updatedAt: now() });
+  try {
+    const p = req.removeCodexNative && db.current('codex');
+    if (p) results.push(applyProvider(db, p, { proxyRoot: proxy.configRoot('codex') }));
+    if (plan.size) results.push(commitFiles(db, plan.has(targetFiles('codex')) ? 'codex' : 'claude', 'Remove image generation prompt', plan));
+  } catch (e) {
+    if (!results.some(r => r.applied)) db.setState('imagePrompt', current);
+    throw e;
   }
-  const primary: 'codex' | 'claude' = req.targets.includes('codex') ? 'codex' : 'claude';
-  const system = commitFiles(db, primary, 'Remove image generation prompt', plan);
-  const live = Object.fromEntries(targets.map(target => [target, hasImagePromptBlock(textFile(targetFiles(target)))])) as Record<ImagePromptTarget, boolean>;
-  db.setState('imagePrompt', { ...current, enabled: Object.values(live).some(Boolean), targets: live, updatedAt: now() });
-  return { status: publicStatus(db), system };
+  return finishImageApply(db, proxy, results);
 }
 
 export function imagePromptFile(target: ImagePromptTarget) { return targetFiles(target); }

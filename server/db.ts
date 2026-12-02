@@ -44,7 +44,7 @@ const defaults: State = {
   proxySettings: DEFAULT_PROXY_SETTINGS,
   proxyTakeover: { claude: false, codex: false, 'gpt-native': false, 'claude-desktop': false, gemini: false, antigravity: false, 'deepseek-harness': false },
   phuketSession: null, proxyOriginalConfigs: {}, antigravityModelBindings: {}, codexIncludeRoutedModels: false, codexCatalogRouteSlugs: [],
-  imagePrompt: { enabled: false, groupId: 32, groupName: '生图-image', baseUrl: PHUKET_GPT_BASE_URL, defaultModel: 'gpt-image-2', models: [], keyId: null, keyName: '', apiKey: '', maskedKey: '', targets: { codex: true, claude: false }, updatedAt: null },
+  imagePrompt: { enabled: false, codexNative: false, groupId: 32, groupName: '生图-image', baseUrl: PHUKET_GPT_BASE_URL, defaultModel: 'gpt-image-2', models: [], keyId: null, keyName: '', apiKey: '', maskedKey: '', targets: { codex: true, claude: false }, updatedAt: null },
 };
 const columns = {
   id: 'TEXT PRIMARY KEY', appType: 'TEXT NOT NULL', name: 'TEXT NOT NULL', protocol: 'TEXT NOT NULL', baseUrl: 'TEXT NOT NULL', apiKey: 'TEXT NOT NULL', maskedKey: 'TEXT',
@@ -142,6 +142,7 @@ export class SwitchDb {
   state<K extends keyof State>(key: K): State[K] {
     const stored = JSON.parse(String(this.sql.prepare('SELECT value FROM kv_state WHERE key=?').get(key)!.value));
     if (key === 'settings') return { ...defaults.settings, ...stored };
+    if (key === 'imagePrompt') return { ...defaults.imagePrompt, ...stored, targets: { ...defaults.imagePrompt.targets, ...stored.targets } };
     return key === 'proxyTakeover' ? { ...defaults.proxyTakeover, ...stored } : stored;
   }
   setState<K extends keyof State>(key: K, value: State[K]) { this.sql.prepare('UPDATE kv_state SET value=? WHERE key=?').run(JSON.stringify(value), key); }

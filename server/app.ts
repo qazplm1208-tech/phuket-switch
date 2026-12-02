@@ -75,9 +75,9 @@ export function createManagementApp(webRoot = defaultWebRoot, runtime = createRu
   route('POST /api/direct-download/apply', 200, v.applyDirectDownload, req => applyDirectDownload(db, req));
   route('POST /api/direct-download/remove', 200, v.removeDirectDownload, req => removeDirectDownload(db, req));
   route('POST /api/direct-download/test', 200, v.testDirectDownload, req => testDirectDownload(db, req));
-  route('GET /api/image-prompt', 200, null, () => getImagePromptStatus(db));
-  route('POST /api/image-prompt/apply', 200, v.applyImagePrompt, req => applyImagePrompt(db, phuket, session()?.token ?? null, req));
-  route('POST /api/image-prompt/remove', 200, v.removeImagePrompt, req => removeImagePrompt(db, req));
+  route('GET /api/image-prompt', 200, null, () => getImagePromptStatus(db, proxy));
+  route('POST /api/image-prompt/apply', 200, v.applyImagePrompt, req => applyImagePrompt(db, phuket, proxy, session()?.token ?? null, req));
+  route('POST /api/image-prompt/remove', 200, v.removeImagePrompt, req => removeImagePrompt(db, proxy, req));
   route('GET /api/overview', 200, null, () => {
     const all = db.providers(), status = proxy.getStatus();
     return { currentProviders: all.filter(p => p.isCurrent).map(toProviderView), providerCounts: Object.fromEntries(apps.map(a => [a, all.filter(p => p.appType === a).length])) as Record<AppType, number>, liveCliStates: getLiveCliStates(all, status), proxy: status, fastMode: db.state('fastMode'), phuket: authStatus(), updatedAt: now() };

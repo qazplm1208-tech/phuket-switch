@@ -84,7 +84,7 @@ function GroupCard({
       </div>
       <div className="tags">
         {imagePrompt ? (
-          <Badge tone="blue">系统提示词 · OpenAI 兼容</Badge>
+          <Badge tone="blue">Codex 原生生图 · OpenAI 兼容</Badge>
         ) : (
           <Badge>{g.adapterCategory === 'antigravity' ? '反重力 · 多协议' : g.adapterCategory === 'gemini' ? 'Gemini · 多协议' : g.protocol === 'anthropic-messages' ? 'Anthropic' : 'GPT 原生'}</Badge>
         )}
@@ -97,7 +97,7 @@ function GroupCard({
       </div>
       {ultraFast && <p className="group-card-note">UltraFast 专用高速分组；普通 Fast 直接在普通分组开启即可。</p>}
       {imagePrompt && (
-        <p className="group-card-note">需在 Codex / Claude 使用普通对话模型，通过系统提示词调用 /v1/images/generations</p>
+        <p className="group-card-note">Codex 通过本地代理调用内置 image_gen 生成和编辑图片；Claude Code 可使用系统提示词。生图密钥不用于对话。</p>
       )}
       <Disclosure title="模型与价格" meta={`${g.models.length} 个模型`}>
         {g.models.length ? (
@@ -140,7 +140,7 @@ function GroupCard({
         {imagePrompt ? (
           <>
             <Btn icon={ImageIcon} kind="primary" disabled={blocked} onClick={onConfigureImage}>
-              配置生图提示词
+              配置原生生图
             </Btn>
             {logged && (
               <Btn disabled={blocked} onClick={issue}>

@@ -186,7 +186,7 @@ export default function KeyManager({
           </Btn>
           {issued.group.adapterCategory === 'image_prompt' ? (
             <Btn icon={ImageIcon} onClick={() => s.navigate('/extensions', 'image-prompt')}>
-              前往配置生图提示词
+              前往配置生图适配
             </Btn>
           ) : (
             <Btn
@@ -230,7 +230,7 @@ export default function KeyManager({
                   <div className="actions">
                     {routing?.adapterCategory === 'image_prompt' && k.status === 'active' ? (
                       <IconBtn
-                        label="配置生图提示词"
+                        label="配置原生生图"
                         icon={ImageIcon}
                         disabled={!!pending}
                         onClick={() => s.navigate('/extensions', 'image-prompt')}

@@ -28,21 +28,22 @@ const keySourceError = { message: '不能同时指定多个密钥来源。' };
 export const setupUltraFast = z.strictObject({ ...dedicatedKeyFields, applyToCodex: z.boolean().optional(), enableCodexMenu: z.boolean().optional() }).refine(oneKeySource, keySourceError);
 export const setupAstraOnly = z.strictObject({ ...dedicatedKeyFields, enableProxyTakeover: z.boolean().optional() }).refine(oneKeySource, keySourceError);
 const imagePromptModel = model.regex(MODEL_SLUG);
+const imageTargets = z.array(target).max(2).default([]).transform(a => [...new Set(a)]);
 export const applyImagePrompt = z.strictObject({
-  groupId: z.int().positive().optional(),
+  ...dedicatedKeyFields,
   defaultModel: imagePromptModel.optional(),
   models: z.array(imagePromptModel).max(128).optional(),
-  targets: z.array(target).min(1).max(2).transform(a => [...new Set(a)]),
-  phuketKeyId: z.int().positive().optional(),
-  autoCreatePhuketKey: z.boolean().optional(),
-  apiKey: z.string().min(1).max(16384).regex(/^[\x21-\x7e]+$/).optional(),
+  targets: imageTargets,
+  codexNative: z.boolean().optional(),
+  cleanupLegacyCodexPrompt: z.boolean().optional(),
   customInstructions: z.string().max(8192).optional(),
 }).superRefine((r, ctx) => {
-  if (sourceCount(r) > 1) ctx.addIssue({ code: 'custom', message: '不能同时指定多个密钥来源。' });
+  if (!oneKeySource(r)) ctx.addIssue({ code: 'custom', ...keySourceError });
+  if (!r.codexNative && !r.targets.length) ctx.addIssue({ code: 'custom', message: '请至少启用 Codex 原生生图或选择一个系统提示词目标。' });
 });
 export const removeImagePrompt = z.strictObject({
-  targets: z.array(target).min(1).max(2).transform(a => [...new Set(a)]),
-});
+  targets: imageTargets, removeCodexNative: z.boolean().optional(),
+}).refine(r => r.removeCodexNative || r.targets.length > 0, '请选择要移除的生图适配。');
 export const directBypassQuery = z.strictObject({ refreshAdapters: z.enum(['true', 'false']).transform(v => v === 'true').optional() });
 export const updateDirectBypass = z.strictObject({
   enabled: z.boolean(), mode: z.enum(directBypassModes), interfaceName: z.string().max(128).regex(/^[^\x00-\x1f\x7f-\x9f]*$/).transform(s => s.trim()),

@@ -11,6 +11,9 @@ import { CLAUDE_DESKTOP_PROFILE_ID, CLAUDE_DESKTOP_PROFILE_NAME, cliPaths, commi
 import { astraDedicatedModels, codexConfigTier, effectiveSpeedMode, fallbackCodexModels as fallbackModels, fastModel, missingUltraFastMessage, parseVirtualSpeedModel, resolveAstraOnlyProvider, resolveUltraFastProvider, speedMenuModels } from './fastMode.js';
 import { parseToml, redactToml, replaceTomlSubtree, updateTomlFields } from './surgicalToml.js';
 
+export const CODEX_IMAGE_ACTOR_HEADER = 'x-openai-actor-authorization';
+export const CODEX_IMAGE_ACTOR_TOKEN = 'phuket-switch-image';
+
 const baseInstructions = 'You are Codex, a coding agent. You and the user share the same workspace and collaborate to achieve the user\'s goals.';
 type CatalogEntry = Record<string, any>;
 type CatalogEntryOptions = { contextWindow?: number; inputModalities?: string[] };
@@ -207,7 +210,7 @@ export function restoreBackup(db: SwitchDb, id: string): SystemApplyResult {
   }
   return result;
 }
-export function providerPlan(p: Provider, fast: GptFastConfig, proxyRoot?: string, routes: ModelRouteRule[] = [], previousRouteSlugs: string[] = [], { ultraFastProvider, astraOnlyProvider }: DedicatedProviders = {}, includeRoutedModels = false, agyBindings: Record<string, string> = {}): Plan {
+export function providerPlan(p: Provider, fast: GptFastConfig, proxyRoot?: string, routes: ModelRouteRule[] = [], previousRouteSlugs: string[] = [], { ultraFastProvider, astraOnlyProvider }: DedicatedProviders = {}, includeRoutedModels = false, agyBindings: Record<string, string> = {}, codexNativeImage = false): Plan {
   const f = cliPaths();
   const directUltra = p.appType === 'codex' && !proxyRoot && effectiveSpeedMode(fast) === 'ultrafast';
   const upstream = directUltra ? ultraFastProvider ?? (isUltraFastGroup(p) ? p : null) : p;
@@ -235,8 +238,15 @@ export function providerPlan(p: Provider, fast: GptFastConfig, proxyRoot?: strin
   const baseModel = preferred || Object.entries(fast.fastModelMap).find(([, suffix]) => suffix === observedModel)?.[0] || observedModel || fallbackModels[0];
   const selected = fastModel(baseModel, fast);
   const model = proxyRoot && fast.catalogSpeedVariants !== false ? selected : parseVirtualSpeedModel(selected).baseModel;
-  const top = updateTomlFields(current, [], { service_tier: codexConfigTier(fast), model_provider: 'custom', model, model_catalog_json: 'phuket-switch-model-catalog.json' });
-  const config = replaceTomlSubtree(top, ['model_providers', 'custom'], { name: upstream.name, base_url: normalizeV1Base(url), wire_api: 'responses', requires_openai_auth: false, experimental_bearer_token: key });
+  const headers = Object.fromEntries(Object.entries(own(customCodexProvider(existing).http_headers))
+    .filter(([name, value]) => name.toLowerCase() !== CODEX_IMAGE_ACTOR_HEADER && typeof value === 'string'));
+  let top = updateTomlFields(current, [], { service_tier: codexConfigTier(fast), model_provider: 'custom', model, model_catalog_json: 'phuket-switch-model-catalog.json' });
+  if (codexNativeImage) {
+    top = updateTomlFields(top, ['features'], { image_generation: true });
+    headers[CODEX_IMAGE_ACTOR_HEADER] = CODEX_IMAGE_ACTOR_TOKEN;
+  }
+  const config = replaceTomlSubtree(top, ['model_providers', 'custom'], { name: upstream.name, base_url: normalizeV1Base(url), wire_api: 'responses', requires_openai_auth: false, experimental_bearer_token: key,
+    ...(Object.keys(headers).length ? { http_headers: headers } : {}) });
   const existingAuth = parseJson(textFile(f.auth));
   const content = catalog(upstream, fast, routes, { includeRoutedModels: !!proxyRoot && includeRoutedModels, includeSpeedVariants: !!proxyRoot && fast.catalogSpeedVariants !== false, ultraFastProvider, astraOnlyProvider: proxyRoot ? astraOnlyProvider : undefined, previousRouteSlugs });
   const plan: Plan = new Map([[f.codex, config], [f.catalog, content]]);
@@ -246,7 +256,9 @@ export function providerPlan(p: Provider, fast: GptFastConfig, proxyRoot?: strin
 }
 function planForProvider(db: SwitchDb, p: Provider, fast: GptFastConfig, proxyRoot?: string) {
   const dedicated = p.appType === 'codex' ? dedicatedProviders(db, p, fast) : undefined;
-  return providerPlan(p, fast, proxyRoot, db.state('modelRoutes'), db.state('codexCatalogRouteSlugs'), dedicated, db.state('codexIncludeRoutedModels'), p.appType === 'antigravity' ? db.state('antigravityModelBindings') : {});
+  const image = db.state('imagePrompt');
+  const codexNativeImage = p.appType === 'codex' && !!proxyRoot && Boolean(image.codexNative && image.apiKey);
+  return providerPlan(p, fast, proxyRoot, db.state('modelRoutes'), db.state('codexCatalogRouteSlugs'), dedicated, db.state('codexIncludeRoutedModels'), p.appType === 'antigravity' ? db.state('antigravityModelBindings') : {}, codexNativeImage);
 }
 export function applyProvider(db: SwitchDb, p: Provider, options: { fast?: GptFastConfig; proxyRoot?: string; takeover?: 'enable' | 'disable' } = {}): SystemApplyResult {
   const plan = planForProvider(db, p, options.fast ?? p.codexFastConfig ?? db.state('fastMode'), options.proxyRoot);
@@ -282,6 +294,15 @@ function usesProxyEndpoint(app: AppType, baseUrl: string | null, settings: Proxy
   const root = `http://${settings.host}:${settings.port}${native || dsh || app === 'claude-desktop' ? `/${app}` : ''}`;
   const normalized = native ? stripV1Beta(baseUrl) : dsh ? stripV1(stripV1Beta(baseUrl)) : stripV1(baseUrl);
   return URL.parse(normalized)?.href === new URL(root).href;
+}
+function customCodexProvider(doc: Record<string, unknown>) { return own(own(doc.model_providers).custom); }
+export function inspectCodexNativeImageConfig(settings: ProxyStatus['settings']): boolean {
+  try {
+    const doc = parseToml(managedText(cliPaths().codex) ?? ''), custom = customCodexProvider(doc);
+    return doc.model_provider === 'custom' && typeof custom.base_url === 'string' && usesProxyEndpoint('codex', custom.base_url, settings)
+      && custom.requires_openai_auth === false && own(doc.features).image_generation !== false
+      && Object.entries(own(custom.http_headers)).some(([k, v]) => k.toLowerCase() === CODEX_IMAGE_ACTOR_HEADER && typeof v === 'string' && !!v.trim());
+  } catch { return false; }
 }
 type Observed = { baseUrl: string | null; model: string | null; key?: string; api?: unknown };
 function readClaudeConfigs(f: ReturnType<typeof cliPaths>) {

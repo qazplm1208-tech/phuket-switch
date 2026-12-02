@@ -4,6 +4,10 @@
 
 The loopback management listener serves the UI and the `/api` endpoints below. The separate inference listener honors enabled model routes (exact client/model match before `*`) and otherwise uses the current provider. `/v1/messages` and `/v1/responses` support JSON and SSE. Cross-protocol token counting is a local estimate. Logs contain request metadata, not message contents.
 
+`POST /api/image-prompt/apply` accepts `codexNative: true` without prompt targets, or `targets` (`claude` and/or legacy `codex`). Native setup requires an active Codex chat provider, enables Codex proxy takeover, and removes the managed `AGENTS.md` image block unless explicitly retained (`cleanupLegacyCodexPrompt: false` or a `codex` prompt target). `removeCodexNative: true` on `/api/image-prompt/remove` removes native integration without disabling chat takeover; `targets` removes just the selected prompt blocks. Status reports native enablement, live config, takeover, listener, key presence and combined readiness. Management responses and prompt previews never return the raw image key.
+
+`POST /v1/images/generations` and `/v1/images/edits` use only the dedicated image group, independent of chat routes, speed modes and failover. Codex `image_gen` uses JSON with `X-Codex-Image-Turn-Id`; the local proxy maps the model to the configured image model and never sends the local actor or `x-codex-*` headers upstream. Edits accept inline JSON images (one multipart retry on 400/415/422) or raw multipart. Successful image data is returned inline as `b64_json`, including when the image provider supplies a URL. Asset downloads send no credentials and are limited to the provider origin or a public address; redirects cannot change origin. Image requests have a 64 MiB body limit and a timeout of at least five minutes. A missing image key returns 503 `IMAGE_PROVIDER_MISSING`.
+
 Gemini native inference accepts `/v1beta/models` and the model actions below. `/gemini` and `/antigravity` prefixes pin the client selection. Caller `key` query parameters are removed; only the selected provider's credentials are sent upstream. Model routes do not translate Gemini-native requests. PhuketAI Gemini groups also support Claude Code and Claude Desktop via `anthropic-messages` at `https://ai.pukitcore.com` (upstream `/v1/messages`), and Codex via `openai-responses` at `https://ai.pukitcore.com/v1`. Routing uses the selected provider's protocol, not the group's native protocol.
 
 Claude Code CLI and Claude Desktop share the `claude` provider, route source and takeover setting. A sync writes the installed client(s) in one backed-up plan (CLI by default). `/claude-desktop/v1/*` still identifies Desktop traffic in logs. Legacy `claude-desktop` provider and takeover inputs are accepted as `claude`.
@@ -137,6 +141,8 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 | `GET /claude-desktop/v1/models` | `NoBody` | 200 | `InferenceJson` |
 | `POST /v1/messages` | `InferenceJson` | 200 | `InferenceOutput` |
 | `POST /v1/messages/count_tokens` | `InferenceJson` | 200 | `{ input_tokens: number }` |
+| `POST /v1/images/generations` | `ImageInput` | 200 | `ImageOutput` |
+| `POST /v1/images/edits` | `ImageInput` | 200 | `ImageOutput` |
 | `POST /v1/responses` | `InferenceJson` | 200 | `InferenceOutput` |
 | `POST /v1/chat/completions` | `InferenceJson` | 200 | `InferenceOutput` |
 | `GET /v1/models` | `NoBody` | 200 | `InferenceJson` |
