@@ -1,5 +1,13 @@
 # Phuket Switch
 
+## 1.4.4
+
+- **默认启用 OpenAI Responses WebSocket 长连接**：本地代理通过零依赖的 RFC 6455 服务端与客户端处理 `/v1/responses` 和 `/deepseek-harness/v1/responses` 升级，按供应商复用上游连接，沿用物理网卡直连桥、系统代理、Fast / UltraFast / Only Astra 分流、跨协议翻译与故障转移。Codex 空输入预热在本地完成，带输入的预热透传以保留上下文与缓存。上游不支持 WebSocket 或在返回本轮首个事件前断开时，自动回退 HTTP SSE。
+- **Codex 配置同步与界面控制**：同步 Codex 配置时自动写入 `supports_websockets = true`，直连模式下跳过 DeepSeek / Grok 等不支持 WebSocket 的模型。「本地代理」新增默认勾选的「OpenAI WebSocket」开关；关闭后，升级请求返回 `426`，并同步移除 Codex 配置项。实时请求日志以 `WS` 徽章标识 WebSocket 请求。
+- **发布工作流稳定性加固**：发布 GitHub Release 后，若发布列表尚未更新，校验步骤每 3 秒重试一次，最多检查 6 次，避免因接口同步延迟误报失败。
+
+---
+
 ## 1.4.3
 
 - **Codex 原生生图模型接入（内置 `image_gen`）**：启用「生图适配」后，应用自动启动本地代理并接管 Codex，在配置的 `[features]` 段写入 `image_generation = true`，同时配置本地生图代理请求头。旧版 `AGENTS.md` 中的生图脚本块会自动清理，无需再通过脚本调用。

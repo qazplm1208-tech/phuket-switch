@@ -1,6 +1,6 @@
 import type { AppType, ClaudeModelMap, GptFastConfig, PhuketApiKeyView, PhuketGroup, PhuketGroupMetadata, ProtocolType, ProxySettings, SpeedMode } from './types.js';
 
-export const APP_VERSION = '1.4.3';
+export const APP_VERSION = '1.4.4';
 export const GITHUB_REPO_OWNER = 'qazplm1208-tech';
 export const GITHUB_REPO_NAME = 'phuket-switch';
 export const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}`;
@@ -37,6 +37,7 @@ export const DEFAULT_PROXY_SETTINGS: ProxySettings = {
   failoverEnabled: true,
   requestTimeoutMs: 60_000,
   logRequests: true,
+  openaiWebSocket: true,
 };
 
 type GroupTarget = { id?: number | string | null; name?: string | null; phuketGroupId?: number | null; phuketGroupName?: string | null };

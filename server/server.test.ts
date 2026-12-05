@@ -66,6 +66,32 @@ async function proxyPort() {
   await api('proxy/settings', 'PUT', { ...DEFAULT_PROXY_SETTINGS, port }); return port;
 }
 
+test('Responses WebSocket settings normalize legacy rows/requests and immediately sync the selected Codex custom provider', async () => {
+  const port = await proxyPort();
+  const { openaiWebSocket, ...legacy } = { ...DEFAULT_PROXY_SETTINGS, port };
+  assert.equal(openaiWebSocket, true);
+  runtime.db.setState('proxySettings', legacy);
+  const reopened = new SwitchDb();
+  try { assert.equal(reopened.state('proxySettings').openaiWebSocket, true); } finally { reopened.close(); }
+  assert.equal((await api('proxy/settings', 'PUT', legacy)).settings.openaiWebSocket, true);
+  await api('proxy/settings', 'PUT', { ...legacy, openaiWebSocket: 'true' }, 400);
+  const normal = await create('codex'); await activate(normal.id, true);
+  const config = () => (TOML.parse(read(cliPaths().codex)) as any).model_providers.custom;
+  const toggle = (enabled: boolean) => api('proxy/settings', 'PUT', { ...legacy, openaiWebSocket: enabled });
+  assert.equal(config().supports_websockets, true);
+  await toggle(false); assert.ok(!Object.hasOwn(config(), 'supports_websockets'));
+  await toggle(true); assert.equal(config().supports_websockets, true);
+  const domestic = await create('codex', { model: 'gpt-alias', phuketGroupName: 'DeepSeek-1017' });
+  await activate(domestic.id, true); assert.ok(!Object.hasOwn(config(), 'supports_websockets'));
+  await api('proxy/takeover', 'POST', { appType: 'codex', enable: true });
+  const local = `http://127.0.0.1:${port}/v1`;
+  assert.equal(config().base_url, local); assert.equal(config().supports_websockets, true);
+  await toggle(false); assert.equal(config().base_url, local); assert.ok(!Object.hasOwn(config(), 'supports_websockets'));
+  await toggle(true); assert.equal(config().base_url, local); assert.equal(config().supports_websockets, true);
+  await api('proxy/takeover', 'POST', { appType: 'codex', enable: false });
+  assert.notEqual(config().base_url, local); assert.ok(!Object.hasOwn(config(), 'supports_websockets'));
+});
+
 const requiredCodexModelFields = ['slug', 'display_name', 'description', 'priority', 'visibility', 'supported_in_api', 'shell_type', 'default_reasoning_level', 'supported_reasoning_levels', 'base_instructions', 'supports_reasoning_summaries', 'default_reasoning_summary', 'support_verbosity', 'truncation_policy', 'supports_parallel_tool_calls', 'experimental_supported_tools', 'input_modalities', 'context_window', 'max_context_window', 'effective_context_window_percent', 'supports_image_detail_original', 'supports_search_tool', 'additional_speed_tiers', 'service_tiers', 'availability_nux', 'upgrade'];
 function assertCodexCatalogEntry(model: any) {
   for (const field of requiredCodexModelFields) assert.ok(field in model, `missing ${field} on ${model.slug}`);
@@ -392,7 +418,7 @@ test('Codex surgical edits preserve unrelated bytes, inline comments and multili
   const { system } = await activate(p.id, true); assert.equal(system.changedPaths.length, 3); assert.ok(system.backupId);
   const out = read(f.codex), table = TOML.parse(out); assert.equal(table.model, 'gpt-6-astra-fast'); assert.equal(table.service_tier, 'fast'); assert.equal(table.model_reasoning_effort, 'medium'); assert.ok(out.includes(reasoningLine)); assert.equal(table.model_provider, 'custom'); assert.ok(!Object.hasOwn(table, 'disable_response_storage')); assert.equal(table.model_catalog_json, path.basename(f.catalog));
   assert.ok(out.includes(retained)); assert.ok(out.includes('model = "gpt-6-astra-fast" # inline')); assert.ok(out.includes('model = fake'));
-  assert.deepEqual((table.model_providers as any).custom, { name: p.name, base_url: 'https://example.invalid/v1', wire_api: 'responses', requires_openai_auth: false, experimental_bearer_token: rawKey });
+  assert.deepEqual((table.model_providers as any).custom, { supports_websockets: true, name: p.name, base_url: 'https://example.invalid/v1', wire_api: 'responses', requires_openai_auth: false, experimental_bearer_token: rawKey });
   assert.equal(JSON.parse(read(f.auth)).OPENAI_API_KEY, rawKey);
   const catalog = JSON.parse(read(f.catalog)); assert.equal(catalog.version, 4); assert.equal(catalog.models[0].slug, 'gpt-6-astra'); assert.equal('extension' in catalog.models[0], false); assert.ok(!JSON.stringify(catalog.models).includes('custom')); assertCodexCatalogEntry(catalog.models[0]); assert.equal(read(template), JSON.stringify(rich));
   const restore = await api(`backups/${system.backupId}/restore`, 'POST'); assert.notEqual(restore.backupId, system.backupId); assert.equal(read(f.codex), before); assert.ok(!fs.existsSync(f.catalog)); assert.ok(!fs.existsSync(f.auth));

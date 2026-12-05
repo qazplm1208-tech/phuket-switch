@@ -87,7 +87,7 @@ export function streamResponsesToAnthropicSse(body: StreamBody, res: ServerRespo
 }
 
 interface OutputBlock { index: number; item: Wire; value: string; closed: boolean }
-export function streamAnthropicToResponsesSse(body: StreamBody, res: ServerResponse, model: string, options: StreamOptions) {
+export function anthropicEventTranslator(model: string) {
   const blocks = new Map<number, OutputBlock>();
   let shell: Wire, usage: Wire = {}, reason = '', sequence = 0;
   const event = (type: string, fields: Wire) => ({ type, sequence_number: sequence++, ...fields });
@@ -158,5 +158,9 @@ export function streamAnthropicToResponsesSse(body: StreamBody, res: ServerRespo
     }
     return events;
   }
+  return { convert, failure };
+}
+export function streamAnthropicToResponsesSse(body: StreamBody, res: ServerResponse, model: string, options: StreamOptions) {
+  const { convert, failure } = anthropicEventTranslator(model);
   return translateSse(body, res, convert, failure, options);
 }

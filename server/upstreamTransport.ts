@@ -1,7 +1,8 @@
 import http from 'node:http';
 import https from 'node:https';
 import tls from 'node:tls';
-import { isIP, type Socket } from 'node:net';
+import { createConnection, isIP, type Socket } from 'node:net';
+import { once } from 'node:events';
 import { Readable } from 'node:stream';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -76,7 +77,7 @@ export function isLoopbackUrl(url: URL) {
 }
 export const connectAuthority = (url: URL) => `${url.hostname}:${portOf(url)}`;
 export type DirectPolicy = { kind: 'skip-proxy' } | { kind: 'bridge'; proxyUrl: URL; authorityGrant?: string };
-type PolicyResolver = (url: URL, signal?: AbortSignal) => Promise<DirectPolicy | undefined>;
+export type PolicyResolver = (url: URL, signal?: AbortSignal) => Promise<DirectPolicy | undefined>;
 const resolvers = new Set<PolicyResolver>();
 export function setDirectBypassResolver(resolver: PolicyResolver) {
   resolvers.add(resolver);
@@ -158,6 +159,50 @@ function tunnel(target: URL, proxy: URL, signal: AbortSignal, authorityGrant?: s
     connect.end();
   });
 }
+const noProxy = (url: URL) => bypassesProxy(url, [process.env.no_proxy, process.env.NO_PROXY].join(','));
+function requestPolicy(url: URL, signal: AbortSignal, resolver = [...resolvers].at(-1)) {
+  signal.throwIfAborted();
+  return !isLoopbackUrl(url) ? resolver?.(url, signal) : undefined;
+}
+function validateHttpUrl(url: URL) {
+  if (!/^https?:$/.test(url.protocol) || url.username || url.password) throw new ApiError(502, 'UPSTREAM_URL', '上游服务地址无效。');
+}
+const tlsToOrigin = (socket: Socket, host: string) => tls.connect({ socket, host, servername: isIP(host) ? undefined : host, rejectUnauthorized: true });
+
+/** Dial only; no HTTP request or provider credentials have been delivered at this point. */
+export async function dialUpstreamSocket(input: URL, signal: AbortSignal, policyForRequest?: PolicyResolver): Promise<{ socket: Socket; secure: boolean }> {
+  const url = new URL(input);
+  if (url.protocol === 'ws:') url.protocol = 'http:';
+  if (url.protocol === 'wss:') url.protocol = 'https:';
+  validateHttpUrl(url);
+  const secure = url.protocol === 'https:', host = unbracket(url.hostname);
+  const policy = await requestPolicy(url, signal, policyForRequest);
+  async function dial(proxy?: URL | null, grant?: string) {
+    signal.throwIfAborted();
+    let socket: Socket | undefined;
+    try {
+      if (proxy) socket = await tunnel(url, proxy, signal, grant);
+      else {
+        socket = createConnection({ host, port: Number(portOf(url)) });
+        await once(socket, 'connect', { signal });
+      }
+      signal.throwIfAborted();
+      if (secure) { socket = tlsToOrigin(socket, host); await once(socket, 'secureConnect', { signal }); }
+      return { socket, secure };
+    } catch (e) { socket?.destroy(); throw e; }
+  }
+  // Explicit physical/skip-proxy policies are fail-closed, just as for adaptiveFetch.
+  if (policy?.kind === 'bridge') return dial(policy.proxyUrl, policy.authorityGrant);
+  if (policy?.kind === 'skip-proxy' || noProxy(url)) return dial();
+  try { return await dial(nativeEnvProxy(url)); }
+  catch (e) {
+    signal.throwIfAborted();
+    const alternate = await alternateRoute(url);
+    if (alternate === undefined) throw e;
+    return dial(alternate);
+  }
+}
+
 type DialRoute = { target: URL; publicOnlyBridge: boolean };
 async function nodeRequest(url: URL, init: RequestInit, signal: AbortSignal, proxy?: URL | null, authorityGrant?: string, dial?: DialRoute): Promise<Response> {
   signal.throwIfAborted();
@@ -179,7 +224,7 @@ async function nodeRequest(url: URL, init: RequestInit, signal: AbortSignal, pro
     return await new Promise<Response>((resolve, reject) => {
       const req = (secure ? https : http).request(url, { method: init.method, headers: Object.fromEntries(headers), signal,
         ...(target !== url ? { hostname: unbracket(target.hostname), servername: isIP(host) ? undefined : host } : {}),
-        ...(socket ? { createConnection: () => secure ? tls.connect({ socket, host, servername: isIP(host) ? undefined : host, rejectUnauthorized: true }) : socket } : { agent: false }),
+        ...(socket ? { createConnection: () => secure ? tlsToOrigin(socket, host) : socket } : { agent: false }),
       }, res => {
         const fields = new Headers();
         for (let i = 0; i < res.rawHeaders.length; i += 2) fields.append(res.rawHeaders[i], res.rawHeaders[i + 1]);
@@ -240,19 +285,17 @@ async function directLoginAfterProxyError(url: URL, init: RequestInit, signal: A
 export async function adaptiveFetch(input: string | URL, init: RequestInit & { signal: AbortSignal; publicOnly?: boolean }, send: typeof fetch = fetch, policyForRequest?: PolicyResolver): Promise<Response> {
   let url = new URL(input), retried = false;
   const { signal } = init;
-  if (!/^https?:$/.test(url.protocol) || url.username || url.password) throw new ApiError(502, 'UPSTREAM_URL', '上游服务地址无效。');
+  validateHttpUrl(url);
   for (let redirects = 0; ; redirects++) {
     let response: Response;
-    signal.throwIfAborted();
-    const local = isLoopbackUrl(url), resolver = policyForRequest ?? [...resolvers].at(-1);
-    const policy = !local && resolver ? await resolver(url, signal) : undefined;
+    const local = isLoopbackUrl(url), policy = await requestPolicy(url, signal, policyForRequest);
     signal.throwIfAborted();
     if (!policy && send !== fetch && !init.publicOnly) return send(url, init);
     // Pin public asset connections, including CONNECT tunnels, to the checked address. The
     // physical bridge validates its own DNS result so lookups never escape the selected NIC.
     const dial = init.publicOnly ? { target: policy?.kind === 'bridge' ? url : await publicConnectTarget(url), publicOnlyBridge: policy?.kind === 'bridge' } : undefined;
     const viaNode = (proxy?: URL | null, grant?: string) => nodeRequest(url, init, signal, proxy, grant, dial);
-    const bypass = bypassesProxy(url, [process.env.no_proxy, process.env.NO_PROXY].join(','));
+    const bypass = noProxy(url);
     const loginProxy = !policy && !bypass && !retried && !redirects && init.method?.toUpperCase() === 'POST' && url.pathname === '/api/v1/auth/login' && typeof init.body === 'string' ? nativeEnvProxy(url) : undefined;
     if (policy?.kind === 'bridge') response = await viaNode(policy.proxyUrl, policy.authorityGrant);
     else if (policy?.kind === 'skip-proxy') response = await viaNode();

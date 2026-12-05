@@ -68,6 +68,15 @@ function SettingsForm({ proxy }: { proxy: ProxyStatus }) {
         />
         记录请求
       </label>
+      <label className="check" title="默认使用 OpenAI Responses WebSocket 长连接，不支持时自动回退 HTTP">
+        <input
+          type="checkbox"
+          name="openaiWebSocket"
+          checked={v.openaiWebSocket !== false}
+          onChange={(e) => set({ ...v, openaiWebSocket: e.target.checked })}
+        />
+        OpenAI WebSocket
+      </label>
       <Btn type="submit" busy={!!pending} disabled={JSON.stringify(v) === JSON.stringify(proxy.settings)}>
         保存
       </Btn>
@@ -137,6 +146,7 @@ function Logs() {
                     l.effectiveModel.endsWith('-fast') ||
                     l.fastFallback) && <Badge tone="amber">Fast</Badge>}
                   {l.translatedFrom && <span title={l.translatedFrom === 'anthropic-messages' ? 'Anthropic → Responses' : 'Responses → Anthropic'}><Badge>跨协议</Badge></span>}
+                  {l.transport === 'websocket' && <Badge>WS</Badge>}
                   {l.fastFallback && <Badge>已回退</Badge>}
                   {l.failoverCount > 0 && <Badge>故障转移 ×{l.failoverCount}</Badge>}
                 </div>

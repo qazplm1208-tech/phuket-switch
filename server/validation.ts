@@ -112,7 +112,7 @@ export const updateModelRoutes = z.strictObject({ rules: z.array(z.strictObject(
   targetProviderId: text, targetModel: model, note: z.string().max(8192).optional(),
 })) });
 export const autoPopulateRoutes = z.strictObject({ sourceClient: z.enum(['all', 'claude', 'codex']).optional(), syncCodexCatalog: z.boolean().optional() });
-export const proxySettings = z.strictObject({ host: z.literal('127.0.0.1'), port: z.int().min(1).max(65535), failoverEnabled: z.boolean(), requestTimeoutMs: z.int().min(1).max(600000), logRequests: z.boolean() });
+export const proxySettings = z.strictObject({ host: z.literal('127.0.0.1'), port: z.int().min(1).max(65535), failoverEnabled: z.boolean(), requestTimeoutMs: z.int().min(1).max(600000), logRequests: z.boolean(), openaiWebSocket: z.boolean().default(true) });
 export const takeover = z.strictObject({ appType, enable: z.boolean() });
 export const logs = z.strictObject({ cursor: text.optional(), limit: z.coerce.number().int().min(1).max(1000).optional() });
 export const probe = z.strictObject({ providerId: text, model: model.optional() });

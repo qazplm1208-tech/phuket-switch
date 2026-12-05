@@ -578,6 +578,7 @@ export interface ProxySettings {
   failoverEnabled: boolean;
   requestTimeoutMs: number;
   logRequests: boolean;
+  openaiWebSocket?: boolean;
 }
 
 export type ProxyTakeoverState = Record<AppType, boolean>;
@@ -643,6 +644,7 @@ export interface ProxyStatus {
 
 /** Request metadata only. Never include headers, credentials or message content. */
 export interface ProxyRequestLog {
+  transport?: 'http' | 'websocket';
   id: string;
   createdAt: string;
   appType: AppType;
@@ -990,6 +992,7 @@ type InferenceOutput = InferenceJson | string;
 export interface InferenceContract {
   'POST /deepseek-harness/v1/messages': Route<InferenceJson, InferenceOutput>;
   'POST /deepseek-harness/v1/messages/count_tokens': Route<InferenceJson, { input_tokens: number }>;
+  'GET /deepseek-harness/v1/responses': Route<NoBody, NoBody, 101>;
   'POST /deepseek-harness/v1/responses': Route<InferenceJson, InferenceOutput>;
   'POST /deepseek-harness/v1/chat/completions': Route<InferenceJson, InferenceOutput>;
   'GET /deepseek-harness/v1/models': Route<NoBody, InferenceJson>;
@@ -1005,6 +1008,7 @@ export interface InferenceContract {
   'POST /v1/messages/count_tokens': Route<InferenceJson, { input_tokens: number }>;
   'POST /v1/images/generations': Route<ImageInput, ImageOutput>;
   'POST /v1/images/edits': Route<ImageInput, ImageOutput>;
+  'GET /v1/responses': Route<NoBody, NoBody, 101>;
   'POST /v1/responses': Route<InferenceJson, InferenceOutput>;
   'POST /v1/chat/completions': Route<InferenceJson, InferenceOutput>;
   'GET /v1/models': Route<NoBody, InferenceJson>;

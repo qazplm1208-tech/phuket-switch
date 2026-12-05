@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { isUltraFastGroup, sortModelsNewestFirst } from '../shared/constants.js';
+import { DEFAULT_PROXY_SETTINGS, isUltraFastGroup, sortModelsNewestFirst } from '../shared/constants.js';
 import { dshPlan, readDshState, dshEndpoint } from './dshConfig.js';
 import { redactDshYaml } from './dshYaml.js';
 import { googleCliPlan, readGoogleCliState, redactEnvFile } from './geminiConfig.js';
-import type { AppType, ConfigDiffPreview, GptFastConfig, LiveCliState, ModelRouteRule, Provider, ProxyStatus, SystemApplyResult } from '../shared/types.js';
+import type { AppType, ConfigDiffPreview, GptFastConfig, LiveCliState, ModelRouteRule, Provider, ProxySettings, ProxyStatus, SystemApplyResult } from '../shared/types.js';
 import { apps, canonicalApp, type SwitchDb } from './db.js';
 import { conflict, isRecord, normalizeV1Base, notApplied, now, own, redactRecognizable, secretField, stripV1, stripV1Beta } from './common.js';
 import { CLAUDE_DESKTOP_PROFILE_ID, CLAUDE_DESKTOP_PROFILE_NAME, cliPaths, commitFiles, desktopConfigText, jsonText, managedText, parseJson, readBackupPlan, textFile, type Plan } from './configFiles.js';
@@ -210,7 +210,13 @@ export function restoreBackup(db: SwitchDb, id: string): SystemApplyResult {
   }
   return result;
 }
-export function providerPlan(p: Provider, fast: GptFastConfig, proxyRoot?: string, routes: ModelRouteRule[] = [], previousRouteSlugs: string[] = [], { ultraFastProvider, astraOnlyProvider }: DedicatedProviders = {}, includeRoutedModels = false, agyBindings: Record<string, string> = {}, codexNativeImage = false): Plan {
+export function codexSupportsWebSockets(provider: Provider, proxyRoot: string | undefined, proxySettings: ProxySettings): boolean {
+  if (proxySettings.openaiWebSocket === false) return false;
+  if (proxyRoot) return true;
+  return provider.protocol === 'openai-responses' && !/deepseek|kimi|glm|zhipu|moonshot|qwen|minimax|grok/i.test(
+    [provider.phuketPlatform, provider.phuketGroupName, provider.model].join(' '));
+}
+export function providerPlan(p: Provider, fast: GptFastConfig, proxyRoot?: string, routes: ModelRouteRule[] = [], previousRouteSlugs: string[] = [], { ultraFastProvider, astraOnlyProvider }: DedicatedProviders = {}, includeRoutedModels = false, agyBindings: Record<string, string> = {}, codexNativeImage = false, proxySettings = DEFAULT_PROXY_SETTINGS): Plan {
   const f = cliPaths();
   const directUltra = p.appType === 'codex' && !proxyRoot && effectiveSpeedMode(fast) === 'ultrafast';
   const upstream = directUltra ? ultraFastProvider ?? (isUltraFastGroup(p) ? p : null) : p;
@@ -246,6 +252,7 @@ export function providerPlan(p: Provider, fast: GptFastConfig, proxyRoot?: strin
     headers[CODEX_IMAGE_ACTOR_HEADER] = CODEX_IMAGE_ACTOR_TOKEN;
   }
   const config = replaceTomlSubtree(top, ['model_providers', 'custom'], { name: upstream.name, base_url: normalizeV1Base(url), wire_api: 'responses', requires_openai_auth: false, experimental_bearer_token: key,
+    ...(codexSupportsWebSockets(upstream, proxyRoot, proxySettings) && { supports_websockets: true }),
     ...(Object.keys(headers).length ? { http_headers: headers } : {}) });
   const existingAuth = parseJson(textFile(f.auth));
   const content = catalog(upstream, fast, routes, { includeRoutedModels: !!proxyRoot && includeRoutedModels, includeSpeedVariants: !!proxyRoot && fast.catalogSpeedVariants !== false, ultraFastProvider, astraOnlyProvider: proxyRoot ? astraOnlyProvider : undefined, previousRouteSlugs });
@@ -258,7 +265,7 @@ function planForProvider(db: SwitchDb, p: Provider, fast: GptFastConfig, proxyRo
   const dedicated = p.appType === 'codex' ? dedicatedProviders(db, p, fast) : undefined;
   const image = db.state('imagePrompt');
   const codexNativeImage = p.appType === 'codex' && !!proxyRoot && Boolean(image.codexNative && image.apiKey);
-  return providerPlan(p, fast, proxyRoot, db.state('modelRoutes'), db.state('codexCatalogRouteSlugs'), dedicated, db.state('codexIncludeRoutedModels'), p.appType === 'antigravity' ? db.state('antigravityModelBindings') : {}, codexNativeImage);
+  return providerPlan(p, fast, proxyRoot, db.state('modelRoutes'), db.state('codexCatalogRouteSlugs'), dedicated, db.state('codexIncludeRoutedModels'), p.appType === 'antigravity' ? db.state('antigravityModelBindings') : {}, codexNativeImage, db.state('proxySettings'));
 }
 export function applyProvider(db: SwitchDb, p: Provider, options: { fast?: GptFastConfig; proxyRoot?: string; takeover?: 'enable' | 'disable' } = {}): SystemApplyResult {
   const plan = planForProvider(db, p, options.fast ?? p.codexFastConfig ?? db.state('fastMode'), options.proxyRoot);

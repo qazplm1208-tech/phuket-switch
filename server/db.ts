@@ -141,6 +141,7 @@ export class SwitchDb {
   }
   state<K extends keyof State>(key: K): State[K] {
     const stored = JSON.parse(String(this.sql.prepare('SELECT value FROM kv_state WHERE key=?').get(key)!.value));
+    if (key === 'proxySettings') return { ...defaults.proxySettings, ...stored };
     if (key === 'settings') return { ...defaults.settings, ...stored };
     if (key === 'imagePrompt') return { ...defaults.imagePrompt, ...stored, targets: { ...defaults.imagePrompt.targets, ...stored.targets } };
     return key === 'proxyTakeover' ? { ...defaults.proxyTakeover, ...stored } : stored;

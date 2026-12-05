@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { createServer } from 'node:net';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -212,6 +213,28 @@ async function exercise({ app, dialog }) {
       }
       await viewport(1280, 800);
     } else if (page[0] === '/proxy') {
+      const ws = 'input[name="openaiWebSocket"]';
+      assert.equal(await run(`${one(ws)}.checked`), true, 'Responses WebSocket defaults on');
+      // Exercise a real WS log without sending a prompt to an external provider or using a live port.
+      const settings = (await api('proxy/status')).settings, probe = createServer().listen(0, '127.0.0.1');
+      await once(probe, 'listening'); const { port } = probe.address(); await new Promise(resolve => probe.close(resolve));
+      try {
+        await api('proxy/settings', { ...settings, port });
+        const { baseUrl } = await api('proxy/start', {}, 'POST');
+        const { connectWebSocket } = await import('../dist/server/wsCodec.js');
+        const client = await connectWebSocket(new URL('/v1/responses', baseUrl), {}, AbortSignal.timeout(4000));
+        try {
+          await client.sendText(js({ type: 'response.create', model: 'smoke', input: 'fixture' }));
+          assert.equal(JSON.parse(await client.readMessage()).error.code, 'NO_PROVIDER');
+        } finally { await client.close(); }
+      } finally { await api('proxy/stop', {}, 'POST'); await api('proxy/settings', settings); }
+      await click('main [role="tab"]:last-child');
+      await wait(`${one('.model-route')}?.innerText.includes('WS')`, 'WebSocket request log badge');
+      await click('main [role="tab"]:first-child');
+      await click(ws);
+      await click('.proxy-form button[type="submit"]');
+      await wait(`${one('.proxy-form button[type="submit"]')}.disabled && document.body.innerText.includes('代理设置已保存') && !${one(ws)}.checked`, 'saved WebSocket opt-out');
+      assert.equal((await api('proxy/status')).settings.openaiWebSocket, false);
       const switchSelector = '[role="switch"][aria-label="启用绕过代理直连"]';
       await wait(`!${one(switchSelector)}.disabled && ${one('.direct-shortcut')}.innerText.includes('未启用')`, 'proxy bypass status');
       assert.equal(adapterScans, 0, 'proxy shortcut must not wait for NIC discovery');

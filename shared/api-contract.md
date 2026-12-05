@@ -4,6 +4,8 @@
 
 The loopback management listener serves the UI and the `/api` endpoints below. The separate inference listener honors enabled model routes (exact client/model match before `*`) and otherwise uses the current provider. `/v1/messages` and `/v1/responses` support JSON and SSE. Cross-protocol token counting is a local estimate. Logs contain request metadata, not message contents.
 
+The inference listener also accepts an RFC 6455 upgrade (`GET /v1/responses` or `GET /deepseek-harness/v1/responses`). `ProxySettings.openaiWebSocket` defaults to `true`, including for existing databases and legacy settings requests. Disabling it rejects upgrades with 426; HTTP POST is unchanged. Codex sync advertises `supports_websockets` on the custom provider for local takeover and eligible direct providers. A client socket can carry multiple sequential `response.create` turns. Empty prewarms complete locally; real turns use the selected provider's persistent WebSocket or transparently bridge HTTP SSE/JSON, including Anthropic routes. Once a turn has delivered an event it is never replayed. Logs may identify the **client** transport (`http` or `websocket`); empty prewarms are not logged.
+
 `POST /api/image-prompt/apply` accepts `codexNative: true` without prompt targets, or `targets` (`claude` and/or legacy `codex`). Native setup requires an active Codex chat provider, enables Codex proxy takeover, and removes the managed `AGENTS.md` image block unless explicitly retained (`cleanupLegacyCodexPrompt: false` or a `codex` prompt target). `removeCodexNative: true` on `/api/image-prompt/remove` removes native integration without disabling chat takeover; `targets` removes just the selected prompt blocks. Status reports native enablement, live config, takeover, listener, key presence and combined readiness. Management responses and prompt previews never return the raw image key.
 
 `POST /v1/images/generations` and `/v1/images/edits` use only the dedicated image group, independent of chat routes, speed modes and failover. Codex `image_gen` uses JSON with `X-Codex-Image-Turn-Id`; the local proxy maps the model to the configured image model and never sends the local actor or `x-codex-*` headers upstream. Edits accept inline JSON images (one multipart retry on 400/415/422) or raw multipart. Successful image data is returned inline as `b64_json`, including when the image provider supplies a URL. Asset downloads send no credentials and are limited to the provider origin or a public address; redirects cannot change origin. Image requests have a 64 MiB body limit and a timeout of at least five minutes. A missing image key returns 503 `IMAGE_PROVIDER_MISSING`.
@@ -128,6 +130,7 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 | --- | --- | --- | --- |
 | `POST /deepseek-harness/v1/messages` | `InferenceJson` | 200 | `InferenceOutput` |
 | `POST /deepseek-harness/v1/messages/count_tokens` | `InferenceJson` | 200 | `{ input_tokens: number }` |
+| `GET /deepseek-harness/v1/responses` | `NoBody` | 101 | `NoBody` |
 | `POST /deepseek-harness/v1/responses` | `InferenceJson` | 200 | `InferenceOutput` |
 | `POST /deepseek-harness/v1/chat/completions` | `InferenceJson` | 200 | `InferenceOutput` |
 | `GET /deepseek-harness/v1/models` | `NoBody` | 200 | `InferenceJson` |
@@ -143,6 +146,7 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 | `POST /v1/messages/count_tokens` | `InferenceJson` | 200 | `{ input_tokens: number }` |
 | `POST /v1/images/generations` | `ImageInput` | 200 | `ImageOutput` |
 | `POST /v1/images/edits` | `ImageInput` | 200 | `ImageOutput` |
+| `GET /v1/responses` | `NoBody` | 101 | `NoBody` |
 | `POST /v1/responses` | `InferenceJson` | 200 | `InferenceOutput` |
 | `POST /v1/chat/completions` | `InferenceJson` | 200 | `InferenceOutput` |
 | `GET /v1/models` | `NoBody` | 200 | `InferenceJson` |

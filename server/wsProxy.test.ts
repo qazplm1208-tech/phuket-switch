@@ -1,0 +1,218 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import http, { type IncomingMessage } from 'node:http';
+import type { AddressInfo, Socket } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { DEFAULT_PROXY_SETTINGS } from '../shared/constants.js';
+import type { CreateProviderRequest } from '../shared/types.js';
+import { isRecord } from './common.js';
+import { SwitchDb } from './db.js';
+import { ProxyServer } from './proxyServer.js';
+import type { Wire } from './translatedSse.js';
+import { acceptWebSocket, connectWebSocket, WsHandshakeError, type WebSocketConnection } from './wsCodec.js';
+
+const model = 'gpt-6.2-sol', usage = { input_tokens: 10, input_tokens_details: { cached_tokens: 4 }, output_tokens: 3, total_tokens: 13 };
+const cred = () => `fixture-${randomUUID()}`;
+const auth = (value: string) => ['Bearer', value].join(' ');
+const input = [{ role: 'user', content: 'private user message' }];
+const create = (more: Wire = {}) => ({ type: 'response.create', model, input, ...more });
+const encode = JSON.stringify;
+const end = (id = 'resp_test') => ({ type: 'response.completed', response: { id, status: 'completed', output: [], usage } });
+const events = (id: string) => [{ type: 'response.created', response: { id } }, { type: 'response.output_text.delta', delta: 'test' }, end(id)];
+const sse = (ev: Wire) => `event: ${ev.type}\r\ndata: ${encode(ev)}\r\n\r\n`;
+const addr = (s: http.Server) => `http://127.0.0.1:${(s.address() as AddressInfo).port}`;
+const start = (s: http.Server) => new Promise<void>(resolve => s.listen(0, '127.0.0.1', resolve));
+const stop = (s: http.Server) => new Promise<void>(resolve => { s.close(() => resolve()); s.closeAllConnections(); });
+const oldData = process.env.PHUKET_SWITCH_HOME, oldHome = process.env.PHUKET_SWITCH_USER_HOME;
+let root: string, db: SwitchDb, proxy: ProxyServer, servers: http.Server[], failures: unknown[], base: string;
+beforeEach(async () => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'phuket-ws-')); servers = []; failures = [];
+  process.env.PHUKET_SWITCH_HOME = path.join(root, 'db'); process.env.PHUKET_SWITCH_USER_HOME = path.join(root, 'home');
+  db = new SwitchDb(); proxy = new ProxyServer(db);
+  const probe = http.createServer(); await start(probe); const port = (probe.address() as AddressInfo).port; await stop(probe);
+  await proxy.updateSettings({ ...DEFAULT_PROXY_SETTINGS, port, requestTimeoutMs: 3000 }); base = (await proxy.start()).baseUrl!;
+});
+afterEach(async () => {
+  try { await proxy.stop(); await Promise.all(servers.map(stop)); db.close(); assert.deepEqual(failures, []); }
+  finally {
+    if (oldData === undefined) delete process.env.PHUKET_SWITCH_HOME; else process.env.PHUKET_SWITCH_HOME = oldData;
+    if (oldHome === undefined) delete process.env.PHUKET_SWITCH_USER_HOME; else process.env.PHUKET_SWITCH_USER_HOME = oldHome;
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+type FrameHandler = (ws: WebSocketConnection, frame: Wire, n: number) => Promise<void>;
+interface Call { url?: string; headers: http.IncomingHttpHeaders; body: Wire }
+async function upstream(options: { frame?: FrameHandler; reject?: number; post?: (call: Call, res: http.ServerResponse) => void } = {}) {
+  const posts: Call[] = [], frames: Wire[] = [], upgrades: IncomingMessage[] = [], peers: WebSocketConnection[] = [];
+  const s = http.createServer(async (req, res) => {
+    try {
+      const chunks: Buffer[] = []; for await (const b of req) chunks.push(b);
+      const call = { url: req.url, headers: req.headers, body: JSON.parse(Buffer.concat(chunks).toString()) }; posts.push(call);
+      if (options.post) options.post(call, res);
+      else res.writeHead(200, { 'content-type': 'text/event-stream' }).end(events(`resp_http_${posts.length}`).map(sse).join('') + 'data: [DONE]\n\n');
+    } catch (e) { failures.push(e); res.destroy(); }
+  });
+  s.on('upgrade', (req, socket, head) => {
+    upgrades.push(req);
+    if (options.reject) { socket.end(`HTTP/1.1 ${options.reject} No upgrade\r\nContent-Length: 0\r\n\r\n`); return; }
+    const ws = acceptWebSocket(req, socket as Socket, head); peers.push(ws);
+    void (async () => {
+      for await (const msg of ws) {
+        assert.equal(typeof msg, 'string'); const frame = JSON.parse(String(msg)); frames.push(frame);
+        if (options.frame) await options.frame(ws, frame, frames.length);
+        else for (const ev of events(`resp_ws_${frames.length}`)) await ws.sendText(encode(ev));
+      }
+    })().catch(e => { failures.push(e); ws.terminate(); });
+  });
+  await start(s); servers.push(s);
+  return { baseUrl: addr(s) + '/v1', posts, frames, upgrades, peers };
+}
+function add(baseUrl: string, more: Partial<CreateProviderRequest> = {}, active = true) {
+  const p = db.createProvider({ name: 'fixture provider', protocol: 'openai-responses', appType: 'codex', baseUrl, model, ...more, ['apiKey']: more.apiKey ?? cred() });
+  if (active) db.setCurrentProvider(p.appType, p.id); return p;
+}
+const connect = (route = '/v1/responses', headers: Record<string, string> = {}) => connectWebSocket(new URL(base.replace('http:', 'ws:') + route), headers, AbortSignal.timeout(8000));
+async function next(ws: WebSocketConnection) {
+  const text = await ws.readMessage(); assert.equal(typeof text, 'string', 'expected a Responses text frame'); return JSON.parse(text as string) as Wire;
+}
+async function result(ws: WebSocketConnection) {
+  const out: Wire[] = [];
+  do { out.push(await next(ws)); } while (!['error','response.completed','response.incomplete','response.failed'].includes(out.at(-1)!.type));
+  return out;
+}
+async function turn(ws: WebSocketConnection, more?: Wire): Promise<Wire[]> { await ws.sendText(encode(create(more))); return result(ws); }
+
+test('empty prewarm opens 101 only; two real turns reuse it, strip synthetic ID, preserve real previous_response_id, safe headers and metrics', async () => {
+  const u = await upstream(), generated = cred(), p = add(u.baseUrl, { ['apiKey']: generated, name: `Fixture ${generated}` });
+  const local = cred(), safe = { 'session-id': 'session', 'thread-id': 'thread', 'x-client-request-id': 'client', 'user-agent': 'codex-fixture', originator: 'fixture' };
+  await proxy.updateSettings({ ...proxy.getStatus().settings, requestTimeoutMs: 250 });
+  const ws = await connect('/v1/responses/?example=a%2Fb', { ...safe, authorization: auth(local), 'x-openai-actor-authorization': local, 'x-codex-turn-metadata': local, 'openai-beta': 'unrelated_secret', cookie: local });
+  const warm = await turn(ws, { input: [], generate: false }); assert.deepEqual(warm.map(e => e.type), ['response.created','response.completed']);
+  const r = warm[1].response; assert.equal(r.status, 'completed'); assert.deepEqual(r.output, []); assert.deepEqual(r.usage, { input_tokens: 0, output_tokens: 0, total_tokens: 0 });
+  assert.equal(u.upgrades.length, 1); assert.equal(u.upgrades[0].url, '/v1/responses?example=a%2Fb'); assert.equal(u.frames.length + u.posts.length, 0);
+  assert.equal(db.logs().total, 0); assert.equal(proxy.getStatus().requestCount, 0);
+  await delay(300); // a turn deadline must not expire the warmed connection
+  const first = await turn(ws, { previous_response_id: r.id }); assert.deepEqual(first, events('resp_ws_1'));
+  assert.ok(!Object.hasOwn(u.frames[0], 'previous_response_id')); assert.ok(!Object.hasOwn(u.frames[0], 'stream'));
+  const previous = first.at(-1)?.response?.id; assert.equal(previous, 'resp_ws_1');
+  const second = await turn(ws, { previous_response_id: previous }); assert.deepEqual(second, events('resp_ws_2'));
+  assert.equal(u.frames[1].previous_response_id, 'resp_ws_1'); assert.deepEqual(u.frames[1].input, input); assert.equal(u.frames[1].type, 'response.create');
+  assert.equal(u.upgrades.length, 1); assert.equal(u.posts.length, 0); assert.equal(proxy.getStatus().requestCount, 2);
+  const h = u.upgrades[0].headers;
+  for (const [k, v] of Object.entries(safe)) assert.equal(h[k], v);
+  assert.equal(h.authorization, auth(p.apiKey)); assert.equal(h['openai-beta'], 'responses_websockets=2026-02-06');
+  for (const k of ['x-openai-actor-authorization','x-codex-turn-metadata','cookie','sec-websocket-extensions']) assert.equal(h[k], undefined);
+  const reopened = new SwitchDb(); try {
+    const logs = reopened.logs(); assert.equal(logs.total, 2);
+    for (const l of logs.items) {
+      assert.equal(l.transport, 'websocket'); assert.equal(l.providerId, p.id); assert.equal(l.statusCode, 200); assert.ok(l.ttftMs != null && l.ttftMs >= 0);
+      assert.deepEqual([l.inputTokens, l.cachedTokens, l.outputTokens, l.totalTokens, l.cacheHitRatePct], [10,4,3,13,40]);
+    }
+    for (const v of [local, generated, input[0].content, 'unrelated_secret']) assert.ok(!encode(logs).includes(v));
+  } finally { reopened.close(); }
+});
+
+test('Fast, UltraFast and Only astra share HTTP routing/rewrite; a provider switch retires its socket and removes stale IDs', async () => {
+  const u = await upstream(), normal = add(u.baseUrl), ultra = add(u.baseUrl, { phuketGroupName: 'Pro500 ultrafast' }, false), astra = add(u.baseUrl, { phuketGroupName: 'Only astra' }, false);
+  db.setState('fastMode', { ...db.state('fastMode'), routeAstraToOnlyAstra: true });
+  const ws = await connect();
+  await turn(ws, { model: `${model}--fast`, service_tier: 'default' }); await turn(ws, { model: `${model}--ultrafast`, previous_response_id: 'resp_ws_1' });
+  await turn(ws, { model: 'gpt-6.2-astra', service_tier: 'default', previous_response_id: 'resp_ws_2' });
+  await turn(ws, { model: 'gpt-6.2-astra', previous_response_id: 'resp_ws_1' });
+  await turn(ws, { service_tier: 'priority', previous_response_id: 'resp_ws_3' });
+  assert.deepEqual(u.upgrades.map(r => r.headers.authorization), [normal,ultra,astra,normal].map(p => auth(p.apiKey)));
+  assert.deepEqual(u.frames.map(f => [f.model, f.service_tier]), [[model,'priority'],[model,'ultrafast'],['gpt-6.2-astra','default'],['gpt-6.2-astra','priority'],[model,'priority']]);
+  assert.ok(u.frames.every(f => !Object.hasOwn(f, 'previous_response_id'))); assert.deepEqual(u.peers.map(w => w.isOpen), [false,false,false,true]);
+  const routed = add(u.baseUrl, { appType: 'gpt-native', model: 'routed-model' }, false);
+  db.setState('modelRoutes', [{ id: 'alias', enabled: true, sourceClient: 'codex', sourceModel: 'alias', targetProviderId: routed.id, targetModel: 'exact-target' }]);
+  await turn(ws, { model: 'alias', previous_response_id: 'resp_ws_5' });
+  assert.equal(u.upgrades.at(-1)!.headers.authorization, auth(routed.apiKey)); assert.equal(u.frames.at(-1)!.model, 'exact-target'); assert.equal(u.frames.at(-1)!.previous_response_id, undefined);
+});
+
+for (const mode of ['404','426','early close'] as const) test(`${mode}: falls back to HTTP SSE before delivery and remembers the provider for this session`, async () => {
+  const u = await upstream(mode === 'early close' ? { frame: async ws => { await ws.close(1011, 'upstream unavailable'); } } : { reject: Number(mode) });
+  const p = add(u.baseUrl); const ws = await connect('/v1/responses/?a=1', { 'session-id': 'test-session', 'x-codex-local': 'not-for-upstream' });
+  for (const i of [1,2]) assert.deepEqual(await turn(ws), events(`resp_http_${i}`));
+  assert.equal(u.upgrades.length, 1); assert.equal(u.frames.length, mode === 'early close' ? 1 : 0); assert.equal(u.posts.length, 2);
+  for (const call of u.posts) {
+    assert.equal(call.url, '/v1/responses?a=1'); assert.equal(call.headers.authorization, auth(p.apiKey));
+    assert.equal(call.headers.accept, 'text/event-stream'); assert.equal(call.headers['x-codex-local'], undefined); assert.equal(call.headers['session-id'], 'test-session');
+    assert.equal(call.body.stream, true); assert.deepEqual(call.body.input, input); assert.equal(call.body.type, undefined); assert.equal(call.body.generate, undefined);
+  }
+  assert.deepEqual(db.logs().items.map(l => [l.transport, l.statusCode]), [['websocket',200],['websocket',200]]);
+});
+
+test('DeepSeek Harness domestic provider skips WS, strips client prefix, and bridges a non-SSE JSON response', async () => {
+  const u = await upstream({ post: (_call, res) => res.writeHead(200, { 'content-type': 'application/json' }).end(encode({ id: 'resp_json', status: 'completed', output_text: 'hello', usage })) });
+  const p = add(u.baseUrl, { appType: 'deepseek-harness', model: 'deepseek-v4.1-flash' }); const ws = await connect('/deepseek-harness/v1/responses/?n=1');
+  await turn(ws, { input: [], generate: false }); assert.equal(u.upgrades.length + u.posts.length, 0);
+  const out = await turn(ws, { model: p.model }); assert.deepEqual(out.map(v => v.type), ['response.created','response.output_item.added','response.output_item.done','response.completed']);
+  assert.equal(out[2].item.content[0].text, 'hello'); assert.equal(out[3].response.id, 'resp_json'); assert.equal(u.upgrades.length, 0); assert.equal(u.posts[0].url, '/v1/responses?n=1');
+  const l = db.logs().items[0]; assert.equal(l.appType, 'deepseek-harness'); assert.equal(l.totalTokens, 13);
+  await turn(ws, { model: p.model, store: false });
+  await turn(ws, { model: p.model, store: false, previous_response_id: 'resp_json', input: 'follow up' });
+  assert.deepEqual(u.posts[2].body.input.map((item: Wire) => item.role), ['user','assistant','user']); assert.equal(u.posts[2].body.previous_response_id, undefined);
+});
+
+test('Codex model route to Claude translates Anthropic HTTP SSE into incremental Responses events on the same client WS', async () => {
+  const parts = [{ type: 'message_start', message: { id: 'msg_test', usage: { input_tokens: 8, cache_read_input_tokens: 2 } } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '你好' } },
+    { type: 'content_block_stop', index: 0 }, { type: 'message_delta', usage: { output_tokens: 4 }, delta: { stop_reason: 'end_turn' } }, { type: 'message_stop' }];
+  const u = await upstream({ post: (_call, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); for (const e of parts) res.write(sse(e)); res.end(); } });
+  add(u.baseUrl); const p = add(u.baseUrl, { appType: 'claude', protocol: 'anthropic-messages' });
+  db.setState('modelRoutes', [{ enabled: true, id: 'test', sourceClient: 'codex', sourceModel: 'alias', targetProviderId: p.id, targetModel: 'claude-sonnet' }]);
+  const ws = await connect('/v1/responses/?example=1'); const out = await turn(ws, { model: 'alias', instructions: 'system', tools: [{ type: 'function', name: 'read' }] });
+  assert.equal(u.upgrades.length, 0); const [call] = u.posts; assert.equal(call.url, '/v1/messages?example=1'); assert.equal(call.headers['x-api-key'], p.apiKey); assert.equal(call.headers.authorization, undefined);
+  assert.equal(call.body.model, 'claude-sonnet'); assert.equal(call.body.stream, true); assert.equal(call.body.messages[0].content[0].text, input[0].content); assert.equal(call.body.system, 'system');
+  assert.equal(out[0].type, 'response.created'); assert.equal(out[0].response.model, 'alias'); assert.equal(out.find(e => e.type === 'response.output_text.delta')?.delta, '你好');
+  assert.equal(out.at(-1)!.response.output_text, '你好'); assert.deepEqual(out.map(e => e.sequence_number), out.map((_, i) => i));
+  const previous = out.at(-1)!.response.id;
+  await turn(ws, { model: 'alias', previous_response_id: previous, input: 'follow up' });
+  assert.deepEqual(u.posts[1].body.messages.map((m: Wire) => [m.role, m.content[0].text]), [['user',input[0].content], ['assistant','你好'], ['user','follow up']]);
+  const [l] = db.logs().items; assert.equal(l.translatedFrom, 'openai-responses'); assert.equal(l.protocol, 'anthropic-messages'); assert.equal(l.totalTokens, 14); assert.equal(l.cacheHitRatePct, 20);
+  const missing = await turn(ws, { model: 'alias', previous_response_id: 'resp_missing' }); assert.equal(missing[0].error.code, 'previous_response_not_found'); assert.equal(u.posts.length, 2);
+});
+
+test('pre-delivery hybrid model retry, then 529 failover, without leaking failed attempts to the client', async () => {
+  const a = await upstream({ frame: async (ws, _f, n) => ws.sendText(encode({ type: 'error', status: n === 1 ? 503 : 529, error: { message: 'fixture overloaded' } })) });
+  const b = await upstream(); add(a.baseUrl); const second = add(b.baseUrl, { inFailoverQueue: true }, false);
+  db.setState('fastMode', { ...db.state('fastMode'), strategy: 'hybrid', fastModelMap: { [model]: `${model}-fast` } });
+  const ws = await connect(); assert.deepEqual(await turn(ws), events('resp_ws_1'));
+  assert.deepEqual(a.frames.map(f => f.model), [`${model}-fast`,model]); assert.equal(a.posts.length + b.posts.length, 0);
+  assert.equal(b.frames.length, 1); const l = db.logs().items[0]; assert.equal(l.failoverCount, 1); assert.equal(l.providerId, second.id); assert.equal(l.fastFallback, true);
+});
+
+test('pre-delivery HTTP rejection can fail over; mid-stream close never replays a partially delivered turn', async () => {
+  const a = await upstream({ reject: 426, post: (_call, res) => res.writeHead(502).end() }); const b = await upstream(); add(a.baseUrl); add(b.baseUrl, { inFailoverQueue: true }, false);
+  const ws = await connect(); assert.deepEqual(await turn(ws), events('resp_ws_1')); assert.equal(a.posts.length, 1);
+  const partial = await upstream({ frame: async w => { await w.sendText(encode({ type: 'response.output_text.delta', delta: 'once' })); w.terminate(); } }); add(partial.baseUrl);
+  const out = await turn(ws); assert.deepEqual(out.map(e => e.type), ['response.output_text.delta','error']); assert.equal(partial.posts.length, 0); assert.equal(b.frames.length, 1);
+});
+
+test('queued creates stay serial while interrupt/cancel reaches the in-flight upstream immediately', async () => {
+  const u = await upstream({ frame: async (w, f, n) => {
+    await w.sendText(encode(f.type === 'response.create' ? { type: 'response.created', response: { id: `resp_${n}` } } : end(`resp_${n - 1}`)));
+  } }); add(u.baseUrl); const ws = await connect();
+  await ws.sendText(encode(create())); await ws.sendText(encode(create())); assert.equal((await next(ws)).type, 'response.created');
+  await ws.sendText(encode({ type: 'response.interrupt' })); assert.equal((await next(ws)).type, 'response.completed'); assert.equal((await next(ws)).type, 'response.created');
+  await ws.sendText(encode({ type: 'response.cancel' })); assert.equal((await next(ws)).type, 'response.completed');
+  assert.deepEqual(u.frames.map(f => f.type), ['response.create','response.interrupt','response.create','response.cancel']);
+});
+
+test('upgrade guards, local loop prevention, shutdown during a turn, and disabled WS leaves HTTP POST operational', async () => {
+  const status = (code: number) => (e: unknown) => e instanceof WsHandshakeError && e.status === code;
+  await assert.rejects(connect('/v1/messages'), status(404)); await assert.rejects(connect('/v1/responses', { origin: 'https://untrusted.invalid' }), status(403));
+  add(base); const ws = await connect(); const loop = await turn(ws); assert.equal(loop[0].status, 409);
+  const u = await upstream({ frame: async w => w.sendText(encode({ type: 'response.created' })) }); add(u.baseUrl);
+  await ws.sendText(encode(create())); assert.equal((await next(ws)).type, 'response.created'); await proxy.stop(); await ws.closed; await u.peers[0].closed;
+  assert.equal(db.logs().items[0].statusCode, 499); assert.equal(u.posts.length, 0);
+  await proxy.updateSettings({ ...proxy.getStatus().settings, openaiWebSocket: false }); await proxy.start();
+  await assert.rejects(connect(), status(426));
+  const post = await fetch(base + '/v1/responses', { method: 'POST', headers: { 'content-type': 'application/json' }, body: encode({ model, input, stream: true }) });
+  assert.equal(post.status, 200); assert.match(await post.text(), /response.completed/); assert.equal(db.logs().items[0].transport, 'http');
+});

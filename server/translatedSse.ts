@@ -8,7 +8,7 @@ export type StreamBody = NonNullable<Response['body']>;
 export interface StreamOptions { metrics: StreamMetrics; start: number; signal?: AbortSignal }
 
 // Decode by line, not by network chunk. Bound a single unfinished event, not the stream.
-async function* frames(body: StreamBody): AsyncGenerator<Wire> {
+export async function* sseFrames(body: StreamBody): AsyncGenerator<Wire> {
   const reader = body.getReader(), decoder = new TextDecoder();
   let pieces: string[] = [], data: string[] = [], event = '', size = 0, cr = false, eof = false;
   function* line(value: string) {
@@ -58,7 +58,7 @@ export async function translateSse(body: StreamBody, res: ServerResponse, conver
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders();
   try {
-    for await (const v of frames(body)) {
+    for await (const v of sseFrames(body)) {
       metrics.firstByteMs ??= elapsed(start);
       metrics.observe(v);
       for (const out of convert(v)) {
