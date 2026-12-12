@@ -56,6 +56,8 @@ jobs:
       - run: npm run typecheck
       - run: python -m py_compile direct/direct_dns.py direct/direct_net.py direct/direct_bridge.py direct/direct_torrent.py direct/direct_download.py
       - run: python -m unittest discover -s direct -p "test_*.py" -v
+      - name: Fetch bundled ffmpeg and ffprobe
+        run: node scripts/fetch-ffmpeg.mjs --platform win
       - run: npm test
       - name: Build Windows installers and update metadata
         run: npm run dist:win
@@ -124,6 +126,8 @@ jobs:
       - run: npm run typecheck
       - run: python3 -m py_compile direct/direct_dns.py direct/direct_net.py direct/direct_bridge.py direct/direct_torrent.py direct/direct_download.py
       - run: python3 -m unittest discover -s direct -p "test_*.py" -v
+      - name: Fetch bundled ffmpeg and ffprobe
+        run: node scripts/fetch-ffmpeg.mjs --platform mac
       - run: npm test
       - name: Build macOS disk images and archives
         run: npm run dist:mac
