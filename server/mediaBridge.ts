@@ -455,6 +455,13 @@ export function extractLocalMediaPaths(text: string): string[] {
     if (m[1]) rawCandidates.push(m[1]);
   }
 
+  // 5. Unquoted POSIX absolute paths containing spaces (macOS/Linux parity with Windows drive paths;
+  //    forbids ':' inside body to prevent spanning across paths; non-existent spans are rejected below)
+  const unquotedSpacedPosixPath = new RegExp(`(?:^|(?<=[\\s(\\[=,:;，。：；「【]))(\\/(?!\\/)[^\\r\\n"'\`<>|*?:]+?\\.(?:${MEDIA_EXT_PATTERN}))(?![A-Za-z0-9_])(?!(?:\\.[A-Za-z0-9_]))`, 'gim');
+  for (const m of text.matchAll(unquotedSpacedPosixPath)) {
+    if (m[1] && /\s/.test(m[1])) rawCandidates.push(m[1]);
+  }
+
   const found: string[] = [];
   const seen = new Set<string>();
   for (const raw of rawCandidates) {
