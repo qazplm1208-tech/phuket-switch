@@ -12,7 +12,7 @@ import { DatabaseSync } from 'node:sqlite';
 import TOML from '@iarna/toml';
 import { effectiveSpeedMode, hybridBase, parseVirtualSpeedModel, resolveRequestSpeedMode } from './fastMode.js';
 import { account as accountView, metadata } from './phuketViews.js';
-import { APP_VERSION, buildAllFastModelMap, buildSuggestedClaudeMap, classifyPhuketGroup, defaultBaseUrlForApp, protocolForApp, canCreateGroupKey, isSpeedVariantCandidateModel, isUltraFastGroup, pickRecommendedModel, sortModelsNewestFirst, DEFAULT_GPT_FAST_CONFIG, DEFAULT_PROXY_SETTINGS, FALLBACK_PHUKET_GROUPS, PHUKET_GPT_BASE_URL } from '../shared/constants.js';
+import { APP_VERSION, buildAllFastModelMap, buildSuggestedClaudeMap, classifyPhuketGroup, defaultBaseUrlForApp, protocolForApp, canCreateGroupKey, isAstraModel, isSpeedVariantCandidateModel, isUltraFastGroup, pickRecommendedModel, sortModelsNewestFirst, DEFAULT_GPT_FAST_CONFIG, DEFAULT_PROXY_SETTINGS, FALLBACK_PHUKET_GROUPS, PHUKET_GPT_BASE_URL } from '../shared/constants.js';
 import type { AppType, CreateProviderRequest, GptFastConfig, ModelRouteInput, ModelRouteRule, SpeedMode } from '../shared/types.js';
 import { createManagementApp, createRuntime } from './app.js';
 import { CLAUDE_DESKTOP_PROFILE_ID, CLAUDE_DESKTOP_PROFILE_NAME, cliPaths } from './configFiles.js';
@@ -1017,7 +1017,7 @@ test('image edits accept Codex JSON directly or retry exactly once with all imag
   const logs = JSON.stringify(await api('proxy/logs')); assert.ok(!logs.includes('test edit') && !logs.includes(png.toString('base64')) && !logs.includes(imageExistingKey));
 });
 
-test('image edits use their own body limit and five-minute minimum timeout without changing chat limits or disabled logs', async t => {
+test('image edits and multimodal chat share the 64MB limit with five-minute image timeout and disabled logs', async t => {
   let received = 0;
   const images = await mock(async (req, res) => { for await (const chunk of req) received += chunk.length; sendJson(res, { data: [{ b64_json: 'AA==' }] }); });
   const base = await startImageProxy(images), settings = runtime.proxy.getStatus().settings;
@@ -1027,7 +1027,13 @@ test('image edits use their own body limit and five-minute minimum timeout witho
   const image = await postJson(base + '/v1/images/edits', payload, imageHeaders);
   assert.equal(image.status, 200); await image.text(); assert.ok(received > 16 * 1024 * 1024);
   assert.ok(deadlines.mock.calls.some(c => c.arguments[0] === 300_000));
-  const chat = await postJson(base + '/v1/responses', payload); assert.equal(chat.status, 413); await chat.text();
+  // 16MB multimodal chat payload passes the 64MB parser (503 only because no chat provider is configured here).
+  const chatOk = await postJson(base + '/v1/responses', payload); assert.equal(chatOk.status, 503); await chatOk.text();
+  // Payloads above 64MB are still rejected with 413.
+  const oversize = await fetch(base + '/v1/responses', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"input":"' + 'A'.repeat(64 * 1024 * 1024) + '"}',
+  });
+  assert.equal(oversize.status, 413); await oversize.text();
   assert.deepEqual((await api('proxy/logs')).items, []);
 });
 
@@ -2007,7 +2013,11 @@ test('offline one-click setup publishes API-key-only menu variants, syncs discov
     const { baseModel, forcedMode } = parseVirtualSpeedModel(slug), entry = rows.find(e => e.slug === slug);
     assert.equal(entry.display_name, `${baseModel} ${forcedMode === 'fast' ? '⚡ Fast' : '⚡⚡ UltraFast'}`);
     assert.equal(entry.description, forcedMode === 'fast' ? '普通分组 Fast 加速（免登录直选）' : 'Pro500 ultrafast 专属极速通道（免登录直选）');
-    if (baseModel === base) { assert.equal(entry.context_window, 543210); assert.deepEqual(entry.supported_reasoning_levels, [{ effort: 'medium', description: 'Custom' }]); }
+    if (baseModel === base) {
+      assert.equal(entry.context_window, 543210);
+      assert.deepEqual(entry.supported_reasoning_levels.map((l: { effort: string }) => l.effort), ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
+      assert.equal(entry.supported_reasoning_levels.find((l: { effort: string }) => l.effort === 'medium')?.description, 'Custom');
+    }
   }
   await api('routes/sync-codex-catalog', 'POST'); assert.deepEqual(aliases(), expected);
   assert.equal(entries().at(-1).slug, c.model); assert.ok(entries().at(-1).priority >= 1000);
@@ -2732,5 +2742,208 @@ test('current provider and Fast configuration persist across connections, and pr
     assert.equal(page.total, 1000);
     assert.deepEqual(page.items.map((log: { id: string }) => log.id), Array.from({ length: 1000 }, (_, i) => `log${1003 - i}`));
   } finally { second.close(); }
+});
+
+test('model sorting, Astra recognition, speed variants and Codex catalog persistent reasoning support gpt-6.3-astra', async () => {
+  const ordered = ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-luna', 'gpt-5.6-luna', 'gpt-5.6-sol'];
+  assert.deepEqual(sortModelsNewestFirst([...ordered].reverse()), ordered);
+  assert.equal(isAstraModel('gpt-6.3-astra'), true);
+  assert.equal(isSpeedVariantCandidateModel('gpt-6.3-astra'), true);
+  assert.equal(isSpeedVariantCandidateModel('gpt-6-luna'), true);
+  assert.equal(isSpeedVariantCandidateModel('gpt-5.6-luna'), true);
+
+  const f = cliPaths();
+  file(f.catalog, JSON.stringify({
+    models: [{
+      slug: 'gpt-6.2-astra',
+      input_modalities: ['text', 'image'],
+      supported_reasoning_levels: [
+        { effort: 'low', description: 'Custom low' },
+        { effort: 'medium', description: 'Custom medium' },
+        { effort: 'high', description: 'Custom high' },
+        { effort: 'xhigh', description: 'Custom xhigh' },
+        { effort: 'max', description: 'Custom max' },
+        { effort: 'ultra', description: 'Custom ultra' },
+      ],
+    }],
+  }));
+  const p = await create('codex', { model: 'gpt-6.3-astra', availableModels: ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-5.5'] });
+  await activate(p.id, true);
+  const models: any[] = JSON.parse(read(f.catalog)).models;
+  const g63 = models.find(m => m.slug === 'gpt-6.3-astra');
+  const g62 = models.find(m => m.slug === 'gpt-6.2-astra');
+  const g55 = models.find(m => m.slug === 'gpt-5.5');
+  assert.deepEqual(g63.supported_reasoning_levels.map((l: { effort: string }) => l.effort), ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
+  assert.deepEqual(g62.supported_reasoning_levels.map((l: { effort: string }) => l.effort), ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
+  assert.equal(g62.supported_reasoning_levels.find((l: { effort: string }) => l.effort === 'ultra')?.description, 'Custom ultra');
+  assert.deepEqual(g55.supported_reasoning_levels.map((l: { effort: string }) => l.effort), ['low', 'medium', 'high']);
+  assert.deepEqual(g63.input_modalities, ['text', 'image', 'audio']);
+  assert.equal(g63.input_modalities.includes('video'), false);
+  assert.deepEqual(g62.input_modalities, ['text', 'image', 'audio']);
+  assert.equal(g62.input_modalities.includes('video'), false);
+  assert.deepEqual(g55.input_modalities, ['text', 'image']);
+});
+
+test('POST /api/providers/refresh-models refreshes single and all providers, preserves selected model, and falls back on Gemini', async () => {
+  await api('providers/refresh-models', 'POST', { providerId: '' }, 400);
+  await api('providers/refresh-models', 'POST', { extra: true }, 400);
+  await api('providers/refresh-models', 'POST', { providerId: 'missing-id' }, 404);
+  assert.deepEqual(await api('providers/refresh-models', 'POST', {}), { updatedCount: 0, addedModels: [], providers: [], errors: [] });
+
+  let plazaCalls = 0;
+  const openaiCalls: string[] = [];
+  const geminiPaths: string[] = [];
+  upstream = (url, init) => {
+    const authHeader = new Headers(init.headers).get('authorization');
+    if (url.pathname === '/api/v1/model-plaza') {
+      plazaCalls++;
+      return json({ data: { groups: [{ id: 49, name: 'Pro 500', platform: 'openai', status: 'active', models: [{ name: 'gpt-6.3-astra' }, { name: 'gpt-6-luna' }] }] } });
+    }
+    if (url.hostname === 'codex.invalid' && url.pathname === '/v1/models') {
+      openaiCalls.push(authHeader ?? '');
+      return json({ data: [{ id: 'gpt-6.2-sol' }, { id: 'gpt-6.3-astra' }, { id: 'gpt-6.2-astra' }] });
+    }
+    if (url.hostname === 'gemini.invalid') {
+      geminiPaths.push(url.pathname);
+      if (url.pathname === '/v1beta/models') return json({ error: { message: 'not found' } }, 404);
+      if (url.pathname === '/v1/models') return json({ models: [{ name: 'models/gemini-4.5-pro' }, { name: 'models/gemini-4-carbon' }] });
+    }
+    if (url.hostname === 'empty-model.invalid' && url.pathname === '/v1/models') {
+      return json({ data: [{ id: 'gpt-6.2-astra' }, { id: 'gpt-6.3-astra' }] });
+    }
+    throw new Error(`Unexpected refresh URL: ${url.href}`);
+  };
+
+  const codex = await create('codex', {
+    name: 'Codex Primary',
+    baseUrl: 'https://codex.invalid/v1',
+    model: 'gpt-6.2-astra',
+    availableModels: ['gpt-6.2-astra', 'gpt-6.2-sol'],
+  });
+  const gem = await create('gemini', {
+    name: 'Gemini Fallback',
+    baseUrl: 'https://gemini.invalid',
+    model: 'gemini-4-carbon',
+    availableModels: ['gemini-4-carbon'],
+  });
+  const emptyModel = await create('codex', {
+    name: 'No Selected Model',
+    baseUrl: 'https://empty-model.invalid/v1',
+    phuketGroupId: 49,
+    model: undefined,
+    availableModels: undefined,
+  });
+
+  // Single-provider refresh only touches the requested provider.
+  const single = await api('providers/refresh-models', 'POST', { providerId: codex.id });
+  assert.equal(single.updatedCount, 1);
+  assert.deepEqual(single.addedModels, ['gpt-6.3-astra']);
+  assert.deepEqual(single.errors, []);
+  assert.equal(plazaCalls, 0);
+  const refreshedCodex = single.providers.find((x: { id: string }) => x.id === codex.id);
+  const untouchedGem = single.providers.find((x: { id: string }) => x.id === gem.id);
+  assert.equal(refreshedCodex.model, 'gpt-6.2-astra');
+  assert.deepEqual(refreshedCodex.availableModels, ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol']);
+  assert.deepEqual(untouchedGem.availableModels, ['gemini-4-carbon']);
+  assert.equal(fs.existsSync(cliPaths().catalog), false);
+
+  // Full refresh updates remaining providers, fetches model-plaza once, populates empty model, and falls back on Gemini.
+  const all = await api('providers/refresh-models', 'POST', {});
+  assert.equal(all.updatedCount, 2);
+  assert.deepEqual(all.errors, []);
+  assert.equal(plazaCalls, 1);
+  assert.deepEqual(geminiPaths, ['/v1beta/models', '/v1/models']);
+  assert.deepEqual(all.addedModels, ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6-luna', 'gemini-4.5-pro']);
+  const updatedGem = all.providers.find((x: { id: string }) => x.id === gem.id);
+  assert.equal(updatedGem.model, 'gemini-4-carbon');
+  assert.deepEqual(updatedGem.availableModels, ['gemini-4.5-pro', 'gemini-4-carbon']);
+  const updatedEmpty = all.providers.find((x: { id: string }) => x.id === emptyModel.id);
+  assert.equal(updatedEmpty.model, 'gpt-6.3-astra');
+  assert.deepEqual(updatedEmpty.availableModels, ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6-luna']);
+
+  // Repeating refresh when upstream is unchanged is a no-op.
+  const noop = await api('providers/refresh-models', 'POST', {});
+  assert.equal(noop.updatedCount, 0);
+  assert.deepEqual(noop.addedModels, []);
+  assert.deepEqual(noop.errors, []);
+});
+
+test('POST /api/providers/refresh-models refreshes managed Codex catalog for current and dedicated Astra/UltraFast providers without breaking auth or takeover', async () => {
+  const f = cliPaths();
+  let codexModels = ['gpt-6.2-sol'];
+  let astraModels = ['gpt-6.2-astra'];
+  let ultraModels = ['gpt-6.2-astra'];
+  upstream = url => {
+    if (url.hostname === 'normal.invalid' && url.pathname === '/v1/models') return json({ data: codexModels.map(id => ({ id })) });
+    if (url.hostname === 'astra.invalid' && url.pathname === '/v1/models') return json({ data: astraModels.map(id => ({ id })) });
+    if (url.hostname === 'ultra.invalid' && url.pathname === '/v1/models') return json({ data: ultraModels.map(id => ({ id })) });
+    throw new Error('offline fixture');
+  };
+
+  const normal = await create('codex', { name: 'Pro 500', baseUrl: 'https://normal.invalid/v1', model: 'gpt-6.2-sol', availableModels: ['gpt-6.2-sol'] });
+  const astraOnly = await create('codex', { name: 'Only astra', phuketGroupId: 155, baseUrl: 'https://astra.invalid/v1', model: 'gpt-6.2-astra', availableModels: ['gpt-6.2-astra'] });
+  const ultraFast = await create('codex', { name: 'Pro500 ultrafast', phuketGroupId: 153, baseUrl: 'https://ultra.invalid/v1', model: 'gpt-6.2-astra', availableModels: ['gpt-6.2-astra'] });
+  await activate(normal.id, true);
+  await api('fast-mode', 'PUT', {
+    config: { ...DEFAULT_GPT_FAST_CONFIG, ultraFastProviderId: ultraFast.id, astraOnlyProviderId: astraOnly.id, routeAstraToOnlyAstra: true, catalogSpeedVariants: true },
+    applyToCodex: true,
+  });
+  await proxyPort();
+  await api('proxy/takeover', 'POST', { appType: 'codex', enable: true });
+
+  const originalAuth = read(f.auth);
+  const originalToml = read(f.codex);
+  assert.equal((await api('proxy/status')).takeover.codex, true);
+  assert.ok(!read(f.catalog).includes('gpt-6.3-astra'));
+
+  // Upstream releases gpt-6.3-astra on dedicated Astra & UltraFast channels and gpt-6.3-sol on current channel.
+  codexModels = ['gpt-6.3-sol', 'gpt-6.2-sol'];
+  astraModels = ['gpt-6.3-astra', 'gpt-6.2-astra'];
+  ultraModels = ['gpt-6.3-astra', 'gpt-6.2-astra'];
+
+  const refreshed = await api('providers/refresh-models', 'POST', {});
+  assert.equal(refreshed.updatedCount, 3);
+  assert.deepEqual(refreshed.addedModels, ['gpt-6.3-astra', 'gpt-6.3-sol']);
+  assert.equal(read(f.auth), originalAuth);
+  assert.equal(read(f.codex), originalToml);
+  assert.equal((await api('proxy/status')).takeover.codex, true);
+
+  const catalogModels: any[] = JSON.parse(read(f.catalog)).models;
+  const slugs = catalogModels.map(m => m.slug);
+  assert.ok(slugs.includes('gpt-6.3-astra'));
+  assert.ok(slugs.includes('gpt-6.3-astra--fast'));
+  assert.ok(slugs.includes('gpt-6.3-astra--ultrafast'));
+  assert.ok(slugs.includes('gpt-6.3-sol'));
+  assert.ok(slugs.indexOf('gpt-6.3-astra') < slugs.indexOf('gpt-6.2-astra'));
+  const g63 = catalogModels.find(m => m.slug === 'gpt-6.3-astra');
+  assert.deepEqual(g63.supported_reasoning_levels.map((l: { effort: string }) => l.effort), ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
+});
+
+test('POST /api/providers/refresh-models handles offline errors gracefully and redacts all credentials', async () => {
+  const secretKey = 'sk-secret-refresh-leak-999999';
+  const sessionTok = 'eyJhbGciOiJIUzI1NiJ9.refresh-session-secret.sig';
+  runtime.db.setState('phuketSession', {
+    token: sessionTok,
+    account: { id: 1, email: 'u@example.test', username: 'u', role: 'user', status: 'active', balance: 1, frozen_balance: 0, total_recharged: 1, concurrency: 1, rpm_limit: 10, allowed_groups: null, created_at: new Date().toISOString() },
+  });
+  upstream = () => json({ error: { message: `Denied Bearer ${secretKey} and ${sessionTok}` } }, 401);
+
+  const p = await create('codex', {
+    name: 'Offline Provider',
+    baseUrl: 'https://offline.invalid/v1',
+    apiKey: secretKey,
+    phuketGroupId: 49,
+    model: 'gpt-6.2-astra',
+    availableModels: ['gpt-6.2-astra'],
+  });
+  const res = await api('providers/refresh-models', 'POST', {});
+  assert.equal(res.updatedCount, 0);
+  assert.deepEqual(res.addedModels, []);
+  assert.deepEqual(res.errors, [{ providerId: p.id, name: 'Offline Provider' }]);
+  assert.deepEqual(res.providers[0].availableModels, ['gpt-6.2-astra']);
+  assert.equal('apiKey' in res.providers[0], false);
+  const serialized = JSON.stringify(res);
+  assert.ok(!serialized.includes(secretKey));
+  assert.ok(!serialized.includes(sessionTok));
 });
 

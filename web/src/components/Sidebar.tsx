@@ -1,7 +1,6 @@
-import { BookOpen, CircleArrowUp, PanelLeft, Tag } from 'lucide-react';
+import { BookOpen, CircleArrowUp, Tag } from 'lucide-react';
 import { NAV } from '../lib/display';
 import { useStudio } from '../lib/studio';
-import logo from '../assets/switch.svg';
 
 export default function Sidebar({ version, tutorial }: { version: string; tutorial: () => void }) {
   const s = useStudio();
@@ -12,8 +11,19 @@ export default function Sidebar({ version, tutorial }: { version: string; tutori
   const ready = update?.status === 'downloaded';
   return (
     <aside className="sidebar">
-      <div className="brand"><img src={logo} width="32" height="32" alt="" /><b>Phuket Switch</b></div>
-      <div className="nav-label"><PanelLeft size={13} />工作台</div>
+      <div className="brand">
+        <span className="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="28" height="28" fill="none" focusable="false">
+            <path className="brand-glyph-primary" d="M7 12h17l-4-4M25 20H8l4 4" />
+            <path className="brand-glyph-secondary" d="M8 16h3m10 0h3" />
+          </svg>
+        </span>
+        <div className="brand-text">
+          <b>Phuket Switch</b>
+          <span className="brand-sub">Provider Workbench</span>
+        </div>
+      </div>
+      <div className="nav-label">工作台</div>
       <nav aria-label="主导航">
         {NAV.map(({ path, name, icon: Icon }) => (
           <a key={path} href={path} title={name} aria-label={name} aria-current={s.path === path ? 'page' : undefined}

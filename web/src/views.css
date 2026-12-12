@@ -124,9 +124,10 @@
   gap: 8px;
   align-items: center;
   padding: 12px;
-  background: var(--green-fill);
-  border: 1px solid color-mix(in srgb, var(--green) 22%, var(--border));
-  border-radius: 10px;
+  background: var(--soft);
+  border: 1px solid var(--strong-border);
+  border-left: 2px solid var(--status-live);
+  border-radius: var(--radius);
 }
 .issued > div {
   flex: 1 1 180px;
@@ -214,11 +215,11 @@
   display: grid;
   padding: 8px 10px;
   gap: 1px;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  background: var(--bg-card);
+  border: 1px solid var(--strong-border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
   color: var(--text);
-  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.09);
+  box-shadow: var(--shadow-sm);
   font-size: 11px;
 }
 .local-probes :is(th, td):nth-child(4),
@@ -280,7 +281,8 @@
   background: var(--soft);
 }
 .endpoint:hover {
-  color: var(--accent);
+  color: var(--text);
+  background: var(--hover);
 }
 .grouped-list {
   overflow: hidden;
@@ -442,13 +444,21 @@
   gap: 8px;
   padding: 8px 10px;
   text-align: left;
-  border-radius: 7px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
   color: var(--secondary);
   overflow-wrap: anywhere;
 }
+.prompt-list button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
 .prompt-list button.selected {
-  background: var(--accent-fill);
-  color: var(--accent);
+  background: var(--surface-active);
+  border-color: var(--surface-active-border);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--shadow);
 }
 .prompt-list code {
   display: block;

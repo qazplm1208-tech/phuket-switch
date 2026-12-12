@@ -1,13 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { APP_VERSION, classifyPhuketGroup, FALLBACK_PHUKET_GROUPS, PHUKET_BASE_URL } from '../shared/constants.js';
-import type { CreatePhuketKeyRequest, PhuketAccount, PhuketGroup, PhuketKeysPage, PhuketLoginRequest, PhuketUsageResponse, Provider, ProviderTestResult, UpdatePhuketKeyRequest } from '../shared/types.js';
+import { allowedGroupModels, APP_VERSION, classifyPhuketGroup, FALLBACK_PHUKET_GROUPS, isWorkbenchChatModel, PHUKET_BASE_URL, pickRecommendedModel, sortModelsNewestFirst } from '../shared/constants.js';
+import type { CreatePhuketKeyRequest, PhuketAccount, PhuketGroup, PhuketKeysPage, PhuketLoginRequest, PhuketUsageResponse, Provider, ProviderTestResult, RefreshProviderModelsError, UpdatePhuketKeyRequest, WorkbenchModelOption } from '../shared/types.js';
 import type { CreatePaymentOrderRequest, PaymentOrdersQuery, PaymentPageQuery, VerifyPaymentOrderRequest, RedeemRequest, RedeemResult } from '../shared/types.js';
 import type { PhuketSession, SwitchDb } from './db.js';
-import { ApiError, asNumber, bad, conflict, elapsed, isPhuketApiHost, isRecord, missing, normalizeLoginEmail, normalizeLoginPassword, normalizeLoginToken, now, own, redactRecognizable, stripV1, stripV1Beta, upstreamError, withPhuketResponsesIdentity } from './common.js';
+import { ApiError, asNumber, bad, conflict, elapsed, httpBase, isPhuketApiHost, isRecord, missing, normalizeLoginEmail, normalizeLoginPassword, normalizeLoginToken, now, own, redactRecognizable, stripV1, stripV1Beta, upstreamError, withPhuketResponsesIdentity } from './common.js';
 import { checkStatus, fetchJson, fetchJsonResponse, type Fetch } from './httpClient.js';
 import { checkInference, diagnosticPrompt } from './diagnosticTransport.js';
-import { isWorkbenchChatModel } from '../shared/constants.js';
-import type { WorkbenchModelOption } from '../shared/types.js';
+import { parseVirtualSpeedModel } from './fastMode.js';
 import * as view from './phuketViews.js';
 
 type Credentials = Omit<PhuketSession, 'account'>;
@@ -47,6 +46,21 @@ export function timezoneURL(route: string, query: Record<string, string> = {}, b
 }
 export function providerHeaders(p: Provider): Record<string, string> {
   return { Authorization: `Bearer ${p.apiKey}`, ...(URL.parse(p.baseUrl)?.origin === PHUKET_BASE_URL ? { 'user-agent': userAgent } : {}), ...(p.protocol === 'gemini-native' ? { 'x-goog-api-key': p.apiKey } : p.protocol === 'anthropic-messages' ? { 'x-api-key': p.apiKey } : {}) };
+}
+const REFRESH_CONCURRENCY = 4;
+const REFRESH_TIMEOUT_MS = 8_000;
+async function mapConcurrent<T, R>(items: readonly T[], limit: number, worker: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const count = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(Array.from({ length: count }, async () => {
+    for (;;) {
+      const index = next++;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index]);
+    }
+  }));
+  return results;
 }
 function scrubAuthError(error: unknown, ...values: string[]) {
   if (!(error instanceof ApiError)) return error;
@@ -123,9 +137,9 @@ export class PhuketClient {
       }
     }
   }
-  private async request(route: string, token: string | null, method: string, body?: unknown, query?: Record<string, string>, tz = true, retryAgreement = true, managed = true): Promise<unknown> {
+  private async request(route: string, token: string | null, method: string, body?: unknown, query?: Record<string, string>, tz = true, retryAgreement = true, managed = true, signal?: AbortSignal): Promise<unknown> {
     const url = tz ? timezoneURL(route, query, this.base) : new URL(`/api/v1/${route}`, this.base);
-    const send = (access: string | null) => fetchJson(url, { method, headers: { ...auth(access), ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined }, this.send);
+    const send = (access: string | null) => fetchJson(url, { method, headers: { ...auth(access), ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined, ...(signal ? { signal } : {}) }, this.send);
     return this.withSession(token, async access => {
       try { return await send(access); }
       catch (error) {
@@ -136,8 +150,8 @@ export class PhuketClient {
       }
     }, managed);
   }
-  private async call(route: string, token: string | null, method = 'GET', body?: unknown, query?: Record<string, string>, tz = true) {
-    return unwrap(await this.request(route, token, method, body, query, tz));
+  private async call(route: string, token: string | null, method = 'GET', body?: unknown, query?: Record<string, string>, tz = true, signal?: AbortSignal) {
+    return unwrap(await this.request(route, token, method, body, query, tz, true, true, signal));
   }
   private async paymentCall(route: string, token: string, method = 'GET', body?: unknown, query?: Record<string, string>) {
     const envelope = await this.request(route, token, method, body, query, method === 'GET');
@@ -230,10 +244,15 @@ export class PhuketClient {
     if (current) this.db.setState('phuketSession', { ...current, account });
     return account;
   }
-  async getMergedGroups(token: string | null): Promise<PhuketGroup[]> {
+  async getMergedGroups(token: string | null, timeoutMs?: number): Promise<PhuketGroup[]> {
     // Never reinterpret an inference credential as an account token, including in public mode.
     if (token && /^sk-/i.test(token)) token = null;
-    const [plaza, available, rates] = await Promise.allSettled([this.call('model-plaza', token), token ? this.call('groups/available', token) : [], token ? this.call('groups/rates', token) : {}]);
+    const signal = timeoutMs !== undefined ? AbortSignal.timeout(timeoutMs) : undefined;
+    const [plaza, available, rates] = await Promise.allSettled([
+      this.call('model-plaza', token, 'GET', undefined, undefined, true, signal),
+      token ? this.call('groups/available', token, 'GET', undefined, undefined, true, signal) : [],
+      token ? this.call('groups/rates', token, 'GET', undefined, undefined, true, signal) : {},
+    ]);
     if (available.status === 'rejected') throw available.reason;
     if (plaza.status === 'rejected' && !token) return structuredClone(FALLBACK_PHUKET_GROUPS);
     const merged = new Map<number, Record<string, any>>();
@@ -346,18 +365,83 @@ export class PhuketClient {
   }
   async getChannelMonitors(token: string | null) { return view.monitors(await this.call('channel-monitors', token)); }
   async getChannelMonitorStatus(token: string | null, id: number) { return view.monitorDetail(await this.call(`channel-monitors/${id}/status`, token)); }
-  async testProvider(p: Provider): Promise<ProviderTestResult> {
-    const start = performance.now();
+  async discoverProviderModels(p: Provider, timeoutMs?: number): Promise<string[]> {
     const headers = providerHeaders(p), base = p.protocol === 'gemini-native' ? stripV1Beta(p.baseUrl) : stripV1(p.baseUrl);
-    const discover = async () => {
-      const get = (path: string) => fetchJson(`${base}${path}`, { headers }, this.send);
-      if (p.protocol !== 'gemini-native') return get('/v1/models');
-      try { return await get('/v1beta/models'); }
-      catch (e) { if (!(e instanceof ApiError) || ![404, 405].includes(e.status)) throw e; return get('/v1/models'); }
-    };
-    const [model, usage] = await Promise.allSettled([discover(), fetchJson(new URL('/v1/usage', p.baseUrl), { headers }, this.send)]);
-    const names = model.status === 'fulfilled' ? view.rows(unwrap(model.value), 'models').map(r => r.id ?? r.name).filter((v): v is string => typeof v === 'string') : [];
-    const models = p.protocol === 'gemini-native' ? names.map(name => name.replace(/^models\//, '')) : names;
+    const signal = timeoutMs !== undefined ? AbortSignal.timeout(timeoutMs) : undefined;
+    const get = (route: string) => fetchJson(`${base}${route}`, { headers, ...(signal ? { signal } : {}) }, this.send);
+    let payload: unknown;
+    if (p.protocol !== 'gemini-native') {
+      payload = await get('/v1/models');
+    } else {
+      try { payload = await get('/v1beta/models'); }
+      catch (e) { if (!(e instanceof ApiError) || ![404, 405].includes(e.status)) throw e; payload = await get('/v1/models'); }
+    }
+    return view.rows(unwrap(payload), 'models')
+      .map(r => r.id ?? r.name)
+      .filter((v): v is string => typeof v === 'string')
+      .map(v => (p.protocol === 'gemini-native' ? v.trim().replace(/^models\//, '') : v.trim()))
+      .filter(v => !!v && v.length <= 256 && !/[\r\n\0]/.test(v));
+  }
+  async refreshProviderModels(options: { providerId?: string } = {}): Promise<{ updatedIds: Set<string>; addedModels: string[]; errors: RefreshProviderModelsError[] }> {
+    const targets = options.providerId !== undefined
+      ? [this.db.provider(options.providerId)]
+      : this.db.providers().filter(p => httpBase(p.baseUrl) && !!p.apiKey.trim());
+    if (!targets.length) return { updatedIds: new Set<string>(), addedModels: [], errors: [] };
+
+    const groupsById = new Map<number, PhuketGroup>();
+    if (targets.some(p => p.phuketGroupId != null)) {
+      const token = this.db.state('phuketSession')?.token ?? null;
+      const groups = await this.getMergedGroups(token, REFRESH_TIMEOUT_MS).catch(() => [] as PhuketGroup[]);
+      for (const g of groups) groupsById.set(g.id, g);
+    }
+
+    const outcomes = await mapConcurrent(targets, REFRESH_CONCURRENCY, async p => {
+      const groupModels = p.phuketGroupId != null ? allowedGroupModels(groupsById.get(p.phuketGroupId)) : [];
+      if (!httpBase(p.baseUrl) || !p.apiKey.trim()) {
+        return { provider: p, ok: groupModels.length > 0, discovered: groupModels };
+      }
+      try {
+        const probed = await this.discoverProviderModels(p, REFRESH_TIMEOUT_MS);
+        return { provider: p, ok: true, discovered: [...probed, ...groupModels] };
+      } catch {
+        return { provider: p, ok: groupModels.length > 0, discovered: groupModels };
+      }
+    });
+
+    const updatedIds = new Set<string>(), addedModels = new Set<string>(), errors: RefreshProviderModelsError[] = [];
+    for (const { provider: initial, ok, discovered } of outcomes) {
+      if (!ok) {
+        errors.push({ providerId: initial.id, name: initial.name });
+        continue;
+      }
+      const cleanDiscovered = discovered.filter(m => !parseVirtualSpeedModel(m).forcedMode);
+      if (!cleanDiscovered.length) continue;
+      const current = this.db.providers().find(row => row.id === initial.id);
+      if (!current) continue;
+      const currentModel = current.model?.trim() || undefined;
+      const prevAvailable = current.availableModels ?? [];
+      const prevKnown = new Set([currentModel, ...prevAvailable].filter((m): m is string => !!m));
+      const nextAvailable = sortModelsNewestFirst([...cleanDiscovered, ...(currentModel ? [currentModel] : [])]);
+      const listChanged = prevAvailable.length !== nextAvailable.length || prevAvailable.some((m, i) => m !== nextAvailable[i]);
+      const nextModel = !currentModel ? pickRecommendedModel(nextAvailable, current.protocol) : undefined;
+      const modelChanged = !!nextModel && nextModel !== current.model;
+      if (!listChanged && !modelChanged) continue;
+      this.db.updateProvider(current.id, {
+        ...(listChanged ? { availableModels: nextAvailable } : {}),
+        ...(modelChanged ? { model: nextModel } : {}),
+      });
+      updatedIds.add(current.id);
+      for (const model of nextAvailable) if (!prevKnown.has(model)) addedModels.add(model);
+    }
+    return { updatedIds, addedModels: sortModelsNewestFirst([...addedModels]), errors };
+  }
+  async testProvider(p: Provider): Promise<ProviderTestResult> {
+    const start = performance.now(), headers = providerHeaders(p);
+    const [model, usage] = await Promise.allSettled([
+      this.discoverProviderModels(p),
+      fetchJson(new URL('/v1/usage', p.baseUrl), { headers }, this.send),
+    ]);
+    const models = model.status === 'fulfilled' ? model.value : [];
     const latencyMs = elapsed(start), testedAt = now(), modelsOk = model.status === 'fulfilled', usageOk = usage.status === 'fulfilled' && isRecord(unwrap(usage.value));
     const ok = modelsOk; // Some otherwise functional OpenAI-compatible servers have no /usage endpoint.
     this.db.updateProvider(p.id, { lastLatencyMs: latencyMs, lastTestedAt: testedAt, lastTestOk: ok, ...(modelsOk ? { availableModels: models } : {}) });

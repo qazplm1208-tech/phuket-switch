@@ -13,6 +13,20 @@ export default defineConfig({
     port: 5173,
     proxy: { '/api': 'http://127.0.0.1:15720' },
   },
-  build: { outDir: '../dist/web', emptyOutDir: true },
+  build: {
+    outDir: '../dist/web',
+    emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        // Keep individual chunks below esbuild's 1 MiB temp-file threshold on Windows.
+        manualChunks(id) {
+          const normalized = id.replace(/\\/g, '/');
+          if (/\/node_modules\/(?:d3-|victory-vendor|@reduxjs|redux|immer|reselect|es-toolkit|decimal\.js-light|recharts-scale)/.test(normalized)) {
+            return 'vendor-charts-deps';
+          }
+        },
+      },
+    },
+  },
   resolve: { alias: { '@shared': path.resolve(__dirname, 'shared') } },
 });

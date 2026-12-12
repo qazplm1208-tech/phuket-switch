@@ -102,9 +102,9 @@ async function testWindow({ app, dialog, shell, Tray }) {
   await until(() => run('maxEvents.length === 2'), 'maximize and unmaximize events');
   assert.deepEqual(await run('off(); maxEvents'), [true, false]);
   await run("phuketDesktop.setTheme('dark')");
-  assert.equal(win.getBackgroundColor().toLowerCase(), '#121316');
+  assert.equal(win.getBackgroundColor().toLowerCase(), '#09090b');
   await run("phuketDesktop.setTheme('light')");
-  assert.equal(win.getBackgroundColor().toLowerCase(), '#f7f8fa');
+  assert.equal(win.getBackgroundColor().toLowerCase(), '#fafafa');
   let external = null;
   shell.openExternal = async (href) => { external = href; }; // Do not launch a real browser.
   await assert.rejects(run("phuketDesktop.openExternal('file:///invalid')"), /HTTP\(S\)/);

@@ -1,5 +1,13 @@
 # Phuket Switch
 
+## 1.4.5
+
+- **全新极简黑白灰单色工作台（Vercel / Raycast 质感）**：与 Phuket Agent v2.0.1 统一视觉语言，全面去除亮/暗双主题中的钴蓝主色块、复选框高亮与彩色底偏；深色采用纯炭黑画布（`#09090B`）+ 纯白高对比主按钮，浅色采用纯白/微灰画布（`#FAFAFA`）+ 纯黑主按钮，图表与徽章同步收敛为纯单色层级，仅保留 6px 语义状态点，并更新 Electron 窗口启动背景消除启动闪色。
+- **启动自动刷新模型列表与弹窗一键刷新**：每次打开应用自动在后台静默拉取各供应商实时模型（合并 PhuketAI 分组目录与 `/v1/models` / `/v1beta/models`），按版本倒序排序（自动识别 `gpt-6.3-astra` 等新模型置顶且不覆盖已选默认模型）；当当前 Codex 或 `Only astra` / `Pro500 ultrafast` 通道模型更新时，自动同步刷新 Codex 模型目录。编辑供应商弹窗内新增「刷新模型」按钮支持随时手动刷新。
+- **支持 `persistent`（持久思考）档位与多模态音频/大载荷转发**：Codex 目录生成为 GPT-6+ / Astra 系列（含 `gpt-6.3-astra`）统一补齐 `low / medium / high / xhigh / max / ultra / persistent` 全部 7 档思考深度，并在 `input_modalities` 中补齐 `audio`（输出 `['text', 'image', 'audio']`，不写入 Codex 不支持的 `video`）；本地代理 HTTP JSON 请求体与 WebSocket 单消息上限同步提升至 64 MB，保障大体积多模态音频/媒体请求不触发 413/1009。
+
+---
+
 ## 1.4.4
 
 - **默认启用 OpenAI Responses WebSocket 长连接**：本地代理通过零依赖的 RFC 6455 服务端与客户端处理 `/v1/responses` 和 `/deepseek-harness/v1/responses` 升级，按供应商复用上游连接，沿用物理网卡直连桥、系统代理、Fast / UltraFast / Only Astra 分流、跨协议翻译与故障转移。Codex 空输入预热在本地完成，带输入的预热透传以保留上下文与缓存。上游不支持 WebSocket 或在返回本轮首个事件前断开时，自动回退 HTTP SSE。

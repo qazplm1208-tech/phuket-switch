@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_PROXY_SETTINGS, isUltraFastGroup, sortModelsNewestFirst } from '../shared/constants.js';
+import { DEFAULT_PROXY_SETTINGS, isAstraModel, isUltraFastGroup, sortModelsNewestFirst } from '../shared/constants.js';
 import { dshPlan, readDshState, dshEndpoint } from './dshConfig.js';
 import { redactDshYaml } from './dshYaml.js';
 import { googleCliPlan, readGoogleCliState, redactEnvFile } from './geminiConfig.js';
@@ -25,26 +25,58 @@ const nativeSpeedTiers = {
   ],
   default_service_tier: null,
 };
-const reasoningLevels = () => ['low', 'medium', 'high'].map(effort => ({ effort, description: effort }));
+const standardReasoningLevels: readonly { effort: string; description: string }[] = [
+  { effort: 'low', description: 'low' },
+  { effort: 'medium', description: 'medium' },
+  { effort: 'high', description: 'high' },
+];
+const extendedReasoningLevels: readonly { effort: string; description: string }[] = [
+  { effort: 'low', description: 'Fast responses with lighter reasoning' },
+  { effort: 'medium', description: 'Balances speed and reasoning depth for everyday tasks' },
+  { effort: 'high', description: 'Greater reasoning depth for complex problems' },
+  { effort: 'xhigh', description: 'Extra high reasoning depth for complex problems' },
+  { effort: 'max', description: 'Maximum reasoning depth for the hardest problems' },
+  { effort: 'ultra', description: 'Ultra reasoning depth' },
+  { effort: 'persistent', description: 'Persistent extended reasoning depth for the most demanding tasks' },
+];
+const isExtendedReasoningModel = (slug: string) =>
+  !/image/i.test(slug) && (/^gpt-(?:[6-9]|\d{2,})(?:\.\d+)?(?:-|$)/i.test(slug) || isAstraModel(slug));
+const reasoningLevels = (slug = '') =>
+  (isExtendedReasoningModel(slug) ? extendedReasoningLevels : standardReasoningLevels).map(level => ({ ...level }));
+function mergeReasoningLevels(slug: string, existing: { effort: string; description: string }[]) {
+  if (!isExtendedReasoningModel(slug)) return existing;
+  const byEffort = new Map<string, { effort: string; description: string }>();
+  for (const level of existing) if (!byEffort.has(level.effort)) byEffort.set(level.effort, level);
+  const canonical = extendedReasoningLevels.map(def => byEffort.get(def.effort) ?? { ...def });
+  const extras = existing.filter(level => !extendedReasoningLevels.some(def => def.effort === level.effort));
+  return [...canonical, ...extras];
+}
+function mergeInputModalities(slug: string, existing: string[]) {
+  const merged = [...new Set(existing.filter(m => m !== 'video'))];
+  if (isExtendedReasoningModel(slug) && !merged.includes('audio')) merged.push('audio');
+  return merged;
+}
 const catalogEntry = (slug: string, priority: number, opts: CatalogEntryOptions = {}): CatalogEntry => ({
   slug, display_name: slug, description: slug, priority, visibility: 'list', supported_in_api: true, shell_type: 'shell_command',
-  default_reasoning_level: 'high', supported_reasoning_levels: reasoningLevels(), base_instructions: baseInstructions,
+  default_reasoning_level: 'high', supported_reasoning_levels: reasoningLevels(slug), base_instructions: baseInstructions,
   supports_reasoning_summaries: true, default_reasoning_summary: 'none', support_verbosity: false,
   truncation_policy: { mode: 'bytes', limit: 10000 }, supports_parallel_tool_calls: false, experimental_supported_tools: [],
-  input_modalities: opts.inputModalities ?? ['text', 'image'], context_window: opts.contextWindow ?? 272000,
+  input_modalities: opts.inputModalities ?? (isExtendedReasoningModel(slug) ? ['text', 'image', 'audio'] : ['text', 'image']), context_window: opts.contextWindow ?? 272000,
   max_context_window: opts.contextWindow ?? 272000, effective_context_window_percent: 95,
   supports_image_detail_original: false, supports_search_tool: false, additional_speed_tiers: [], service_tiers: [],
   availability_nux: null, upgrade: null,
 });
 function normalizeCatalogEntry(entry: unknown, index: number, priority?: number): CatalogEntry {
   const source = isRecord(entry) ? entry : {};
-  const fallback = catalogEntry(typeof source.slug === 'string' ? source.slug : typeof source.id === 'string' ? source.id : `model-${index}`, priority ?? index);
+  const slug = typeof source.slug === 'string' ? source.slug : typeof source.id === 'string' ? source.id : `model-${index}`;
+  const fallback = catalogEntry(slug, priority ?? index);
   const strings = (value: unknown, defaultValue: string) => typeof value === 'string' ? value : defaultValue;
   const finiteNumber = (value: unknown, defaultValue: number) => typeof value === 'number' && Number.isFinite(value) ? value : defaultValue;
   const stringArray = (value: unknown, defaultValue: string[]) => Array.isArray(value) && value.every(v => typeof v === 'string') ? value : defaultValue;
-  const reasoning = Array.isArray(source.supported_reasoning_levels) && source.supported_reasoning_levels.every(isRecord)
+  const rawReasoning = Array.isArray(source.supported_reasoning_levels) && source.supported_reasoning_levels.every(isRecord)
     && source.supported_reasoning_levels.every(v => typeof v.effort === 'string' && typeof v.description === 'string')
-    ? source.supported_reasoning_levels : fallback.supported_reasoning_levels;
+    ? source.supported_reasoning_levels as { effort: string; description: string }[] : null;
+  const reasoning = rawReasoning ? mergeReasoningLevels(slug, rawReasoning) : fallback.supported_reasoning_levels;
   const truncation = isRecord(source.truncation_policy) && typeof source.truncation_policy.mode === 'string'
     && typeof source.truncation_policy.limit === 'number' && Number.isFinite(source.truncation_policy.limit)
     ? source.truncation_policy : fallback.truncation_policy;
@@ -60,7 +92,7 @@ function normalizeCatalogEntry(entry: unknown, index: number, priority?: number)
     support_verbosity: typeof source.support_verbosity === 'boolean' ? source.support_verbosity : fallback.support_verbosity,
     truncation_policy: truncation, supports_parallel_tool_calls: typeof source.supports_parallel_tool_calls === 'boolean' ? source.supports_parallel_tool_calls : fallback.supports_parallel_tool_calls,
     experimental_supported_tools: stringArray(source.experimental_supported_tools, fallback.experimental_supported_tools),
-    input_modalities: stringArray(source.input_modalities, fallback.input_modalities), context_window: finiteNumber(source.context_window, fallback.context_window),
+    input_modalities: mergeInputModalities(slug, stringArray(source.input_modalities, fallback.input_modalities)), context_window: finiteNumber(source.context_window, fallback.context_window),
     max_context_window: finiteNumber(source.max_context_window, source.context_window && typeof source.context_window === 'number' ? source.context_window : fallback.max_context_window),
     effective_context_window_percent: finiteNumber(source.effective_context_window_percent, fallback.effective_context_window_percent),
     supports_image_detail_original: typeof source.supports_image_detail_original === 'boolean' ? source.supports_image_detail_original : fallback.supports_image_detail_original,
@@ -182,6 +214,43 @@ function writeCatalogRoutes(db: SwitchDb, includeRoutedModels: boolean): SystemA
 }
 export const syncCodexCatalog = (db: SwitchDb) => writeCatalogRoutes(db, true);
 export const clearCodexCatalogRoutes = (db: SwitchDb) => writeCatalogRoutes(db, false);
+export function isCodexCatalogManaged(): boolean {
+  const f = cliPaths();
+  if (fs.existsSync(f.catalog)) return true;
+  const text = textFile(f.codex);
+  if (text === null) return false;
+  try {
+    return parseToml(text).model_catalog_json === path.basename(f.catalog);
+  } catch {
+    return false;
+  }
+}
+export function refreshCodexCatalog(db: SwitchDb): SystemApplyResult {
+  const p = db.current('codex');
+  if (!p || !isCodexCatalogManaged()) return notApplied();
+  const takeover = db.state('proxyTakeover').codex;
+  const includeRoutedModels = takeover && db.state('codexIncludeRoutedModels');
+  const routes = db.state('modelRoutes');
+  const fast = p.codexFastConfig ?? db.state('fastMode');
+  const { ultraFastProvider, astraOnlyProvider } = dedicatedProviders(db, p, fast);
+  const upstream = !takeover && effectiveSpeedMode(fast) === 'ultrafast' ? ultraFastProvider ?? p : p;
+  const content = catalog(upstream, fast, routes, {
+    includeRoutedModels,
+    includeSpeedVariants: takeover && fast.catalogSpeedVariants !== false,
+    ultraFastProvider,
+    astraOnlyProvider: takeover ? astraOnlyProvider : undefined,
+    previousRouteSlugs: db.state('codexCatalogRouteSlugs'),
+  });
+  return commitFiles(db, 'codex', 'Refresh Codex model catalog', new Map([[cliPaths().catalog, content]]), { createBackup: false });
+}
+export function refreshCodexCatalogIfAffected(db: SwitchDb, updatedProviderIds: ReadonlySet<string>): SystemApplyResult {
+  const current = db.current('codex');
+  if (!current || !updatedProviderIds.size) return notApplied();
+  const fast = current.codexFastConfig ?? db.state('fastMode');
+  const { ultraFastProvider, astraOnlyProvider } = dedicatedProviders(db, current, fast);
+  const affected = [current.id, ultraFastProvider?.id, astraOnlyProvider?.id].some(id => !!id && updatedProviderIds.has(id));
+  return affected ? refreshCodexCatalog(db) : notApplied();
+}
 function hasInteractiveAuth(doc: Record<string, any>) {
   return doc.auth_mode === 'chatgpt' || doc.auth_mode === 'personal_access_token' || isRecord(doc.tokens) || typeof doc.access_token === 'string';
 }

@@ -65,7 +65,7 @@ export class ProxyServer {
     };
     app.use(IMAGE_ROUTES, express.json({ limit: '64mb' }), express.raw({ type: 'multipart/form-data', limit: '64mb' }));
     app.post(IMAGE_ROUTES, (req, res) => { this.count++; return track(forwardImage(this.db, req, res)); });
-    app.use(express.json({ limit: '16mb' }));
+    app.use(express.json({ limit: '64mb' }));
     const handler = (req: Request, res: LocalResponse) => track(this.forward(req, res));
     const posts = ['/v1/messages', '/v1/messages/count_tokens', '/v1/responses', '/v1/chat/completions'];
     app.post([...posts, ...posts.map(path => `/deepseek-harness${path}`), '/claude-desktop/v1/messages', '/claude-desktop/v1/messages/count_tokens'], handler);

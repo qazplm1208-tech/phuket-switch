@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react';
+import { RefreshCw } from 'lucide-react';
 import type {
   AppType,
   ClaudeModelMap,
@@ -94,6 +95,8 @@ export default function ProviderFormModal({
   const [modelOverride, setModel] = useState<string | undefined>(p?.model || undefined);
   const [customModel, setCustomModel] = useState(false);
   const [customNames, setCustomNames] = useState<string[]>([]);
+  const [discoveredModels, setDiscoveredModels] = useState<string[]>([]);
+  const [refreshingModels, setRefreshingModels] = useState(false);
   const [newName, setNewName] = useState('');
   const [mapOverrides, setMapping] = useState<ClaudeModelMap>(() =>
     Object.fromEntries(Object.entries(p?.claudeModelMap ?? {}).filter(([, value]) => value?.trim())),
@@ -105,7 +108,7 @@ export default function ProviderFormModal({
   const model = modelOverride ?? pickRecommendedModel(candidates, protocol) ?? '';
   const mapping = { ...(isClaude(app) ? buildSuggestedClaudeMap(candidates) : {}), ...mapOverrides };
   const modelChoices = sortModelsNewestFirst([
-    ...groupModels, ...(p?.availableModels ?? []), ...models, ...customNames, model, ...Object.values(mapping),
+    ...groupModels, ...(p?.availableModels ?? []), ...discoveredModels, ...models, ...customNames, model, ...Object.values(mapping),
   ]);
   const options = modelChoices.map(m => <option key={m} value={m}>{m}</option>);
   function fillClaude() {
@@ -131,6 +134,7 @@ export default function ProviderFormModal({
     setModel(undefined);
     setCustomModel(false);
     setCustomNames([]);
+    setDiscoveredModels([]);
     setNewName('');
     setMapping({});
     const a = g && !g.supportedAppTypes.includes(app) ? groupApp(g) : app;
@@ -139,9 +143,69 @@ export default function ProviderFormModal({
     setApp(a);
     setName(g.name);
   }
+  async function refreshModels() {
+    if (busy || refreshingModels) return;
+    setRefreshingModels(true);
+    setError('');
+    try {
+      const probeSavedProvider = !!p && (gid == null || gid === p.phuketGroupId);
+      if (probeSavedProvider) {
+        const [res, liveCatalog] = await Promise.all([
+          api.refreshProviderModels({ providerId: p.id }),
+          gid != null ? api.groups().catch(() => null) : Promise.resolve(null),
+        ]);
+        if (liveCatalog) catalog.replace(liveCatalog);
+        const liveGroupModels = liveCatalog
+          ? allowedGroupModels(liveCatalog.groups.find((g) => g.id === gid))
+          : [];
+        const refreshed = res.providers.find((item) => item.id === p.id);
+        const nextDiscovered = sortModelsNewestFirst([
+          ...(refreshed?.availableModels ?? []),
+          ...liveGroupModels,
+        ]);
+        if (nextDiscovered.length > 0) {
+          setDiscoveredModels((prev) => sortModelsNewestFirst([...prev, ...nextDiscovered]));
+          setModels(sortModelsNewestFirst([...models, ...nextDiscovered]));
+          if (!modelOverride && refreshed?.model) setModel(refreshed.model);
+        }
+        if (res.updatedCount > 0) s.refreshProviders();
+        if (res.errors.length > 0 && !liveGroupModels.length) {
+          notify('刷新模型失败', '未能从远端获取最新模型列表，请检查网络或端点配置。', true);
+        } else if (res.addedModels.length > 0) {
+          const preview = res.addedModels.slice(0, 3).join('、');
+          const suffix = res.addedModels.length > 3 ? ` 等 ${res.addedModels.length} 个模型` : '';
+          notify('模型列表已刷新', `新增 ${preview}${suffix}`);
+        } else {
+          notify('模型列表已是最新', `当前共 ${nextDiscovered.length || models.length} 个可用模型`);
+        }
+      } else if (chosen) {
+        const liveCatalog = await api.groups();
+        catalog.replace(liveCatalog);
+        const liveGroup = liveCatalog.groups.find((g) => g.id === chosen.id);
+        const liveModels = sortModelsNewestFirst(allowedGroupModels(liveGroup));
+        const prevSet = new Set(models);
+        const added = liveModels.filter((m) => !prevSet.has(m));
+        if (liveModels.length > 0) {
+          setDiscoveredModels((prev) => sortModelsNewestFirst([...prev, ...liveModels]));
+          setModels(sortModelsNewestFirst([...models, ...liveModels]));
+        }
+        if (added.length > 0) {
+          const preview = added.slice(0, 3).join('、');
+          const suffix = added.length > 3 ? ` 等 ${added.length} 个模型` : '';
+          notify('模型列表已刷新', `新增 ${preview}${suffix}`);
+        } else {
+          notify('模型列表已是最新', `当前共 ${liveModels.length || models.length} 个可用模型`);
+        }
+      }
+    } catch (e) {
+      notify('刷新模型失败', messageOf(e), true);
+    } finally {
+      setRefreshingModels(false);
+    }
+  }
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (busy || keyMode === 'pending') return;
+    if (busy || refreshingModels || keyMode === 'pending') return;
     setError('');
     const key = keyMode === 'manual' ? String(new FormData(e.currentTarget).get('secret') ?? '').trim() : '';
     if (!name.trim() || (requireSecret && !key)) {
@@ -358,7 +422,12 @@ export default function ProviderFormModal({
         )}
         <section className="model-section">
           <div className="model-heading"><b>可用模型</b><small>已包含 {models.length} 个模型</small>
-            {chosen && <Btn kind="ghost" disabled={!groupModels.length} onClick={() => setModels(sortModelsNewestFirst([...models, ...groupModels]))}>全选分组全部模型</Btn>}
+            {(p || chosen) && (
+              <Btn kind="ghost" icon={RefreshCw} busy={refreshingModels} disabled={busy || refreshingModels} onClick={refreshModels}>
+                刷新模型
+              </Btn>
+            )}
+            {chosen && <Btn kind="ghost" disabled={busy || refreshingModels || !groupModels.length} onClick={() => setModels(sortModelsNewestFirst([...models, ...groupModels]))}>全选分组全部模型</Btn>}
           </div>
           <div className="model-checklist">
             {modelChoices.map(m => <label className="check model-chip" key={m}>
@@ -416,7 +485,7 @@ export default function ProviderFormModal({
           <Btn onClick={close} disabled={busy}>
             取消
           </Btn>
-          <Btn kind="primary" type="submit" busy={busy} disabled={keyMode === 'pending'}>
+          <Btn kind="primary" type="submit" busy={busy} disabled={refreshingModels || keyMode === 'pending'}>
             保存配置
           </Btn>
         </footer>

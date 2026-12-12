@@ -33,6 +33,7 @@ async function send<R extends Route>(
     path.startsWith('/api/lab/')
       ? 600_000
       : path === '/api/fast-mode/setup-ultrafast' || path === '/api/fast-mode/setup-astra-only' ||
+        path === '/api/providers/refresh-models' ||
         path === '/api/phuket/login' || path.endsWith('/connection') || path.endsWith('/test') || path.endsWith('/probe-local')
         ? 180_000
         : 45_000,
@@ -78,6 +79,8 @@ export const api = {
   overview: (s?: AbortSignal) => send('GET /api/overview', undefined, {}, s),
   providers: (appType?: AppType, s?: AbortSignal) => send('GET /api/providers', { appType }, {}, s),
   createProvider: (body: Input<'POST /api/providers'>) => send('POST /api/providers', body),
+  refreshProviderModels: (body: Input<'POST /api/providers/refresh-models'> = {}, s?: AbortSignal) =>
+    send('POST /api/providers/refresh-models', body, {}, s),
   updateProvider: (id: string, body: Input<'PUT /api/providers/:id'>) =>
     send('PUT /api/providers/:id', body, { id }),
   deleteProvider: (id: string) => send('DELETE /api/providers/:id', undefined, { id }),

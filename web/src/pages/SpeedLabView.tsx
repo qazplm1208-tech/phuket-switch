@@ -46,7 +46,7 @@ function Comparison({ r }: { r: SpeedCompareResult }) {
               标准
             </span>
             <span>
-              <i className="dot amber" />
+              <i className="dot idle" />
               Fast
             </span>
           </div>

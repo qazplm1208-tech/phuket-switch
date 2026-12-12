@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, session, shell, Tray } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, session, shell, Tray } from 'electron';
 import path from 'node:path';
 import { ensureBackend, parseResolvedProxy, request, selectUiURL, stopOwnedBackend, webURL } from './backend.mjs';
 import { createTray } from './tray.mjs';
@@ -52,7 +52,7 @@ function registerIPC() {
   });
   handle('window:close', (win) => win.close());
   handle('window:isMaximized', (win) => win.isMaximized());
-  handle('window:setTheme', (win, theme) => win.setBackgroundColor(theme === 'dark' ? '#121316' : '#F7F8FA'));
+  handle('window:setTheme', (win, theme) => win.setBackgroundColor(theme === 'dark' ? '#09090B' : '#FAFAFA'));
   handle('app:openExternal', (_win, value) => {
     const url = webURL(value);
     if (!url) throw new Error('Only HTTP(S) URLs are allowed');
@@ -71,7 +71,7 @@ function registerIPC() {
 function createWindow() {
   const win = new BrowserWindow({
     title: 'Phuket Switch', width: 1140, height: 760, minWidth: 920, minHeight: 620,
-    backgroundColor: '#F7F8FA', show: false,
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#09090B' : '#FAFAFA', show: false,
     ...(isMac ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 14, y: 15 } }
       : { frame: false, autoHideMenuBar: true, icon: iconPath }),
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: false },

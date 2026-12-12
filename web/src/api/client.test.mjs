@@ -24,6 +24,7 @@ test('transport encodes path segments, preserves wire names and omits NoBody', a
   await api.providers();
   await api.activateProvider('id/#?%', { applyToSystem: false });
   await api.updateProvider('existing', { name: 'edited' });
+  await api.refreshProviderModels({ providerId: 'existing' });
   await api.probeLocal({ providerId: 'existing' });
   assert.equal(await api.deleteMcp('codex', 'example/name'), undefined);
   assert.deepEqual(
@@ -34,12 +35,14 @@ test('transport encodes path segments, preserves wire names and omits NoBody', a
       '/api/providers',
       '/api/providers/id%2F%23%3F%25/activate',
       '/api/providers/existing',
+      '/api/providers/refresh-models',
       '/api/monitors/probe-local',
       '/api/extensions/mcp/codex/example%2Fname',
     ],
   );
   assert.deepEqual(JSON.parse(seen[4].body), { name: 'edited' });
   assert.deepEqual(JSON.parse(seen[5].body), { providerId: 'existing' });
+  assert.deepEqual(JSON.parse(seen[6].body), { providerId: 'existing' });
   assert.equal(seen[0].body, undefined);
   assert.equal(seen.at(-1).body, undefined);
   assert.ok(seen.every((v) => !new Headers(v.headers).has('Authorization')));

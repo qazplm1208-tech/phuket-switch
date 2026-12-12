@@ -111,6 +111,21 @@ function useStudioState() {
       }),
     [fastResource.reload, prefs.reload, proxyResource.reload, overview.reload, openUpdates],
   );
+  const startupModelRefresh = useRef(false);
+  useEffect(() => {
+    if (startupModelRefresh.current) return;
+    startupModelRefresh.current = true;
+    void api.refreshProviderModels({}).then((res) => {
+      if (res.updatedCount <= 0) return;
+      providers.reload();
+      overview.reload();
+      if (res.addedModels.length > 0) {
+        const preview = res.addedModels.slice(0, 2).join('、');
+        const suffix = res.addedModels.length > 2 ? ' 等' : '';
+        notify(`已自动更新模型列表（新增 ${preview}${suffix}）`);
+      }
+    }).catch(() => {});
+  }, [providers.reload, overview.reload, notify]);
   const bridge = window.phuketDesktop?.updater;
   const [updateState, setUpdateState] = useState<DesktopUpdateState | null>(null);
   useEffect(() => {
@@ -144,7 +159,7 @@ function useStudioState() {
   const theme = preference === 'dark' || (preference === 'system' && systemDark) ? 'dark' : 'light';
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'dark' ? '#121316' : '#F7F8FA');
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'dark' ? '#09090B' : '#FAFAFA');
     void window.phuketDesktop?.setTheme(theme).catch((e) => notify('窗口主题未更新', messageOf(e), true));
   }, [theme, notify]);
 

@@ -299,7 +299,7 @@ async function exercise({ app, dialog }) {
   await click(`.titlebar button[aria-label="切换到${next === 'dark' ? '深' : '浅'}色"]`);
   await wait(`document.documentElement.dataset.theme === ${js(next)} && !${one('.window-tools > .icon-btn')}.disabled`, 'theme saved');
   assert.equal((await api('settings')).theme, next);
-  assert.equal(win.getBackgroundColor().toLowerCase(), next === 'dark' ? '#121316' : '#f7f8fa');
+  assert.equal(win.getBackgroundColor().toLowerCase(), next === 'dark' ? '#09090b' : '#fafafa');
 
   await api('providers', { appType: 'deepseek-harness', name: 'Smoke upstream', protocol: 'openai-responses',
     baseUrl: 'https://upstream.invalid/v1', model: 'smoke-chat', apiKey: 'sk-smoke-only' }, 'POST');

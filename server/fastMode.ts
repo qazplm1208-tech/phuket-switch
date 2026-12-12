@@ -1,7 +1,7 @@
 import { effectiveSpeedMode, isAstraModel, isOnlyAstraGroup, isSpeedVariantCandidateModel, isUltraFastGroup, providerModelNames, sortModelsNewestFirst, VIRTUAL_FAST_SUFFIX, VIRTUAL_ULTRAFAST_SUFFIX } from '../shared/constants.js';
 import type { GptFastConfig, Provider, SpeedMode } from '../shared/types.js';
 export { effectiveSpeedMode };
-export const fallbackCodexModels = ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra'];
+export const fallbackCodexModels = ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra'];
 
 export function parseVirtualSpeedModel(model: string): { baseModel: string; forcedMode?: SpeedMode } {
   if (model.endsWith(VIRTUAL_ULTRAFAST_SUFFIX)) return { baseModel: model.slice(0, -VIRTUAL_ULTRAFAST_SUFFIX.length), forcedMode: 'ultrafast' };

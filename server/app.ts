@@ -8,7 +8,7 @@ import type { ApiContract, ApiErrorResponse, AppType, GptFastConfig, PhuketAuthS
 import { effectiveSpeedMode, fastTier } from './fastMode.js';
 import { ApiError, bad, conflict, loopbackRequest, notApplied, now } from './common.js';
 import { apps, SwitchDb, toProviderView } from './db.js';
-import { applyProvider, clearCodexCatalogRoutes, getLiveCliStates, previewProviderDiff, restoreBackup, syncCodexCatalog } from './configSync.js';
+import { applyProvider, clearCodexCatalogRoutes, getLiveCliStates, previewProviderDiff, refreshCodexCatalogIfAffected, restoreBackup, syncCodexCatalog } from './configSync.js';
 import { PhuketClient } from './phuketClient.js';
 import { DirectBypassManager, type DirectBypassOptions } from './directBypass.js';
 import { ProxyServer } from './proxyServer.js';
@@ -105,6 +105,13 @@ export function createManagementApp(webRoot = defaultWebRoot, runtime = createRu
     if (fields.codexFastConfig) validateFastBindings(fields.codexFastConfig);
     const apiKey = await resolveProviderApiKey({ ...fields, phuketKeyId, autoCreatePhuketKey }, fields.appType);
     return toProviderView(db.createProvider({ ...fields, apiKey }));
+  });
+  route('POST /api/providers/refresh-models', 200, v.refreshProviderModels, async req => {
+    const { updatedIds, addedModels, errors } = await phuket.refreshProviderModels(req);
+    if (updatedIds.size) {
+      try { refreshCodexCatalogIfAffected(db, updatedIds); } catch { /* Do not fail model discovery on local catalog I/O errors. */ }
+    }
+    return { updatedCount: updatedIds.size, addedModels, providers: db.providers().map(toProviderView), errors };
   });
   route('PUT /api/providers/:id', 200, v.updateProvider, async ({ phuketKeyId, autoCreatePhuketKey, ...patch }, { id }) => {
     const p = db.provider(id);

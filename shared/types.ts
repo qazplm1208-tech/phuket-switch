@@ -114,6 +114,22 @@ export interface ProviderTestResult {
   testedAt: string;
 }
 
+export interface RefreshProviderModelsRequest {
+  providerId?: string;
+}
+
+export interface RefreshProviderModelsError {
+  providerId: string;
+  name: string;
+}
+
+export interface RefreshProviderModelsResult {
+  updatedCount: number;
+  addedModels: string[];
+  providers: ProviderView[];
+  errors: RefreshProviderModelsError[];
+}
+
 export interface UpdateFastModeRequest { config: GptFastConfig; applyToCodex?: boolean }
 export interface UpdateFastModeResult { config: GptFastConfig; system: SystemApplyResult }
 export interface SetupUltraFastRequest {
@@ -918,6 +934,7 @@ export interface ApiContract {
   'GET /api/overview': Route<NoBody, OverviewResponse>;
   'GET /api/providers': Route<ProviderQuery, ProviderView[]>;
   'POST /api/providers': Route<CreateProviderRequest, ProviderView, 201>;
+  'POST /api/providers/refresh-models': Route<RefreshProviderModelsRequest, RefreshProviderModelsResult>;
   'PUT /api/providers/:id': Route<UpdateProviderRequest, ProviderView>;
   'DELETE /api/providers/:id': Route<NoBody, NoBody, 204>;
   'POST /api/providers/:id/activate': Route<ActivateProviderRequest, ActivateProviderResult>;

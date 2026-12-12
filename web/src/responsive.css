@@ -3,7 +3,7 @@
   .client-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
 }
 @media (max-width: 1040px) {
-  .shell { --side: 166px; }
+  .shell { --side: 186px; }
   .titlebar { padding-inline-start: 12px; gap: 7px; }
   .page { padding-inline: 19px; }
   .window-buttons .icon-btn { width: 29px; }
@@ -22,7 +22,7 @@
   .shell { --side: 62px; --bar: 43px; }
   .sidebar { padding-inline: 4px; }
   .brand, .sidebar nav a { justify-content: center; padding-inline: 0; }
-  .brand b, .sidebar .nav-label, .sidebar nav a span, .pill-label, .jump-trigger kbd { display: none; }
+  .brand-text, .brand b, .sidebar .nav-label, .sidebar nav a span, .pill-label, .jump-trigger kbd { display: none; }
   .tutorial-link { display: grid; justify-items: center; gap: 3px; padding: 5px 0; font-size: 11px; }
   .sidebar-version { justify-content: center; flex-wrap: wrap; font-size: 10px; }
   .sidebar-version > span svg, .update-badge span { display: none; }

@@ -47,9 +47,9 @@ export function TrendChart({ points, label = '近七天消耗与请求趋势' }:
             name="消耗 (credits)"
             type="monotone"
             dataKey="actual_cost"
-            stroke="var(--accent)"
-            fill="var(--accent)"
-            fillOpacity={0.13}
+            stroke="var(--chart-primary)"
+            fill="var(--chart-primary)"
+            fillOpacity={0.12}
             strokeWidth={2}
             isAnimationActive={false}
           />
@@ -58,7 +58,7 @@ export function TrendChart({ points, label = '近七天消耗与请求趋势' }:
             name="请求数"
             type="monotone"
             dataKey="requests"
-            stroke="var(--idle)"
+            stroke="var(--chart-secondary)"
             fill="transparent"
             strokeDasharray="4 3"
             strokeWidth={2}
@@ -105,7 +105,7 @@ export function LatencyChart({ samples }: { samples: SpeedCompareSample[] }) {
           <Bar
             name="标准 (ms)"
             dataKey="standard"
-            fill="var(--accent)"
+            fill="var(--chart-primary)"
             maxBarSize={38}
             radius={[3, 3, 0, 0]}
             isAnimationActive={false}
@@ -113,7 +113,7 @@ export function LatencyChart({ samples }: { samples: SpeedCompareSample[] }) {
           <Bar
             name="Fast (ms)"
             dataKey="fast"
-            fill="var(--amber-switch)"
+            fill="var(--chart-secondary)"
             maxBarSize={38}
             radius={[3, 3, 0, 0]}
             isAnimationActive={false}

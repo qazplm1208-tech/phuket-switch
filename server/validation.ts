@@ -76,6 +76,7 @@ export const updateProvider = provider.omit({ appType: true }).partial().extend(
   if (sourceCount(r) > 1) ctx.addIssue({ code: 'custom', message: '不能同时指定多个密钥来源。' });
 });
 export const activate = z.strictObject({ applyToSystem: z.boolean().optional() });
+export const refreshProviderModels = z.strictObject({ providerId: text.optional() });
 export const providerQuery = z.strictObject({ appType: appType.optional() });
 export const updateFastMode = z.strictObject({ config: fast, applyToCodex: z.boolean().optional() });
 export const login = z.strictObject({

@@ -61,6 +61,7 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 | `GET /api/overview` | `NoBody` | 200 | `OverviewResponse` |
 | `GET /api/providers` | `ProviderQuery` | 200 | `ProviderView[]` |
 | `POST /api/providers` | `CreateProviderRequest` | 201 | `ProviderView` |
+| `POST /api/providers/refresh-models` | `RefreshProviderModelsRequest` | 200 | `RefreshProviderModelsResult` |
 | `PUT /api/providers/:id` | `UpdateProviderRequest` | 200 | `ProviderView` |
 | `DELETE /api/providers/:id` | `NoBody` | 204 | `NoBody` |
 | `POST /api/providers/:id/activate` | `ActivateProviderRequest` | 200 | `ActivateProviderResult` |
