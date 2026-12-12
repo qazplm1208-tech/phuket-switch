@@ -1,19 +1,31 @@
 import http from 'node:http';
 import { Socket } from 'node:net';
-import { acceptWebSocket, rejectUpgrade, type WebSocketConnection } from './wsCodec.js';
+import { acceptWebSocket, MAX_WS_MESSAGE, rejectUpgrade, type WebSocketConnection } from './wsCodec.js';
 import { handleResponsesWebSocket } from './wsProxy.js';
-import { adaptiveFetch, isPreDeliveryNetworkError } from './upstreamTransport.js';
+import { adaptiveFetch, isPreDeliveryNetworkError, readBodyBytes } from './upstreamTransport.js';
 import { once } from 'node:events';
 import express from 'express';
 import type { Request, Response as LocalResponse } from 'express';
-import type { AppType, GptFastConfig, ProxySettings, ProxyStatus, ProxyTakeoverResult } from '../shared/types.js';
+import type { AppType, GptFastConfig, ProxyRequestLog, ProxySettings, ProxyStatus, ProxyTakeoverResult } from '../shared/types.js';
 import type { SwitchDb } from './db.js';
 import { ApiError, conflict, elapsed, isRecord, loopbackRequest, notApplied, now } from './common.js';
 import { applyProvider, restoreBackup } from './configSync.js';
 import { forwardImage, IMAGE_ROUTES } from './imageProxy.js';
 import { FILES_COLLECTION_ROUTES, FILES_CONTENT_ROUTES, FILES_ITEM_ROUTES, FILES_POST_ROUTES, forwardFiles } from './filesProxy.js';
 import { readJson } from './httpClient.js';
+import {
+  executeClientVideoCalls,
+  extractEventErrorDetail,
+  hasClientVideoCalls,
+  isAudioUnsupportedRouteError,
+  MAX_AUDIO_ROUTE_RETRIES,
+  MAX_VIDEO_TOOL_ROUNDS,
+  prepareMediaBridge,
+  requestHasInputAudio,
+  rotateAudioRouteIdentity,
+} from './mediaBridge.js';
 import { StreamMetrics } from './streamMetrics.js';
+import { sseFrames, type Wire } from './translatedSse.js';
 import { responsesToAnthropicResponse, anthropicToResponsesResponse, streamResponsesToAnthropicSse, streamAnthropicToResponsesSse } from './protocolTranslator.js';
 
 import { dshPrefix, geminiRoute, isClaude, isDesktopPath, isDshPath, planInference, recordInferenceLog, retryable } from './proxyRouting.js';
@@ -165,9 +177,141 @@ export class ProxyServer {
       return { proxy: this.getStatus(), system };
     });
   }
+  private async writeSseEvent(res: LocalResponse, ev: Wire, signal: AbortSignal) {
+    const chunk = `${ev.type ? `event: ${ev.type}\n` : ''}data: ${JSON.stringify(ev)}\n\n`;
+    if (!res.write(chunk)) await once(res, 'drain', { signal });
+  }
+  private copyResponseHeaders(upstream: Response, res: LocalResponse) {
+    for (const k of ['retry-after', 'request-id', 'x-request-id']) {
+      const v = upstream.headers.get(k);
+      if (v) res.setHeader(k, v);
+    }
+  }
+  private async forwardClientVideoHttp(ctx: {
+    url: string; body: Wire; headers: Record<string, string>; signal: AbortSignal; res: LocalResponse;
+    log: ProxyRequestLog; metrics: StreamMetrics; start: number; retryModel?: string; hasFailover: boolean;
+    hasAudio: boolean; dsh: boolean;
+    canAudioRetry: () => boolean; onAudioRetry: () => void; onFastFallback: () => void; updateModelLog: () => void;
+  }): Promise<'done' | 'retry' | 'failover'> {
+    const { url, body, headers, signal, res, log, metrics, start, retryModel, hasFailover, hasAudio, dsh, canAudioRetry, onAudioRetry, onFastFallback, updateModelLog } = ctx;
+    let roundBody: Wire = { ...body };
+    let accumulatedInput: unknown[] = Array.isArray(body.input) ? body.input.slice() : typeof body.input === 'string' ? [{ role: 'user', content: body.input }] : [];
+    for (let round = 0; round < MAX_VIDEO_TOOL_ROUNDS; round++) {
+      if (round === 0) updateModelLog();
+      let upstream: Response;
+      try {
+        upstream = await adaptiveFetch(url, { method: 'POST', headers, body: JSON.stringify(roundBody), signal, redirect: 'error' });
+      } catch (err) {
+        if (round === 0 && !signal.aborted && hasFailover && isPreDeliveryNetworkError(err)) return 'failover';
+        throw new ApiError(502, 'UPSTREAM_ERROR', 'Unable to reach the provider.');
+      }
+      if (round === 0) {
+        if (retryModel && body.model !== retryModel && [502, 503].includes(upstream.status)) {
+          await upstream.body?.cancel(); onFastFallback(); return 'retry';
+        }
+        if (retryable(upstream.status) && hasFailover) {
+          await upstream.body?.cancel(); return 'failover';
+        }
+      }
+      const contentType = upstream.headers.get('content-type') || '', isSse = /text\/event-stream/i.test(contentType);
+      if (!upstream.ok) {
+        const rawBuf = await readBodyBytes(upstream, 256 * 1024, true);
+        if (round === 0 && hasAudio && canAudioRetry() && isAudioUnsupportedRouteError(upstream.status, rawBuf.toString('utf8'))) {
+          onAudioRetry(); return 'retry';
+        }
+        if (dsh) throw new ApiError(upstream.status, 'UPSTREAM_ERROR', `Provider returned HTTP ${upstream.status}.`);
+        log.statusCode = upstream.status;
+        res.status(upstream.status);
+        this.copyResponseHeaders(upstream, res);
+        if (contentType) res.setHeader('Content-Type', contentType);
+        res.end(rawBuf);
+        return 'done';
+      }
+      if (isSse && upstream.body) {
+        const roundEvents: Wire[] = [], roundOutputItems: Wire[] = [];
+        let terminalEvent: Wire | undefined;
+        for await (const ev of sseFrames(upstream.body, MAX_WS_MESSAGE)) {
+          signal.throwIfAborted();
+          metrics.firstByteMs ??= elapsed(start);
+          if (ev.type === 'response.output_item.done' && isRecord(ev.item)) roundOutputItems.push(ev.item);
+          roundEvents.push(ev);
+          if (['response.completed', 'response.incomplete', 'response.failed', 'error'].includes(ev.type)) {
+            terminalEvent = ev;
+            break;
+          }
+        }
+        if (round === 0 && hasAudio && canAudioRetry() && terminalEvent && (terminalEvent.type === 'error' || terminalEvent.type === 'response.failed')
+          && isAudioUnsupportedRouteError(0, extractEventErrorDetail(terminalEvent))) {
+          onAudioRetry(); return 'retry';
+        }
+        if (terminalEvent?.type === 'response.completed') {
+          const resp = isRecord(terminalEvent.response) ? terminalEvent.response : undefined;
+          const output = Array.isArray(resp?.output) && resp.output.length ? resp.output : roundOutputItems;
+          if (hasClientVideoCalls(output)) {
+            if (round + 1 >= MAX_VIDEO_TOOL_ROUNDS) throw new ApiError(502, 'UPSTREAM_ERROR', 'Native client video_read loop exceeded maximum rounds.');
+            const toolOutputs = await executeClientVideoCalls(output, undefined, signal);
+            if (toolOutputs.length) {
+              accumulatedInput = accumulatedInput.concat(output, toolOutputs);
+              if (roundBody.store === false || typeof resp?.id !== 'string' || !resp.id) {
+                const nextBody: Wire = { ...roundBody, input: accumulatedInput };
+                delete nextBody.previous_response_id;
+                roundBody = nextBody;
+              } else {
+                roundBody = { ...roundBody, previous_response_id: resp.id, input: toolOutputs };
+              }
+              continue;
+            }
+          }
+        }
+        log.statusCode = upstream.status;
+        res.status(upstream.status);
+        this.copyResponseHeaders(upstream, res);
+        res.setHeader('Content-Type', contentType || 'text/event-stream; charset=utf-8');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.flushHeaders();
+        for (const ev of roundEvents) {
+          metrics.observe(ev);
+          await this.writeSseEvent(res, ev, signal);
+        }
+        if (metrics.failed) { log.error = 'Provider stream failed.'; log.statusCode = 502; }
+        res.end();
+        return 'done';
+      }
+      const value = await readJson(upstream, MAX_WS_MESSAGE);
+      if (!isRecord(value)) throw new ApiError(502, 'UPSTREAM_ERROR', 'Expected a provider JSON response.');
+      if (round === 0 && hasAudio && canAudioRetry() && (value.status === 'failed' || isRecord(value.error))
+        && isAudioUnsupportedRouteError(upstream.status, extractEventErrorDetail(value))) {
+        onAudioRetry(); return 'retry';
+      }
+      const output = Array.isArray(value.output) ? value.output : [];
+      if (value.status !== 'failed' && hasClientVideoCalls(output)) {
+        if (round + 1 >= MAX_VIDEO_TOOL_ROUNDS) throw new ApiError(502, 'UPSTREAM_ERROR', 'Native client video_read loop exceeded maximum rounds.');
+        const toolOutputs = await executeClientVideoCalls(output, undefined, signal);
+        if (toolOutputs.length) {
+          accumulatedInput = accumulatedInput.concat(output, toolOutputs);
+          if (roundBody.store === false || typeof value.id !== 'string' || !value.id) {
+            const nextBody: Wire = { ...roundBody, input: accumulatedInput };
+            delete nextBody.previous_response_id;
+            roundBody = nextBody;
+          } else {
+            roundBody = { ...roundBody, previous_response_id: value.id, input: toolOutputs };
+          }
+          continue;
+        }
+      }
+      log.statusCode = upstream.status;
+      res.status(upstream.status);
+      this.copyResponseHeaders(upstream, res);
+      metrics.firstByteMs ??= elapsed(start);
+      metrics.observe(value);
+      res.json(value);
+      return 'done';
+    }
+    throw new ApiError(502, 'UPSTREAM_ERROR', 'Native client video_read loop exceeded maximum rounds.');
+  }
   private async forward(req: Request, res: LocalResponse) {
     const start = performance.now(), settings = this.db.state('proxySettings');
-    const { log, all, input, model, localNames, discovery, googleDiscovery, gemini, dsh, anthropic, prepare, selectProviders } = planInference(this.db, req, settings);
+    const { log, all, input, model, localNames, discovery, googleDiscovery, gemini, dsh, anthropic, responses, prepare, selectProviders } = planInference(this.db, req, settings);
     log.transport = 'http';
     this.count++;
     const disconnected = new AbortController(), timeout = AbortSignal.timeout(settings.requestTimeoutMs);
@@ -186,10 +330,31 @@ export class ProxyServer {
           const prompt = JSON.stringify({ system: input.system, messages: input.messages, tools: input.tools });
           res.json({ input_tokens: Math.max(1, Math.ceil(Buffer.byteLength(prompt) / 4)) }); return;
         }
+        const eligibleForMedia = responses && !translated && !toClaude && req.method === 'POST' && p.protocol === 'openai-responses';
+        const bridge = eligibleForMedia
+          ? await prepareMediaBridge({ body, provider: p, model: body.model || baseModel, settings, signal, translated })
+          : { modified: false, hasAudio: false, hasClientVideo: false, hasServerVideo: false, videoIds: [] };
+        const hasAudio = eligibleForMedia && (bridge.hasAudio || requestHasInputAudio(body));
+        const attemptHeaders: Record<string, string> = { ...headers };
+        let audioRetries = 0;
+
         for (;;) {
+          if (bridge.hasClientVideo) {
+            const outcome = await this.forwardClientVideoHttp({
+              url, body, headers: attemptHeaders, signal, res, log, metrics, start, retryModel,
+              hasFailover: i + 1 < list.length, hasAudio, dsh,
+              canAudioRetry: () => audioRetries < MAX_AUDIO_ROUTE_RETRIES,
+              onAudioRetry: () => { audioRetries++; rotateAudioRouteIdentity(body, attemptHeaders); },
+              onFastFallback: () => { body.model = retryModel; log.fastFallback = true; },
+              updateModelLog,
+            });
+            if (outcome === 'done') return;
+            if (outcome === 'retry') continue;
+            break;
+          }
           updateModelLog();
           let upstream: Response;
-          try { upstream = await adaptiveFetch(url, { method: req.method, headers, body: req.method === 'GET' ? undefined : JSON.stringify(body), signal, redirect: 'error' }); }
+          try { upstream = await adaptiveFetch(url, { method: req.method, headers: attemptHeaders, body: req.method === 'GET' ? undefined : JSON.stringify(body), signal, redirect: 'error' }); }
           catch (err) {
             if (!signal.aborted && i + 1 < list.length && (req.method === 'GET' || req.method === 'HEAD' || isPreDeliveryNetworkError(err))) break;
             if (discovery && localNames.length && !disconnected.signal.aborted) { log.statusCode = 200; res.json(modelList(localNames)); return; }
@@ -208,10 +373,83 @@ export class ProxyServer {
             } else res.json(modelList(localNames, isRecord(value) ? value : undefined));
             return;
           }
+          const contentType = upstream.headers.get('content-type') || '', isSse = /text\/event-stream/i.test(contentType);
+          if (hasAudio && audioRetries < MAX_AUDIO_ROUTE_RETRIES) {
+            if (!upstream.ok && (upstream.status === 400 || upstream.status === 422)) {
+              const errBuf = await readBodyBytes(upstream, 64 * 1024, true);
+              if (isAudioUnsupportedRouteError(upstream.status, errBuf.toString('utf8'))) {
+                audioRetries++; rotateAudioRouteIdentity(body, attemptHeaders); continue;
+              }
+              if (dsh) throw new ApiError(upstream.status, 'UPSTREAM_ERROR', `Provider returned HTTP ${upstream.status}.`);
+              log.statusCode = upstream.status; res.status(upstream.status);
+              this.copyResponseHeaders(upstream, res);
+              if (contentType) res.setHeader('Content-Type', contentType);
+              res.end(errBuf); return;
+            }
+            if (upstream.ok && isSse && upstream.body) {
+              const buffered: Wire[] = [];
+              let retryAudio = false, flushed = false;
+              for await (const ev of sseFrames(upstream.body, MAX_WS_MESSAGE)) {
+                signal.throwIfAborted();
+                if (!flushed) {
+                  if ((ev.type === 'response.failed' || ev.type === 'error') && isAudioUnsupportedRouteError(0, extractEventErrorDetail(ev))) {
+                    retryAudio = true; break;
+                  }
+                  buffered.push(ev);
+                  if (ev.type === 'response.created' || ev.type === 'response.in_progress') continue;
+                  log.statusCode = upstream.status; res.status(upstream.status);
+                  this.copyResponseHeaders(upstream, res);
+                  res.setHeader('Content-Type', contentType || 'text/event-stream; charset=utf-8');
+                  res.setHeader('X-Accel-Buffering', 'no');
+                  res.flushHeaders();
+                  flushed = true;
+                  for (const item of buffered) {
+                    metrics.firstByteMs ??= elapsed(start); metrics.observe(item);
+                    await this.writeSseEvent(res, item, signal);
+                  }
+                  buffered.length = 0;
+                  if (['response.completed', 'response.incomplete', 'response.failed', 'error'].includes(ev.type)) break;
+                } else {
+                  metrics.firstByteMs ??= elapsed(start); metrics.observe(ev);
+                  await this.writeSseEvent(res, ev, signal);
+                  if (['response.completed', 'response.incomplete', 'response.failed', 'error'].includes(ev.type)) break;
+                }
+              }
+              if (retryAudio) {
+                audioRetries++; rotateAudioRouteIdentity(body, attemptHeaders); continue;
+              }
+              if (!flushed) {
+                log.statusCode = upstream.status; res.status(upstream.status);
+                this.copyResponseHeaders(upstream, res);
+                res.setHeader('Content-Type', contentType || 'text/event-stream; charset=utf-8');
+                res.setHeader('X-Accel-Buffering', 'no');
+                res.flushHeaders();
+                for (const item of buffered) {
+                  metrics.firstByteMs ??= elapsed(start); metrics.observe(item);
+                  await this.writeSseEvent(res, item, signal);
+                }
+              }
+              if (metrics.failed) { log.error = 'Provider stream failed.'; log.statusCode = 502; }
+              res.end(); return;
+            }
+            if (upstream.ok && !isSse) {
+              const rawBuf = await readBodyBytes(upstream, MAX_WS_MESSAGE);
+              let parsed: unknown;
+              try { parsed = JSON.parse(rawBuf.toString('utf8')); } catch { /* opaque payload */ }
+              if (isRecord(parsed) && (parsed.status === 'failed' || isRecord(parsed.error)) && isAudioUnsupportedRouteError(upstream.status, extractEventErrorDetail(parsed))) {
+                audioRetries++; rotateAudioRouteIdentity(body, attemptHeaders); continue;
+              }
+              log.statusCode = upstream.status; res.status(upstream.status);
+              this.copyResponseHeaders(upstream, res);
+              if (contentType) res.setHeader('Content-Type', contentType);
+              metrics.firstByteMs ??= elapsed(start);
+              if (isRecord(parsed)) metrics.observe(parsed);
+              res.end(rawBuf); return;
+            }
+          }
           log.statusCode = upstream.status;
           res.status(upstream.status);
-          for (const k of ['retry-after','request-id','x-request-id']) { const v = upstream.headers.get(k); if (v) res.setHeader(k, v); }
-          const contentType = upstream.headers.get('content-type') || '', isSse = /text\/event-stream/i.test(contentType);
+          this.copyResponseHeaders(upstream, res);
           if ((dsh || gemini || anthropic || translated) && !upstream.ok) {
             await upstream.body?.cancel(); throw new ApiError(upstream.status, 'UPSTREAM_ERROR', `Provider returned HTTP ${upstream.status}.`);
           }

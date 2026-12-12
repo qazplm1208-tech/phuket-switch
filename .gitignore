@@ -1,6 +1,7 @@
 node_modules/
 dist/
 release/
+vendor/
 .npm-cache/
 .desktop/
 node-compile-cache/

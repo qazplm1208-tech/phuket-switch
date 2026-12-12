@@ -1,0 +1,1255 @@
+import { execFile, execFileSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { Provider, ProxySettings, VideoBridgeMode } from '../shared/types.js';
+import { ApiError, conflict, isRecord, redactRecognizable, stripV1 } from './common.js';
+import { readJson } from './httpClient.js';
+import type { Wire } from './translatedSse.js';
+import { adaptiveFetch, isLoopbackUrl, readBodyBytes } from './upstreamTransport.js';
+
+export const MAX_RAW_MEDIA_BYTES = 512 * 1024 * 1024;
+export const MAX_MEDIA_FILES_PER_ITEM = 4;
+export const MAX_INLINE_DATA_URL_CHARS = 52_428_800; // OpenAI exact 50 MiB limit incl. data: prefix
+export const FAST_AUDIO_MAX_BYTES = 32 * 1024 * 1024;
+export const MAX_AUDIO_DURATION_SECONDS = 1195;
+export const MAX_AUDIO_WAV_BYTES = 24 * 1024 * 1024;
+export const MIN_VIDEO_AUDIO_SECONDS = 0.0125;
+export const MAX_VIDEO_FRAMES_PER_CALL = 48;
+export const MAX_VIDEO_TOOL_ROUNDS = 12;
+export const MAX_AUDIO_ROUTE_RETRIES = 2;
+const FFMPEG_TIMEOUT_MS = 60_000;
+const MAX_EXEC_BUFFER = 16 * 1024 * 1024;
+const MAX_CACHE_ENTRIES = 16;
+const MAX_CACHE_BYTES = 64 * 1024 * 1024;
+const MAX_VIDEO_REGISTRY_ENTRIES = 64;
+const MAX_DIAGNOSTIC_CHARS = 2000;
+
+export const AUDIO_EXTS = new Set(['.mp3', '.wav', '.m4a', '.ogg', '.opus', '.flac', '.aac', '.wma', '.pcm']);
+export const VIDEO_EXTS = new Set(['.mp4', '.mov', '.mkv', '.avi', '.m4v', '.flv', '.ts', '.wmv']);
+export const DUAL_EXTS = new Set(['.webm']);
+export const ALL_MEDIA_EXTS = new Set([...AUDIO_EXTS, ...VIDEO_EXTS, ...DUAL_EXTS]);
+
+const DIRECT_AUDIO_MIMES: Record<string, string> = {
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg',
+  '.webm': 'audio/webm',
+};
+
+const TRANSCODE_AUDIO_EXTS = new Set(['.flac', '.aac', '.opus', '.wma']);
+
+const VIDEO_MIMES: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.mkv': 'video/x-matroska',
+  '.avi': 'video/x-msvideo',
+  '.m4v': 'video/x-m4v',
+  '.flv': 'video/x-flv',
+  '.ts': 'video/mp2t',
+  '.wmv': 'video/x-ms-wmv',
+  '.webm': 'video/webm',
+};
+
+const MEDIA_EXT_PATTERN = [...ALL_MEDIA_EXTS].map(ext => ext.slice(1)).join('|');
+const RESERVED_WIN_DEVICE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+const CODEX_BOILERPLATE_MARKERS = ['# AGENTS.md instructions', '<INSTRUCTIONS>', '<environment_context>', '<turn_aborted>'] as const;
+const EXCLUDED_MODEL_FAMILY = /(?:^|[/:_-])(?:claude|anthropic|gemini|deepseek|grok|xai|kimi|moonshot|glm|zhipu|qwen|minimax|llama|mistral|sonar|command|doubao|ernie|yi|gpt-image|sora|veo|kling|dall-e)(?:$|[/:._-])/i;
+const EXCLUDED_PLATFORM = /anthropic|claude|gemini|deepseek|grok|xai|kimi|moonshot|glm|zhipu|qwen|minimax/i;
+const OPENAI_ELIGIBLE_MODEL = /^(?:openai\/)?(?:gpt-|chatgpt-|codex|o[134](?:-|$))|(?:^|[-_/:])(?:astra|codex)(?:[-_]|$)/i;
+
+export interface VideoMetadata {
+  duration_seconds: number;
+  width: number;
+  height: number;
+  has_audio: boolean;
+  source_fps: number;
+}
+
+export interface VideoRegistryEntry {
+  videoId: string;
+  filePath: string;
+  mtimeMs: number;
+  size: number;
+  metadata: VideoMetadata;
+}
+
+export interface VideoRegistryLike {
+  get(videoId: string): VideoRegistryEntry | undefined;
+  has?(videoId: string): boolean;
+}
+
+export interface MediaBridgeResult {
+  modified: boolean;
+  hasAudio: boolean;
+  hasClientVideo: boolean;
+  hasServerVideo: boolean;
+  videoIds: string[];
+}
+
+export interface PrepareMediaBridgeOptions {
+  body: Wire;
+  provider: Provider;
+  model: string;
+  settings: ProxySettings;
+  signal?: AbortSignal;
+  translated?: boolean;
+  sessionHasClientVideo?: boolean;
+}
+
+interface CachedAudioPayload {
+  kind: 'audio';
+  audioUrl: string;
+  mime: string;
+  format?: { type: 'audio/pcm'; sample_rate: number };
+  transcoded: boolean;
+}
+
+interface CachedServerFile {
+  kind: 'server-file';
+  fileId: string;
+}
+
+type CachedMediaEntry = CachedAudioPayload | CachedServerFile;
+
+class BoundedLruCache<V> {
+  private readonly entries = new Map<string, { value: V; bytes: number }>();
+  private totalBytes = 0;
+
+  constructor(private readonly maxEntries: number, private readonly maxBytes: number) {}
+
+  get(key: string): V | undefined {
+    const hit = this.entries.get(key);
+    if (!hit) return undefined;
+    this.entries.delete(key);
+    this.entries.set(key, hit);
+    return hit.value;
+  }
+
+  has(key: string): boolean {
+    return this.entries.has(key);
+  }
+
+  set(key: string, value: V, bytes: number): void {
+    const weight = Math.max(1, bytes);
+    if (weight > this.maxBytes) return;
+    const prev = this.entries.get(key);
+    if (prev) {
+      this.totalBytes -= prev.bytes;
+      this.entries.delete(key);
+    }
+    this.entries.set(key, { value, bytes: weight });
+    this.totalBytes += weight;
+    while (this.entries.size > this.maxEntries || this.totalBytes > this.maxBytes) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.entries.get(oldestKey)!;
+      this.entries.delete(oldestKey);
+      this.totalBytes -= oldest.bytes;
+    }
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.totalBytes = 0;
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get bytes(): number {
+    return this.totalBytes;
+  }
+}
+
+const mediaPayloadCache = new BoundedLruCache<CachedMediaEntry>(MAX_CACHE_ENTRIES, MAX_CACHE_BYTES);
+const videoRegistry = new BoundedLruCache<VideoRegistryEntry>(MAX_VIDEO_REGISTRY_ENTRIES, 4 * 1024 * 1024);
+
+export function getVideoRegistry(): VideoRegistryLike {
+  return videoRegistry;
+}
+
+export function clearMediaBridgeCaches(): void {
+  mediaPayloadCache.clear();
+  videoRegistry.clear();
+}
+
+const binaryCache = new Map<'ffmpeg' | 'ffprobe', string | null>();
+
+export function resetMediaBinaryCache(): void {
+  binaryCache.clear();
+}
+
+function isRegularOrExecutableFile(candidate: string): boolean {
+  try {
+    return fs.statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isWindowsLowIntegrityBinary(candidate: string): boolean {
+  if (process.platform !== 'win32') return false;
+  try {
+    const out = execFileSync('icacls.exe', [candidate], { encoding: 'utf8', windowsHide: true, timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] });
+    return /Mandatory Label\\Low Mandatory Level/i.test(out);
+  } catch {
+    return false;
+  }
+}
+
+function scanBinsUnder(rootDir: string, exeName: string, maxDepth: number, filterName?: RegExp): string[] {
+  const results: string[] = [];
+  const queue: { dir: string; depth: number }[] = [{ dir: rootDir, depth: 0 }];
+  let visited = 0;
+  while (queue.length && visited < 128) {
+    const { dir, depth } = queue.shift()!;
+    visited++;
+    for (const candidate of [path.join(dir, exeName), path.join(dir, 'bin', exeName)]) {
+      if (isRegularOrExecutableFile(candidate)) results.push(candidate);
+    }
+    if (depth >= maxDepth) continue;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (depth === 0 && filterName && !filterName.test(entry.name)) continue;
+      queue.push({ dir: path.join(dir, entry.name), depth: depth + 1 });
+    }
+  }
+  return results;
+}
+
+export function bundledMediaBinDirs(): string[] {
+  const dirs: string[] = [];
+  const osTag = process.platform === 'win32' ? 'win' : process.platform === 'darwin' ? 'mac' : process.platform;
+  const target = `${osTag}-${process.arch}`;
+  const here = import.meta.dirname;
+  // Packaged layout: <resources>/app/dist/server -> <resources>/bin
+  dirs.push(path.resolve(here, '..', '..', '..', 'bin'));
+  if (typeof process.resourcesPath === 'string' && process.resourcesPath) {
+    dirs.push(path.join(process.resourcesPath, 'bin'));
+  }
+  // Built local layout (<repo>/dist/server) & dev tsx layout (<repo>/server)
+  dirs.push(
+    path.resolve(here, '..', '..', 'vendor', 'ffmpeg', target),
+    path.resolve(here, '..', 'vendor', 'ffmpeg', target),
+  );
+  return [...new Set(dirs)];
+}
+
+export function findMediaBinary(name: 'ffmpeg' | 'ffprobe'): string | null {
+  if (binaryCache.has(name)) return binaryCache.get(name)!;
+  const isWin = process.platform === 'win32';
+  const exeName = isWin ? `${name}.exe` : name;
+  const candidates: string[] = [];
+
+  const envDir = process.env.PHUKET_FFMPEG_DIR?.trim();
+  if (envDir) {
+    candidates.push(path.join(envDir, exeName), path.join(envDir, 'bin', exeName));
+  }
+
+  for (const bundledDir of bundledMediaBinDirs()) {
+    candidates.push(path.join(bundledDir, exeName));
+  }
+
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+    const clean = dir.trim().replace(/^"|"$/g, '');
+    if (clean) candidates.push(path.join(clean, exeName));
+  }
+
+  if (isWin) {
+    const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+    const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const programData = process.env.ProgramData || 'C:\\ProgramData';
+    const home = os.homedir();
+
+    for (const dir of [
+      path.join(programFiles, 'FFmpeg'),
+      path.join(programFilesX86, 'FFmpeg'),
+      'C:\\ffmpeg',
+    ]) {
+      candidates.push(...scanBinsUnder(dir, exeName, 2));
+    }
+
+    candidates.push(...scanBinsUnder(path.join(localAppData, 'Programs'), exeName, 2, /ffmpeg/i));
+    candidates.push(path.join(localAppData, 'Microsoft', 'WinGet', 'Links', exeName));
+    candidates.push(...scanBinsUnder(path.join(localAppData, 'Microsoft', 'WinGet', 'Packages'), exeName, 3, /ffmpeg/i));
+    candidates.push(
+      path.join(home, 'scoop', 'shims', exeName),
+      path.join(home, 'scoop', 'apps', 'ffmpeg', 'current', 'bin', exeName),
+      path.join(programData, 'chocolatey', 'bin', exeName),
+      path.join(programData, 'chocolatey', 'lib', 'ffmpeg', 'tools', 'ffmpeg', 'bin', exeName),
+    );
+  } else {
+    candidates.push(
+      path.join('/opt/homebrew/bin', exeName),
+      path.join('/usr/local/bin', exeName),
+      path.join('/usr/bin', exeName),
+    );
+  }
+
+  let fallbackLowIl: string | null = null;
+  let found: string | null = null;
+  for (const candidate of candidates) {
+    if (!isRegularOrExecutableFile(candidate)) continue;
+    if (isWindowsLowIntegrityBinary(candidate)) {
+      fallbackLowIl ??= candidate;
+      continue;
+    }
+    found = candidate;
+    break;
+  }
+  found ??= fallbackLowIl;
+  binaryCache.set(name, found);
+  return found;
+}
+
+function runExecFile(bin: string, args: string[], signal?: AbortSignal, timeoutMs = FFMPEG_TIMEOUT_MS): Promise<{ stdout: string; stderr: string }> {
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, { shell: false, windowsHide: true, timeout: timeoutMs, maxBuffer: MAX_EXEC_BUFFER, signal }, (err, stdout, stderr) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
+    });
+  });
+}
+
+function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'phuket-media-'));
+  return fn(dir).finally(() => {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    } catch { /* best-effort temp cleanup */ }
+  });
+}
+
+function hasWindowsReservedName(filePath: string): boolean {
+  const segments = filePath.split(/[\\/]+/);
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (!seg || (i === 0 && /^[A-Za-z]:$/.test(seg))) continue;
+    const cleaned = seg.replace(/[. ]+$/, '');
+    const stem = cleaned.split('.')[0] ?? '';
+    if (RESERVED_WIN_DEVICE.test(stem)) return true;
+  }
+  return false;
+}
+
+function looksLikeMpegTs(filePath: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(768);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    if (n < 188) return false;
+    if (n >= 376 && buf[0] === 0x47 && buf[188] === 0x47) return true;
+    if (n >= 388 && buf[4] === 0x47 && buf[196] === 0x47) return true;
+    if (buf[0] === 0x47) {
+      for (let i = 0; i < n; i++) {
+        const b = buf[i];
+        if (b === 0 || (b < 0x09) || (b > 0x0d && b < 0x20)) return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+function normalizeLocalCandidate(raw: string): string | null {
+  let text = raw.trim();
+  if (!text || text.includes('\0')) return null;
+  if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'")) || (text.startsWith('`') && text.endsWith('`'))) {
+    text = text.slice(1, -1).trim();
+  }
+  if (!text || text.includes('\0')) return null;
+
+  if (/^file:\/\//i.test(text)) {
+    try {
+      text = fileURLToPath(text);
+    } catch {
+      return null;
+    }
+  } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(text)) {
+    return null;
+  }
+
+  // Reject Windows device namespaces (\\.\, \\?\) and remote SMB UNC paths (\\host\share).
+  if (/^\\\\/.test(text) || /^\/\//.test(text)) return null;
+
+  const isWinAbs = /^[A-Za-z]:[\\/]/.test(text);
+  const isPosixAbs = text.startsWith('/');
+  if (process.platform === 'win32' ? !isWinAbs : (!isPosixAbs && !isWinAbs)) return null;
+
+  const resolved = path.resolve(text);
+  const ext = path.extname(resolved).toLowerCase();
+  if (!ALL_MEDIA_EXTS.has(ext)) return null;
+  if (hasWindowsReservedName(resolved)) return null;
+
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(resolved);
+  } catch {
+    return null;
+  }
+  if (!st.isFile() || st.isSymbolicLink()) return null;
+  if (st.size <= 0 || st.size > MAX_RAW_MEDIA_BYTES) return null;
+
+  // Guard TypeScript source files (.ts) from being misclassified as MPEG-TS video.
+  if (ext === '.ts' && !looksLikeMpegTs(resolved)) return null;
+
+  return resolved;
+}
+
+export function extractLocalMediaPaths(text: string): string[] {
+  if (!text) return [];
+  const rawCandidates: string[] = [];
+
+  // 1. Codex Desktop "# Files mentioned by the user:" heading lines (preserving spaces)
+  const codexFileHeading = /^##\s+[^\r\n:]+:\s+([^\r\n]+)$/gm;
+  for (const m of text.matchAll(codexFileHeading)) {
+    if (m[1]) rawCandidates.push(m[1].trim());
+  }
+
+  // 2. Quoted or backticked file:/// URIs and local absolute paths (preserving spaces)
+  const quotedFileUri = new RegExp(`(["'\`])(file:\\/\\/\\/[^"'\\r\\n]+?\\.(?:${MEDIA_EXT_PATTERN}))\\1`, 'gi');
+  for (const m of text.matchAll(quotedFileUri)) {
+    if (m[2]) rawCandidates.push(m[2]);
+  }
+  const unquotedFileUri = new RegExp(`file:\\/\\/\\/[^\\s"'\`<>|)\\]]+?\\.(?:${MEDIA_EXT_PATTERN})(?![A-Za-z0-9_])(?!(?:\\.[A-Za-z0-9_]))`, 'gi');
+  for (const m of text.matchAll(unquotedFileUri)) {
+    rawCandidates.push(m[0]);
+  }
+
+  const quotedLocalPath = new RegExp(`(["'\`])((?:[A-Za-z]:[\\\\/]|\\/(?!\\/))[^"'\`\\r\\n*?<>|]+?\\.(?:${MEDIA_EXT_PATTERN}))\\1`, 'gi');
+  for (const m of text.matchAll(quotedLocalPath)) {
+    if (m[2]) rawCandidates.push(m[2]);
+  }
+
+  // 3. Unquoted Windows drive paths (preserving spaces; forbids ':' inside body to prevent spanning across paths)
+  const unquotedWinPath = new RegExp(`(?<![A-Za-z0-9_])([A-Za-z]:[\\\\/][^\\r\\n"'\`<>|*?:]+?\\.(?:${MEDIA_EXT_PATTERN}))(?![A-Za-z0-9_])(?!(?:\\.[A-Za-z0-9_]))`, 'gi');
+  for (const m of text.matchAll(unquotedWinPath)) {
+    if (m[1]) rawCandidates.push(m[1]);
+  }
+
+  // 4. Unquoted POSIX absolute paths
+  const unquotedPosixPath = new RegExp(`(?:^|[\\s(\\[=,:;，。：；「【])(\\/(?!\\/)[^\\s"'\`<>|*?]+?\\.(?:${MEDIA_EXT_PATTERN}))(?![A-Za-z0-9_])(?!(?:\\.[A-Za-z0-9_]))`, 'gi');
+  for (const m of text.matchAll(unquotedPosixPath)) {
+    if (m[1]) rawCandidates.push(m[1]);
+  }
+
+  const found: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawCandidates) {
+    const valid = normalizeLocalCandidate(raw);
+    if (!valid) continue;
+    const dedupeKey = process.platform === 'win32' ? valid.toLowerCase() : valid;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    found.push(valid);
+    if (found.length >= MAX_MEDIA_FILES_PER_ITEM) break;
+  }
+  return found;
+}
+
+export function isCodexBoilerplateText(text: string): boolean {
+  return CODEX_BOILERPLATE_MARKERS.some(marker => text.includes(marker));
+}
+
+export function isMediaBridgeEligible(provider: Provider, model: string, settings: ProxySettings, translated = false): boolean {
+  if (settings.mediaBridgeEnabled === false) return false;
+  if (translated || provider.protocol !== 'openai-responses') return false;
+  if (provider.phuketPlatform && EXCLUDED_PLATFORM.test(provider.phuketPlatform)) return false;
+  const slug = model.trim();
+  if (!slug) return false;
+  if (EXCLUDED_MODEL_FAMILY.test(slug)) return false;
+  return OPENAI_ELIGIBLE_MODEL.test(slug);
+}
+
+function parseRationalFps(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '0/0') return null;
+  const parts = trimmed.split('/');
+  if (parts.length === 2) {
+    const num = Number(parts[0]), den = Number(parts[1]);
+    if (Number.isFinite(num) && Number.isFinite(den) && num > 0 && den > 0) {
+      return Math.round((num / den) * 1000) / 1000;
+    }
+    return null;
+  }
+  const n = Number(trimmed);
+  return Number.isFinite(n) && n > 0 ? Math.round(n * 1000) / 1000 : null;
+}
+
+function parsePositiveNumber(raw: unknown): number | null {
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function extractStreamRotation(stream: Wire): number {
+  const tagRot = Number(stream?.tags?.rotate);
+  if (Number.isFinite(tagRot) && tagRot !== 0) return tagRot;
+  if (Array.isArray(stream?.side_data_list)) {
+    for (const sd of stream.side_data_list) {
+      const rot = Number(sd?.rotation);
+      if (Number.isFinite(rot) && rot !== 0) return rot;
+    }
+  }
+  return 0;
+}
+
+export interface MediaProbeResult {
+  hasVideo: boolean;
+  hasAudio: boolean;
+  durationSeconds: number | null;
+  videoMetadata: VideoMetadata | null;
+}
+
+export async function probeMedia(filePath: string, signal?: AbortSignal): Promise<MediaProbeResult | null> {
+  const ffprobe = findMediaBinary('ffprobe');
+  if (!ffprobe) return null;
+  let stdout: string;
+  try {
+    ({ stdout } = await runExecFile(ffprobe, ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', filePath], signal));
+  } catch {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed)) return null;
+  const streams = Array.isArray(parsed.streams) ? parsed.streams.filter(isRecord) : [];
+  const format = isRecord(parsed.format) ? parsed.format : {};
+
+  const videoStream = streams.find(s => s.codec_type === 'video' && Number(s.width) >= 1 && Number(s.height) >= 1 && s.disposition?.attached_pic !== 1);
+  const hasAudio = streams.some(s => s.codec_type === 'audio');
+  const formatDuration = parsePositiveNumber(format.duration);
+  const videoDuration = videoStream ? parsePositiveNumber(videoStream.duration) : null;
+  const audioStream = streams.find(s => s.codec_type === 'audio');
+  const audioDuration = audioStream ? parsePositiveNumber(audioStream.duration) : null;
+  const durationSeconds = formatDuration ?? videoDuration ?? audioDuration;
+
+  let videoMetadata: VideoMetadata | null = null;
+  if (videoStream) {
+    let width = Math.trunc(Number(videoStream.width));
+    let height = Math.trunc(Number(videoStream.height));
+    const rotation = Math.abs(Math.trunc(extractStreamRotation(videoStream))) % 360;
+    if (rotation === 90 || rotation === 270) {
+      [width, height] = [height, width];
+    }
+    const fps = parseRationalFps(videoStream.avg_frame_rate) ?? parseRationalFps(videoStream.r_frame_rate) ?? 30;
+    const nbFrames = parsePositiveNumber(videoStream.nb_frames);
+    const derivedDuration = durationSeconds ?? (nbFrames ? nbFrames / fps : null);
+    if (width >= 1 && height >= 1 && derivedDuration && derivedDuration > 0 && fps > 0) {
+      videoMetadata = {
+        duration_seconds: Math.round(derivedDuration * 1000) / 1000,
+        width,
+        height,
+        has_audio: hasAudio,
+        source_fps: fps,
+      };
+    }
+  }
+
+  return {
+    hasVideo: !!videoMetadata,
+    hasAudio,
+    durationSeconds,
+    videoMetadata,
+  };
+}
+
+async function transcodeAudioToMp3(filePath: string, isRawPcm: boolean, signal?: AbortSignal): Promise<{ audioUrl: string; mime: string }> {
+  const ffmpeg = findMediaBinary('ffmpeg');
+  if (!ffmpeg) {
+    throw new ApiError(503, 'FFMPEG_NOT_FOUND', `FFmpeg is required to transcode ${path.basename(filePath)} for native audio input.`);
+  }
+  return withTempDir(async tmpDir => {
+    const outPath = path.join(tmpDir, 'audio.mp3');
+    const inputArgs = isRawPcm ? ['-f', 's16le', '-ar', '16000', '-ac', '1', '-i', filePath] : ['-i', filePath];
+    for (const bitrate of ['64k', '32k']) {
+      await runExecFile(ffmpeg, [
+        '-y', '-v', 'error',
+        ...inputArgs,
+        '-vn', '-ac', '1', '-ar', '16000', '-b:a', bitrate, '-t', String(MAX_AUDIO_DURATION_SECONDS), '-f', 'mp3',
+        outPath,
+      ], signal);
+      const buf = await fs.promises.readFile(outPath);
+      const audioUrl = `data:audio/mpeg;base64,${buf.toString('base64')}`;
+      if (audioUrl.length <= MAX_INLINE_DATA_URL_CHARS) {
+        return { audioUrl, mime: 'audio/mpeg' };
+      }
+    }
+    throw new ApiError(413, 'AUDIO_TOO_LARGE', `Transcoded audio ${path.basename(filePath)} exceeds OpenAI 50 MiB inline data URL limit.`);
+  });
+}
+
+async function buildNativeAudioPart(filePath: string, st: fs.Stats, ext: string, probed: MediaProbeResult | null, signal?: AbortSignal): Promise<{ part: Wire; label: string }> {
+  const cacheKey = `audio:${filePath}:${st.mtimeMs}:${st.size}`;
+  const cached = mediaPayloadCache.get(cacheKey);
+  const basename = path.basename(filePath);
+  if (cached && cached.kind === 'audio') {
+    const part: Wire = { type: 'input_audio', audio_url: cached.audioUrl };
+    if (cached.format) part.format = cached.format;
+    return {
+      part,
+      label: `[Phuket Media Bridge] Attached native audio: ${basename} (${cached.mime}${cached.transcoded ? ', transcoded to MP3' : ''}).`,
+    };
+  }
+
+  let payload: CachedAudioPayload;
+  if (ext === '.pcm') {
+    const estimatedChars = 'data:audio/pcm;base64,'.length + Math.ceil(st.size / 3) * 4;
+    if (st.size <= FAST_AUDIO_MAX_BYTES && estimatedChars <= MAX_INLINE_DATA_URL_CHARS) {
+      const buf = await fs.promises.readFile(filePath);
+      payload = {
+        kind: 'audio',
+        audioUrl: `data:audio/pcm;base64,${buf.toString('base64')}`,
+        mime: 'audio/pcm',
+        format: { type: 'audio/pcm', sample_rate: 16000 },
+        transcoded: false,
+      };
+    } else {
+      const { audioUrl, mime } = await transcodeAudioToMp3(filePath, true, signal);
+      payload = { kind: 'audio', audioUrl, mime, transcoded: true };
+    }
+  } else {
+    const directMime = DIRECT_AUDIO_MIMES[ext];
+    const duration = probed?.durationSeconds ?? (directMime ? (await probeMedia(filePath, signal))?.durationSeconds ?? null : null);
+    const estimatedChars = directMime ? (`data:${directMime};base64,`.length + Math.ceil(st.size / 3) * 4) : Infinity;
+    const canFastPath = Boolean(
+      directMime
+      && !TRANSCODE_AUDIO_EXTS.has(ext)
+      && st.size <= FAST_AUDIO_MAX_BYTES
+      && estimatedChars <= MAX_INLINE_DATA_URL_CHARS
+      && (duration === null || duration <= MAX_AUDIO_DURATION_SECONDS),
+    );
+
+    if (canFastPath && directMime) {
+      const buf = await fs.promises.readFile(filePath);
+      const audioUrl = `data:${directMime};base64,${buf.toString('base64')}`;
+      if (audioUrl.length <= MAX_INLINE_DATA_URL_CHARS) {
+        payload = { kind: 'audio', audioUrl, mime: directMime, transcoded: false };
+      } else {
+        const { audioUrl: mp3Url, mime } = await transcodeAudioToMp3(filePath, false, signal);
+        payload = { kind: 'audio', audioUrl: mp3Url, mime, transcoded: true };
+      }
+    } else {
+      const { audioUrl, mime } = await transcodeAudioToMp3(filePath, false, signal);
+      payload = { kind: 'audio', audioUrl, mime, transcoded: true };
+    }
+  }
+
+  mediaPayloadCache.set(cacheKey, payload, Buffer.byteLength(payload.audioUrl));
+  const part: Wire = { type: 'input_audio', audio_url: payload.audioUrl };
+  if (payload.format) part.format = payload.format;
+  return {
+    part,
+    label: `[Phuket Media Bridge] Attached native audio: ${basename} (${payload.mime}${payload.transcoded ? ', transcoded to MP3' : ''}).`,
+  };
+}
+
+export function deterministicVideoId(filePath: string, mtimeMs: number, size: number): string {
+  const hash = createHash('sha256').update(`${filePath}\0${Math.trunc(mtimeMs)}\0${size}`).digest('hex').slice(0, 24);
+  return `vid_${hash}`;
+}
+
+async function uploadServerVideoFile(filePath: string, st: fs.Stats, ext: string, provider: Provider, settings: ProxySettings, signal?: AbortSignal): Promise<string> {
+  const cacheKey = `server-file:${provider.id}:${filePath}:${st.mtimeMs}:${st.size}`;
+  const cached = mediaPayloadCache.get(cacheKey);
+  if (cached && cached.kind === 'server-file') return cached.fileId;
+
+  const endpoint = new URL(`${stripV1(provider.baseUrl)}/v1/files`);
+  if ((isLoopbackUrl(endpoint) || ['0.0.0.0', '[::]'].includes(endpoint.hostname))
+    && Number(endpoint.port || (endpoint.protocol === 'https:' ? 443 : 80)) === settings.port) {
+    throw conflict('A provider must not point back to the proxy.');
+  }
+
+  const bytes = await fs.promises.readFile(filePath);
+  const form = new FormData();
+  form.append('purpose', 'user_data');
+  form.append('file', new Blob([bytes], { type: VIDEO_MIMES[ext] ?? 'application/octet-stream' }), path.basename(filePath));
+
+  const uploadSignal = signal ?? AbortSignal.timeout(Math.max(settings.requestTimeoutMs, 300_000));
+  const response = await adaptiveFetch(endpoint, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${provider.apiKey}` },
+    body: form,
+    signal: uploadSignal,
+    redirect: 'error',
+  });
+
+  if (!response.ok) {
+    const raw = (await readBodyBytes(response, 16 * 1024, true)).toString('utf8').trim();
+    const redacted = provider.apiKey ? raw.replaceAll(provider.apiKey, '[REDACTED]') : raw;
+    let message = `Provider /v1/files upload failed with HTTP ${response.status}.`;
+    try {
+      const parsed: unknown = JSON.parse(redacted);
+      const err = isRecord(parsed) ? (isRecord(parsed.error) ? parsed.error : parsed) : null;
+      if (typeof err?.message === 'string' && err.message.trim()) {
+        message = redactRecognizable(err.message.trim()).slice(0, MAX_DIAGNOSTIC_CHARS);
+      }
+    } catch {
+      if (redacted) message = redactRecognizable(redacted).slice(0, 500);
+    }
+    throw new ApiError(response.status, 'UPSTREAM_ERROR', message);
+  }
+
+  const json = await readJson(response, 1024 * 1024);
+  if (!isRecord(json) || typeof json.id !== 'string' || !json.id.trim() || Buffer.byteLength(json.id) > 64) {
+    throw new ApiError(502, 'UPSTREAM_ERROR', 'Provider /v1/files upload did not return a valid file_id.');
+  }
+  const fileId = json.id.trim();
+  mediaPayloadCache.set(cacheKey, { kind: 'server-file', fileId }, Buffer.byteLength(fileId));
+  return fileId;
+}
+
+function existingVideoReadTool(tools: unknown): { index: number; execution: VideoBridgeMode | null } {
+  if (!Array.isArray(tools)) return { index: -1, execution: null };
+  for (let i = 0; i < tools.length; i++) {
+    const tool = tools[i];
+    if (isRecord(tool) && tool.type === 'video_read') {
+      const execution = tool.execution === 'server' ? 'server' : tool.execution === 'client' ? 'client' : null;
+      return { index: i, execution };
+    }
+  }
+  return { index: -1, execution: null };
+}
+
+function ensureVideoReadTool(body: Wire, execution: VideoBridgeMode): void {
+  const existing = existingVideoReadTool(body.tools);
+  if (existing.index !== -1) return;
+  const current = Array.isArray(body.tools) ? body.tools.slice() : [];
+  current.push({ type: 'video_read', execution });
+  body.tools = current;
+}
+
+function collectTextFromContent(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  const parts: string[] = [];
+  for (const part of content) {
+    if (isRecord(part) && (part.type === 'input_text' || part.type === 'text') && typeof part.text === 'string') {
+      parts.push(part.text);
+    }
+  }
+  return parts.join('\n');
+}
+
+export async function prepareMediaBridge(options: PrepareMediaBridgeOptions): Promise<MediaBridgeResult> {
+  const { body, provider, model, settings, signal, translated = false, sessionHasClientVideo = false } = options;
+  const result: MediaBridgeResult = {
+    modified: false,
+    hasAudio: requestHasInputAudio(body),
+    hasClientVideo: false,
+    hasServerVideo: false,
+    videoIds: [],
+  };
+  if (!isMediaBridgeEligible(provider, model, settings, translated)) return result;
+
+  const existingTool = existingVideoReadTool(body.tools);
+  const configuredMode: VideoBridgeMode = settings.videoBridgeMode === 'server' ? 'server' : 'client';
+  // Respect an explicit caller-supplied video_read execution mode; never inject conflicting client tool.
+  const effectiveVideoMode: VideoBridgeMode = existingTool.execution ?? configuredMode;
+
+  const isStringInput = typeof body.input === 'string';
+  const inputList: unknown[] = Array.isArray(body.input)
+    ? body.input.slice()
+    : isStringInput
+      ? [{ role: 'user', content: body.input }]
+      : [];
+
+  let anyModified = false;
+
+  for (let i = 0; i < inputList.length; i++) {
+    const item = inputList[i];
+    if (!isRecord(item) || item.role !== 'user') continue;
+
+    if (Array.isArray(item.content)) {
+      let alreadyHasNativeMedia = false;
+      for (const part of item.content) {
+        if (!isRecord(part)) continue;
+        if (part.type === 'input_audio') {
+          alreadyHasNativeMedia = true;
+          result.hasAudio = true;
+        } else if (part.type === 'input_video_reference') {
+          alreadyHasNativeMedia = true;
+          if (part.execution === 'client' && typeof part.video_id === 'string' && videoRegistry.has(part.video_id)) {
+            result.hasClientVideo = true;
+            result.videoIds.push(part.video_id);
+          } else if (part.execution === 'server') {
+            result.hasServerVideo = true;
+          }
+        }
+      }
+      if (alreadyHasNativeMedia) continue;
+    }
+
+    const combinedText = collectTextFromContent(item.content);
+    if (!combinedText || isCodexBoilerplateText(combinedText)) continue;
+
+    const mediaPaths = extractLocalMediaPaths(combinedText);
+    if (!mediaPaths.length) continue;
+
+    const injectedParts: Wire[] = [];
+    for (const filePath of mediaPaths) {
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(filePath);
+      } catch {
+        continue;
+      }
+      if (!st.isFile() || st.isSymbolicLink() || st.size <= 0 || st.size > MAX_RAW_MEDIA_BYTES) continue;
+
+      const ext = path.extname(filePath).toLowerCase();
+      let kind: 'audio' | 'video';
+      let probed: MediaProbeResult | null = null;
+
+      if (DUAL_EXTS.has(ext)) {
+        probed = await probeMedia(filePath, signal);
+        kind = probed?.hasVideo ? 'video' : 'audio';
+      } else if (VIDEO_EXTS.has(ext)) {
+        kind = 'video';
+      } else {
+        kind = 'audio';
+      }
+
+      if (kind === 'audio') {
+        const { part, label } = await buildNativeAudioPart(filePath, st, ext, probed, signal);
+        injectedParts.push({ type: 'input_text', text: label }, part);
+        result.hasAudio = true;
+      } else if (effectiveVideoMode === 'server') {
+        const fileId = await uploadServerVideoFile(filePath, st, ext, provider, settings, signal);
+        injectedParts.push(
+          { type: 'input_text', text: `[Phuket Media Bridge] Attached native server video: ${path.basename(filePath)} (file_id=${fileId}).` },
+          { type: 'input_video_reference', execution: 'server', file_id: fileId },
+        );
+        result.hasServerVideo = true;
+      } else {
+        // Official client video_read execution (NO keyframe downgrade!)
+        if (!findMediaBinary('ffprobe') || !findMediaBinary('ffmpeg')) {
+          throw new ApiError(503, 'FFMPEG_NOT_FOUND', `FFmpeg and FFprobe are required for native client video_read (${path.basename(filePath)}).`);
+        }
+        probed ??= await probeMedia(filePath, signal);
+        if (!probed?.videoMetadata) continue;
+        const videoId = deterministicVideoId(filePath, st.mtimeMs, st.size);
+        const entry: VideoRegistryEntry = {
+          videoId,
+          filePath,
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          metadata: probed.videoMetadata,
+        };
+        videoRegistry.set(videoId, entry, Buffer.byteLength(filePath) + 128);
+        injectedParts.push(
+          {
+            type: 'input_text',
+            text: `[Phuket Media Bridge] Attached native video: ${path.basename(filePath)} (video_id=${videoId}, ${probed.videoMetadata.duration_seconds}s, ${probed.videoMetadata.width}x${probed.videoMetadata.height}).`,
+          },
+          { type: 'input_video_reference', execution: 'client', video_id: videoId },
+        );
+        result.hasClientVideo = true;
+        result.videoIds.push(videoId);
+      }
+    }
+
+    if (injectedParts.length) {
+      const baseContent: Wire[] = Array.isArray(item.content)
+        ? item.content.slice()
+        : [{ type: 'input_text', text: String(item.content) }];
+      inputList[i] = { ...item, content: [...baseContent, ...injectedParts] };
+      anyModified = true;
+    }
+  }
+
+  // Multi-turn continuation: if this session already attached a client video and continues via previous_response_id
+  if (sessionHasClientVideo && !result.hasClientVideo && typeof body.previous_response_id === 'string' && body.previous_response_id && existingTool.execution !== 'server') {
+    result.hasClientVideo = true;
+  }
+
+  if (anyModified) {
+    body.input = inputList;
+    result.modified = true;
+  }
+
+  if (result.hasClientVideo && existingTool.execution !== 'server') {
+    ensureVideoReadTool(body, 'client');
+    result.modified = true;
+  } else if (result.hasServerVideo) {
+    ensureVideoReadTool(body, 'server');
+    result.modified = true;
+  }
+
+  return result;
+}
+
+export function hasClientVideoCalls(outputItems: unknown): boolean {
+  if (!Array.isArray(outputItems)) return false;
+  return outputItems.some(item =>
+    isRecord(item)
+    && (item.type === 'video_metadata_call' || item.type === 'video_read_call')
+    && item.execution !== 'server',
+  );
+}
+
+function diagnosticString(message: string): string {
+  const trimmed = message.trim();
+  return (trimmed || 'Video tool execution failed.').slice(0, MAX_DIAGNOSTIC_CHARS);
+}
+
+function formatSeconds(sec: number): string {
+  return Math.max(0, sec).toFixed(6).replace(/\.?0+$/, '') || '0';
+}
+
+export function buildVideoFrameFilters(
+  crop: Wire | null | undefined,
+  size: Wire | null | undefined,
+  meta: VideoMetadata,
+): { filters: string[]; error?: string } {
+  const filters: string[] = [];
+
+  // Apply crop STRICTLY BEFORE scale!
+  if (crop != null) {
+    if (!isRecord(crop)) return { filters: [], error: 'Invalid frames.crop object.' };
+    const x = Number(crop.x), y = Number(crop.y), width = Number(crop.width), height = Number(crop.height);
+    if (!Number.isInteger(x) || !Number.isInteger(y) || !Number.isInteger(width) || !Number.isInteger(height)
+      || x < 0 || y < 0 || width < 1 || height < 1) {
+      return { filters: [], error: 'Invalid frames.crop coordinates; expected non-negative integer x,y and positive integer width,height.' };
+    }
+    if (x >= meta.width || y >= meta.height) {
+      return { filters: [], error: `frames.crop origin (${x},${y}) is outside video dimensions (${meta.width}x${meta.height}).` };
+    }
+    const cw = Math.min(width, meta.width - x);
+    const ch = Math.min(height, meta.height - y);
+    filters.push(`crop=${cw}:${ch}:${x}:${y}`);
+  }
+
+  if (size != null) {
+    if (!isRecord(size)) return { filters: [], error: 'Invalid frames.size object.' };
+    const width = Number(size.width), height = Number(size.height);
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || width > 8192 || height > 8192) {
+      return { filters: [], error: 'Invalid frames.size dimensions; expected positive integers <= 8192.' };
+    }
+    filters.push(`scale=${width}:${height}:flags=lanczos`);
+  }
+
+  return { filters };
+}
+
+export function computeFrameTimestamps(startSeconds: number, effectiveEnd: number, count: number): number[] {
+  if (count <= 0 || !(effectiveEnd > startSeconds)) return [];
+  if (count === 1) return [Number(startSeconds.toFixed(6))];
+  const span = effectiveEnd - startSeconds;
+  const step = span / count;
+  const out: number[] = [];
+  for (let i = 0; i < count; i++) {
+    let ts = Number((startSeconds + i * step).toFixed(6));
+    if (ts >= effectiveEnd) {
+      const prev = out.at(-1) ?? startSeconds;
+      ts = (prev + effectiveEnd) / 2;
+    }
+    if (ts < startSeconds) ts = startSeconds;
+    if (out.length > 0 && ts <= out[out.length - 1]) {
+      const mid = (out[out.length - 1] + effectiveEnd) / 2;
+      if (!(mid > out[out.length - 1] && mid < effectiveEnd)) break;
+      ts = mid;
+    }
+    if (!(ts < effectiveEnd)) break;
+    out.push(ts);
+  }
+  return out;
+}
+
+async function executeSingleVideoReadCall(call: Wire, entry: VideoRegistryEntry, signal?: AbortSignal): Promise<Wire> {
+  const callId = typeof call.call_id === 'string' ? call.call_id : '';
+  const errorOut = (msg: string): Wire => ({
+    type: 'video_read_call_output',
+    call_id: callId,
+    execution: 'client',
+    status: 'completed',
+    output: diagnosticString(msg),
+  });
+
+  const ffmpeg = findMediaBinary('ffmpeg');
+  if (!ffmpeg) return errorOut('FFmpeg binary is not available on this host.');
+
+  const meta = entry.metadata;
+  const start = Number(call.start_seconds);
+  const end = Number(call.end_seconds);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) {
+    return errorOut(`Invalid time range: start_seconds=${String(call.start_seconds)}, end_seconds=${String(call.end_seconds)}.`);
+  }
+  if (start >= meta.duration_seconds) {
+    return errorOut(`start_seconds (${start}) is at or beyond video duration (${meta.duration_seconds}s).`);
+  }
+  const effectiveEnd = Math.min(end, meta.duration_seconds);
+  const span = effectiveEnd - start;
+  if (!(span > 0)) {
+    return errorOut(`Requested time span is empty for duration ${meta.duration_seconds}s.`);
+  }
+
+  const modalities = Array.isArray(call.modalities) ? call.modalities.filter((m): m is string => typeof m === 'string') : [];
+  const wantFrames = modalities.includes('frames');
+  const wantAudio = modalities.includes('audio');
+  if (!wantFrames && !wantAudio) {
+    return errorOut('video_read_call must request at least one modality ("frames" or "audio").');
+  }
+
+  return withTempDir(async tmpDir => {
+    const media: Wire = {};
+
+    if (wantFrames) {
+      const framesCfg = isRecord(call.frames) ? call.frames : {};
+      const requestedFps = parsePositiveNumber(framesCfg.fps) ?? 1;
+      const { filters: spatialFilters, error: filterError } = buildVideoFrameFilters(framesCfg.crop, framesCfg.size, meta);
+      if (filterError) return errorOut(filterError);
+
+      const expectedCount = Math.max(1, Math.floor(span * requestedFps + 1e-9));
+      const effectiveFps = expectedCount > MAX_VIDEO_FRAMES_PER_CALL
+        ? MAX_VIDEO_FRAMES_PER_CALL / span
+        : requestedFps;
+      const clampedFps = Math.max(1e-4, Math.min(effectiveFps, 120));
+      const vfChain = [`fps=${clampedFps.toFixed(6)}`, ...spatialFilters].join(',');
+      const outPattern = path.join(tmpDir, 'frame_%04d.jpg');
+
+      await runExecFile(ffmpeg, [
+        '-y', '-v', 'error',
+        '-ss', formatSeconds(start),
+        '-i', entry.filePath,
+        '-t', formatSeconds(span),
+        '-vf', vfChain,
+        '-frames:v', String(MAX_VIDEO_FRAMES_PER_CALL),
+        '-q:v', '3',
+        outPattern,
+      ], signal);
+
+      let frameFiles = (await fs.promises.readdir(tmpDir))
+        .filter(f => /^frame_\d+\.jpg$/i.test(f))
+        .sort()
+        .slice(0, MAX_VIDEO_FRAMES_PER_CALL);
+
+      if (frameFiles.length === 0) {
+        const singleOut = path.join(tmpDir, 'frame_0001.jpg');
+        for (const seek of [start, Math.max(0, start - 0.1)]) {
+          await runExecFile(ffmpeg, [
+            '-y', '-v', 'error',
+            '-ss', formatSeconds(seek),
+            '-i', entry.filePath,
+            ...(spatialFilters.length ? ['-vf', spatialFilters.join(',')] : []),
+            '-frames:v', '1',
+            '-q:v', '3',
+            singleOut,
+          ], signal);
+          if (fs.existsSync(singleOut)) {
+            frameFiles = ['frame_0001.jpg'];
+            break;
+          }
+        }
+      }
+
+      if (frameFiles.length === 0) {
+        return errorOut(`Could not extract video frames in [${start}, ${effectiveEnd}).`);
+      }
+
+      const timestamps = computeFrameTimestamps(start, effectiveEnd, frameFiles.length);
+      const frames: { timestamp_seconds: number; image_url: string }[] = [];
+      for (let i = 0; i < timestamps.length && i < frameFiles.length; i++) {
+        const buf = await fs.promises.readFile(path.join(tmpDir, frameFiles[i]));
+        frames.push({
+          timestamp_seconds: timestamps[i],
+          image_url: `data:image/jpeg;base64,${buf.toString('base64')}`,
+        });
+      }
+      if (!frames.length) {
+        return errorOut(`Could not compute valid frame timestamps in [${start}, ${effectiveEnd}).`);
+      }
+      media.frames = frames;
+    }
+
+    if (wantAudio && meta.has_audio) {
+      if (span < MIN_VIDEO_AUDIO_SECONDS) {
+        if (!wantFrames) {
+          return errorOut(`Requested audio span (${(span * 1000).toFixed(1)}ms) is below the 12.5ms minimum.`);
+        }
+      } else {
+        const wavPath = path.join(tmpDir, 'clip.wav');
+        await runExecFile(ffmpeg, [
+          '-y', '-v', 'error',
+          '-ss', formatSeconds(start),
+          '-i', entry.filePath,
+          '-t', formatSeconds(span),
+          '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-f', 'wav',
+          wavPath,
+        ], signal);
+        if (fs.existsSync(wavPath)) {
+          const wavBuf = await fs.promises.readFile(wavPath);
+          // 16kHz * 2 bytes/sample * 0.0125s = 400 bytes of PCM samples beyond 44-byte WAV header
+          if (wavBuf.length >= 44 + 400) {
+            let audioUrl: string | null = null;
+            if (wavBuf.length <= MAX_AUDIO_WAV_BYTES) {
+              const candidate = `data:audio/wav;base64,${wavBuf.toString('base64')}`;
+              if (candidate.length <= MAX_INLINE_DATA_URL_CHARS) audioUrl = candidate;
+            }
+            if (!audioUrl) {
+              const m4aPath = path.join(tmpDir, 'clip.m4a');
+              for (const bitrate of ['64k', '32k']) {
+                await runExecFile(ffmpeg, [
+                  '-y', '-v', 'error',
+                  '-ss', formatSeconds(start),
+                  '-i', entry.filePath,
+                  '-t', formatSeconds(span),
+                  '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'aac', '-b:a', bitrate, '-movflags', '+faststart',
+                  m4aPath,
+                ], signal);
+                const m4aBuf = await fs.promises.readFile(m4aPath);
+                const candidate = `data:audio/mp4;base64,${m4aBuf.toString('base64')}`;
+                if (candidate.length <= MAX_INLINE_DATA_URL_CHARS) {
+                  audioUrl = candidate;
+                  break;
+                }
+              }
+            }
+            if (audioUrl) {
+              media.audio = { start_seconds: start, audio_url: audioUrl };
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      type: 'video_read_call_output',
+      call_id: callId,
+      execution: 'client',
+      status: 'completed',
+      output: media,
+    };
+  });
+}
+
+export async function executeClientVideoCalls(
+  outputItems: unknown[],
+  registry: VideoRegistryLike = videoRegistry,
+  signal?: AbortSignal,
+): Promise<Wire[]> {
+  const outputs: Wire[] = [];
+  for (const raw of outputItems) {
+    signal?.throwIfAborted();
+    if (!isRecord(raw) || raw.execution === 'server') continue;
+    if (raw.type !== 'video_metadata_call' && raw.type !== 'video_read_call') continue;
+
+    const callId = typeof raw.call_id === 'string' ? raw.call_id : '';
+    const videoId = typeof raw.video_id === 'string' ? raw.video_id : '';
+    const entry = videoId ? registry.get(videoId) : undefined;
+
+    if (raw.type === 'video_metadata_call') {
+      if (!entry) {
+        outputs.push({
+          type: 'video_metadata_call_output',
+          call_id: callId,
+          execution: 'client',
+          output: diagnosticString(`Video not found for video_id: ${videoId || '(missing)'}.`),
+        });
+        continue;
+      }
+      outputs.push({
+        type: 'video_metadata_call_output',
+        call_id: callId,
+        execution: 'client',
+        output: {
+          duration_seconds: entry.metadata.duration_seconds,
+          width: entry.metadata.width,
+          height: entry.metadata.height,
+          has_audio: entry.metadata.has_audio,
+          source_fps: entry.metadata.source_fps,
+        },
+      });
+      continue;
+    }
+
+    // video_read_call
+    if (!entry) {
+      outputs.push({
+        type: 'video_read_call_output',
+        call_id: callId,
+        execution: 'client',
+        status: 'completed',
+        output: diagnosticString(`Video not found for video_id: ${videoId || '(missing)'}.`),
+      });
+      continue;
+    }
+    try {
+      outputs.push(await executeSingleVideoReadCall(raw, entry, signal));
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      const msg = err instanceof Error ? err.message : 'Video read execution failed.';
+      outputs.push({
+        type: 'video_read_call_output',
+        call_id: callId,
+        execution: 'client',
+        status: 'completed',
+        output: diagnosticString(msg),
+      });
+    }
+  }
+  return outputs;
+}
+
+export function requestHasInputAudio(body: Wire): boolean {
+  if (!Array.isArray(body?.input)) return false;
+  for (const item of body.input) {
+    if (!isRecord(item) || !Array.isArray(item.content)) continue;
+    if (item.content.some(part => isRecord(part) && part.type === 'input_audio')) return true;
+  }
+  return false;
+}
+
+export function isAudioUnsupportedRouteError(status: number, detail: string): boolean {
+  if (status !== 0 && status !== 200 && status !== 400 && status !== 422) return false;
+  return /audio input is not supported by this model/i.test(detail);
+}
+
+export function extractEventErrorDetail(event: Wire): string {
+  if (!isRecord(event)) return '';
+  const candidates = [
+    event.error?.message,
+    event.response?.error?.message,
+    event.message,
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) return c.trim();
+  }
+  return '';
+}
+
+export function rotateAudioRouteIdentity(body: Wire, headers: Record<string, string>): string {
+  const fresh = randomUUID();
+  body.prompt_cache_key = fresh;
+  if (isRecord(body.client_metadata)) {
+    body.client_metadata = { ...body.client_metadata, session_id: fresh, thread_id: fresh };
+  }
+  headers['session-id'] = fresh;
+  delete headers['x-codex-turn-state'];
+  return fresh;
+}

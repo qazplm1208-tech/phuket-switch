@@ -587,6 +587,8 @@ export interface AutoPopulateRoutesResult {
   system?: SystemApplyResult;
 }
 
+export type VideoBridgeMode = 'client' | 'server';
+
 /** Configuration is independent of whether the loopback proxy is currently running. */
 export interface ProxySettings {
   host: '127.0.0.1';
@@ -595,6 +597,8 @@ export interface ProxySettings {
   requestTimeoutMs: number;
   logRequests: boolean;
   openaiWebSocket?: boolean;
+  mediaBridgeEnabled?: boolean;
+  videoBridgeMode?: VideoBridgeMode;
 }
 
 export type ProxyTakeoverState = Record<AppType, boolean>;

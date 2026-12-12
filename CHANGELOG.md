@@ -1,5 +1,12 @@
 # Phuket Switch
 
+## v1.4.7
+
+- **OpenAI 2026-12-11 Responses API 官方原生音视频媒体桥（`server/mediaBridge.ts`）**：HTTP 与 WebSocket `/v1/responses` 同步接入。Codex 本地音频以 `input_audio` 发送，过大、过长或格式不常见的音频自动经 `ffmpeg` 压缩转码，并支持音频分组路由重试；纯官方原生 `video_read` 默认采用 `client` 模式在本地完成 `video_metadata_call*` / `video_read_call*` 循环，也可切换为 `server` 模式经 `/v1/files` 上传；WebSocket 续写新增 32 MiB 上下文缓存。
+- **内置跨平台独立静态 `ffmpeg 6.1.1` + `ffprobe`**：Windows x64 与 macOS arm64 / x64 安装包均自带免依赖的 `ffmpeg` 与 `ffprobe`（打包至 `resources/bin/`），由 `scripts/fetch-ffmpeg.mjs` 下载校验并通过 `extraResources` 打包；运行时优先使用内置二进制，找不到时再回退到系统路径。
+
+---
+
 ## v1.4.6
 
 - **OpenAI 2026-12-11 Responses API Files API 本地代理**：新增 `/v1/files*` 与 `/deepseek-harness/v1/files*` 代理路由，支持最高 512 MiB `multipart/form-data` 文件上传、列表查询、单文件元数据查询、流式 `/content` 内容下载与 `DELETE` 删除，复用分组选择、故障转移与脱敏日志。

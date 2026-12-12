@@ -288,7 +288,7 @@ test('WS /v1/responses (native WS + HTTP SSE fallback) passes video_read, input_
   assert.deepEqual(t3.find(e => e.type === 'response.output_item.done')?.item, srvOutput);
   await ws.close();
 
-  // 2. HTTP SSE fallback (WS rejected with 426) + oversized (>4 MiB) media turn safely drops this.last
+  // 2. HTTP SSE fallback (WS rejected with 426) + oversized (>32 MiB) media turn safely drops this.last
   const httpFallback = await upstream({
     reject: 426,
     post: (_call, res) => {
@@ -304,7 +304,7 @@ test('WS /v1/responses (native WS + HTTP SSE fallback) passes video_read, input_
   add(httpFallback.baseUrl, { model: 'gpt-6.3-astra' });
   const wsFb = await connect();
 
-  // Small store:false turn caches this.last, followed by >4 MiB inline audio turn that exceeds historyLimit (4 MiB)
+  // Small store:false turn caches this.last, followed by >32 MiB inline audio turn that exceeds historyLimit (32 MiB)
   const fb1 = await turn(wsFb, {
     model: 'gpt-6.3-astra',
     store: false,
@@ -314,7 +314,7 @@ test('WS /v1/responses (native WS + HTTP SSE fallback) passes video_read, input_
   assert.deepEqual(fb1.find(e => e.type === 'response.output_item.done')?.item, vmCall);
   assert.deepEqual(httpFallback.posts[0].body.tools, [{ type: 'video_read', execution: 'server' }]);
 
-  const bigAudio = 'data:audio/wav;base64,' + 'A'.repeat(4 * 1024 * 1024 + 4096);
+  const bigAudio = 'data:audio/wav;base64,' + 'A'.repeat(32 * 1024 * 1024 + 4096);
   const bigTurnInput = [{ role: 'user', content: [{ type: 'input_audio', audio_url: bigAudio, format: { type: 'audio/wav' } }] }];
   const fb2 = await turn(wsFb, { model: 'gpt-6.3-astra', store: false, input: bigTurnInput });
   assert.deepEqual(fb2.find(e => e.type === 'response.output_item.done')?.item, vrCall);

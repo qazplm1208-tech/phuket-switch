@@ -1,10 +1,20 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { once } from 'node:events';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const projectRoot = path.dirname(import.meta.dirname);
+export function bundledFfmpegDir() {
+  const exe = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+  const osTag = process.platform === 'win32' ? 'win' : process.platform === 'darwin' ? 'mac' : process.platform;
+  const candidates = [
+    path.join(path.dirname(projectRoot), 'bin'),
+    path.join(projectRoot, 'vendor', 'ffmpeg', `${osTag}-${process.arch}`),
+  ];
+  return candidates.find(dir => existsSync(path.join(dir, exe)));
+}
 const port = process.env.PHUKET_SWITCH_PORT || '15720';
 if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error('Invalid PHUKET_SWITCH_PORT');
 export const backendURL = new URL(`http://127.0.0.1:${port}`);
@@ -36,7 +46,9 @@ export function mergeNoProxy(...values) {
 export function backendEnvironment(env, systemProxy) {
   const bypass = mergeNoProxy(env.NO_PROXY, env.no_proxy, '127.0.0.1,localhost,::1');
   const explicit = [env.HTTPS_PROXY, env.https_proxy, env.HTTP_PROXY, env.http_proxy].some(v => v?.trim());
+  const ffmpegDir = !env.PHUKET_FFMPEG_DIR?.trim() ? bundledFfmpegDir() : undefined;
   return { ...env, NODE_USE_ENV_PROXY: '1', NO_PROXY: bypass, no_proxy: bypass,
+    ...(ffmpegDir ? { PHUKET_FFMPEG_DIR: ffmpegDir } : {}),
     ...(!explicit && systemProxy ? { HTTP_PROXY: systemProxy, HTTPS_PROXY: systemProxy, PHUKET_SYSTEM_PROXY: systemProxy } : {}) };
 }
 export async function request(route, { method = 'GET', body, timeout = method === 'GET' ? 1200 : 15000 } = {}) {

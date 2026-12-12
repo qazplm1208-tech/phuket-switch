@@ -175,7 +175,7 @@ export function planInference(db: SwitchDb, req: InferenceRequest, settings: Pro
     }
     return { countTokens, toClaude, translated, modelOnPath, baseModel, url, body, headers, retryModel, updateModelLog };
   }
-  return { log, all, input, model, localNames, discovery, googleDiscovery, gemini, dsh, anthropic, prepare, selectProviders };
+  return { log, all, input, model, localNames, discovery, googleDiscovery, gemini, dsh, anthropic, responses, prepare, selectProviders };
 }
 
 export function recordInferenceLog(db: SwitchDb, log: ProxyRequestLog, all: Provider[], metrics: StreamMetrics, start: number) {

@@ -1,6 +1,6 @@
 {
   "name": "phuket-switch",
-  "version": "1.4.6",
+  "version": "1.4.7",
   "repository": {
     "type": "git",
     "url": "https://github.com/qazplm1208-tech/phuket-switch.git"
@@ -41,7 +41,17 @@
       "!web/**",
       "!server/**",
       "!shared/**",
-      "!scripts/**"
+      "!scripts/**",
+      "!vendor/**"
+    ],
+    "extraResources": [
+      {
+        "from": "vendor/ffmpeg/${os}-${arch}",
+        "to": "bin",
+        "filter": [
+          "**/*"
+        ]
+      }
     ],
     "win": {
       "icon": "electron/icon.ico",
@@ -101,9 +111,10 @@
     "prebuild": "node -e \"for (const dir of ['dist/server', 'dist/shared']) require('node:fs').rmSync(dir, { recursive: true, force: true })\"",
     "dev": "concurrently --kill-others --names server,web \"tsx watch server/index.ts\" \"vite\"",
     "build": "tsc -p tsconfig.server.json && vite build",
-    "dist:mac": "npm run build && electron-builder --mac --publish never",
-    "dist:win": "npm run build && electron-builder --win --publish never",
-    "dist:win:publish": "npm run build && electron-builder --win --publish always",
+    "fetch:ffmpeg": "node scripts/fetch-ffmpeg.mjs",
+    "dist:mac": "node scripts/fetch-ffmpeg.mjs --platform mac && npm run build && electron-builder --mac --publish never",
+    "dist:win": "node scripts/fetch-ffmpeg.mjs --platform win && npm run build && electron-builder --win --publish never",
+    "dist:win:publish": "node scripts/fetch-ffmpeg.mjs --platform win && npm run build && electron-builder --win --publish always",
     "start": "node dist/server/index.js",
     "desktop": "npm run build && electron .",
     "desktop:start": "electron .",

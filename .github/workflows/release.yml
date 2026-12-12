@@ -64,6 +64,11 @@ jobs:
       - name: Verify Windows assets
         id: assets
         run: |
+          foreach ($bin in @('release/win-unpacked/resources/bin/ffmpeg.exe', 'release/win-unpacked/resources/bin/ffprobe.exe')) {
+            if (-not (Test-Path -LiteralPath $bin -PathType Leaf) -or (Get-Item -LiteralPath $bin).Length -le 0) {
+              throw "Missing or empty bundled binary: $bin"
+            }
+          }
           $version = $env:RELEASE_TAG.Substring(1)
           $paths = @(
             "release/Phuket.Switch.Setup.$version.exe"
@@ -126,6 +131,13 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       - name: Verify macOS app signatures
         run: |
+          for bin in \
+            "release/mac-arm64/Phuket Switch.app/Contents/Resources/bin/ffmpeg" \
+            "release/mac-arm64/Phuket Switch.app/Contents/Resources/bin/ffprobe" \
+            "release/mac/Phuket Switch.app/Contents/Resources/bin/ffmpeg" \
+            "release/mac/Phuket Switch.app/Contents/Resources/bin/ffprobe"; do
+            [[ -s "$bin" ]] || { echo "Missing or empty bundled binary: $bin" >&2; exit 1; }
+          done
           codesign --verify --deep --strict --verbose=2 "release/mac-arm64/Phuket Switch.app"
           codesign --verify --deep --strict --verbose=2 "release/mac/Phuket Switch.app"
       - name: Verify macOS assets
