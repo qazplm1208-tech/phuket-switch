@@ -5,7 +5,7 @@ import type { Socket } from 'node:net';
 import { dialUpstreamSocket } from './upstreamTransport.js';
 
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-export const MAX_WS_MESSAGE = 64 * 1024 * 1024;
+export const MAX_WS_MESSAGE = 128 * 1024 * 1024;
 const acceptKey = (key: string) => createHash('sha1').update(key + GUID).digest('base64');
 const hasToken = (value: string | undefined, expected: string) => value?.toLowerCase().split(',').some(s => s.trim() === expected);
 const validCode = (n: number) => Number.isInteger(n) && ((n >= 1000 && n <= 1014 && ![1004, 1005, 1006].includes(n)) || (n >= 3000 && n <= 4999));

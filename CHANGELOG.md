@@ -1,5 +1,13 @@
 # Phuket Switch
 
+## v1.4.6
+
+- **OpenAI 2026-12-11 Responses API Files API 本地代理**：新增 `/v1/files*` 与 `/deepseek-harness/v1/files*` 代理路由，支持最高 512 MiB `multipart/form-data` 文件上传、列表查询、单文件元数据查询、流式 `/content` 内容下载与 `DELETE` 删除，复用分组选择、故障转移与脱敏日志。
+- **HTTP 与 WebSocket `/v1/responses` 原生音视频无损透传与大载荷加固**：完整透传 `video_read`、`input_video_reference`、`input_audio`、`video_metadata_call*`、`video_read_call*` 等多模态事件与请求字段；将本地代理 JSON 与 WebSocket 单消息载荷上限提升至 128 MiB；修复 WebSocket 回退 HTTP 时的上游错误体保留，并支持二进制 `Uint8Array` 请求体在备用路由与故障转移重试时无损重放。
+- **全局极速模式档位修复与测速基准优化**：修复 `fastMode` 在 `respectClientServiceTier` 关闭时客户端发送 `"default"`/`"standard"` 意外覆盖全局 Fast / UltraFast 档位的问题（开启该选项时仍尊重客户端档位）；将测速实验室默认对比提示词与最大输出上限（384 tokens）调整为约 160–220 tokens 稳定长度，减少首字延迟对解码 tok/s 指标的干扰。
+
+---
+
 ## 1.4.5
 
 - **全新极简黑白灰单色工作台（Vercel / Raycast 质感）**：与 Phuket Agent v2.0.1 统一视觉语言，全面去除亮/暗双主题中的钴蓝主色块、复选框高亮与彩色底偏；深色采用纯炭黑画布（`#09090B`）+ 纯白高对比主按钮，浅色采用纯白/微灰画布（`#FAFAFA`）+ 纯黑主按钮，图表与徽章同步收敛为纯单色层级，仅保留 6px 语义状态点，并更新 Electron 窗口启动背景消除启动闪色。

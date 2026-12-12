@@ -10,6 +10,8 @@ The inference listener also accepts an RFC 6455 upgrade (`GET /v1/responses` or 
 
 `POST /v1/images/generations` and `/v1/images/edits` use only the dedicated image group, independent of chat routes, speed modes and failover. Codex `image_gen` uses JSON with `X-Codex-Image-Turn-Id`; the local proxy maps the model to the configured image model and never sends the local actor or `x-codex-*` headers upstream. Edits accept inline JSON images (one multipart retry on 400/415/422) or raw multipart. Successful image data is returned inline as `b64_json`, including when the image provider supplies a URL. Asset downloads send no credentials and are limited to the provider origin or a public address; redirects cannot change origin. Image requests have a 64 MiB body limit and a timeout of at least five minutes. A missing image key returns 503 `IMAGE_PROVIDER_MISSING`.
 
+OpenAI Files API routes (`/v1/files`, `/v1/files/:id`, `/v1/files/:id/content` and their `/deepseek-harness/v1/files*` counterparts) proxy `POST` (`multipart/form-data` up to 512 MiB, preserving the exact boundary header), `GET`, and `DELETE` against the active OpenAI Responses provider (with optional `Only astra` routing when `routeAstraToOnlyAstra` is enabled and `x-phuket-model` or `?model=` matches an Astra model) and same-protocol failover, enforcing a timeout floor of five minutes, strict `:id` validation, loopback rejection, redirect rejection, streaming binary `/content` passthrough, and bounded key-redacted error responses. JSON inference requests and WebSocket messages accept payloads up to 128 MiB to support inline `input_audio` data URLs and `video_read` frame/audio turns verbatim.
+
 Gemini native inference accepts `/v1beta/models` and the model actions below. `/gemini` and `/antigravity` prefixes pin the client selection. Caller `key` query parameters are removed; only the selected provider's credentials are sent upstream. Model routes do not translate Gemini-native requests. PhuketAI Gemini groups also support Claude Code and Claude Desktop via `anthropic-messages` at `https://ai.pukitcore.com` (upstream `/v1/messages`), and Codex via `openai-responses` at `https://ai.pukitcore.com/v1`. Routing uses the selected provider's protocol, not the group's native protocol.
 
 Claude Code CLI and Claude Desktop share the `claude` provider, route source and takeover setting. A sync writes the installed client(s) in one backed-up plan (CLI by default). `/claude-desktop/v1/*` still identifies Desktop traffic in logs. Legacy `claude-desktop` provider and takeover inputs are accepted as `claude`.
@@ -134,6 +136,11 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 | `GET /deepseek-harness/v1/responses` | `NoBody` | 101 | `NoBody` |
 | `POST /deepseek-harness/v1/responses` | `InferenceJson` | 200 | `InferenceOutput` |
 | `POST /deepseek-harness/v1/chat/completions` | `InferenceJson` | 200 | `InferenceOutput` |
+| `POST /deepseek-harness/v1/files` | `FormData` | 200 | `InferenceJson` |
+| `GET /deepseek-harness/v1/files` | `NoBody` | 200 | `InferenceJson` |
+| `GET /deepseek-harness/v1/files/:id` | `NoBody` | 200 | `InferenceJson` |
+| `GET /deepseek-harness/v1/files/:id/content` | `NoBody` | 200 | `FileContentOutput` |
+| `DELETE /deepseek-harness/v1/files/:id` | `NoBody` | 200 | `InferenceJson` |
 | `GET /deepseek-harness/v1/models` | `NoBody` | 200 | `InferenceJson` |
 | `GET /deepseek-harness/v1beta/models` | `NoBody` | 200 | `InferenceJson` |
 | `GET /deepseek-harness/v1beta/models/:model` | `NoBody` | 200 | `InferenceJson` |
@@ -150,6 +157,11 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 | `GET /v1/responses` | `NoBody` | 101 | `NoBody` |
 | `POST /v1/responses` | `InferenceJson` | 200 | `InferenceOutput` |
 | `POST /v1/chat/completions` | `InferenceJson` | 200 | `InferenceOutput` |
+| `POST /v1/files` | `FormData` | 200 | `InferenceJson` |
+| `GET /v1/files` | `NoBody` | 200 | `InferenceJson` |
+| `GET /v1/files/:id` | `NoBody` | 200 | `InferenceJson` |
+| `GET /v1/files/:id/content` | `NoBody` | 200 | `FileContentOutput` |
+| `DELETE /v1/files/:id` | `NoBody` | 200 | `InferenceJson` |
 | `GET /v1/models` | `NoBody` | 200 | `InferenceJson` |
 | `GET /v1beta/models` | `NoBody` | 200 | `InferenceJson` |
 | `GET /v1beta/models/:model` | `NoBody` | 200 | `InferenceJson` |

@@ -83,12 +83,14 @@ function Comparison({ r }: { r: SpeedCompareResult }) {
     </div>
   );
 }
+const DEFAULT_CHAT_PROMPT = '用一句话介绍自己。';
+const DEFAULT_SPEED_COMPARE_PROMPT = '请用编号列出 8 条优化 HTTP API 延迟与吞吐量的工程实践，每条 1 句、约 25 字，总计约 200 字，直接输出列表，不要额外开场白或总结。';
 function Runner({ chatMode, providers, groups }: { chatMode: boolean; providers: ProviderView[]; groups: PhuketGroup[] }) {
   const s = useStudio(),
     [id, setId] = useState(providers.find((p) => p.isCurrent)?.id ?? providers[0]?.id);
   const p = providers.find((p) => p.id === id) ?? providers[0];
   const [model, setModel] = useState(p?.model ?? ''),
-    [prompt, setPrompt] = useState('用一句话介绍自己。'),
+    [prompt, setPrompt] = useState(chatMode ? DEFAULT_CHAT_PROMPT : DEFAULT_SPEED_COMPARE_PROMPT),
     [runs, setRuns] = useState(1),
     [chatFast, setChatFast] = useState(false);
   const [comparison, setComparison] = useState<SpeedCompareResult | null>(null),

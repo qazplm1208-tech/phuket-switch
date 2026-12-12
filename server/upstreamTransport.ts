@@ -305,7 +305,7 @@ export async function adaptiveFetch(input: string | URL, init: RequestInit & { s
     catch (e) {
       signal.throwIfAborted();
       const mayReplay = /^(?:GET|HEAD)$/i.test(init.method ?? 'GET') || url.pathname === '/api/v1/auth/login' || isPreDeliveryNetworkError(e);
-      if (retried || !mayReplay || (init.body != null && typeof init.body !== 'string')) throw e;
+      if (retried || !mayReplay || (init.body != null && typeof init.body !== 'string' && !(init.body instanceof Uint8Array))) throw e;
       const alternate = await alternateRoute(url);
       if (alternate === undefined) throw e;
       retried = true; response = await viaNode(alternate);

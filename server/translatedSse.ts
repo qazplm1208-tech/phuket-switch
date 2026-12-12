@@ -8,7 +8,7 @@ export type StreamBody = NonNullable<Response['body']>;
 export interface StreamOptions { metrics: StreamMetrics; start: number; signal?: AbortSignal }
 
 // Decode by line, not by network chunk. Bound a single unfinished event, not the stream.
-export async function* sseFrames(body: StreamBody): AsyncGenerator<Wire> {
+export async function* sseFrames(body: StreamBody, maxEventBytes = 16 * 1024 * 1024): AsyncGenerator<Wire> {
   const reader = body.getReader(), decoder = new TextDecoder();
   let pieces: string[] = [], data: string[] = [], event = '', size = 0, cr = false, eof = false;
   function* line(value: string) {
@@ -35,7 +35,7 @@ export async function* sseFrames(body: StreamBody): AsyncGenerator<Wire> {
         const lines = text.split(/\r\n|\r|\n/);
         for (const [i, part] of lines.entries()) {
           size += part.length + 1;
-          if (size > 16 * 1024 * 1024) throw upstreamError();
+          if (size > maxEventBytes) throw upstreamError();
           if (part) pieces.push(part);
           if (i < lines.length - 1) { yield* line(pieces.join('')); pieces = []; }
         }

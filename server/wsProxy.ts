@@ -1,6 +1,6 @@
 import type { IncomingMessage } from 'node:http';
 import type { Provider } from '../shared/types.js';
-import { ApiError, bad, elapsed, isRecord, upstreamError } from './common.js';
+import { ApiError, bad, elapsed, isRecord, redactRecognizable, upstreamError } from './common.js';
 import { codexSupportsWebSockets } from './configSync.js';
 import type { SwitchDb } from './db.js';
 import { readJson } from './httpClient.js';
@@ -9,14 +9,36 @@ import { anthropicEventTranslator, anthropicToResponsesResponse } from './protoc
 import { planInference, recordInferenceLog, retryable } from './proxyRouting.js';
 import { StreamMetrics } from './streamMetrics.js';
 import { sseFrames, type Wire } from './translatedSse.js';
-import { adaptiveFetch, isPreDeliveryNetworkError } from './upstreamTransport.js';
+import { adaptiveFetch, isPreDeliveryNetworkError, readBodyBytes } from './upstreamTransport.js';
 import { connectWebSocket, MAX_WS_MESSAGE, type WebSocketConnection } from './wsCodec.js';
 
 type Attempt = ReturnType<ReturnType<typeof planInference>['prepare']>;
 const terminal = new Set(['response.completed', 'response.incomplete', 'response.failed', 'error']);
 const beta = 'responses_websockets=2026-02-06';
+const MAX_UPSTREAM_ERROR = 16 * 1024;
 class UpstreamStatus extends ApiError {
-  constructor(status: number) { super(status, 'UPSTREAM_ERROR', `Provider returned status ${status}.`); }
+  constructor(status: number, code = 'UPSTREAM_ERROR', message = `Provider returned status ${status}.`) {
+    super(status, code, message);
+  }
+}
+async function readUpstreamStatus(response: Response, redact: (text: string) => string): Promise<UpstreamStatus> {
+  let code = 'UPSTREAM_ERROR';
+  let message = `Provider returned status ${response.status}.`;
+  try {
+    const raw = (await readBodyBytes(response, MAX_UPSTREAM_ERROR, true)).toString('utf8').trim();
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      const err = isRecord(parsed) ? (isRecord(parsed.error) ? parsed.error : parsed) : null;
+      if (err) {
+        const rawCode = typeof err.code === 'string' && err.code.trim() ? err.code.trim()
+          : typeof err.type === 'string' && err.type.trim() ? err.type.trim() : '';
+        const rawMsg = typeof err.message === 'string' && err.message.trim() ? err.message.trim() : '';
+        if (rawCode) code = redact(rawCode).slice(0, 128);
+        if (rawMsg) message = redact(rawMsg).slice(0, 2000);
+      }
+    }
+  } catch { /* non-JSON or unreadable error body keeps generic status message */ }
+  return new UpstreamStatus(response.status, code, message);
 }
 class SocketClosedBeforeEvent extends Error {}
 function errorStatus(ev: Wire) {
@@ -65,16 +87,16 @@ function* snapshotEvents(value: Wire, model: string): Generator<Wire> {
   const status = value.status === 'incomplete' || value.status === 'failed' ? value.status : 'completed';
   yield { type: `response.${status}`, sequence_number, response: { ...shell, ...value, output, status } };
 }
-async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, model: string, signal: AbortSignal, expandedInput?: unknown[]): AsyncGenerator<Delivery> {
+async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, model: string, signal: AbortSignal, redact: (text: string) => string, expandedInput?: unknown[]): AsyncGenerator<Delivery> {
   const { generate: _generate, ...body } = a.body;
   if (expandedInput && !a.toClaude) { body.input = expandedInput; delete body.previous_response_id; }
   const response = await adaptiveFetch(a.url, { method: 'POST', signal, redirect: 'error', body: JSON.stringify({ ...body, stream: true }),
     headers: { ...(a.toClaude ? {} : safeHeaders), ...a.headers, 'content-type': 'application/json', accept: 'text/event-stream' } });
-  if (!response.ok) { await response.body?.cancel(); throw new UpstreamStatus(response.status); }
+  if (!response.ok) throw await readUpstreamStatus(response, redact);
   if (/text\/event-stream/i.test(response.headers.get('content-type') ?? '')) {
     if (!response.body) throw upstreamError();
     const translator = a.toClaude ? anthropicEventTranslator(model) : undefined;
-    for await (const v of sseFrames(response.body)) {
+    for await (const v of sseFrames(response.body, a.toClaude ? 16 * 1024 * 1024 : MAX_WS_MESSAGE)) {
       if (translator && retryable(errorStatus(v))) throw new UpstreamStatus(errorStatus(v));
       for (const event of translator ? translator.convert(v) : [v]) {
         yield { event }; if (terminal.has(event.type)) return;
@@ -82,7 +104,7 @@ async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, mode
     }
     throw upstreamError(); // An EOF without a terminal event is not a successful turn.
   }
-  const json = await readJson(response);
+  const json = await readJson(response, a.toClaude ? 16 * 1024 * 1024 : MAX_WS_MESSAGE);
   if (!isRecord(json)) throw upstreamError();
   for (const event of snapshotEvents(a.toClaude ? anthropicToResponsesResponse(json, model) : json, model)) yield { event };
 }
@@ -180,7 +202,8 @@ class ResponsesSession {
         for (;;) {
           signal.throwIfAborted(); a.updateModelLog();
           const ws = eligible && !this.fallback.has(p.id) ? await this.connection(p, a, signal, upgradeMs) : undefined;
-          const events = ws ? socketEvents(ws, a.body) : httpEvents(a, this.headers, plan.model, signal, prior && !a.toClaude && raw.store === false ? fullInput() : undefined);
+          const redact = (text: string) => plan.all.reduce((s, item) => item.apiKey ? s.replaceAll(item.apiKey, '[REDACTED]') : s, redactRecognizable(text));
+          const events = ws ? socketEvents(ws, a.body) : httpEvents(a, this.headers, plan.model, signal, redact, prior && !a.toClaude && raw.store === false ? fullInput() : undefined);
           const outputItems: Wire[] = [];
           let cacheBytes = (prior?.bytes ?? 0) + requestBytes;
           const cacheTurn = a.toClaude || raw.store === false;

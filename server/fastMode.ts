@@ -33,7 +33,7 @@ export function resolveRequestSpeedMode(inputTier: unknown, cfg: GptFastConfig):
   switch (typeof inputTier === 'string' ? inputTier.trim().toLowerCase() : '') {
     case 'ultrafast': return 'ultrafast';
     case 'priority': case 'fast': return 'fast';
-    case 'default': case 'standard': return 'standard';
+    case 'default': case 'standard':
     default: return cfg.respectClientServiceTier ? 'standard' : effectiveSpeedMode(cfg);
   }
 }

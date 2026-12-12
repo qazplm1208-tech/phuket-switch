@@ -38,6 +38,8 @@ function median(values: number[]) {
   if (!values.length) return null; values.sort((a, b) => a - b);
   const mid = Math.floor(values.length / 2); return values.length % 2 ? values[mid] : (values[mid - 1] + values[mid]) / 2;
 }
+export const DEFAULT_SPEED_COMPARE_PROMPT = 'Write 8 concise numbered engineering tips for reducing HTTP API latency and improving throughput. Keep each item to one concrete sentence (about 18-22 words) with no intro or summary.';
+export const DEFAULT_SPEED_COMPARE_MAX_OUTPUT_TOKENS = 384;
 export async function runSpeedCompare(db: SwitchDb, req: SpeedCompareRequest): Promise<SpeedCompareResult> {
   const startedAt = now(), p = db.provider(req.providerId);
   if (p.protocol !== 'openai-responses') throw bad('Speed comparison requires a Responses provider.');
@@ -47,7 +49,7 @@ export async function runSpeedCompare(db: SwitchDb, req: SpeedCompareRequest): P
   const model = Object.entries(fast.fastModelMap).find(([, suffix]) => selected === suffix)?.[0] ?? selected;
   const timeout = db.state('proxySettings').requestTimeoutMs, samples: SpeedCompareSample[] = [];
   for (let run = 1; run <= (req.runs ?? 1); run++) for (const mode of ['standard','fast'] as const) {
-    const body = responses(p, model, req.prompt ?? 'Count from one to ten.', req.maxOutputTokens ?? 128, mode === 'fast' ? fast : undefined, true);
+    const body = responses(p, model, req.prompt ?? DEFAULT_SPEED_COMPARE_PROMPT, req.maxOutputTokens ?? DEFAULT_SPEED_COMPARE_MAX_OUTPUT_TOKENS, mode === 'fast' ? fast : undefined, true);
     const { metrics, latencyMs, statusCode, error, effectiveModel } = await measure(p, body, timeout, 256, mode === 'fast' && fast.strategy === 'hybrid' ? model : undefined);
     samples.push({ mode, run, model, effectiveModel, serviceTier: (body.service_tier ?? 'default') as ServiceTier, ok: !error, latencyMs, statusCode, firstTokenMs: metrics.firstTokenMs, outputTokens: metrics.outputTokens, tokensPerSec: metrics.outputTokens !== null && latencyMs > 0 ? 1000 * metrics.outputTokens / latencyMs : null, previewText: metrics.text, ...(error ? { error } : {}) });
   }

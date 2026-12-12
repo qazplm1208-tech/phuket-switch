@@ -1017,7 +1017,7 @@ test('image edits accept Codex JSON directly or retry exactly once with all imag
   const logs = JSON.stringify(await api('proxy/logs')); assert.ok(!logs.includes('test edit') && !logs.includes(png.toString('base64')) && !logs.includes(imageExistingKey));
 });
 
-test('image edits and multimodal chat share the 64MB limit with five-minute image timeout and disabled logs', async t => {
+test('image edits (64MB) and multimodal chat (128MB) enforce payload limits with five-minute image timeout and disabled logs', async t => {
   let received = 0;
   const images = await mock(async (req, res) => { for await (const chunk of req) received += chunk.length; sendJson(res, { data: [{ b64_json: 'AA==' }] }); });
   const base = await startImageProxy(images), settings = runtime.proxy.getStatus().settings;
@@ -1027,11 +1027,11 @@ test('image edits and multimodal chat share the 64MB limit with five-minute imag
   const image = await postJson(base + '/v1/images/edits', payload, imageHeaders);
   assert.equal(image.status, 200); await image.text(); assert.ok(received > 16 * 1024 * 1024);
   assert.ok(deadlines.mock.calls.some(c => c.arguments[0] === 300_000));
-  // 16MB multimodal chat payload passes the 64MB parser (503 only because no chat provider is configured here).
+  // 16MB multimodal chat payload passes the 128MB parser (503 only because no chat provider is configured here).
   const chatOk = await postJson(base + '/v1/responses', payload); assert.equal(chatOk.status, 503); await chatOk.text();
-  // Payloads above 64MB are still rejected with 413.
+  // Payloads above 128MB are still rejected with 413.
   const oversize = await fetch(base + '/v1/responses', {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"input":"' + 'A'.repeat(64 * 1024 * 1024) + '"}',
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"input":"' + 'A'.repeat(128 * 1024 * 1024) + '"}',
   });
   assert.equal(oversize.status, 413); await oversize.text();
   assert.deepEqual((await api('proxy/logs')).items, []);
@@ -1730,7 +1730,7 @@ test('lab uses streamed Responses and real token arrival, with protocol-aware ch
   const keyUsage = await api('phuket/usage'); assert.equal(keyUsage.source, 'key'); assert.equal(keyUsage.providerId, p.id); assert.equal(keyUsage.keyUsage.remaining, 11);
   const comparison = await api('lab/speed-compare', 'POST', { providerId: p.id, runs: 2, fastConfig: { ...DEFAULT_GPT_FAST_CONFIG, speedMode: 'standard', respectClientServiceTier: true, enabled: false, strategy: 'hybrid' } });
   assert.equal(comparison.samples.length, 4); assert.deepEqual(calls.map(v => v.body.model), ['gpt-6-astra','gpt-6-astra-fast','gpt-6-astra','gpt-6-astra-fast']); assert.deepEqual(calls.map(v => v.body.service_tier), ['default','priority','default','priority']);
-  assert.ok(calls.every(c => !Object.hasOwn(c.body, 'reasoning')));
+  assert.ok(calls.every(c => !Object.hasOwn(c.body, 'reasoning') && typeof c.body.input === 'string' && c.body.input.length >= 80 && c.body.max_output_tokens >= 320));
   for (const enabled of [false, true]) {
     await api('lab/chat-test', 'POST', { providerId: p.id, prompt: 'ping', fastConfig: { ...DEFAULT_GPT_FAST_CONFIG, speedMode: enabled ? 'fast' : 'standard', enabled, reasoningEffort: 'high' } });
     assert.equal(calls.at(-1)!.body.service_tier, enabled ? 'priority' : 'default');
@@ -1795,17 +1795,19 @@ test('UltraFast group identities, names, rates and chat model recommendations ma
   assert.equal(pickRecommendedModel(images, 'openai-responses'), undefined);
 });
 
-test('legacy speed modes and explicitly requested native tiers resolve independently', () => {
+test('legacy speed modes and native tiers respect client default/standard only when respectClientServiceTier is enabled', () => {
   assert.equal(effectiveSpeedMode({ enabled: false, serviceTier: 'ultrafast' }), 'standard');
   assert.equal(effectiveSpeedMode({ enabled: true, serviceTier: 'ultrafast' }), 'ultrafast');
   assert.equal(effectiveSpeedMode({ enabled: true, serviceTier: 'auto' }), 'fast');
   for (const speedMode of ['standard', 'fast', 'ultrafast'] as const) for (const respectClientServiceTier of [true, false]) {
     const cfg = { ...DEFAULT_GPT_FAST_CONFIG, enabled: false, speedMode, respectClientServiceTier };
     assert.equal(effectiveSpeedMode(cfg), speedMode);
-    for (const [wire, expected] of [['standard', 'standard'], ['default', 'standard'], ['fast', 'fast'], ['priority', 'fast'], ['ultrafast', 'ultrafast']]) {
+    for (const [wire, expected] of [['fast', 'fast'], ['priority', 'fast'], ['ultrafast', 'ultrafast']]) {
       assert.equal(resolveRequestSpeedMode(wire, cfg), expected);
     }
-    for (const omitted of [undefined, null, '', 'auto']) assert.equal(resolveRequestSpeedMode(omitted, cfg), respectClientServiceTier ? 'standard' : speedMode);
+    for (const fallbackTier of ['standard', 'default', undefined, null, '', 'auto']) {
+      assert.equal(resolveRequestSpeedMode(fallbackTier, cfg), respectClientServiceTier ? 'standard' : speedMode);
+    }
   }
 });
 
@@ -1897,10 +1899,15 @@ test('Codex takeover selects the upstream endpoint and bearer per request tier a
   await check('priority', 'daily', normalKey, 'priority', `${normal.model}-fast`);
   await check('ultrafast', 'dedicated', ultraKey, 'ultrafast');
   await check(undefined, 'daily', normalKey, 'default');
+  await check('default', 'daily', normalKey, 'default');
+  await check('standard', 'daily', normalKey, 'default');
   await update({ respectClientServiceTier: false });
   await check(undefined, 'dedicated', ultraKey, 'ultrafast');
-  await check('default', 'daily', normalKey, 'default');
+  await check('default', 'dedicated', ultraKey, 'ultrafast');
+  await check('standard', 'dedicated', ultraKey, 'ultrafast');
   await check('fast', 'daily', normalKey, 'priority', `${normal.model}-fast`);
+  await update({ speedMode: 'fast', respectClientServiceTier: false });
+  await check('default', 'daily', normalKey, 'priority', `${normal.model}-fast`);
   await update({ speedMode: 'standard', respectClientServiceTier: false });
   await check('ultrafast', 'dedicated', ultraKey, 'ultrafast');
   assert.equal(runtime.db.current('codex')?.id, normal.id);

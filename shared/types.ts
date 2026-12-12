@@ -1005,6 +1005,7 @@ export type ApiResponse<R extends keyof ApiContract> = ApiContract[R]['response'
 type InferenceJson = Record<string, unknown>;
 type ImageInput = InferenceJson | FormData;
 type ImageOutput = { created: number; data: Array<{ b64_json: string; generation_id?: string }>; background?: string; quality?: string; size?: string };
+type FileContentOutput = Uint8Array | string;
 type InferenceOutput = InferenceJson | string;
 export interface InferenceContract {
   'POST /deepseek-harness/v1/messages': Route<InferenceJson, InferenceOutput>;
@@ -1012,6 +1013,11 @@ export interface InferenceContract {
   'GET /deepseek-harness/v1/responses': Route<NoBody, NoBody, 101>;
   'POST /deepseek-harness/v1/responses': Route<InferenceJson, InferenceOutput>;
   'POST /deepseek-harness/v1/chat/completions': Route<InferenceJson, InferenceOutput>;
+  'POST /deepseek-harness/v1/files': Route<FormData, InferenceJson>;
+  'GET /deepseek-harness/v1/files': Route<NoBody, InferenceJson>;
+  'GET /deepseek-harness/v1/files/:id': Route<NoBody, InferenceJson>;
+  'GET /deepseek-harness/v1/files/:id/content': Route<NoBody, FileContentOutput>;
+  'DELETE /deepseek-harness/v1/files/:id': Route<NoBody, InferenceJson>;
   'GET /deepseek-harness/v1/models': Route<NoBody, InferenceJson>;
   'GET /deepseek-harness/v1beta/models': Route<NoBody, InferenceJson>;
   'GET /deepseek-harness/v1beta/models/:model': Route<NoBody, InferenceJson>;
@@ -1028,6 +1034,11 @@ export interface InferenceContract {
   'GET /v1/responses': Route<NoBody, NoBody, 101>;
   'POST /v1/responses': Route<InferenceJson, InferenceOutput>;
   'POST /v1/chat/completions': Route<InferenceJson, InferenceOutput>;
+  'POST /v1/files': Route<FormData, InferenceJson>;
+  'GET /v1/files': Route<NoBody, InferenceJson>;
+  'GET /v1/files/:id': Route<NoBody, InferenceJson>;
+  'GET /v1/files/:id/content': Route<NoBody, FileContentOutput>;
+  'DELETE /v1/files/:id': Route<NoBody, InferenceJson>;
   'GET /v1/models': Route<NoBody, InferenceJson>;
   'GET /v1beta/models': Route<NoBody, InferenceJson>;
   'GET /v1beta/models/:model': Route<NoBody, InferenceJson>;

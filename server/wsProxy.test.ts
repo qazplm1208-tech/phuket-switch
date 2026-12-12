@@ -14,7 +14,7 @@ import { isRecord } from './common.js';
 import { SwitchDb } from './db.js';
 import { ProxyServer } from './proxyServer.js';
 import type { Wire } from './translatedSse.js';
-import { acceptWebSocket, connectWebSocket, WsHandshakeError, type WebSocketConnection } from './wsCodec.js';
+import { acceptWebSocket, connectWebSocket, MAX_WS_MESSAGE, WsHandshakeError, type WebSocketConnection } from './wsCodec.js';
 
 const model = 'gpt-6.2-sol', usage = { input_tokens: 10, input_tokens_details: { cached_tokens: 4 }, output_tokens: 3, total_tokens: 13 };
 const cred = () => `fixture-${randomUUID()}`;
@@ -125,8 +125,10 @@ test('Fast, UltraFast and Only astra share HTTP routing/rewrite; a provider swit
   await turn(ws, { model: 'gpt-6.2-astra', service_tier: 'default', previous_response_id: 'resp_ws_2' });
   await turn(ws, { model: 'gpt-6.2-astra', previous_response_id: 'resp_ws_1' });
   await turn(ws, { service_tier: 'priority', previous_response_id: 'resp_ws_3' });
+  db.setState('fastMode', { ...db.state('fastMode'), routeAstraToOnlyAstra: true, respectClientServiceTier: true });
+  await turn(ws, { service_tier: 'default' });
   assert.deepEqual(u.upgrades.map(r => r.headers.authorization), [normal,ultra,astra,normal].map(p => auth(p.apiKey)));
-  assert.deepEqual(u.frames.map(f => [f.model, f.service_tier]), [[model,'priority'],[model,'ultrafast'],['gpt-6.2-astra','default'],['gpt-6.2-astra','priority'],[model,'priority']]);
+  assert.deepEqual(u.frames.map(f => [f.model, f.service_tier]), [[model,'priority'],[model,'ultrafast'],['gpt-6.2-astra','priority'],['gpt-6.2-astra','priority'],[model,'priority'],[model,'default']]);
   assert.ok(u.frames.every(f => !Object.hasOwn(f, 'previous_response_id'))); assert.deepEqual(u.peers.map(w => w.isOpen), [false,false,false,true]);
   const routed = add(u.baseUrl, { appType: 'gpt-native', model: 'routed-model' }, false);
   db.setState('modelRoutes', [{ id: 'alias', enabled: true, sourceClient: 'codex', sourceModel: 'alias', targetProviderId: routed.id, targetModel: 'exact-target' }]);
@@ -215,4 +217,146 @@ test('upgrade guards, local loop prevention, shutdown during a turn, and disable
   await assert.rejects(connect(), status(426));
   const post = await fetch(base + '/v1/responses', { method: 'POST', headers: { 'content-type': 'application/json' }, body: encode({ model, input, stream: true }) });
   assert.equal(post.status, 200); assert.match(await post.text(), /response.completed/); assert.equal(db.logs().items[0].transport, 'http');
+});
+
+test('WS /v1/responses (native WS + HTTP SSE fallback) passes video_read, input_video_reference, input_audio and video_* call events verbatim and drops oversized history cleanly', async () => {
+  assert.equal(MAX_WS_MESSAGE, 128 * 1024 * 1024);
+  const vmCall = { id: 'vmc_1', type: 'video_metadata_call', call_id: 'call_vm_1', execution: 'client', video_id: 'vid_ws_1' };
+  const vrCall = {
+    id: 'vrc_1', type: 'video_read_call', call_id: 'call_vr_1', execution: 'client', status: 'completed',
+    video_id: 'vid_ws_1', start_seconds: 0, end_seconds: 4, modalities: ['frames', 'audio'], compression: 0.5,
+    frames: { fps: 2, crop: { x: 0, y: 0, width: 640, height: 360 }, size: { width: 320, height: 180 } },
+  };
+  const srvOutput = {
+    id: 'vrco_srv_1', type: 'video_read_call_output', call_id: 'call_srv_vr', execution: 'server', status: 'completed',
+    output: {
+      frames: [{ timestamp_seconds: 1, image_url: 'data:image/jpeg;base64,/9j/4AAQ' }],
+      audio: { start_seconds: 0, audio_url: 'data:audio/pcm;base64,AAAA//8=' },
+    },
+  };
+  const mediaTools = [{ type: 'video_read', execution: 'client' }];
+  const mediaInput = [{
+    role: 'user',
+    content: [
+      { type: 'input_video_reference', execution: 'client', video_id: 'vid_ws_1' },
+      { type: 'input_audio', audio_url: 'data:audio/wav;base64,UklGRg==', format: { type: 'audio/wav' } },
+    ],
+  }];
+  const vmOutput = [{
+    type: 'video_metadata_call_output',
+    call_id: 'call_vm_1',
+    execution: 'client',
+    output: { duration_seconds: 10, width: 1280, height: 720, has_audio: true, source_fps: 30 },
+  }];
+  const vrOutput = [{
+    type: 'video_read_call_output',
+    call_id: 'call_vr_1',
+    execution: 'client',
+    status: 'completed',
+    output: {
+      frames: [{ timestamp_seconds: 0, image_url: 'data:image/png;base64,iVBORw0KGgo=' }],
+      audio: { start_seconds: 0, audio_url: 'data:audio/wav;base64,UklGRg==' },
+    },
+  }];
+
+  // 1. Native WS upstream round-trip (client video_read + input_audio)
+  const nativeUpstream = await upstream({
+    frame: async (w, _f, n) => {
+      const item = n === 1 ? vmCall : n === 2 ? vrCall : srvOutput;
+      for (const ev of [
+        { type: 'response.created', response: { id: `resp_vid_ws_${n}` } },
+        { type: 'response.output_item.added', item, output_index: 0 },
+        { type: 'response.output_item.done', item, output_index: 0 },
+        { type: 'response.completed', response: { id: `resp_vid_ws_${n}`, status: 'completed', output: [item], usage } },
+      ]) await w.sendText(encode(ev));
+    },
+  });
+  add(nativeUpstream.baseUrl, { model: 'gpt-6.3-astra' });
+  const ws = await connect();
+  const t1 = await turn(ws, { model: 'gpt-6.3-astra', tools: mediaTools, input: mediaInput });
+  assert.deepEqual(nativeUpstream.frames[0].tools, mediaTools);
+  assert.deepEqual(nativeUpstream.frames[0].input, mediaInput);
+  assert.deepEqual(t1.find(e => e.type === 'response.output_item.done')?.item, vmCall);
+
+  const t2 = await turn(ws, { model: 'gpt-6.3-astra', tools: mediaTools, previous_response_id: 'resp_vid_ws_1', input: vmOutput });
+  assert.equal(nativeUpstream.frames[1].previous_response_id, 'resp_vid_ws_1');
+  assert.deepEqual(nativeUpstream.frames[1].input, vmOutput);
+  assert.deepEqual(t2.find(e => e.type === 'response.output_item.done')?.item, vrCall);
+
+  const t3 = await turn(ws, { model: 'gpt-6.3-astra', tools: mediaTools, previous_response_id: 'resp_vid_ws_2', input: vrOutput });
+  assert.deepEqual(nativeUpstream.frames[2].input, vrOutput);
+  assert.deepEqual(t3.find(e => e.type === 'response.output_item.done')?.item, srvOutput);
+  await ws.close();
+
+  // 2. HTTP SSE fallback (WS rejected with 426) + oversized (>4 MiB) media turn safely drops this.last
+  const httpFallback = await upstream({
+    reject: 426,
+    post: (_call, res) => {
+      const n = httpFallback.posts.length;
+      const evs = [
+        { type: 'response.created', response: { id: `resp_fb_${n}` } },
+        { type: 'response.output_item.done', item: n === 1 ? vmCall : vrCall, output_index: 0 },
+        { type: 'response.completed', response: { id: `resp_fb_${n}`, status: 'completed', output: [n === 1 ? vmCall : vrCall], usage } },
+      ];
+      res.writeHead(200, { 'content-type': 'text/event-stream' }).end(evs.map(sse).join('') + 'data: [DONE]\n\n');
+    },
+  });
+  add(httpFallback.baseUrl, { model: 'gpt-6.3-astra' });
+  const wsFb = await connect();
+
+  // Small store:false turn caches this.last, followed by >4 MiB inline audio turn that exceeds historyLimit (4 MiB)
+  const fb1 = await turn(wsFb, {
+    model: 'gpt-6.3-astra',
+    store: false,
+    tools: [{ type: 'video_read', execution: 'server' }],
+    input: [{ role: 'user', content: [{ type: 'input_video_reference', execution: 'server', file_id: 'file_srv_9' }] }],
+  });
+  assert.deepEqual(fb1.find(e => e.type === 'response.output_item.done')?.item, vmCall);
+  assert.deepEqual(httpFallback.posts[0].body.tools, [{ type: 'video_read', execution: 'server' }]);
+
+  const bigAudio = 'data:audio/wav;base64,' + 'A'.repeat(4 * 1024 * 1024 + 4096);
+  const bigTurnInput = [{ role: 'user', content: [{ type: 'input_audio', audio_url: bigAudio, format: { type: 'audio/wav' } }] }];
+  const fb2 = await turn(wsFb, { model: 'gpt-6.3-astra', store: false, input: bigTurnInput });
+  assert.deepEqual(fb2.find(e => e.type === 'response.output_item.done')?.item, vrCall);
+  assert.equal(httpFallback.posts[1].body.input[0].content[0].audio_url.length, bigAudio.length);
+
+  // Subsequent turn after oversized turn must NOT have corrupted/stale history injected
+  const followUp = [{ role: 'user', content: 'after big audio' }];
+  const fb3 = await turn(wsFb, { model: 'gpt-6.3-astra', store: false, previous_response_id: 'resp_fb_2', input: followUp });
+  assert.equal(fb3.at(-1)!.type, 'response.completed');
+  assert.deepEqual(httpFallback.posts[2].body.input, followUp);
+  assert.equal(httpFallback.posts[2].body.previous_response_id, 'resp_fb_2');
+  await wsFb.close();
+});
+
+test('WS HTTP fallback preserves sanitized upstream 400 error details (video_read / audio unsupported) without leaking keys', async () => {
+  const secretKey = cred();
+  let call = 0;
+  const u = await upstream({
+    reject: 426,
+    post: (_req, res) => {
+      call++;
+      res.writeHead(400, { 'content-type': 'application/json' });
+      if (call === 1) {
+        res.end(encode({ error: { type: 'invalid_request_error', message: `Unsupported tool type: video_read for ${secretKey}` } }));
+      } else {
+        res.end(encode({ error: { code: 'invalid_value', type: 'invalid_request_error', message: 'Audio input is not supported by this model.' } }));
+      }
+    },
+  });
+  add(u.baseUrl, { model: 'gpt-6.3-astra', ['apiKey']: secretKey });
+  const ws = await connect();
+  const e1 = await turn(ws, { model: 'gpt-6.3-astra', tools: [{ type: 'video_read', execution: 'client' }] });
+  assert.equal(e1[0].type, 'error');
+  assert.equal(e1[0].status, 400);
+  assert.equal(e1[0].error.code, 'invalid_request_error');
+  assert.match(e1[0].error.message, /Unsupported tool type: video_read/);
+  assert.ok(!JSON.stringify(e1[0]).includes(secretKey), 'provider API key must be redacted from WS error frame');
+
+  const e2 = await turn(ws, { model: 'gpt-6.3-astra', input: [{ role: 'user', content: [{ type: 'input_audio', audio_url: 'data:audio/mpeg;base64,SUQz' }] }] });
+  assert.equal(e2[0].type, 'error');
+  assert.equal(e2[0].status, 400);
+  assert.equal(e2[0].error.code, 'invalid_value');
+  assert.match(e2[0].error.message, /Audio input is not supported by this model\./);
+  await ws.close();
 });
