@@ -8,7 +8,7 @@ import express from 'express';
 import type { Request, Response as LocalResponse } from 'express';
 import type { AppType, GptFastConfig, ProxyRequestLog, ProxySettings, ProxyStatus, ProxyTakeoverResult } from '../shared/types.js';
 import type { SwitchDb } from './db.js';
-import { ApiError, conflict, elapsed, isRecord, loopbackRequest, notApplied, now } from './common.js';
+import { ApiError, conflict, createIdleTimeout, elapsed, isRecord, loopbackRequest, notApplied, now } from './common.js';
 import { applyProvider, restoreBackup } from './configSync.js';
 import { forwardImage, IMAGE_ROUTES } from './imageProxy.js';
 import { FILES_COLLECTION_ROUTES, FILES_CONTENT_ROUTES, FILES_ITEM_ROUTES, FILES_POST_ROUTES, forwardFiles } from './filesProxy.js';
@@ -190,10 +190,10 @@ export class ProxyServer {
   private async forwardClientVideoHttp(ctx: {
     url: string; body: Wire; headers: Record<string, string>; signal: AbortSignal; res: LocalResponse;
     log: ProxyRequestLog; metrics: StreamMetrics; start: number; retryModel?: string; hasFailover: boolean;
-    hasAudio: boolean; dsh: boolean;
+    hasAudio: boolean; dsh: boolean; touch: () => void;
     canAudioRetry: () => boolean; onAudioRetry: () => void; onFastFallback: () => void; updateModelLog: () => void;
   }): Promise<'done' | 'retry' | 'failover'> {
-    const { url, body, headers, signal, res, log, metrics, start, retryModel, hasFailover, hasAudio, dsh, canAudioRetry, onAudioRetry, onFastFallback, updateModelLog } = ctx;
+    const { url, body, headers, signal, touch, res, log, metrics, start, retryModel, hasFailover, hasAudio, dsh, canAudioRetry, onAudioRetry, onFastFallback, updateModelLog } = ctx;
     let roundBody: Wire = { ...body };
     let accumulatedInput: unknown[] = Array.isArray(body.input) ? body.input.slice() : typeof body.input === 'string' ? [{ role: 'user', content: body.input }] : [];
     for (let round = 0; round < MAX_VIDEO_TOOL_ROUNDS; round++) {
@@ -201,6 +201,7 @@ export class ProxyServer {
       let upstream: Response;
       try {
         upstream = await adaptiveFetch(url, { method: 'POST', headers, body: JSON.stringify(roundBody), signal, redirect: 'error' });
+        touch();
       } catch (err) {
         if (round === 0 && !signal.aborted && hasFailover && isPreDeliveryNetworkError(err)) return 'failover';
         throw new ApiError(502, 'UPSTREAM_ERROR', 'Unable to reach the provider.');
@@ -215,7 +216,7 @@ export class ProxyServer {
       }
       const contentType = upstream.headers.get('content-type') || '', isSse = /text\/event-stream/i.test(contentType);
       if (!upstream.ok) {
-        const rawBuf = await readBodyBytes(upstream, 256 * 1024, true);
+        const rawBuf = await readBodyBytes(upstream, 256 * 1024, true, touch);
         if (round === 0 && hasAudio && canAudioRetry() && isAudioUnsupportedRouteError(upstream.status, rawBuf.toString('utf8'))) {
           onAudioRetry(); return 'retry';
         }
@@ -230,7 +231,8 @@ export class ProxyServer {
       if (isSse && upstream.body) {
         const roundEvents: Wire[] = [], roundOutputItems: Wire[] = [];
         let terminalEvent: Wire | undefined;
-        for await (const ev of sseFrames(upstream.body, MAX_WS_MESSAGE)) {
+        for await (const ev of sseFrames(upstream.body, MAX_WS_MESSAGE, touch)) {
+          touch();
           signal.throwIfAborted();
           metrics.firstByteMs ??= elapsed(start);
           if (ev.type === 'response.output_item.done' && isRecord(ev.item)) roundOutputItems.push(ev.item);
@@ -249,7 +251,9 @@ export class ProxyServer {
           const output = Array.isArray(resp?.output) && resp.output.length ? resp.output : roundOutputItems;
           if (hasClientVideoCalls(output)) {
             if (round + 1 >= MAX_VIDEO_TOOL_ROUNDS) throw new ApiError(502, 'UPSTREAM_ERROR', 'Native client video_read loop exceeded maximum rounds.');
+            touch();
             const toolOutputs = await executeClientVideoCalls(output, undefined, signal);
+            touch();
             if (toolOutputs.length) {
               accumulatedInput = accumulatedInput.concat(output, toolOutputs);
               if (roundBody.store === false || typeof resp?.id !== 'string' || !resp.id) {
@@ -277,7 +281,7 @@ export class ProxyServer {
         res.end();
         return 'done';
       }
-      const value = await readJson(upstream, MAX_WS_MESSAGE);
+      const value = await readJson(upstream, MAX_WS_MESSAGE, touch);
       if (!isRecord(value)) throw new ApiError(502, 'UPSTREAM_ERROR', 'Expected a provider JSON response.');
       if (round === 0 && hasAudio && canAudioRetry() && (value.status === 'failed' || isRecord(value.error))
         && isAudioUnsupportedRouteError(upstream.status, extractEventErrorDetail(value))) {
@@ -286,7 +290,9 @@ export class ProxyServer {
       const output = Array.isArray(value.output) ? value.output : [];
       if (value.status !== 'failed' && hasClientVideoCalls(output)) {
         if (round + 1 >= MAX_VIDEO_TOOL_ROUNDS) throw new ApiError(502, 'UPSTREAM_ERROR', 'Native client video_read loop exceeded maximum rounds.');
+        touch();
         const toolOutputs = await executeClientVideoCalls(output, undefined, signal);
+        touch();
         if (toolOutputs.length) {
           accumulatedInput = accumulatedInput.concat(output, toolOutputs);
           if (roundBody.store === false || typeof value.id !== 'string' || !value.id) {
@@ -314,8 +320,8 @@ export class ProxyServer {
     const { log, all, input, model, localNames, discovery, googleDiscovery, gemini, dsh, anthropic, responses, prepare, selectProviders } = planInference(this.db, req, settings);
     log.transport = 'http';
     this.count++;
-    const disconnected = new AbortController(), timeout = AbortSignal.timeout(settings.requestTimeoutMs);
-    const signal = AbortSignal.any([disconnected.signal, timeout]);
+    const disconnected = new AbortController(), idle = createIdleTimeout(settings.requestTimeoutMs);
+    const signal = AbortSignal.any([disconnected.signal, idle.signal]);
     const abort = () => { if (!res.writableEnded) disconnected.abort(); };
     res.on('close', abort);
     const metrics = new StreamMetrics(start);
@@ -341,7 +347,7 @@ export class ProxyServer {
         for (;;) {
           if (bridge.hasClientVideo) {
             const outcome = await this.forwardClientVideoHttp({
-              url, body, headers: attemptHeaders, signal, res, log, metrics, start, retryModel,
+              url, body, headers: attemptHeaders, signal, touch: idle.touch, res, log, metrics, start, retryModel,
               hasFailover: i + 1 < list.length, hasAudio, dsh,
               canAudioRetry: () => audioRetries < MAX_AUDIO_ROUTE_RETRIES,
               onAudioRetry: () => { audioRetries++; rotateAudioRouteIdentity(body, attemptHeaders); },
@@ -360,12 +366,13 @@ export class ProxyServer {
             if (discovery && localNames.length && !disconnected.signal.aborted) { log.statusCode = 200; res.json(modelList(localNames)); return; }
             throw new ApiError(502, 'UPSTREAM_ERROR', 'Unable to reach the provider.');
           }
+          idle.touch();
           if (retryModel && body.model !== retryModel && [502,503].includes(upstream.status)) {
             await upstream.body?.cancel(); body.model = retryModel; log.fastFallback = true; continue;
           }
           if (retryable(upstream.status) && i + 1 < list.length) { await upstream.body?.cancel(); break; }
           if (discovery && (upstream.ok || localNames.length)) {
-            const value = upstream.ok ? await readJson(upstream) : await upstream.body?.cancel();
+            const value = upstream.ok ? await readJson(upstream, undefined, idle.touch) : await upstream.body?.cancel();
             log.statusCode = 200;
             if (googleDiscovery && isRecord(value) && Array.isArray(value.models)) {
               const ids = value.models.flatMap(m => isRecord(m) && typeof m.name === 'string' ? [m.name.replace(/^models\//, '')] : []);
@@ -376,7 +383,7 @@ export class ProxyServer {
           const contentType = upstream.headers.get('content-type') || '', isSse = /text\/event-stream/i.test(contentType);
           if (hasAudio && audioRetries < MAX_AUDIO_ROUTE_RETRIES) {
             if (!upstream.ok && (upstream.status === 400 || upstream.status === 422)) {
-              const errBuf = await readBodyBytes(upstream, 64 * 1024, true);
+              const errBuf = await readBodyBytes(upstream, 64 * 1024, true, idle.touch);
               if (isAudioUnsupportedRouteError(upstream.status, errBuf.toString('utf8'))) {
                 audioRetries++; rotateAudioRouteIdentity(body, attemptHeaders); continue;
               }
@@ -389,7 +396,8 @@ export class ProxyServer {
             if (upstream.ok && isSse && upstream.body) {
               const buffered: Wire[] = [];
               let retryAudio = false, flushed = false;
-              for await (const ev of sseFrames(upstream.body, MAX_WS_MESSAGE)) {
+              for await (const ev of sseFrames(upstream.body, MAX_WS_MESSAGE, idle.touch)) {
+                idle.touch();
                 signal.throwIfAborted();
                 if (!flushed) {
                   if ((ev.type === 'response.failed' || ev.type === 'error') && isAudioUnsupportedRouteError(0, extractEventErrorDetail(ev))) {
@@ -433,7 +441,7 @@ export class ProxyServer {
               res.end(); return;
             }
             if (upstream.ok && !isSse) {
-              const rawBuf = await readBodyBytes(upstream, MAX_WS_MESSAGE);
+              const rawBuf = await readBodyBytes(upstream, MAX_WS_MESSAGE, false, idle.touch);
               let parsed: unknown;
               try { parsed = JSON.parse(rawBuf.toString('utf8')); } catch { /* opaque payload */ }
               if (isRecord(parsed) && (parsed.status === 'failed' || isRecord(parsed.error)) && isAudioUnsupportedRouteError(upstream.status, extractEventErrorDetail(parsed))) {
@@ -456,10 +464,10 @@ export class ProxyServer {
           if (translated) {
             if (isSse && upstream.body) {
               const stream = toClaude ? streamAnthropicToResponsesSse : streamResponsesToAnthropicSse;
-              await stream(upstream.body, res, model, { start, signal, metrics });
+              await stream(upstream.body, res, model, { start, signal, metrics, onChunk: idle.touch });
               if (metrics.failed) { log.error = 'Provider stream failed.'; log.statusCode = 502; }
             } else {
-              const value = await readJson(upstream);
+              const value = await readJson(upstream, undefined, idle.touch);
               if (!isRecord(value)) throw new ApiError(502, 'UPSTREAM_ERROR', 'Expected a provider JSON response.');
               const result = toClaude ? anthropicToResponsesResponse(value, model) : responsesToAnthropicResponse(value, model);
               metrics.firstByteMs = elapsed(start); metrics.observe(value); res.json(result);
@@ -473,6 +481,7 @@ export class ProxyServer {
           if (reader) try {
             for (;;) {
               const { value, done } = await reader.read(); if (done) break;
+              idle.touch();
               metrics.firstByteMs ??= elapsed(start);
               if (isSse) metrics.push(value); else if ((size += value.length) <= 256 * 1024) json.push(value);
               if (!res.write(value)) await once(res, 'drain', { signal });
@@ -484,12 +493,13 @@ export class ProxyServer {
       }
       throw new ApiError(502, 'UPSTREAM_ERROR', 'No provider could complete this request.');
     } catch (e) {
-      const err = disconnected.signal.aborted ? new ApiError(499, 'CLIENT_CLOSED', 'Client disconnected.') : timeout.aborted ? new ApiError(504, 'TIMEOUT', 'Provider request timed out.') : e instanceof ApiError ? e : new ApiError(502, 'UPSTREAM_ERROR', 'Provider stream failed.');
+      const err = disconnected.signal.aborted ? new ApiError(499, 'CLIENT_CLOSED', 'Client disconnected.') : idle.timedOut ? new ApiError(504, 'TIMEOUT', 'Provider request timed out.') : e instanceof ApiError ? e : new ApiError(502, 'UPSTREAM_ERROR', 'Provider stream failed.');
       log.error = err.message; log.statusCode = err.status; disconnected.abort();
       if (!res.headersSent && !res.destroyed) {
         res.status(err.status).json(gemini ? googleError(err) : inferenceError(err, anthropic || log.translatedFrom === 'anthropic-messages'));
       } else if (!res.writableEnded) res.destroy();
     } finally {
+      idle.clear();
       res.off('close', abort);
       if (settings.logRequests) recordInferenceLog(this.db, log, all, metrics, start);
     }

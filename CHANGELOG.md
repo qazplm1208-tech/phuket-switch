@@ -1,5 +1,12 @@
 # Phuket Switch
 
+## v1.4.8
+
+- **修复长时间流式推理中断**：HTTP 与 WebSocket 代理改用空闲超时。收到上游响应头、数据块或事件时自动续期，持续输出不再因超过 60 秒而中断。协议转换、音频重试和客户端视频工具调用也使用同一计时器。
+- **空闲超时默认 5 分钟**：可在「本地代理」中调整，最高 30 分钟。首次升级时，旧默认值 60 秒会自动改为 5 分钟，其他自定义值不变；之后手动改回 60 秒仍会保留。
+
+---
+
 ## v1.4.7
 
 - **OpenAI 2026-12-11 Responses API 官方原生音视频媒体桥（`server/mediaBridge.ts`）**：HTTP 与 WebSocket `/v1/responses` 同步接入。Codex 本地音频以 `input_audio` 发送，过大、过长或格式不常见的音频自动经 `ffmpeg` 压缩转码，并支持音频分组路由重试；纯官方原生 `video_read` 默认采用 `client` 模式在本地完成 `video_metadata_call*` / `video_read_call*` 循环，也可切换为 `server` 模式经 `/v1/files` 上传；WebSocket 续写新增 32 MiB 上下文缓存。

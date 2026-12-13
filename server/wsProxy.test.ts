@@ -87,6 +87,36 @@ async function result(ws: WebSocketConnection) {
 }
 async function turn(ws: WebSocketConnection, more?: Wire): Promise<Wire[]> { await ws.sendText(encode(create(more))); return result(ws); }
 
+for (const fallback of [false, true]) test(`WS idle timeout renews on streamed ${fallback ? 'HTTP fallback' : 'WebSocket'} events`, async () => {
+  const expected = [
+    { type: 'response.created', response: { id: 'resp_idle' } },
+    ...['a', 'b', 'c'].map(delta => ({ type: 'response.output_text.delta', delta })),
+    end('resp_idle'),
+  ];
+  const u = await upstream({
+    reject: fallback ? 426 : undefined,
+    frame: async ws => {
+      for (const event of expected) { await delay(120); if (ws.isOpen) await ws.sendText(encode(event)); }
+    },
+    post: async (_call, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      for (const event of expected) { await delay(120); res.write(sse(event)); }
+      res.end();
+    },
+  });
+  add(u.baseUrl);
+  await proxy.updateSettings({ ...proxy.getStatus().settings, requestTimeoutMs: 300 });
+  assert.deepEqual(await turn(await connect()), expected);
+  assert.equal(u.posts.length, fallback ? 1 : 0);
+});
+
+test('WS returns 504 TIMEOUT for a silent provider', async () => {
+  const u = await upstream({ frame: async () => {} });
+  add(u.baseUrl);
+  await proxy.updateSettings({ ...proxy.getStatus().settings, requestTimeoutMs: 250 });
+  assert.deepEqual(await turn(await connect()), [{ type: 'error', status: 504, error: { code: 'TIMEOUT', message: 'Provider request timed out.' } }]);
+});
+
 test('empty prewarm opens 101 only; two real turns reuse it, strip synthetic ID, preserve real previous_response_id, safe headers and metrics', async () => {
   const u = await upstream(), generated = cred(), p = add(u.baseUrl, { ['apiKey']: generated, name: `Fixture ${generated}` });
   const local = cred(), safe = { 'session-id': 'session', 'thread-id': 'thread', 'x-client-request-id': 'client', 'user-agent': 'codex-fixture', originator: 'fixture' };

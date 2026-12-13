@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,7 +20,7 @@ import { CLAUDE_DESKTOP_PROFILE_ID, CLAUDE_DESKTOP_PROFILE_NAME, cliPaths } from
 import { DshJsExpr, dshCredentials, dshPatch, dumpDshYaml, redactDshYaml } from './dshYaml.js';
 import { DSH_API_KEY_ENV, DSH_PROVIDER_ID } from './dshConfig.js';
 import { maskApiKey, SwitchDb } from './db.js';
-import { isPhuketApiHost, isRecord, ApiError, redactRecognizable, withPhuketResponsesIdentity } from './common.js';
+import { createIdleTimeout, isPhuketApiHost, isRecord, ApiError, redactRecognizable, withPhuketResponsesIdentity } from './common.js';
 import { fetchJson, networkError, checkStatus, responseError } from './httpClient.js';
 import { isPreDeliveryNetworkError, parseDarwinScutilProxy, parseInternetSettings, parseWindowsProxyServer } from './upstreamTransport.js';
 import { StreamMetrics } from './streamMetrics.js';
@@ -65,6 +66,35 @@ async function proxyPort() {
   const s = await listen(http.createServer()); const port = (s.address() as AddressInfo).port; await close(s);
   await api('proxy/settings', 'PUT', { ...DEFAULT_PROXY_SETTINGS, port }); return port;
 }
+
+test('idle watchdog has a fixed total ceiling and cannot be rearmed after cleanup', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const idle = createIdleTimeout(1000, 200);
+  t.mock.timers.tick(150); idle.touch();
+  assert.equal(idle.timedOut, false);
+  t.mock.timers.tick(50);
+  assert.equal(idle.timedOut, true); assert.equal(idle.signal.aborted, true);
+  const cleared = createIdleTimeout(100, 200);
+  cleared.clear(); cleared.clear(); cleared.touch();
+  t.mock.timers.tick(500);
+  assert.equal(cleared.timedOut, false); assert.equal(cleared.signal.aborted, false);
+});
+
+test('legacy proxy timeout migrates once; an explicit 60 seconds survives reopening', async () => {
+  const settings = runtime.db.state('proxySettings');
+  assert.equal(settings.requestTimeoutMs, 300_000);
+  const legacy = { ...settings, requestTimeoutMs: 60_000, logRequests: false };
+  runtime.db.setState('proxySettings', legacy);
+  const sql = new DatabaseSync(path.join(data, 'phuket-switch.db'));
+  try { sql.exec("DELETE FROM kv_state WHERE key='proxyIdleTimeoutMigrated'"); } finally { sql.close(); }
+  const upgraded = new SwitchDb();
+  try { assert.deepEqual(upgraded.state('proxySettings'), { ...legacy, requestTimeoutMs: 300_000 }); } finally { upgraded.close(); }
+  await api('proxy/settings', 'PUT', { ...legacy, requestTimeoutMs: 1_800_000 });
+  await api('proxy/settings', 'PUT', { ...legacy, requestTimeoutMs: 1_800_001 }, 400);
+  await api('proxy/settings', 'PUT', legacy);
+  const reopened = new SwitchDb();
+  try { assert.deepEqual(reopened.state('proxySettings'), legacy); } finally { reopened.close(); }
+});
 
 test('Responses WebSocket settings normalize legacy rows/requests and immediately sync the selected Codex custom provider', async () => {
   const port = await proxyPort();
@@ -356,6 +386,44 @@ test('Codex routes Responses JSON to Claude, merges adjacent roles, skips built-
   assert.match(output.id, /^resp_/); assert.equal(output.object, 'response'); assert.equal(output.model, 'alias'); assert.equal(output.status, 'completed'); assert.equal(output.output_text, 'answer');
   assert.deepEqual(output.output[0].summary, [{ type: 'summary_text', text: 'plan' }]); assert.equal(output.output[1].content[0].text, 'answer'); assert.equal(output.output[2].call_id, 'tool2'); assert.equal(output.output[2].arguments, '{"n":2}');
   assert.equal(output.usage.total_tokens, 10); const log = (await api('proxy/logs')).items[0]; assert.equal(log.appType, 'codex'); assert.equal(log.translatedFrom, 'openai-responses'); assert.equal(log.providerId, backup.id); assert.equal(log.failoverCount, 1);
+});
+
+test('HTTP SSE keeps streaming for longer than the idle timeout', async () => {
+  const chunks = Array.from({ length: 5 }, (_, i) => `data: ${JSON.stringify(i === 4
+    ? { type: 'response.completed', response: { status: 'completed' } }
+    : { type: 'response.output_text.delta', delta: String(i) })}\n\n`);
+  const baseUrl = await mock(async (req, res) => {
+    await bodyOf(req);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    for (const chunk of chunks) { await delay(120); res.write(chunk); }
+    res.end();
+  });
+  const p = await create('codex', { baseUrl }), post = await startRouted([routed('codex', 'alias', p.id)]);
+  await api('proxy/settings', 'PUT', { ...runtime.db.state('proxySettings'), requestTimeoutMs: 300 });
+  const result = await post('/v1/responses', { model: 'alias', input: 'test', stream: true });
+  assert.equal(result.status, 200); assert.equal(await result.text(), chunks.join(''));
+});
+
+test('translated HTTP SSE renews the idle timeout on comments even before the first event', async () => {
+  const baseUrl = await mock(async (req, res) => {
+    await bodyOf(req);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    for (let i = 0; i < 4; i++) { await delay(120); res.write(': keepalive\n\n'); }
+    res.end('data: {"type":"message_start","message":{"id":"msg_idle","content":[]}}\n\ndata: {"type":"message_stop"}\n\n');
+  });
+  const p = await create('claude', { baseUrl }), post = await startRouted([routed('codex', 'alias', p.id)]);
+  await api('proxy/settings', 'PUT', { ...runtime.db.state('proxySettings'), requestTimeoutMs: 300 });
+  const result = await post('/v1/responses', { model: 'alias', stream: true, input: 'test' });
+  assert.equal(result.status, 200); assert.match(await result.text(), /event: response\.completed/);
+});
+
+test('HTTP returns 504 TIMEOUT when the upstream remains silent', async () => {
+  const baseUrl = await mock(async req => { await bodyOf(req); });
+  const p = await create('codex', { baseUrl }), post = await startRouted([routed('codex', 'alias', p.id)]);
+  await api('proxy/settings', 'PUT', { ...runtime.db.state('proxySettings'), requestTimeoutMs: 250 });
+  const result = await post('/v1/responses', { model: 'alias', stream: true, input: 'test' });
+  assert.equal(result.status, 504);
+  assert.deepEqual(await result.json(), { error: { code: 'TIMEOUT', message: 'Provider request timed out.' } });
 });
 
 test('translated SSE logs upstream cache reads and writes across frames without retaining output or inventing missing measurements', async () => {

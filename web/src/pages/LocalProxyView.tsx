@@ -41,12 +41,12 @@ function SettingsForm({ proxy }: { proxy: ProxyStatus }) {
           onChange={(e) => set({ ...v, port: Number(e.target.value) })}
         />
       </label>
-      <label className="inline">
-        超时 (ms)
+      <label className="inline" title="等待首字节或流式断流的最大静默时间，流式输出期间自动续期">
+        空闲超时 (ms)
         <input
           type="number"
           min={1}
-          max={600000}
+          max={1800000}
           required
           value={v.requestTimeoutMs || ''}
           onChange={(e) => set({ ...v, requestTimeoutMs: Number(e.target.value) })}

@@ -68,11 +68,11 @@ export function checkStatus(status: number, payload?: unknown, headers?: Headers
   throw responseError(status, payload, headers);
 }
 
-export async function readJson(response: Response, limit = 16 * 1024 * 1024): Promise<unknown> {
+export async function readJson(response: Response, limit = 16 * 1024 * 1024, onChunk?: () => void): Promise<unknown> {
   if (response.status === 204) return null;
   if (!response.body) throw upstreamError();
   let bytes: Buffer;
-  try { bytes = await readBodyBytes(response, limit); } catch (error) { throw networkError(error); }
+  try { bytes = await readBodyBytes(response, limit, false, onChunk); } catch (error) { throw networkError(error); }
   if (!bytes.length) return null;
   try { return JSON.parse(bytes.toString('utf8')); }
   catch { throw new ApiError(502, 'INVALID_UPSTREAM_JSON', '上游服务未返回有效 JSON，请检查网络或代理设置。'); }

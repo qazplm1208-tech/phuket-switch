@@ -238,13 +238,14 @@ async function nodeRequest(url: URL, init: RequestInit, signal: AbortSignal, pro
 }
 
 // Shared bounded reader: a login retry must not buffer an arbitrary proxy/HTML response.
-export async function readBodyBytes(response: Response, limit: number, truncate = false) {
+export async function readBodyBytes(response: Response, limit: number, truncate = false, onChunk?: () => void) {
   const reader = response.body?.getReader();
   if (!reader) return Buffer.alloc(0);
   let length = 0; const chunks: Uint8Array[] = [];
   try {
     for (;;) {
       const { done, value } = await reader.read(); if (done) break;
+      onChunk?.();
       if (length + value.length > limit) {
         await reader.cancel();
         if (!truncate) throw new ApiError(502, 'UPSTREAM_ERROR', '上游响应过大。');

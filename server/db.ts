@@ -92,6 +92,11 @@ function migrateClientState(sql: DatabaseSync) {
     const before = String(get.get(key)!.value), after = JSON.stringify(convert(JSON.parse(before)));
     if (after !== before) set.run(after, key);
   }
+  // Record this on fresh databases too, so an explicit 60 s setting survives every later open.
+  if (sql.prepare("INSERT OR IGNORE INTO kv_state(key,value) VALUES('proxyIdleTimeoutMigrated','true')").run().changes) {
+    migrate<ProxySettings>('proxySettings', s => s.requestTimeoutMs === 60_000
+      ? { ...s, requestTimeoutMs: DEFAULT_PROXY_SETTINGS.requestTimeoutMs } : s);
+  }
   migrate<ProxyTakeoverState>('proxyTakeover', t => ({ ...t, claude: Boolean(t.claude || t['claude-desktop']), 'claude-desktop': false, 'deepseek-harness': t['deepseek-harness'] ?? false }));
   migrate<State['proxyOriginalConfigs']>('proxyOriginalConfigs', ({ 'claude-desktop': legacy, ...originals }) => {
     if (legacy) originals.claude ??= legacy;

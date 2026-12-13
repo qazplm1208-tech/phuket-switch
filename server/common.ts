@@ -24,6 +24,32 @@ export function normalizeLoginToken(value: string) {
 }
 export const now = () => new Date().toISOString();
 export const elapsed = (start: number) => Math.max(0, Math.round(performance.now() - start));
+
+// Activity renews the idle timer, never the safety ceiling for the entire request.
+export function createIdleTimeout(idleMs: number, maxTotalMs = idleMs >= 10_000
+  ? Math.max(idleMs * 6, 1_800_000) : Math.max(idleMs * 20, 60_000)) {
+  const controller = new AbortController();
+  const idle = setTimeout(expire, idleMs).unref();
+  const total = setTimeout(expire, maxTotalMs).unref();
+  let cleared = false;
+  function clear() {
+    if (cleared) return;
+    cleared = true;
+    clearTimeout(idle);
+    clearTimeout(total);
+  }
+  function expire() {
+    clear();
+    controller.abort(new DOMException('Provider request timed out.', 'TimeoutError'));
+  }
+  return {
+    signal: controller.signal,
+    get timedOut() { return controller.signal.aborted; },
+    touch() { if (!cleared) idle.refresh(); },
+    clear,
+  };
+}
+
 export const getUserHome = () => {
   const override = process.env.PHUKET_SWITCH_USER_HOME;
   if (override !== undefined && !override.trim()) throw conflict('The isolated home directory is empty.');

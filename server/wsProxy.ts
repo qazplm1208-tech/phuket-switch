@@ -1,6 +1,6 @@
 import type { IncomingMessage } from 'node:http';
 import type { Provider } from '../shared/types.js';
-import { ApiError, bad, elapsed, isRecord, redactRecognizable, upstreamError } from './common.js';
+import { ApiError, bad, createIdleTimeout, elapsed, isRecord, redactRecognizable, upstreamError } from './common.js';
 import { codexSupportsWebSockets } from './configSync.js';
 import type { SwitchDb } from './db.js';
 import { readJson } from './httpClient.js';
@@ -32,11 +32,11 @@ class UpstreamStatus extends ApiError {
     super(status, code, message);
   }
 }
-async function readUpstreamStatus(response: Response, redact: (text: string) => string): Promise<UpstreamStatus> {
+async function readUpstreamStatus(response: Response, redact: (text: string) => string, touch: () => void): Promise<UpstreamStatus> {
   let code = 'UPSTREAM_ERROR';
   let message = `Provider returned status ${response.status}.`;
   try {
-    const raw = (await readBodyBytes(response, MAX_UPSTREAM_ERROR, true)).toString('utf8').trim();
+    const raw = (await readBodyBytes(response, MAX_UPSTREAM_ERROR, true, touch)).toString('utf8').trim();
     if (raw) {
       const parsed: unknown = JSON.parse(raw);
       const err = isRecord(parsed) ? (isRecord(parsed.error) ? parsed.error : parsed) : null;
@@ -99,16 +99,17 @@ function* snapshotEvents(value: Wire, model: string): Generator<Wire> {
   const status = value.status === 'incomplete' || value.status === 'failed' ? value.status : 'completed';
   yield { type: `response.${status}`, sequence_number, response: { ...shell, ...value, output, status } };
 }
-async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, model: string, signal: AbortSignal, redact: (text: string) => string, expandedInput?: unknown[]): AsyncGenerator<Delivery> {
+async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, model: string, signal: AbortSignal, redact: (text: string) => string, touch: () => void, expandedInput?: unknown[]): AsyncGenerator<Delivery> {
   const { generate: _generate, ...body } = a.body;
   if (expandedInput && !a.toClaude) { body.input = expandedInput; delete body.previous_response_id; }
   const response = await adaptiveFetch(a.url, { method: 'POST', signal, redirect: 'error', body: JSON.stringify({ ...body, stream: true }),
     headers: { ...(a.toClaude ? {} : safeHeaders), ...a.headers, 'content-type': 'application/json', accept: 'text/event-stream' } });
-  if (!response.ok) throw await readUpstreamStatus(response, redact);
+  touch();
+  if (!response.ok) throw await readUpstreamStatus(response, redact, touch);
   if (/text\/event-stream/i.test(response.headers.get('content-type') ?? '')) {
     if (!response.body) throw upstreamError();
     const translator = a.toClaude ? anthropicEventTranslator(model) : undefined;
-    for await (const v of sseFrames(response.body, a.toClaude ? 16 * 1024 * 1024 : MAX_WS_MESSAGE)) {
+    for await (const v of sseFrames(response.body, a.toClaude ? 16 * 1024 * 1024 : MAX_WS_MESSAGE, touch)) {
       if (translator && retryable(errorStatus(v))) throw new UpstreamStatus(errorStatus(v));
       for (const event of translator ? translator.convert(v) : [v]) {
         yield { event }; if (terminal.has(event.type)) return;
@@ -116,7 +117,7 @@ async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, mode
     }
     throw upstreamError(); // An EOF without a terminal event is not a successful turn.
   }
-  const json = await readJson(response, a.toClaude ? 16 * 1024 * 1024 : MAX_WS_MESSAGE);
+  const json = await readJson(response, a.toClaude ? 16 * 1024 * 1024 : MAX_WS_MESSAGE, touch);
   if (!isRecord(json)) throw upstreamError();
   for (const event of snapshotEvents(a.toClaude ? anthropicToResponsesResponse(json, model) : json, model)) yield { event };
 }
@@ -182,11 +183,11 @@ class ResponsesSession {
     const plan = planInference(this.db, { method: 'POST', path: this.path, originalUrl: this.originalUrl,
       body: { ...body, stream: true }, get: k => this.headers[k] }, settings);
     const { log } = plan; log.transport = 'websocket';
-    const metrics = new StreamMetrics(start), timeout = AbortSignal.timeout(settings.requestTimeoutMs);
+    const metrics = new StreamMetrics(start), idle = prewarm ? undefined : createIdleTimeout(settings.requestTimeoutMs);
     this.active = new AbortController();
     const upgradeMs = Math.max(1, Math.min(8000, Math.floor(settings.requestTimeoutMs / 2)));
     const signals = [this.active.signal, this.lifetime.signal];
-    if (!prewarm) signals.push(timeout);
+    if (idle) signals.push(idle.signal);
     const signal = AbortSignal.any(signals);
     let delivered = false, writing = false;
     const abort = () => { this.upstream?.ws.terminate(); if (writing) this.client.terminate(); };
@@ -205,7 +206,7 @@ class ResponsesSession {
         // Never send a different provider's ID, or a synthetic prewarm ID, upstream.
         if (stale) delete a.body.previous_response_id;
         else if (a.toClaude && id && !prior && !prewarm) throw new ApiError(400, 'previous_response_not_found', 'Send the full input for this Messages turn.');
-        if (prewarm) {
+        if (!idle) {
           if (eligible) await this.connection(p, a, signal, upgradeMs);
           const response = responseShell(a.body.model || plan.model); this.remember(response.id, null);
           await this.client.sendText(JSON.stringify({ type: 'response.created', sequence_number: 0, response }));
@@ -250,6 +251,7 @@ class ResponsesSession {
               for (let round = 0; round < MAX_VIDEO_TOOL_ROUNDS; round++) {
                 signal.throwIfAborted();
                 const ws = eligible && !this.fallback.has(p.id) ? await this.connection(p, a, signal, upgradeMs, turnHeaders) : undefined;
+                if (ws) idle.touch();
                 activeWs = ws;
                 const roundAttempt: Attempt = { ...a, body: roundBody };
                 const expandedForHttp = !ws && roundBody.store === false
@@ -257,7 +259,7 @@ class ResponsesSession {
                   : undefined;
                 const events = ws
                   ? socketEvents(ws, roundBody)
-                  : httpEvents(roundAttempt, turnHeaders, plan.model, signal, redact, expandedForHttp);
+                  : httpEvents(roundAttempt, turnHeaders, plan.model, signal, redact, idle.touch, expandedForHttp);
 
                 const roundEvents: Delivery[] = [];
                 const roundOutputItems: Wire[] = [];
@@ -265,6 +267,7 @@ class ResponsesSession {
 
                 for await (const delivery of events) {
                   signal.throwIfAborted();
+                  idle.touch();
                   const { event } = delivery;
                   const status = errorStatus(event);
                   if (round === 0 && !delivered) {
@@ -304,7 +307,9 @@ class ResponsesSession {
                   throw new ApiError(502, 'UPSTREAM_ERROR', 'Native client video_read loop exceeded maximum rounds.');
                 }
 
+                idle.touch();
                 const toolOutputs = await executeClientVideoCalls(output, undefined, signal);
+                idle.touch();
                 if (!toolOutputs.length) {
                   finalEvents = roundEvents;
                   finalOutputItems = output;
@@ -346,12 +351,14 @@ class ResponsesSession {
             }
 
             const ws = eligible && !this.fallback.has(p.id) ? await this.connection(p, a, signal, upgradeMs, turnHeaders) : undefined;
+            if (ws) idle.touch();
             activeWs = ws;
-            const events = ws ? socketEvents(ws, a.body) : httpEvents(a, turnHeaders, plan.model, signal, redact, prior && !a.toClaude && raw.store === false ? fullInput() : undefined);
+            const events = ws ? socketEvents(ws, a.body) : httpEvents(a, turnHeaders, plan.model, signal, redact, idle.touch, prior && !a.toClaude && raw.store === false ? fullInput() : undefined);
             const outputItems: Wire[] = [];
             let cacheBytes = (prior?.bytes ?? 0) + enrichedRequestBytes;
             for await (const { event, text } of events) {
               signal.throwIfAborted();
+              idle.touch();
               const status = errorStatus(event);
               if (!delivered && (canHybrid(status) || (retryable(status) && i + 1 < list.length))) throw new UpstreamStatus(status);
               if (!delivered && hasAudio && audioRetries < MAX_AUDIO_ROUTE_RETRIES && isAudioUnsupportedRouteError(status, extractEventErrorDetail(event))) {
@@ -390,10 +397,11 @@ class ResponsesSession {
         }
       }
     } catch (e) {
-      const err = this.lifetime.signal.aborted ? new ApiError(499, 'CLIENT_CLOSED', 'Client disconnected.') : timeout.aborted ? new ApiError(504, 'TIMEOUT', 'Provider request timed out.')
+      const err = this.lifetime.signal.aborted ? new ApiError(499, 'CLIENT_CLOSED', 'Client disconnected.') : idle?.timedOut ? new ApiError(504, 'TIMEOUT', 'Provider request timed out.')
         : this.active.signal.aborted ? new ApiError(499, 'CANCELLED', 'Response cancelled.') : e instanceof ApiError ? e : upstreamError();
       log.statusCode = err.status; log.error = err.message; await this.error(err);
     } finally {
+      idle?.clear();
       signal.removeEventListener('abort', abort); this.active = undefined;
       if (!prewarm && settings.logRequests) recordInferenceLog(this.db, log, plan.all, metrics, start);
     }
