@@ -17,7 +17,7 @@ import {
 } from './mediaBridge.js';
 import { responseShell } from './protocolJson.js';
 import { anthropicEventTranslator, anthropicToResponsesResponse } from './protocolTranslator.js';
-import { planInference, recordInferenceLog, retryable } from './proxyRouting.js';
+import { planInference, providerRetries, recordInferenceLog, retryable } from './proxyRouting.js';
 import { StreamMetrics } from './streamMetrics.js';
 import { sseFrames, type Wire } from './translatedSse.js';
 import { adaptiveFetch, isPreDeliveryNetworkError, readBodyBytes } from './upstreamTransport.js';
@@ -28,7 +28,7 @@ const terminal = new Set(['response.completed', 'response.incomplete', 'response
 const beta = 'responses_websockets=2026-02-06';
 const MAX_UPSTREAM_ERROR = 16 * 1024;
 class UpstreamStatus extends ApiError {
-  constructor(status: number, code = 'UPSTREAM_ERROR', message = `Provider returned status ${status}.`) {
+  constructor(status: number, code = 'UPSTREAM_ERROR', message = `Provider returned status ${status}.`, readonly retryAfter?: string | null) {
     super(status, code, message);
   }
 }
@@ -49,14 +49,21 @@ async function readUpstreamStatus(response: Response, redact: (text: string) => 
       }
     }
   } catch { /* non-JSON or unreadable error body keeps generic status message */ }
-  return new UpstreamStatus(response.status, code, message);
+  return new UpstreamStatus(response.status, code, message, response.headers.get('retry-after'));
 }
 class SocketClosedBeforeEvent extends Error {}
 class AudioRouteRetry extends Error {}
+function isHttpPreviousResponseIdError(status: number, message: string) {
+  return status === 400 && /previous_response_id/i.test(message) && /http|api[- ]?key/i.test(message);
+}
+function isPreviousResponseNotFoundError(status: number, code: string, message: string) {
+  return status === 400 && (/previous_response_not_found/i.test(code) || /previous[_ ]response.*not[_ ]found/i.test(message));
+}
 function errorStatus(ev: Wire) {
   if (ev.type !== 'error' && ev.type !== 'response.failed') return 0;
-  const status = Number(ev.status ?? ev.error?.status ?? ev.response?.error?.status);
-  return Number.isInteger(status) && status >= 400 && status < 600 ? status : ev.error?.type === 'overloaded_error' ? 529 : 0;
+  const detail = ev.error ?? ev.response?.error;
+  const status = Number(ev.status ?? detail?.status ?? ev.status_code ?? detail?.status_code);
+  return Number.isInteger(status) && status >= 400 && status < 600 ? status : detail?.type === 'overloaded_error' ? 529 : 0;
 }
 function safeClientHeaders(req: IncomingMessage) {
   const headers: Record<string, string> = {};
@@ -99,12 +106,17 @@ function* snapshotEvents(value: Wire, model: string): Generator<Wire> {
   const status = value.status === 'incomplete' || value.status === 'failed' ? value.status : 'completed';
   yield { type: `response.${status}`, sequence_number, response: { ...shell, ...value, output, status } };
 }
-async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, model: string, signal: AbortSignal, redact: (text: string) => string, touch: () => void, expandedInput?: unknown[]): AsyncGenerator<Delivery> {
+async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, model: string, signal: AbortSignal, redact: (text: string) => string, touch: () => void, intercept: (status: number) => boolean, expandedInput?: unknown[]): AsyncGenerator<Delivery> {
   const { generate: _generate, ...body } = a.body;
   if (expandedInput && !a.toClaude) { body.input = expandedInput; delete body.previous_response_id; }
   const response = await adaptiveFetch(a.url, { method: 'POST', signal, redirect: 'error', body: JSON.stringify({ ...body, stream: true }),
     headers: { ...(a.toClaude ? {} : safeHeaders), ...a.headers, 'content-type': 'application/json', accept: 'text/event-stream' } });
   touch();
+  if (intercept(response.status)) {
+    // A failed gateway may leave its body open. Only wait for details on the final rejection.
+    await response.body?.cancel();
+    throw new UpstreamStatus(response.status, undefined, undefined, response.headers.get('retry-after'));
+  }
   if (!response.ok) throw await readUpstreamStatus(response, redact, touch);
   if (/text\/event-stream/i.test(response.headers.get('content-type') ?? '')) {
     if (!response.body) throw upstreamError();
@@ -124,6 +136,7 @@ async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, mode
 
 const historyLimit = 32 * 1024 * 1024;
 interface LastResponse { id: string; provider: string; items: unknown[]; bytes: number }
+interface Prewarm { items: unknown[]; bytes: number; instructions: unknown; tools: unknown }
 function inputItems(input: unknown): unknown[] {
   return Array.isArray(input) ? input : typeof input === 'string' ? [{ role: 'user', content: input }] : [];
 }
@@ -131,6 +144,8 @@ function inputItems(input: unknown): unknown[] {
 class ResponsesSession {
   private readonly lifetime = new AbortController();
   private readonly fallback = new Set<string>();
+  private readonly permanentFallback = new Set<string>();
+  private readonly prewarms = new Map<string, Prewarm>();
   private readonly headers: Record<string, string>;
   private readonly sessionVideoIds = new Set<string>();
   private upstream?: { provider: Provider; url: string; ws: WebSocketConnection };
@@ -167,7 +182,7 @@ class ResponsesSession {
     } catch {
       signal.throwIfAborted();
       // No application frame was sent. Includes non-101 handshakes and unreachable WS endpoints.
-      this.fallback.add(p.id); return undefined;
+      this.permanentFallback.add(p.id); this.fallback.add(p.id); return undefined;
     } finally { clearTimeout(timer); signal.removeEventListener('abort', abort); }
   }
   private async error(e: unknown) {
@@ -177,9 +192,15 @@ class ResponsesSession {
   private async turn(raw: Wire, requestBytes: number) {
     if (this.lifetime.signal.aborted || !this.client.isOpen) return;
     const start = performance.now(), settings = this.db.state('proxySettings');
-    const prewarm = raw.generate === false && (!Array.isArray(raw.input) || raw.input.length === 0);
+    const prewarm = raw.generate === false && !raw.previous_response_id && requestBytes <= historyLimit;
     if (!prewarm) this.onTurn();
     const { type: _type, ...body } = raw;
+    const id = raw.previous_response_id, prewarmed = this.prewarms.get(id);
+    if (prewarmed) {
+      body.input = prewarmed.items.concat(inputItems(raw.input));
+      if (body.instructions === undefined) body.instructions = prewarmed.instructions;
+      if (body.tools === undefined) body.tools = prewarmed.tools;
+    }
     const plan = planInference(this.db, { method: 'POST', path: this.path, originalUrl: this.originalUrl,
       body: { ...body, stream: true }, get: k => this.headers[k] }, settings);
     const { log } = plan; log.transport = 'websocket';
@@ -196,19 +217,21 @@ class ResponsesSession {
       const list = plan.selectProviders();
       if (!list.length) throw new ApiError(503, 'NO_PROVIDER', 'No active provider is available for this protocol.');
       for (const [i, p] of list.entries()) {
-        const id = raw.previous_response_id, owner = this.owners.has(id) ? this.owners.get(id) : this.previousProvider;
+        const owner = prewarmed ? null : this.owners.has(id) ? this.owners.get(id) : this.previousProvider;
         const stale = owner !== undefined && owner !== p.id;
         const prior = this.last?.provider === p.id && this.last.id === id ? this.last : undefined;
-        const rawFullInput = () => prior ? prior.items.concat(inputItems(raw.input)) : inputItems(raw.input);
-        const a = plan.prepare(p, i, prior && p.protocol === 'anthropic-messages' ? rawFullInput() : undefined), old = this.upstream;
-        const eligible = codexSupportsWebSockets(p, undefined, settings) && !this.fallback.has(p.id);
-        if (old && (!eligible || old.provider.id !== p.id || old.url !== a.url || old.provider.apiKey !== p.apiKey)) await this.retire();
+        const translatedInput = prior && p.protocol === 'anthropic-messages' ? prior.items.concat(inputItems(body.input)) : undefined;
+        const a = plan.prepare(p, i, translatedInput), old = this.upstream;
+        const eligible = codexSupportsWebSockets(p, undefined, settings);
+        if (old && (!eligible || this.fallback.has(p.id) || old.provider.id !== p.id || old.url !== a.url || old.provider.apiKey !== p.apiKey)) await this.retire();
         // Never send a different provider's ID, or a synthetic prewarm ID, upstream.
         if (stale) delete a.body.previous_response_id;
         else if (a.toClaude && id && !prior && !prewarm) throw new ApiError(400, 'previous_response_not_found', 'Send the full input for this Messages turn.');
         if (!idle) {
-          if (eligible) await this.connection(p, a, signal, upgradeMs);
+          if (eligible && !this.fallback.has(p.id)) await this.connection(p, a, signal, upgradeMs);
           const response = responseShell(a.body.model || plan.model); this.remember(response.id, null);
+          this.prewarms.set(response.id, { items: inputItems(raw.input), bytes: requestBytes, instructions: raw.instructions, tools: raw.tools });
+          if (this.prewarms.size > 8) this.prewarms.delete(this.prewarms.keys().next().value!);
           await this.client.sendText(JSON.stringify({ type: 'response.created', sequence_number: 0, response }));
           await this.client.sendText(JSON.stringify({ type: 'response.completed', sequence_number: 1, response: { ...response, status: 'completed', usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 } } }));
           return;
@@ -225,19 +248,48 @@ class ResponsesSession {
             })
           : { modified: false, hasAudio: false, hasClientVideo: false, hasServerVideo: false, videoIds: [] };
         for (const vid of bridge.videoIds) this.sessionVideoIds.add(vid);
-        const currentTurnInput = a.toClaude ? inputItems(raw.input) : inputItems(a.body.input);
-        const enrichedRequestBytes = bridge.modified ? Buffer.byteLength(JSON.stringify(currentTurnInput)) : requestBytes;
+        const currentTurnInput = inputItems(a.toClaude ? body.input : a.body.input);
+        const inputBytes = requestBytes + (prewarmed?.bytes ?? 0);
+        const enrichedRequestBytes = bridge.modified ? Math.max(inputBytes, Buffer.byteLength(JSON.stringify(currentTurnInput))) : inputBytes;
         const fullInput = () => prior ? prior.items.concat(currentTurnInput) : currentTurnInput;
         const hasAudio = !a.toClaude && p.protocol === 'openai-responses' && (bridge.hasAudio || requestHasInputAudio(a.body));
         const turnHeaders = { ...this.headers };
-        let audioRetries = 0;
+        const hasFailover = i + 1 < list.length, retries = providerRetries(settings, hasFailover, log, signal, idle.touch);
+        const canHybrid = (status: number) => !!a.retryModel && a.body.model !== a.retryModel && [502, 503].includes(status);
+        const cacheTurn = a.toClaude || raw.store === false;
+        let audioRetries = 0, wsReconnected = false, forceExpanded = false;
 
         for (;;) {
           signal.throwIfAborted(); a.updateModelLog();
           const redact = (text: string) => plan.all.reduce((s, item) => item.apiKey ? s.replaceAll(item.apiKey, '[REDACTED]') : s, redactRecognizable(text));
-          const cacheTurn = a.toClaude || raw.store === false;
-          const canHybrid = (status: number) => !!a.retryModel && a.body.model !== a.retryModel && [502,503].includes(status);
+          const reusedUpstream = Boolean(this.upstream?.ws.isOpen);
           let activeWs: WebSocketConnection | undefined;
+          let firstRound = true;
+          const attempt = retries.watchFirstByte(() => activeWs?.terminate());
+          const received = () => { attempt.clear(); idle.touch(); };
+          const intercept = (status: number) => firstRound && !delivered && (canHybrid(status) || (retryable(status) && retries.available));
+          const deliveries = async (outgoing: Wire, expandedForHttp?: unknown[]) => {
+            activeWs = eligible && !this.fallback.has(p.id) ? await this.connection(p, a, attempt.signal, upgradeMs, turnHeaders) : undefined;
+            if (activeWs) {
+              idle.touch();
+              return socketEvents(activeWs, outgoing);
+            }
+            return httpEvents({ ...a, body: outgoing }, turnHeaders, plan.model, attempt.signal, redact, received, intercept, expandedForHttp);
+          };
+          const checkEvent = (event: Wire) => {
+            attempt.signal.throwIfAborted(); received();
+            const status = errorStatus(event);
+            if (delivered || !firstRound || (event.type !== 'error' && event.type !== 'response.failed')) return status;
+            const message = extractEventErrorDetail(event);
+            const code = event.error?.code ?? event.response?.error?.code ?? event.code;
+            if (intercept(status)) throw new UpstreamStatus(status);
+            if (activeWs ? wsReconnected && prior && !forceExpanded && isPreviousResponseNotFoundError(status, code, message)
+              : isHttpPreviousResponseIdError(status, message)) {
+              throw new UpstreamStatus(status, typeof code === 'string' ? redact(code) : undefined, redact(message));
+            }
+            if (hasAudio && audioRetries < MAX_AUDIO_ROUTE_RETRIES && isAudioUnsupportedRouteError(status, message)) throw new AudioRouteRetry();
+            return status;
+          };
           try {
             if (bridge.hasClientVideo) {
               let roundBody: Wire = { ...a.body };
@@ -250,32 +302,16 @@ class ResponsesSession {
 
               for (let round = 0; round < MAX_VIDEO_TOOL_ROUNDS; round++) {
                 signal.throwIfAborted();
-                const ws = eligible && !this.fallback.has(p.id) ? await this.connection(p, a, signal, upgradeMs, turnHeaders) : undefined;
-                if (ws) idle.touch();
-                activeWs = ws;
-                const roundAttempt: Attempt = { ...a, body: roundBody };
-                const expandedForHttp = !ws && roundBody.store === false
-                  ? (round === 0 ? (prior ? accumulatedInput : undefined) : accumulatedInput)
-                  : undefined;
-                const events = ws
-                  ? socketEvents(ws, roundBody)
-                  : httpEvents(roundAttempt, turnHeaders, plan.model, signal, redact, idle.touch, expandedForHttp);
+                firstRound = round === 0;
+                const events = await deliveries(roundBody, roundBody.store === false && (prior || !firstRound) ? accumulatedInput : undefined);
 
                 const roundEvents: Delivery[] = [];
                 const roundOutputItems: Wire[] = [];
                 let terminalEvent: Wire | undefined;
 
                 for await (const delivery of events) {
-                  signal.throwIfAborted();
-                  idle.touch();
                   const { event } = delivery;
-                  const status = errorStatus(event);
-                  if (round === 0 && !delivered) {
-                    if (canHybrid(status) || (retryable(status) && i + 1 < list.length)) throw new UpstreamStatus(status);
-                    if (hasAudio && audioRetries < MAX_AUDIO_ROUTE_RETRIES && isAudioUnsupportedRouteError(status, extractEventErrorDetail(event))) {
-                      throw new AudioRouteRetry();
-                    }
-                  }
+                  checkEvent(event);
                   metrics.firstByteMs ??= elapsed(start);
                   if (event.type === 'response.output_item.done' && isRecord(event.item)) roundOutputItems.push(event.item);
                   roundEvents.push(delivery);
@@ -350,20 +386,12 @@ class ResponsesSession {
               return;
             }
 
-            const ws = eligible && !this.fallback.has(p.id) ? await this.connection(p, a, signal, upgradeMs, turnHeaders) : undefined;
-            if (ws) idle.touch();
-            activeWs = ws;
-            const events = ws ? socketEvents(ws, a.body) : httpEvents(a, turnHeaders, plan.model, signal, redact, idle.touch, prior && !a.toClaude && raw.store === false ? fullInput() : undefined);
+            const events = await deliveries(a.body, prior && !a.toClaude && raw.store === false ? fullInput() : undefined);
             const outputItems: Wire[] = [];
-            let cacheBytes = (prior?.bytes ?? 0) + enrichedRequestBytes;
+            const cacheBytes = (prior?.bytes ?? 0) + enrichedRequestBytes;
+            let outputItemsBytes = 0;
             for await (const { event, text } of events) {
-              signal.throwIfAborted();
-              idle.touch();
-              const status = errorStatus(event);
-              if (!delivered && (canHybrid(status) || (retryable(status) && i + 1 < list.length))) throw new UpstreamStatus(status);
-              if (!delivered && hasAudio && audioRetries < MAX_AUDIO_ROUTE_RETRIES && isAudioUnsupportedRouteError(status, extractEventErrorDetail(event))) {
-                throw new AudioRouteRetry();
-              }
+              const status = checkEvent(event);
               metrics.firstByteMs ??= elapsed(start); metrics.observe(event);
               if (metrics.failed) log.error = 'Provider stream failed.';
               log.statusCode = status || (metrics.failed ? 502 : 200);
@@ -371,29 +399,61 @@ class ResponsesSession {
               delivered = writing = true; this.previousProvider = p.id;
               const payload = text ?? JSON.stringify(event);
               await this.client.sendText(payload); writing = false;
-              if (cacheTurn && event.type === 'response.output_item.done' && isRecord(event.item) && (cacheBytes += Buffer.byteLength(payload)) <= historyLimit) outputItems.push(event.item);
+              if (cacheTurn && event.type === 'response.output_item.done' && isRecord(event.item)) {
+                outputItemsBytes += Buffer.byteLength(payload);
+                if (cacheBytes + outputItemsBytes <= historyLimit) outputItems.push(event.item);
+              }
               if (event.type === 'response.completed' || event.type === 'response.incomplete') {
-                const r = event.response;
-                cacheBytes += Buffer.byteLength(payload);
-                this.last = cacheTurn && typeof r?.id === 'string' && (!id || prior || stale) && cacheBytes <= historyLimit
-                  ? { id: r.id, provider: p.id, items: fullInput().concat(Array.isArray(r.output) && r.output.length ? r.output : outputItems), bytes: cacheBytes } : undefined;
+                const r = event.response, hasOutput = Array.isArray(r?.output) && r.output.length > 0;
+                // The final envelope normally repeats the output_item.done frames. Retain only one copy.
+                const finalBytes = cacheBytes + (hasOutput ? Buffer.byteLength(payload) : outputItemsBytes);
+                this.last = cacheTurn && typeof r?.id === 'string' && (!id || prior || stale) && finalBytes <= historyLimit
+                  ? { id: r.id, provider: p.id, items: fullInput().concat(hasOutput ? r.output : outputItems), bytes: finalBytes } : undefined;
               }
             }
             return;
           } catch (e) {
+            attempt.clear();
             signal.throwIfAborted();
             if (activeWs) await this.retire(); // no outstanding frames may bleed into the next attempt/turn
-            if (delivered) throw e;
-            if (e instanceof SocketClosedBeforeEvent) { this.fallback.add(p.id); continue; }
+            if (delivered || !firstRound) throw e;
+            if (!attempt.timedOut && e instanceof SocketClosedBeforeEvent) {
+              // Idle pooled connections can appear open until the first write of the next turn.
+              if (reusedUpstream && !wsReconnected) {
+                wsReconnected = true; log.retryCount = (log.retryCount ?? 0) + 1;
+              } else this.fallback.add(p.id);
+              continue;
+            }
+            if (e instanceof UpstreamStatus) {
+              const httpRejected = !activeWs && isHttpPreviousResponseIdError(e.status, e.message);
+              const lostOnReconnect = activeWs && wsReconnected && isPreviousResponseNotFoundError(e.status, e.code, e.message);
+              if ((httpRejected || lostOnReconnect) && prior && !forceExpanded) {
+                forceExpanded = true; a.body.input = fullInput(); delete a.body.previous_response_id;
+                log.retryCount = (log.retryCount ?? 0) + 1;
+                continue;
+              }
+              if (httpRejected && !prior) {
+                if (eligible && !this.permanentFallback.has(p.id) && !wsReconnected) {
+                  this.fallback.delete(p.id); wsReconnected = true; log.retryCount = (log.retryCount ?? 0) + 1;
+                  continue;
+                }
+                throw new ApiError(400, 'previous_response_not_found', 'Upstream HTTP fallback does not support previous_response_id; resend full input.');
+              }
+            }
             if (hasAudio && audioRetries < MAX_AUDIO_ROUTE_RETRIES && (e instanceof AudioRouteRetry || (e instanceof UpstreamStatus && isAudioUnsupportedRouteError(e.status, e.message)))) {
               audioRetries++;
               rotateAudioRouteIdentity(a.body, turnHeaders);
               continue;
             }
             if (e instanceof UpstreamStatus && canHybrid(e.status)) { a.body.model = a.retryModel; log.fastFallback = true; continue; }
-            if (i + 1 < list.length && (e instanceof UpstreamStatus && retryable(e.status) || isPreDeliveryNetworkError(e))) break;
+            if (retries.available && (attempt.timedOut || (e instanceof UpstreamStatus && retryable(e.status)) || isPreDeliveryNetworkError(e))) {
+              if (hasFailover) break;
+              if (activeWs) wsReconnected = true;
+              await retries.wait(e instanceof UpstreamStatus ? e.retryAfter : undefined);
+              continue;
+            }
             throw e;
-          }
+          } finally { attempt.clear(); }
         }
       }
     } catch (e) {

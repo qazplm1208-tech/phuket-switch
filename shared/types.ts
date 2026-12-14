@@ -594,6 +594,7 @@ export interface ProxySettings {
   host: '127.0.0.1';
   port: number;
   failoverEnabled: boolean;
+  autoRetryCount?: number;
   requestTimeoutMs: number;
   logRequests: boolean;
   openaiWebSocket?: boolean;
@@ -677,6 +678,7 @@ export interface ProxyRequestLog {
   statusCode: number;
   latencyMs: number;
   failoverCount: number;
+  retryCount?: number;
   fastFallback?: boolean;
   providerName?: string;
   ttftMs?: number | null;

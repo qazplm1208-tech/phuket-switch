@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isAstraModel, isOnlyAstraGroup, isUltraFastGroup, providerModelNames } from '../shared/constants.js';
 import type { Provider, ProxyRequestLog, ProxySettings, ServiceTier } from '../shared/types.js';
 import { ApiError, bad, conflict, elapsed, isRecord, now, redactRecognizable, stripV1, stripV1Beta, withPhuketResponsesIdentity } from './common.js';
@@ -26,7 +27,48 @@ function currentClaude(all: Provider[]) {
   return all.find(p => p.appType === 'claude' && p.isCurrent) ?? all.find(p => p.appType === 'claude-desktop' && p.isCurrent);
 }
 export const isDesktopPath = (route: string) => route.startsWith(`${desktopPrefix}/`);
-export const retryable = (status: number) => [502, 503, 529].includes(status);
+export const retryable = (status: number) => [408, 429, 500, 502, 503, 504, 529].includes(status);
+export function sameProviderRetries(settings: ProxySettings): number {
+  return Math.max(0, Math.min(5, Math.trunc(settings.autoRetryCount ?? 2)));
+}
+export function retryDelayMs(attempt: number, retryAfter?: string | null, timeoutMs = 300_000): number {
+  if (retryAfter && /^\d+(?:\.\d+)?$/.test(retryAfter.trim())) return Math.min(15_000, Number(retryAfter) * 1000);
+  return timeoutMs < 2000 ? 15 * attempt : Math.min(2000, 400 * 2 ** (attempt - 1));
+}
+export function firstByteRetryMs(timeoutMs: number): number | null {
+  const override = Number(process.env.PHUKET_SWITCH_FIRST_BYTE_RETRY_MS);
+  if (Number.isInteger(override) && override > 0 && override < timeoutMs) return override;
+  return timeoutMs >= 30_000 ? Math.min(120_000, Math.max(15_000, Math.floor(timeoutMs * 0.45))) : null;
+}
+
+/** Fail over first. Only the final candidate can spend the same-provider retry budget. */
+export function providerRetries(settings: ProxySettings, hasFailover: boolean, log: ProxyRequestLog, signal: AbortSignal, touch: () => void) {
+  const maxSameRetries = sameProviderRetries(settings), firstByteMs = firstByteRetryMs(settings.requestTimeoutMs);
+  let sameRetries = 0;
+  return {
+    get available() { return hasFailover || sameRetries < maxSameRetries; },
+    watchFirstByte(terminateSocket?: () => void) {
+      // The last attempt still gets the full idle timeout. Never abort the parent request to retry.
+      const timeout = new AbortController();
+      const timer = firstByteMs !== null && this.available ? setTimeout(() => {
+        timeout.abort(); terminateSocket?.();
+      }, firstByteMs).unref() : undefined;
+      return {
+        signal: timer ? AbortSignal.any([signal, timeout.signal]) : signal,
+        get timedOut() { return timeout.signal.aborted; },
+        clear: () => clearTimeout(timer),
+      };
+    },
+    async wait(retryAfter?: string | null) {
+      signal.throwIfAborted();
+      sameRetries++; log.retryCount = (log.retryCount ?? 0) + 1;
+      touch();
+      await delay(retryDelayMs(sameRetries, retryAfter, settings.requestTimeoutMs), undefined, { signal });
+      touch();
+    },
+  };
+}
+
 function claudeModel(model: string, p: Provider) {
   const map = p.claudeModelMap;
   const alias = /opus|sonnet|haiku/i.exec(model)?.[0].toLowerCase() as 'opus' | 'sonnet' | 'haiku' | undefined;
@@ -68,7 +110,8 @@ export function planInference(db: SwitchDb, req: InferenceRequest, settings: Pro
   const claudeDiscovery = discovery && !dsh && (isDesktop || !!req.get('anthropic-version'));
   const anthropic = isDesktop || isClaude(route) || claudeDiscovery, responses = route === '/v1/responses', gptRequest = responses || route === '/v1/chat/completions';
   const headerIdentity = req.get('session-id') || req.get('thread-id') || req.get('session_id') || req.get('x-session-id') || req.get('x-thread-id') || req.get('conversation_id');
-  const raw = req.method === 'GET' ? {} : req.body;
+  const readOnly = req.method === 'GET' || req.method === 'HEAD';
+  const raw = readOnly ? {} : req.body;
   if (!isRecord(raw) || raw.model !== undefined && (typeof raw.model !== 'string' || raw.model.length > 256 || /[\r\n]/.test(raw.model))) throw bad('Expected a JSON object and a valid model name.');
   const virtual = !dsh && gptRequest ? parseVirtualSpeedModel(raw.model ?? '') : { baseModel: String(raw.model ?? '') };
   const model = gemini ? decodeURIComponent(/^\/v1beta\/models\/([^/:]+)/.exec(route)?.[1] ?? '') : virtual.baseModel;
@@ -166,7 +209,7 @@ export function planInference(db: SwitchDb, req: InferenceRequest, settings: Pro
       ...(!translated && req.get('user-agent') ? { 'user-agent': req.get('user-agent')! } : {}),
       ...(translated ? { 'user-agent': 'claude-cli/2.1.0 (external, cli)' } : req.get('anthropic-beta') ? { 'anthropic-beta': req.get('anthropic-beta')! } : {}),
     } : { Authorization: `Bearer ${p.apiKey}`, ...(p.protocol === 'gemini-native' ? { 'x-goog-api-key': p.apiKey } : {}) };
-    if (req.method !== 'GET') headers['content-type'] = req.get('content-type') || 'application/json';
+    if (!readOnly) headers['content-type'] = req.get('content-type') || 'application/json';
     if (req.get('accept')) headers.accept = req.get('accept')!;
     if (translated) headers.accept = input.stream ? 'text/event-stream' : 'application/json';
     const retryModel = !dsh && !toClaude && (gptRequest || translated) ? hybridBase(baseModel, cfg, resolveRequestSpeedMode(body.service_tier, cfg)) : undefined;

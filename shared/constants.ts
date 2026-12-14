@@ -35,6 +35,7 @@ export const DEFAULT_PROXY_SETTINGS: ProxySettings = {
   host: '127.0.0.1',
   port: DEFAULT_PROXY_PORT,
   failoverEnabled: true,
+  autoRetryCount: 2,
   requestTimeoutMs: 300_000,
   logRequests: true,
   openaiWebSocket: true,

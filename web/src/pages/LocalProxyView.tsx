@@ -52,6 +52,17 @@ function SettingsForm({ proxy }: { proxy: ProxyStatus }) {
           onChange={(e) => set({ ...v, requestTimeoutMs: Number(e.target.value) })}
         />
       </label>
+      <label className="inline" title="仅在尚未向客户端返回数据时，拦截 408、429、部分 5xx 错误或上游长时间无响应并自动重试。设为 0 可关闭。">
+        报错自动重试
+        <input
+          type="number"
+          min={0}
+          max={5}
+          required
+          value={v.autoRetryCount ?? 2}
+          onChange={(e) => set({ ...v, autoRetryCount: Number(e.target.value) })}
+        />
+      </label>
       <label className="check">
         <input
           type="checkbox"
@@ -149,6 +160,7 @@ function Logs() {
                   {l.transport === 'websocket' && <Badge>WS</Badge>}
                   {l.fastFallback && <Badge>已回退</Badge>}
                   {l.failoverCount > 0 && <Badge>故障转移 ×{l.failoverCount}</Badge>}
+                  {!!l.retryCount && <Badge tone="amber">重试 ×{l.retryCount}</Badge>}
                 </div>
                 {l.error && <small className="bad">{l.error}</small>}
               </td>

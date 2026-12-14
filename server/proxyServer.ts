@@ -28,7 +28,7 @@ import { StreamMetrics } from './streamMetrics.js';
 import { sseFrames, type Wire } from './translatedSse.js';
 import { responsesToAnthropicResponse, anthropicToResponsesResponse, streamResponsesToAnthropicSse, streamAnthropicToResponsesSse } from './protocolTranslator.js';
 
-import { dshPrefix, geminiRoute, isClaude, isDesktopPath, isDshPath, planInference, recordInferenceLog, retryable } from './proxyRouting.js';
+import { dshPrefix, geminiRoute, isClaude, isDesktopPath, isDshPath, planInference, providerRetries, recordInferenceLog, retryable } from './proxyRouting.js';
 
 function googleError(err: ApiError) {
   const statuses: Record<number, string> = { 400: 'INVALID_ARGUMENT', 401: 'UNAUTHENTICATED', 403: 'PERMISSION_DENIED', 404: 'NOT_FOUND', 413: 'RESOURCE_EXHAUSTED', 429: 'RESOURCE_EXHAUSTED', 499: 'CANCELLED', 502: 'UNAVAILABLE', 503: 'UNAVAILABLE', 504: 'DEADLINE_EXCEEDED' };
@@ -189,30 +189,19 @@ export class ProxyServer {
   }
   private async forwardClientVideoHttp(ctx: {
     url: string; body: Wire; headers: Record<string, string>; signal: AbortSignal; res: LocalResponse;
-    log: ProxyRequestLog; metrics: StreamMetrics; start: number; retryModel?: string; hasFailover: boolean;
+    log: ProxyRequestLog; metrics: StreamMetrics; start: number; firstResponse: Response;
     hasAudio: boolean; dsh: boolean; touch: () => void;
-    canAudioRetry: () => boolean; onAudioRetry: () => void; onFastFallback: () => void; updateModelLog: () => void;
-  }): Promise<'done' | 'retry' | 'failover'> {
-    const { url, body, headers, signal, touch, res, log, metrics, start, retryModel, hasFailover, hasAudio, dsh, canAudioRetry, onAudioRetry, onFastFallback, updateModelLog } = ctx;
+    canAudioRetry: () => boolean; onAudioRetry: () => void;
+  }): Promise<'done' | 'retry'> {
+    const { url, body, headers, signal, touch, res, log, metrics, start, firstResponse, hasAudio, dsh, canAudioRetry, onAudioRetry } = ctx;
     let roundBody: Wire = { ...body };
     let accumulatedInput: unknown[] = Array.isArray(body.input) ? body.input.slice() : typeof body.input === 'string' ? [{ role: 'user', content: body.input }] : [];
     for (let round = 0; round < MAX_VIDEO_TOOL_ROUNDS; round++) {
-      if (round === 0) updateModelLog();
-      let upstream: Response;
-      try {
+      // Round zero uses the normal forward loop's retry policy. Don't replay a completed tool call.
+      let upstream = firstResponse;
+      if (round > 0) {
         upstream = await adaptiveFetch(url, { method: 'POST', headers, body: JSON.stringify(roundBody), signal, redirect: 'error' });
         touch();
-      } catch (err) {
-        if (round === 0 && !signal.aborted && hasFailover && isPreDeliveryNetworkError(err)) return 'failover';
-        throw new ApiError(502, 'UPSTREAM_ERROR', 'Unable to reach the provider.');
-      }
-      if (round === 0) {
-        if (retryModel && body.model !== retryModel && [502, 503].includes(upstream.status)) {
-          await upstream.body?.cancel(); onFastFallback(); return 'retry';
-        }
-        if (retryable(upstream.status) && hasFailover) {
-          await upstream.body?.cancel(); return 'failover';
-        }
       }
       const contentType = upstream.headers.get('content-type') || '', isSse = /text\/event-stream/i.test(contentType);
       if (!upstream.ok) {
@@ -342,37 +331,48 @@ export class ProxyServer {
           : { modified: false, hasAudio: false, hasClientVideo: false, hasServerVideo: false, videoIds: [] };
         const hasAudio = eligibleForMedia && (bridge.hasAudio || requestHasInputAudio(body));
         const attemptHeaders: Record<string, string> = { ...headers };
+        const hasFailover = i + 1 < list.length, retries = providerRetries(settings, hasFailover, log, signal, idle.touch);
+        const readOnly = req.method === 'GET' || req.method === 'HEAD';
         let audioRetries = 0;
 
         for (;;) {
-          if (bridge.hasClientVideo) {
-            const outcome = await this.forwardClientVideoHttp({
-              url, body, headers: attemptHeaders, signal, touch: idle.touch, res, log, metrics, start, retryModel,
-              hasFailover: i + 1 < list.length, hasAudio, dsh,
-              canAudioRetry: () => audioRetries < MAX_AUDIO_ROUTE_RETRIES,
-              onAudioRetry: () => { audioRetries++; rotateAudioRouteIdentity(body, attemptHeaders); },
-              onFastFallback: () => { body.model = retryModel; log.fastFallback = true; },
-              updateModelLog,
-            });
-            if (outcome === 'done') return;
-            if (outcome === 'retry') continue;
-            break;
-          }
+          signal.throwIfAborted();
           updateModelLog();
           let upstream: Response;
-          try { upstream = await adaptiveFetch(url, { method: req.method, headers: attemptHeaders, body: req.method === 'GET' ? undefined : JSON.stringify(body), signal, redirect: 'error' }); }
-          catch (err) {
-            if (!signal.aborted && i + 1 < list.length && (req.method === 'GET' || req.method === 'HEAD' || isPreDeliveryNetworkError(err))) break;
+          const attempt = retries.watchFirstByte();
+          try {
+            upstream = await adaptiveFetch(url, { method: req.method, headers: attemptHeaders, body: readOnly ? undefined : JSON.stringify(body), signal: attempt.signal, redirect: 'error' })
+              .finally(attempt.clear);
+          } catch (err) {
+            // An accepted POST that later drops the connection is not safe to replay.
+            if (!signal.aborted && !res.headersSent && retries.available && (attempt.timedOut || readOnly || isPreDeliveryNetworkError(err))) {
+              if (hasFailover) break;
+              await retries.wait(); continue;
+            }
             if (discovery && localNames.length && !disconnected.signal.aborted) { log.statusCode = 200; res.json(modelList(localNames)); return; }
             throw new ApiError(502, 'UPSTREAM_ERROR', 'Unable to reach the provider.');
           }
           idle.touch();
-          if (retryModel && body.model !== retryModel && [502,503].includes(upstream.status)) {
+          if (!res.headersSent && retryModel && body.model !== retryModel && [502, 503].includes(upstream.status)) {
             await upstream.body?.cancel(); body.model = retryModel; log.fastFallback = true; continue;
           }
-          if (retryable(upstream.status) && i + 1 < list.length) { await upstream.body?.cancel(); break; }
+          if (!res.headersSent && retryable(upstream.status) && retries.available) {
+            await upstream.body?.cancel();
+            if (hasFailover) break;
+            await retries.wait(upstream.headers.get('retry-after')); continue;
+          }
+          if (bridge.hasClientVideo) {
+            const outcome = await this.forwardClientVideoHttp({
+              url, body, headers: attemptHeaders, signal, touch: idle.touch, res, log, metrics, start,
+              firstResponse: upstream, hasAudio, dsh,
+              canAudioRetry: () => audioRetries < MAX_AUDIO_ROUTE_RETRIES,
+              onAudioRetry: () => { audioRetries++; rotateAudioRouteIdentity(body, attemptHeaders); },
+            });
+            if (outcome === 'done') return;
+            continue;
+          }
           if (discovery && (upstream.ok || localNames.length)) {
-            const value = upstream.ok ? await readJson(upstream, undefined, idle.touch) : await upstream.body?.cancel();
+            const value = upstream.ok && req.method !== 'HEAD' ? await readJson(upstream, undefined, idle.touch) : await upstream.body?.cancel();
             log.statusCode = 200;
             if (googleDiscovery && isRecord(value) && Array.isArray(value.models)) {
               const ids = value.models.flatMap(m => isRecord(m) && typeof m.name === 'string' ? [m.name.replace(/^models\//, '')] : []);

@@ -24,6 +24,7 @@ import { createIdleTimeout, isPhuketApiHost, isRecord, ApiError, redactRecogniza
 import { fetchJson, networkError, checkStatus, responseError } from './httpClient.js';
 import { isPreDeliveryNetworkError, parseDarwinScutilProxy, parseInternetSettings, parseWindowsProxyServer } from './upstreamTransport.js';
 import { StreamMetrics } from './streamMetrics.js';
+import { firstByteRetryMs, retryDelayMs, sameProviderRetries } from './proxyRouting.js';
 import { IMAGE_PROMPT_END, IMAGE_PROMPT_START } from './imagePrompt.js';
 
 let home: string, data: string, root: string, runtime: ReturnType<typeof createRuntime>;
@@ -417,6 +418,135 @@ test('translated HTTP SSE renews the idle timeout on comments even before the fi
   assert.equal(result.status, 200); assert.match(await result.text(), /event: response\.completed/);
 });
 
+test('auto-retry validates 0..5, defaults to two and bounds both backoff and first-byte deadlines', async t => {
+  const { autoRetryCount, ...legacy } = DEFAULT_PROXY_SETTINGS;
+  assert.equal(autoRetryCount, 2); assert.equal(sameProviderRetries(legacy), 2);
+  assert.equal((await api('proxy/settings', 'PUT', legacy)).settings.autoRetryCount, 2);
+  for (const n of [0, 1, 2, 3, 4, 5]) {
+    assert.equal((await api('proxy/settings', 'PUT', { ...legacy, autoRetryCount: n })).settings.autoRetryCount, n);
+  }
+  for (const n of [-1, 6, 1.5]) await api('proxy/settings', 'PUT', { ...legacy, autoRetryCount: n }, 400);
+  assert.deepEqual([1, 2, 3, 4].map(n => retryDelayMs(n)), [400, 800, 1600, 2000]);
+  assert.equal(retryDelayMs(2, 'not a number', 1500), 30);
+  assert.equal(retryDelayMs(1, '0'), 0); assert.equal(retryDelayMs(1, '2'), 2000); assert.equal(retryDelayMs(3, '90'), 15000);
+  const old = process.env.PHUKET_SWITCH_FIRST_BYTE_RETRY_MS;
+  t.after(() => {
+    if (old === undefined) delete process.env.PHUKET_SWITCH_FIRST_BYTE_RETRY_MS;
+    else process.env.PHUKET_SWITCH_FIRST_BYTE_RETRY_MS = old;
+  });
+  process.env.PHUKET_SWITCH_FIRST_BYTE_RETRY_MS = 'invalid';
+  assert.deepEqual([300, 29999, 30000, 100000, 300000].map(firstByteRetryMs), [null, null, 15000, 45000, 120000]);
+  process.env.PHUKET_SWITCH_FIRST_BYTE_RETRY_MS = '120';
+  assert.equal(firstByteRetryMs(120), null); assert.equal(firstByteRetryMs(300), 120);
+});
+
+test('HTTP hides retryable errors and headers, logs only one request, and stops at the configured budget', async () => {
+  let attempts = 0, status = 503, failures = 2;
+  const baseUrl = await mock(async (req, res) => {
+    await bodyOf(req);
+    if (++attempts <= failures) {
+      res.setHeader('retry-after', '0'); res.setHeader('x-request-id', 'intercepted');
+      return sendJson(res, { error: { code: 'busy', attempt: attempts } }, status);
+    }
+    sendJson(res, { output_text: 'ok' });
+  });
+  const p = await create('codex', { baseUrl }), post = await startRouted([routed('codex', 'alias', p.id)]);
+  const request = () => post('/v1/responses', { model: 'alias', input: 'test' });
+  let count = 0;
+  for (status of [408, 429, 500, 502, 503, 504, 529]) {
+    attempts = 0;
+    const result = await request();
+    assert.equal(result.status, 200); assert.deepEqual(await result.json(), { output_text: 'ok' });
+    assert.equal(result.headers.get('retry-after'), null); assert.equal(result.headers.get('x-request-id'), null);
+    assert.equal(attempts, 3);
+    const { items: [log], total } = await api('proxy/logs');
+    assert.equal(total, ++count); assert.equal(log.retryCount, 2); assert.equal(log.failoverCount, 0); assert.equal(log.statusCode, 200);
+  }
+  status = 503; failures = 10;
+  for (const autoRetryCount of [0, 1, 5]) {
+    attempts = 0;
+    await api('proxy/settings', 'PUT', { ...runtime.db.state('proxySettings'), autoRetryCount });
+    const result = await request(); assert.equal(result.status, status);
+    assert.equal((await responseJson(result)).error.attempt, autoRetryCount + 1);
+    assert.equal(attempts, autoRetryCount + 1); assert.equal((await api('proxy/logs')).items[0].retryCount ?? 0, autoRetryCount);
+  }
+});
+
+test('HTTP does not replay ordinary client errors or a dropped accepted POST on the only provider', async () => {
+  let attempts = 0, status = 400;
+  const baseUrl = await mock(async (req, res) => {
+    await bodyOf(req); attempts++;
+    if (!status) { req.socket.destroy(); return; }
+    sendJson(res, { error: { code: 'rejected' } }, status);
+  });
+  const p = await create('codex', { baseUrl }), post = await startRouted([routed('codex', 'alias', p.id)]);
+  for (status of [400, 401, 403, 404, 413, 422, 0]) {
+    attempts = 0;
+    const result = await post('/v1/responses', { model: 'alias', input: 'test' });
+    await result.text(); assert.equal(result.status, status || 502);
+    assert.equal(attempts, 1); assert.equal((await api('proxy/logs')).items[0].retryCount, undefined);
+  }
+});
+
+test('HTTP allows a safe GET or HEAD retry after a dropped connection to the only provider', async () => {
+  const calls: string[] = [];
+  const baseUrl = await mock((req, res) => {
+    calls.push(req.method!);
+    if (calls.length % 2) { req.socket.destroy(); return; }
+    sendJson(res, { data: [{ id: 'recovered' }] });
+  });
+  const p = await create('codex', { baseUrl }); await activate(p.id);
+  await proxyPort(); const proxy = await api('proxy/start', 'POST');
+  await api('proxy/settings', 'PUT', { ...proxy.settings, requestTimeoutMs: 1500 });
+  for (const method of ['GET', 'HEAD']) {
+    const result = await fetch(proxy.baseUrl + '/v1/models', { method });
+    assert.equal(result.status, 200);
+    if (method === 'GET') assert.equal((await responseJson(result)).data[0].id, 'recovered');
+    assert.equal((await api('proxy/logs')).items[0].retryCount, 1);
+  }
+  assert.deepEqual(calls, ['GET', 'GET', 'HEAD', 'HEAD']);
+});
+
+test('HTTP first-byte timeout aborts a silent attempt and succeeds without a client-visible 504', async t => {
+  const old = process.env.PHUKET_SWITCH_FIRST_BYTE_RETRY_MS;
+  process.env.PHUKET_SWITCH_FIRST_BYTE_RETRY_MS = '150';
+  t.after(() => {
+    if (old === undefined) delete process.env.PHUKET_SWITCH_FIRST_BYTE_RETRY_MS;
+    else process.env.PHUKET_SWITCH_FIRST_BYTE_RETRY_MS = old;
+  });
+  let attempts = 0, closed = false;
+  const baseUrl = await mock(async (req, res) => {
+    await bodyOf(req);
+    if (++attempts === 1) { res.once('close', () => { closed = true; }); return; }
+    sendJson(res, { recovered: true });
+  });
+  const p = await create('codex', { baseUrl }), post = await startRouted([routed('codex', 'alias', p.id)]);
+  await api('proxy/settings', 'PUT', { ...runtime.db.state('proxySettings'), requestTimeoutMs: 1500 });
+  const result = await post('/v1/responses', { model: 'alias', input: 'test' });
+  assert.equal(result.status, 200); assert.deepEqual(await result.json(), { recovered: true });
+  assert.equal(attempts, 2); assert.ok(closed);
+  const [log] = (await api('proxy/logs')).items;
+  assert.equal(log.retryCount, 1); assert.equal(log.statusCode, 200);
+});
+
+test('HTTP retries translated, Anthropic, Gemini and DeepSeek Harness statuses before protocol error conversion', async () => {
+  let attempts = 0;
+  const baseUrl = await mock(async (req, res) => {
+    await bodyOf(req);
+    if (++attempts % 2) { res.setHeader('retry-after', '0'); return sendJson(res, {}, 503); }
+    sendJson(res, { id: 'msg_test', content: [{ type: 'text', text: 'ok' }] });
+  });
+  const claude = await create('claude', { baseUrl }); await activate(claude.id);
+  for (const app of ['gemini', 'deepseek-harness'] as const) await activate((await create(app, { baseUrl })).id);
+  const post = await startRouted([routed('codex', 'alias', claude.id)]);
+  for (const path of ['/v1/responses', '/v1/messages', '/gemini/v1beta/models/test:generateContent', '/deepseek-harness/v1/responses']) {
+    const result = await post(path, { model: 'alias', input: 'test' });
+    await result.text(); assert.equal(result.status, 200, path);
+    assert.equal((await api('proxy/logs')).items[0].retryCount, 1, path);
+  }
+  assert.equal(attempts, 8);
+});
+
 test('HTTP returns 504 TIMEOUT when the upstream remains silent', async () => {
   const baseUrl = await mock(async req => { await bodyOf(req); });
   const p = await create('codex', { baseUrl }), post = await startRouted([routed('codex', 'alias', p.id)]);
@@ -748,7 +878,8 @@ test('inference never fails over after an accepted POST drops; a safe GET or ref
 test('Claude Desktop uses the unified Anthropic queue in priority order and returns Anthropic proxy errors', async () => {
   const calls: string[] = []; let status = 503;
   const endpoint = await mock((req, res) => { const key = String(req.headers['x-api-key']); calls.push(key); sendJson(res, {}, key === 'cli-queued' ? 200 : status); });
-  const rootPort = await proxyPort(); await api('proxy/start', 'POST');
+  const rootPort = await proxyPort(); const { settings } = await api('proxy/start', 'POST');
+  await api('proxy/settings', 'PUT', { ...settings, autoRetryCount: 0 });
   const post = (body: unknown) => fetch(`http://127.0.0.1:${rootPort}/claude-desktop/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   const cli = await create('claude', { apiKey: 'cli-current', baseUrl: endpoint }); await activate(cli.id);
   const shared = await post({}); assert.equal(shared.status, 503); assert.equal((await responseJson(shared)).error.type, 'api_error'); assert.deepEqual(calls.splice(0), ['cli-current']);
@@ -1404,7 +1535,7 @@ test('DeepSeek Harness model routes and queued failover stay on compatible wire 
     const log = (await api('proxy/logs?limit=1')).items[0]; assert.equal(log.appType, dshType);
     assert.equal(log.providerId, model ? queued.id : native.id); assert.equal(log.failoverCount, expected.length - 1);
   }
-  const status = await api('proxy/status'); await api('proxy/settings', 'PUT', { ...status.settings, failoverEnabled: false });
+  const status = await api('proxy/status'); await api('proxy/settings', 'PUT', { ...status.settings, failoverEnabled: false, autoRetryCount: 0 });
   const busy = await post(prefix + '/v1/responses', { model: 'original' }); await busy.text();
   assert.equal(busy.status, 503); assert.deepEqual(calls, ['current /v1/responses original']);
 });

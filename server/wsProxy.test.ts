@@ -147,6 +147,46 @@ test('empty prewarm opens 101 only; two real turns reuse it, strip synthetic ID,
   } finally { reopened.close(); }
 });
 
+test('non-empty startup_prewarm warms only the socket and preserves input, instructions and tools for the real turn', async () => {
+  const u = await upstream({ frame: async (ws, frame) => {
+    if (frame.generate !== false) await ws.sendText(encode(end())); // Upstream never answers prewarm frames.
+  } });
+  add(u.baseUrl);
+  const ws = await connect(), tools = [{ type: 'function', name: 'lookup' }];
+  const warm = await turn(ws, { generate: false, instructions: 'context', tools, client_metadata: { turn_type: 'startup_prewarm' } });
+  assert.deepEqual(warm.map(e => e.type), ['response.created', 'response.completed']);
+  const r = warm[1].response;
+  assert.deepEqual(r.output, []); assert.deepEqual(r.usage, { input_tokens: 0, output_tokens: 0, total_tokens: 0 });
+  assert.equal(u.upgrades.length, 1); assert.equal(u.frames.length + u.posts.length, 0);
+  assert.equal(db.logs().total, 0); assert.equal(proxy.getStatus().requestCount, 0);
+  assert.deepEqual(await turn(ws, { previous_response_id: r.id, input: 'next' }), [end()]);
+  assert.equal(u.upgrades.length, 1); assert.equal(u.frames.length, 1);
+  const [frame] = u.frames;
+  assert.deepEqual(frame.input, [...input, { role: 'user', content: 'next' }]);
+  assert.equal(frame.instructions, 'context'); assert.deepEqual(frame.tools, tools); assert.ok(!Object.hasOwn(frame, 'previous_response_id'));
+  assert.equal(db.logs().total, 1); assert.equal(proxy.getStatus().requestCount, 1);
+});
+
+test('prewarm history is FIFO bounded and explicit overrides win on translated Messages turns', async () => {
+  const u = await upstream({ post: (_call, res) => res.end(encode({ id: 'msg_test', content: [{ type: 'text', text: 'ok' }] })) });
+  const p = add(u.baseUrl, { appType: 'claude', protocol: 'anthropic-messages' });
+  db.setState('modelRoutes', [{ id: 'warm', enabled: true, sourceClient: 'codex', sourceModel: model, targetProviderId: p.id, targetModel: 'claude-sonnet' }]);
+  const ws = await connect(), ids: string[] = [];
+  for (let i = 0; i < 9; i++) {
+    const warm = await turn(ws, { generate: false, input: `warm${i}`, instructions: 'context', tools: [{ type: 'function', name: 'lookup' }] });
+    ids.push(warm[1].response.id);
+  }
+  assert.equal(u.posts.length, 0); assert.equal(proxy.getStatus().requestCount, 0);
+  for (const [i, id] of ids.slice(0, 3).entries()) {
+    const out = await turn(ws, { previous_response_id: id, input: 'next', ...(i === 2 ? { instructions: 'new', tools: [] } : {}) });
+    assert.equal(out.at(-1)?.type, 'response.completed');
+    const { messages, system, tools, previous_response_id } = u.posts[i].body;
+    assert.deepEqual(messages[0].content.map((part: Wire) => part.text), i ? [`warm${i}`, 'next'] : ['next']);
+    assert.equal(system, i === 2 ? 'new' : i === 1 ? 'context' : undefined);
+    assert.equal(tools?.[0]?.name, i === 1 ? 'lookup' : undefined); assert.equal(previous_response_id, undefined);
+  }
+});
+
 test('Fast, UltraFast and Only astra share HTTP routing/rewrite; a provider switch retires its socket and removes stale IDs', async () => {
   const u = await upstream(), normal = add(u.baseUrl), ultra = add(u.baseUrl, { phuketGroupName: 'Pro500 ultrafast' }, false), astra = add(u.baseUrl, { phuketGroupName: 'Only astra' }, false);
   db.setState('fastMode', { ...db.state('fastMode'), routeAstraToOnlyAstra: true });
@@ -177,6 +217,69 @@ for (const mode of ['404','426','early close'] as const) test(`${mode}: falls ba
     assert.equal(call.body.stream, true); assert.deepEqual(call.body.input, input); assert.equal(call.body.type, undefined); assert.equal(call.body.generate, undefined);
   }
   assert.deepEqual(db.logs().items.map(l => [l.transport, l.statusCode]), [['websocket',200],['websocket',200]]);
+});
+
+test('a reused WS closing before its first event reconnects once before considering HTTP', async () => {
+  const u = await upstream({ frame: async (ws, _frame, n) => {
+    if (n === 2) return ws.close(1011);
+    await ws.sendText(encode(end(`resp_${n}`)));
+  } });
+  add(u.baseUrl); const ws = await connect();
+  assert.deepEqual(await turn(ws), [end('resp_1')]);
+  assert.deepEqual(await turn(ws, { previous_response_id: 'resp_1' }), [end('resp_3')]);
+  assert.equal(u.upgrades.length, 2); assert.equal(u.posts.length, 0);
+  assert.deepEqual(u.frames[2], u.frames[1]); assert.equal(u.frames[2].previous_response_id, 'resp_1');
+  assert.equal(db.logs().items[0].retryCount, 1);
+});
+
+test('a reconnected WS missing the previous response gets full input once without exposing response.failed', async () => {
+  const item = { role: 'assistant', content: 'answer' };
+  const u = await upstream({ frame: async (ws, _frame, n) => {
+    if (n === 1) {
+      await ws.sendText(encode({ type: 'response.output_item.done', item }));
+      return ws.sendText(encode(end('prior')));
+    }
+    if (n === 2) return ws.close(1011);
+    if (n === 3) return ws.sendText(encode({ type: 'response.failed', response: { error: { status: 400, code: 'previous_response_not_found' } } }));
+    await ws.sendText(encode(end()));
+  } });
+  add(u.baseUrl); const ws = await connect();
+  await turn(ws, { store: false });
+  assert.deepEqual(await turn(ws, { previous_response_id: 'prior', input: 'again' }), [end()]);
+  assert.equal(u.frames.length, 4); assert.equal(u.posts.length, 0);
+  assert.equal(u.frames[2].previous_response_id, 'prior'); assert.equal(u.frames[3].previous_response_id, undefined);
+  assert.deepEqual(u.frames[3].input, [...input, item, { role: 'user', content: 'again' }]);
+  assert.equal(db.logs().items[0].retryCount, 2);
+});
+
+const unsupportedPrevious = { code: 'invalid_request_error', message: 'previous_response_id requires an OpenAI API-key account for HTTP requests' };
+test('HTTP fallback expands cached input after rejection and requests a full resend when history is unavailable', async () => {
+  const item = { role: 'assistant', content: 'answer' };
+  const u = await upstream({ reject: 426, post: ({ body }, res) => {
+    if (body.previous_response_id) return res.writeHead(400).end(encode({ error: unsupportedPrevious }));
+    res.writeHead(200, { 'content-type': 'text/event-stream' }).end(sse({ type: 'response.completed', response: { id: 'prior', output: [item] } }));
+  } });
+  add(u.baseUrl); const ws = await connect();
+  await turn(ws, { store: false });
+  const out = await turn(ws, { previous_response_id: 'prior', input: 'follow up' });
+  assert.deepEqual(out.map(ev => ev.type), ['response.completed']); assert.equal(u.posts.length, 3);
+  assert.equal(u.posts[1].body.previous_response_id, 'prior'); assert.equal(u.posts[2].body.previous_response_id, undefined);
+  assert.deepEqual(u.posts[2].body.input, [...input, item, { role: 'user', content: 'follow up' }]);
+  assert.equal(db.logs().items[0].retryCount, 1); assert.equal(db.logs().items[0].statusCode, 200);
+  const missing = await turn(ws, { previous_response_id: 'not_cached' });
+  assert.deepEqual(missing, [{ type: 'error', status: 400, error: { code: 'previous_response_not_found', message: 'Upstream HTTP fallback does not support previous_response_id; resend full input.' } }]);
+  assert.equal(u.upgrades.length, 1); assert.equal(u.posts.length, 4);
+});
+
+test('transient HTTP fallback can restore WS when a first SSE error rejects previous_response_id', async () => {
+  const u = await upstream({
+    frame: async (ws, _frame, n) => n === 1 ? ws.close(1011) : ws.sendText(encode(end())),
+    post: (_call, res) => res.writeHead(200, { 'content-type': 'text/event-stream' }).end(sse({ type: 'error', status: 400, error: unsupportedPrevious })),
+  });
+  add(u.baseUrl); const ws = await connect();
+  assert.deepEqual(await turn(ws, { previous_response_id: 'uncached' }), [end()]);
+  assert.equal(u.upgrades.length, 2); assert.equal(u.posts.length, 1); assert.equal(u.frames[1].previous_response_id, 'uncached');
+  assert.equal(db.logs().items[0].retryCount, 1);
 });
 
 test('DeepSeek Harness domestic provider skips WS, strips client prefix, and bridges a non-SSE JSON response', async () => {
@@ -224,6 +327,67 @@ test('pre-delivery HTTP rejection can fail over; mid-stream close never replays 
   const ws = await connect(); assert.deepEqual(await turn(ws), events('resp_ws_1')); assert.equal(a.posts.length, 1);
   const partial = await upstream({ frame: async w => { await w.sendText(encode({ type: 'response.output_text.delta', delta: 'once' })); w.terminate(); } }); add(partial.baseUrl);
   const out = await turn(ws); assert.deepEqual(out.map(e => e.type), ['response.output_text.delta','error']); assert.equal(partial.posts.length, 0); assert.equal(b.frames.length, 1);
+});
+
+test('WS intercepts retryable error and response.failed frames on the only provider before delivery', async () => {
+  const u = await upstream({ frame: async (ws, f, n) => {
+    const status = Number(f.input);
+    const failure = status === 500 || status === 429
+      ? { type: 'response.failed', response: { error: { status, message: 'failed' } } }
+      : { type: 'error', status, error: { message: 'busy' } };
+    await ws.sendText(encode(n % 2 ? failure : end()));
+  } });
+  add(u.baseUrl);
+  await proxy.updateSettings({ ...proxy.getStatus().settings, requestTimeoutMs: 1500 });
+  const ws = await connect();
+  for (const status of [503, 429, 500, 504]) {
+    assert.deepEqual(await turn(ws, { input: String(status) }), [end()]);
+    assert.equal(u.frames.at(-1)?.input, String(status));
+    const [log] = db.logs().items;
+    assert.equal(log.statusCode, 200); assert.equal(log.retryCount, 1); assert.equal(log.failoverCount, 0);
+  }
+  assert.equal(u.frames.length, 8); assert.equal(u.posts.length, 0); assert.equal(db.logs().total, 4);
+  await proxy.updateSettings({ ...proxy.getStatus().settings, autoRetryCount: 0 });
+  assert.deepEqual(await turn(ws, { input: '503' }), [{ type: 'error', status: 503, error: { message: 'busy' } }]);
+  assert.equal(u.frames.length, 9); assert.equal(db.logs().items[0].retryCount, undefined);
+});
+
+test('WS HTTP fallback spends exactly the configured budget and relays only the final failure', async () => {
+  const u = await upstream({ reject: 404, post: (_call, res) => {
+    if (u.posts.length === 1) { res.writeHead(503, { 'retry-after': '0' }).flushHeaders(); return; }
+    res.writeHead(429, { 'retry-after': '0' }).end(encode({ error: { code: 'busy', message: `try ${u.posts.length}` } }));
+  } });
+  add(u.baseUrl);
+  assert.deepEqual(await turn(await connect()), [{ type: 'error', status: 429, error: { code: 'busy', message: 'try 3' } }]);
+  assert.equal(u.posts.length, 3); assert.equal(u.upgrades.length, 1); assert.equal(db.logs().items[0].retryCount, 2);
+});
+
+for (const fallback of [false, true]) test(`WS first-byte timeout retries a silent ${fallback ? 'HTTP fallback' : 'WS'} without leaking a 504`, async t => {
+  const old = process.env.PHUKET_SWITCH_FIRST_BYTE_RETRY_MS;
+  process.env.PHUKET_SWITCH_FIRST_BYTE_RETRY_MS = '150';
+  t.after(() => {
+    if (old === undefined) delete process.env.PHUKET_SWITCH_FIRST_BYTE_RETRY_MS;
+    else process.env.PHUKET_SWITCH_FIRST_BYTE_RETRY_MS = old;
+  });
+  const u = await upstream({
+    reject: fallback ? 426 : undefined,
+    frame: async (ws, _frame, n) => { if (n > 1) await ws.sendText(encode(end())); },
+    post: (_call, res) => { if (u.posts.length > 1) res.writeHead(200, { 'content-type': 'text/event-stream' }).end(sse(end())); },
+  });
+  add(u.baseUrl);
+  await proxy.updateSettings({ ...proxy.getStatus().settings, requestTimeoutMs: 1500 });
+  assert.deepEqual(await turn(await connect()), [end()]);
+  assert.equal(u.upgrades.length, fallback ? 1 : 2); assert.equal(u.posts.length, fallback ? 2 : 0);
+  assert.equal(db.logs().items[0].retryCount, 1); assert.equal(db.logs().items[0].statusCode, 200);
+});
+
+test('WS never retries a 503 after the client has received the first event', async () => {
+  const first = { type: 'response.created', response: { id: 'partial' } };
+  const failure = { type: 'response.failed', response: { error: { status: 503, message: 'interrupted' } } };
+  const u = await upstream({ frame: async ws => { await ws.sendText(encode(first)); await ws.sendText(encode(failure)); } });
+  add(u.baseUrl);
+  assert.deepEqual(await turn(await connect()), [first, failure]);
+  assert.equal(u.frames.length, 1); assert.equal(u.posts.length, 0); assert.equal(db.logs().items[0].retryCount, undefined);
 });
 
 test('queued creates stay serial while interrupt/cancel reaches the in-flight upstream immediately', async () => {

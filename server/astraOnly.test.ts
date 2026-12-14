@@ -224,6 +224,7 @@ test('live proxy and Codex catalog agree on Astra routing, UltraFast precedence,
   assert.equal((await run({ model: astra }, 200, '/deepseek-harness/v1/responses')).group, '49');
   await api('/api/fast-mode', 'PUT', { config: { ...setup.fastMode, catalogSpeedVariants: false }, applyToCodex: true });
   for (const names of [await discover(), catalog()]) { assert.ok(names.includes(pro)); assert.ok(!names.includes(`${pro}--fast`)); }
+  await proxy.updateSettings({ ...proxy.getStatus().settings, autoRetryCount: 0 });
   calls.length = 0; fail.add('155');
   assert.equal((await run({ model: astra })).group, '49'); assert.deepEqual(calls.splice(0), ['155', '49']);
   fail.add('49'); await run({ model: sol }, 503); assert.deepEqual(calls.splice(0), ['49']);
