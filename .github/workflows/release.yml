@@ -168,9 +168,9 @@ jobs:
           path: ${{ steps.assets.outputs.paths }}
           if-no-files-found: error
 
-  publish:
+  publish-windows:
     runs-on: ubuntu-latest
-    needs: [build-windows, build-macos]
+    needs: [build-windows]
     permissions:
       contents: write
     defaults:
@@ -185,11 +185,7 @@ jobs:
         with:
           name: release-windows
           path: release/
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-macos
-          path: release/
-      - name: Publish and verify a single GitHub Release
+      - name: Publish Windows assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -200,6 +196,56 @@ jobs:
             "release/Phuket.Switch.Setup.$version.exe.blockmap"
             'release/latest.yml'
             "release/Phuket.Switch.$version.exe"
+          )
+          for asset in "${assets[@]}"; do
+            [[ -f "$asset" ]] || { echo "Missing release file: $asset" >&2; exit 1; }
+          done
+
+          metadata=(--title "Phuket Switch $RELEASE_TAG" --notes-file CHANGELOG.md)
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+            gh release edit "$RELEASE_TAG" "${metadata[@]}" --draft=false --prerelease=false
+          else
+            gh release create "$RELEASE_TAG" --verify-tag "${metadata[@]}" "${assets[@]}" || {
+              gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+              gh release edit "$RELEASE_TAG" "${metadata[@]}" --draft=false --prerelease=false
+            }
+          fi
+
+          for attempt in {1..6}; do
+            published=$(gh release view "$RELEASE_TAG" --json assets,isDraft 2>/dev/null || echo '{}')
+            if jq -e '.isDraft == false' <<< "$published" > /dev/null 2>&1; then break; fi
+            sleep 3
+          done
+          for asset in "${assets[@]}"; do
+            name=${asset##*/}
+            jq -e --arg name "$name" 'any(.assets[]; .name == $name)' <<< "$published" > /dev/null || { echo "Missing published asset: $name" >&2; exit 1; }
+          done
+
+  publish-macos:
+    runs-on: ubuntu-latest
+    needs: [build-macos]
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-macos
+          path: release/
+      - name: Publish macOS assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=$(jq -er '.version' package.json)
+          assets=(
             "release/Phuket.Switch.$version-arm64.dmg"
             "release/Phuket.Switch.$version-x64.dmg"
             "release/Phuket.Switch.$version-arm64.zip"
@@ -209,29 +255,22 @@ jobs:
             [[ -f "$asset" ]] || { echo "Missing release file: $asset" >&2; exit 1; }
           done
 
-          tag_releases() {
-            gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
-              jq -c --arg tag "$RELEASE_TAG" '[.[][] | select(.tag_name == $tag)] | sort_by(.created_at, .id) | reverse'
-          }
-          existing=$(tag_releases)
-          while read -r id; do
-            gh api --method DELETE "repos/$GH_REPO/releases/$id"
-          done < <(jq -r '.[1:][].id' <<< "$existing")
-
           metadata=(--title "Phuket Switch $RELEASE_TAG" --notes-file CHANGELOG.md)
-          if [[ $(jq 'length' <<< "$existing") == 0 ]]; then
-            gh release create "$RELEASE_TAG" --verify-tag --draft "${metadata[@]}"
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+            gh release edit "$RELEASE_TAG" "${metadata[@]}" --draft=false --prerelease=false
+          else
+            gh release create "$RELEASE_TAG" --verify-tag "${metadata[@]}" "${assets[@]}" || {
+              gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+              gh release edit "$RELEASE_TAG" "${metadata[@]}" --draft=false --prerelease=false
+            }
           fi
-          gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
-          gh release edit "$RELEASE_TAG" "${metadata[@]}" --draft=false --prerelease=false
 
-          # The releases list can briefly lag the completed draft publication.
           for attempt in {1..6}; do
-            if tag_releases | jq -e 'length == 1' > /dev/null; then break; fi
-            if (( attempt == 6 )); then echo "Expected exactly one release for $RELEASE_TAG" >&2; exit 1; fi
+            published=$(gh release view "$RELEASE_TAG" --json assets,isDraft 2>/dev/null || echo '{}')
+            if jq -e '.isDraft == false' <<< "$published" > /dev/null 2>&1; then break; fi
             sleep 3
           done
-          published=$(gh release view "$RELEASE_TAG" --json assets)
           for asset in "${assets[@]}"; do
             name=${asset##*/}
             jq -e --arg name "$name" 'any(.assets[]; .name == $name)' <<< "$published" > /dev/null || { echo "Missing published asset: $name" >&2; exit 1; }
