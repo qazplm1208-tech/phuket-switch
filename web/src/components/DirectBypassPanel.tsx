@@ -8,6 +8,7 @@ import { useAction } from '../lib/feedback';
 import { useResource } from '../lib/resource';
 import { useStudio } from '../lib/studio';
 import { Badge, Btn, Choices, Field, Notice, Section, Skeleton, Toggle } from './ui';
+import StartupNetworkBanner from './StartupNetworkBanner';
 
 const modes = [
   ['physical-nic', '物理网卡直连（绕过代理 + TUN）'],
@@ -61,6 +62,7 @@ export default function DirectBypassPanel() {
   }
 
   return <section className="stack direct-bypass" aria-label="网络直连（绕过代理）">
+    <StartupNetworkBanner />
     <Section title="网络直连（绕过代理）" actions={<>
       {status && <span role="status"><DirectBypassBadge status={status} /></span>}
       <Btn icon={RefreshCw} busy={r.loading || inventory.loading} disabled={busy} onClick={refresh}>刷新网卡</Btn>

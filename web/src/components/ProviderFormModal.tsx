@@ -66,7 +66,11 @@ export default function ProviderFormModal({
   let gid = source;
   if (source === undefined && logged && !p && !group) {
     const eligible = groups.filter(g => g.supportedAppTypes.includes(app) && canCreateGroupKey(g, allowed));
-    gid = (eligible.find(g => groupApp(g) === app) ?? eligible[0])?.id;
+    // 反重力优先选择专用分组，其次选择包含 Gemini 4 旗舰模型的分组（如 0.6 gemini），最后回退到首个可用分组。
+    const flagships = app === 'antigravity'
+      ? eligible.find(g => g.models.some(m => /gemini-4-(neon|carbon|hydrogen)/i.test(m.name)))
+      : undefined;
+    gid = (eligible.find(g => groupApp(g) === app) ?? flagships ?? eligible[0])?.id;
   }
   const chosen = groups.find((g) => g.id === gid);
   const [nameOverride, setName] = useState(p?.name);
@@ -289,20 +293,46 @@ export default function ProviderFormModal({
                 自定义供应商
               </option>
               {gid != null && !chosen && <option value={gid}>{p?.phuketGroupName ?? gid}</option>}
-              {groups
-                .filter((g) => !p || g.supportedAppTypes.includes(p.appType))
-                .map((g) => (
-                  <option
-                    value={g.id}
-                    key={g.id}
-                    disabled={
-                      g.operating_access?.allowed === false ||
-                      (g.is_exclusive && Array.isArray(allowed) && !allowed.includes(g.id))
-                    }
-                  >
-                    {g.name} · {g.rate_multiplier}×
-                  </option>
-                ))}
+              {p ? (
+                groups
+                  .filter((g) => g.supportedAppTypes.includes(p.appType))
+                  .map((g) => (
+                    <option
+                      value={g.id}
+                      key={g.id}
+                      disabled={
+                        g.operating_access?.allowed === false ||
+                        (g.is_exclusive && Array.isArray(allowed) && !allowed.includes(g.id))
+                      }
+                    >
+                      {g.name} · {g.rate_multiplier}×
+                    </option>
+                  ))
+              ) : (
+                <>
+                  {/* 新建供应商时把适用于当前客户端的分组置顶，减少选错分组 */}
+                  {[true, false].map((compatible) => {
+                    const list = groups.filter((g) => g.supportedAppTypes.includes(app) === compatible);
+                    if (!list.length) return null;
+                    return (
+                      <optgroup key={String(compatible)} label={compatible ? `适用于 ${appName[app]}` : '其他分组'}>
+                        {list.map((g) => (
+                          <option
+                            value={g.id}
+                            key={g.id}
+                            disabled={
+                              g.operating_access?.allowed === false ||
+                              (g.is_exclusive && Array.isArray(allowed) && !allowed.includes(g.id))
+                            }
+                          >
+                            {g.name} · {g.rate_multiplier}×
+                          </option>
+                        ))}
+                      </optgroup>
+                    );
+                  })}
+                </>
+              )}
             </select>
           </Field>
           <Field label="客户端">

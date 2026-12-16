@@ -32,7 +32,9 @@ async function send<R extends Route>(
   const timer = AbortSignal.timeout(
     path.startsWith('/api/lab/')
       ? 600_000
-      : path === '/api/fast-mode/setup-ultrafast' || path === '/api/fast-mode/setup-astra-only' ||
+      : path === '/api/network/startup-check'
+        ? 60_000
+        : path === '/api/fast-mode/setup-ultrafast' || path === '/api/fast-mode/setup-astra-only' ||
         path === '/api/providers/refresh-models' ||
         path === '/api/phuket/login' || path.endsWith('/connection') || path.endsWith('/test') || path.endsWith('/probe-local')
         ? 180_000
@@ -138,6 +140,9 @@ export const api = {
   directBypass: (q: Input<'GET /api/network/direct-bypass'>, s?: AbortSignal) => send('GET /api/network/direct-bypass', q, {}, s),
   updateDirectBypass: (body: Input<'PUT /api/network/direct-bypass'>) => send('PUT /api/network/direct-bypass', body),
   probeDirectBypass: (body: Input<'POST /api/network/direct-bypass/probe'> = {}) => send('POST /api/network/direct-bypass/probe', body),
+  startupNetworkCheck: (s?: AbortSignal) => send('GET /api/network/startup-check', undefined, {}, s),
+  runStartupNetworkCheck: (body: Input<'POST /api/network/startup-check'> = {}) =>
+    send('POST /api/network/startup-check', body),
   proxy: (s?: AbortSignal) => send('GET /api/proxy/status', undefined, {}, s),
   proxySettings: (body: Input<'PUT /api/proxy/settings'>) => send('PUT /api/proxy/settings', body),
   startProxy: () => send('POST /api/proxy/start', undefined),

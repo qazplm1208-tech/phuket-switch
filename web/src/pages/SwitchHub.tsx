@@ -21,9 +21,12 @@ function writeHint(app: AppType, live?: LiveCliState) {
   }
   if (app === 'deepseek-harness') return '写入 ~/.dsh/profiles/desktop/cordis.patch.yml 与 ~/.dsh/.credentials.yaml，保留现有登录与其他模型，重启 DeepSeek Harness 生效。';
   if (app === 'gemini') return '同步 ~/.gemini/.env 和 ~/.gemini/settings.json。';
-  if (app === 'antigravity') return isMacPlatform()
-    ? '同步 ~/.gemini/antigravity-cli/settings.json。请在启动 agy 的终端设置 GEMINI_API_KEY 和 GOOGLE_GEMINI_BASE_URL。'
-    : '同步 ~/.gemini/antigravity-cli/settings.json。在 Windows 上还会更新用户环境变量 GEMINI_API_KEY 和 GOOGLE_GEMINI_BASE_URL，请重新打开终端运行 agy。';
+  if (app === 'antigravity') {
+    const env = isMacPlatform()
+      ? '，请在启动 agy 的终端设置 GEMINI_API_KEY 和 GOOGLE_GEMINI_BASE_URL'
+      : '，同时更新 Windows 用户环境变量 GEMINI_API_KEY 和 GOOGLE_GEMINI_BASE_URL（请重新打开终端运行 agy）';
+    return `同步 Antigravity CLI（agy）的 ~/.gemini/antigravity-cli/settings.json${env}。可直接使用 0.6 gemini / 0.35 Gemini 等分组；Antigravity 桌面端官方暂不支持自定义 GOOGLE_GEMINI_BASE_URL，仅 agy CLI 支持中转端点。`;
+  }
   return '';
 }
 

@@ -653,6 +653,60 @@ export interface DirectBypassProbeResult {
   route: DirectBypassRouteInfo | null; error: string | null; testedAt: string;
 }
 
+export interface StartupNetworkProbeOutcome {
+  ok: boolean;
+  configured: boolean;
+  statusCode: number | null;
+  latencyMs: number | null;
+  mode?: DirectBypassMode;
+  route?: DirectBypassRouteInfo | null;
+  proxyUrl?: string | null;
+  error: string | null;
+  testedAt: string;
+}
+
+export interface StartupDnsFlushResult {
+  attempted: boolean;
+  succeeded: boolean;
+  command: string | null;
+  flushedAt: string | null;
+  error: string | null;
+}
+
+export type StartupNetworkRecommendationKind =
+  | 'use_direct'
+  | 'use_proxy'
+  | 'keep_direct'
+  | 'keep_proxy'
+  | 'recovered_after_dns_flush'
+  | 'all_failed';
+
+export interface StartupNetworkRecommendation {
+  kind: StartupNetworkRecommendationKind;
+  title: string;
+  summary: string;
+  suggestedDirectBypassEnabled: boolean | null;
+  needsAttention: boolean;
+}
+
+export interface StartupNetworkCheckRequest {
+  url?: string;
+}
+
+export interface StartupNetworkCheckResult {
+  status: 'idle' | 'running' | 'completed';
+  targetUrl: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  direct: StartupNetworkProbeOutcome | null;
+  proxy: StartupNetworkProbeOutcome | null;
+  initialDirect: StartupNetworkProbeOutcome | null;
+  initialProxy: StartupNetworkProbeOutcome | null;
+  dnsFlush: StartupDnsFlushResult | null;
+  recheckedAfterFlush: boolean;
+  recommendation: StartupNetworkRecommendation | null;
+}
+
 export interface ProxyStatus {
   takeover: ProxyTakeoverState;
   running: boolean;
@@ -929,6 +983,8 @@ export interface ApiContract {
   'GET /api/network/direct-bypass': Route<{ refreshAdapters?: boolean }, DirectBypassStatus>;
   'PUT /api/network/direct-bypass': Route<UpdateDirectBypassRequest, DirectBypassStatus>;
   'POST /api/network/direct-bypass/probe': Route<DirectBypassProbeRequest, DirectBypassProbeResult>;
+  'GET /api/network/startup-check': Route<NoBody, StartupNetworkCheckResult>;
+  'POST /api/network/startup-check': Route<StartupNetworkCheckRequest, StartupNetworkCheckResult>;
   'GET /api/direct-download': Route<NoBody, DirectDownloadStatus>;
   'POST /api/direct-download/preview-diff': Route<ApplyDirectDownloadRequest, DirectDownloadDiffPreview>;
   'POST /api/direct-download/apply': Route<ApplyDirectDownloadRequest, ApplyDirectDownloadResult>;

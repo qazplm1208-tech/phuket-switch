@@ -11,6 +11,7 @@ import { apps, SwitchDb, toProviderView } from './db.js';
 import { applyProvider, clearCodexCatalogRoutes, getLiveCliStates, previewProviderDiff, refreshCodexCatalogIfAffected, restoreBackup, syncCodexCatalog } from './configSync.js';
 import { PhuketClient } from './phuketClient.js';
 import { DirectBypassManager, type DirectBypassOptions } from './directBypass.js';
+import { StartupNetworkChecker, type StartupNetworkCheckOptions } from './startupNetworkCheck.js';
 import { ProxyServer } from './proxyServer.js';
 import { runChatTest, runLocalProbe, runSpeedCompare } from './speedLab.js';
 import { applyPrompt, deleteMcp, listMcp, listSkills, upsertMcp } from './extensions.js';
@@ -27,10 +28,12 @@ const dedicatedGroups = {
 } as const;
 type DedicatedGroup = (typeof dedicatedGroups)[keyof typeof dedicatedGroups];
 
-export function createRuntime(options: { db?: SwitchDb; fetch?: typeof fetch; phuketBaseUrl?: string; directBypass?: DirectBypassOptions } = {}) {
+export function createRuntime(options: { db?: SwitchDb; fetch?: typeof fetch; phuketBaseUrl?: string; directBypass?: DirectBypassOptions; startupNetworkCheck?: StartupNetworkCheckOptions } = {}) {
   const db = options.db ?? new SwitchDb(), proxy = new ProxyServer(db), phuket = new PhuketClient(db, options.fetch, options.phuketBaseUrl);
   const directBypass = new DirectBypassManager(db, options.directBypass);
-  return { db, proxy, phuket, directBypass, close: async () => {
+  const startupNetworkCheck = new StartupNetworkChecker(db, directBypass, options.startupNetworkCheck);
+  return { db, proxy, phuket, directBypass, startupNetworkCheck, close: async () => {
+    startupNetworkCheck.close();
     try { await proxy.stop(); } finally { await directBypass.close(); db.close(); }
   } };
 }
@@ -70,6 +73,8 @@ export function createManagementApp(webRoot = defaultWebRoot, runtime = createRu
   route('GET /api/network/direct-bypass', 200, v.directBypassQuery, q => runtime.directBypass.getStatus({ refreshAdapters: q.refreshAdapters ?? true }));
   route('PUT /api/network/direct-bypass', 200, v.updateDirectBypass, req => runtime.directBypass.updateConfig(req));
   route('POST /api/network/direct-bypass/probe', 200, v.directBypassProbe, req => runtime.directBypass.probe(req));
+  route('GET /api/network/startup-check', 200, null, () => runtime.startupNetworkCheck.getResult());
+  route('POST /api/network/startup-check', 200, v.startupNetworkCheck, req => runtime.startupNetworkCheck.run(req));
   route('GET /api/direct-download', 200, null, () => getDirectDownloadStatus(db));
   route('POST /api/direct-download/preview-diff', 200, v.applyDirectDownload, req => previewDirectDownload(db, req));
   route('POST /api/direct-download/apply', 200, v.applyDirectDownload, req => applyDirectDownload(db, req));

@@ -33,12 +33,14 @@ export function parseInternetSettings(output: string) {
   return { server: setting('ProxyServer'), bypass: setting('ProxyOverride') };
 }
 let registryCache: { expires: number; value: Promise<ReturnType<typeof parseInternetSettings>> } | undefined;
+function readWindowsSettings() {
+  return runFile('reg.exe', ['query', settingsKey], { windowsHide: true, timeout: 1500, maxBuffer: 256 * 1024 })
+    .then(({ stdout }) => parseInternetSettings(stdout), () => null);
+}
 function windowsSettings() {
   if (process.platform !== 'win32') return null;
   if (!registryCache || registryCache.expires <= Date.now()) {
-    const value = runFile('reg.exe', ['query', settingsKey], { windowsHide: true, timeout: 1500, maxBuffer: 256 * 1024 })
-      .then(({ stdout }) => parseInternetSettings(stdout), () => null);
-    registryCache = { expires: Date.now() + 10_000, value };
+    registryCache = { expires: Date.now() + 10_000, value: readWindowsSettings() };
   }
   return registryCache.value;
 }
@@ -63,11 +65,13 @@ export function parseDarwinScutilProxy(output: string): string | undefined {
   }
 }
 let scutilCache: { expires: number; value: Promise<URL | undefined> } | undefined;
+function readDarwinSettings() {
+  return runFile('/usr/sbin/scutil', ['--proxy'], { timeout: 1500, maxBuffer: 256 * 1024 })
+    .then(({ stdout }) => proxyAddress(parseDarwinScutilProxy(stdout)), () => undefined);
+}
 function darwinSettings() {
   if (!scutilCache || scutilCache.expires <= Date.now()) {
-    const value = runFile('/usr/sbin/scutil', ['--proxy'], { timeout: 1500, maxBuffer: 256 * 1024 })
-      .then(({ stdout }) => proxyAddress(parseDarwinScutilProxy(stdout)), () => undefined);
-    scutilCache = { expires: Date.now() + 10_000, value };
+    scutilCache = { expires: Date.now() + 10_000, value: readDarwinSettings() };
   }
   return scutilCache.value;
 }
@@ -160,6 +164,27 @@ function tunnel(target: URL, proxy: URL, signal: AbortSignal, authorityGrant?: s
   });
 }
 const noProxy = (url: URL) => bypassesProxy(url, [process.env.no_proxy, process.env.NO_PROXY].join(','));
+export async function detectConfiguredProxy(url: URL): Promise<URL | null> {
+  if (noProxy(url)) return null;
+  const env = envProxy(url), snapshot = proxyAddress(process.env.PHUKET_SYSTEM_PROXY);
+  if (env && env.href !== snapshot?.href) return env;
+  if (process.platform === 'win32') {
+    const settings = await readWindowsSettings();
+    if (settings && bypassesProxy(url, settings.bypass)) return null;
+    if (settings) return parseWindowsProxyServer(settings.server, url.protocol) ?? null;
+  }
+  if (process.platform === 'darwin') return await readDarwinSettings() ?? snapshot ?? null;
+  return snapshot ?? null;
+}
+export function redactProxyUrl(proxy: URL): string {
+  return `${proxy.protocol}//${proxy.hostname}${proxy.port ? ':' + proxy.port : ''}`;
+}
+export function probeViaExplicitProxy(url: URL, proxy: URL, signal: AbortSignal): Promise<Response> {
+  return nodeRequest(url, { method: 'GET', redirect: 'manual' }, signal, proxy);
+}
+export function probeDirectSkipProxy(url: URL, signal: AbortSignal): Promise<Response> {
+  return nodeRequest(url, { method: 'GET', redirect: 'manual' }, signal, null);
+}
 function requestPolicy(url: URL, signal: AbortSignal, resolver = [...resolvers].at(-1)) {
   signal.throwIfAborted();
   return !isLoopbackUrl(url) ? resolver?.(url, signal) : undefined;

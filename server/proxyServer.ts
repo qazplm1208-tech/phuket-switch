@@ -8,27 +8,29 @@ import express from 'express';
 import type { Request, Response as LocalResponse } from 'express';
 import type { AppType, GptFastConfig, ProxyRequestLog, ProxySettings, ProxyStatus, ProxyTakeoverResult } from '../shared/types.js';
 import type { SwitchDb } from './db.js';
-import { ApiError, conflict, createIdleTimeout, elapsed, isRecord, loopbackRequest, notApplied, now } from './common.js';
+import { ApiError, conflict, createIdleTimeout, elapsed, isRecord, loopbackRequest, notApplied, now, redactRecognizable } from './common.js';
 import { applyProvider, restoreBackup } from './configSync.js';
 import { forwardImage, IMAGE_ROUTES } from './imageProxy.js';
 import { FILES_COLLECTION_ROUTES, FILES_CONTENT_ROUTES, FILES_ITEM_ROUTES, FILES_POST_ROUTES, forwardFiles } from './filesProxy.js';
 import { readJson } from './httpClient.js';
 import {
+  emptyMediaBridge,
   executeClientVideoCalls,
   extractEventErrorDetail,
   hasClientVideoCalls,
-  isAudioUnsupportedRouteError,
-  MAX_AUDIO_ROUTE_RETRIES,
   MAX_VIDEO_TOOL_ROUNDS,
+  mediaRetryHandler,
   prepareMediaBridge,
-  requestHasInputAudio,
-  rotateAudioRouteIdentity,
 } from './mediaBridge.js';
 import { StreamMetrics } from './streamMetrics.js';
 import { sseFrames, type Wire } from './translatedSse.js';
 import { responsesToAnthropicResponse, anthropicToResponsesResponse, streamResponsesToAnthropicSse, streamAnthropicToResponsesSse } from './protocolTranslator.js';
 
 import { dshPrefix, geminiRoute, isClaude, isDesktopPath, isDshPath, planInference, providerRetries, recordInferenceLog, retryable } from './proxyRouting.js';
+
+function mediaError(value: unknown): value is Wire {
+  return isRecord(value) && (value.type === 'error' || value.type === 'response.failed' || value.status === 'failed' || isRecord(value.error));
+}
 
 function googleError(err: ApiError) {
   const statuses: Record<number, string> = { 400: 'INVALID_ARGUMENT', 401: 'UNAUTHENTICATED', 403: 'PERMISSION_DENIED', 404: 'NOT_FOUND', 413: 'RESOURCE_EXHAUSTED', 429: 'RESOURCE_EXHAUSTED', 499: 'CANCELLED', 502: 'UNAVAILABLE', 503: 'UNAVAILABLE', 504: 'DEADLINE_EXCEEDED' };
@@ -190,10 +192,10 @@ export class ProxyServer {
   private async forwardClientVideoHttp(ctx: {
     url: string; body: Wire; headers: Record<string, string>; signal: AbortSignal; res: LocalResponse;
     log: ProxyRequestLog; metrics: StreamMetrics; start: number; firstResponse: Response;
-    hasAudio: boolean; dsh: boolean; touch: () => void;
-    canAudioRetry: () => boolean; onAudioRetry: () => void;
+    dsh: boolean; touch: () => void;
+    retryMedia: ReturnType<typeof mediaRetryHandler>['retry'];
   }): Promise<'done' | 'retry'> {
-    const { url, body, headers, signal, touch, res, log, metrics, start, firstResponse, hasAudio, dsh, canAudioRetry, onAudioRetry } = ctx;
+    const { url, body, headers, signal, touch, res, log, metrics, start, firstResponse, dsh, retryMedia } = ctx;
     let roundBody: Wire = { ...body };
     let accumulatedInput: unknown[] = Array.isArray(body.input) ? body.input.slice() : typeof body.input === 'string' ? [{ role: 'user', content: body.input }] : [];
     for (let round = 0; round < MAX_VIDEO_TOOL_ROUNDS; round++) {
@@ -206,9 +208,7 @@ export class ProxyServer {
       const contentType = upstream.headers.get('content-type') || '', isSse = /text\/event-stream/i.test(contentType);
       if (!upstream.ok) {
         const rawBuf = await readBodyBytes(upstream, 256 * 1024, true, touch);
-        if (round === 0 && hasAudio && canAudioRetry() && isAudioUnsupportedRouteError(upstream.status, rawBuf.toString('utf8'))) {
-          onAudioRetry(); return 'retry';
-        }
+        if (round === 0 && await retryMedia(upstream.status, rawBuf.toString('utf8'))) return 'retry';
         if (dsh) throw new ApiError(upstream.status, 'UPSTREAM_ERROR', `Provider returned HTTP ${upstream.status}.`);
         log.statusCode = upstream.status;
         res.status(upstream.status);
@@ -231,10 +231,7 @@ export class ProxyServer {
             break;
           }
         }
-        if (round === 0 && hasAudio && canAudioRetry() && terminalEvent && (terminalEvent.type === 'error' || terminalEvent.type === 'response.failed')
-          && isAudioUnsupportedRouteError(0, extractEventErrorDetail(terminalEvent))) {
-          onAudioRetry(); return 'retry';
-        }
+        if (round === 0 && mediaError(terminalEvent) && await retryMedia(0, terminalEvent)) return 'retry';
         if (terminalEvent?.type === 'response.completed') {
           const resp = isRecord(terminalEvent.response) ? terminalEvent.response : undefined;
           const output = Array.isArray(resp?.output) && resp.output.length ? resp.output : roundOutputItems;
@@ -272,10 +269,7 @@ export class ProxyServer {
       }
       const value = await readJson(upstream, MAX_WS_MESSAGE, touch);
       if (!isRecord(value)) throw new ApiError(502, 'UPSTREAM_ERROR', 'Expected a provider JSON response.');
-      if (round === 0 && hasAudio && canAudioRetry() && (value.status === 'failed' || isRecord(value.error))
-        && isAudioUnsupportedRouteError(upstream.status, extractEventErrorDetail(value))) {
-        onAudioRetry(); return 'retry';
-      }
+      if (round === 0 && mediaError(value) && await retryMedia(upstream.status, value)) return 'retry';
       const output = Array.isArray(value.output) ? value.output : [];
       if (value.status !== 'failed' && hasClientVideoCalls(output)) {
         if (round + 1 >= MAX_VIDEO_TOOL_ROUNDS) throw new ApiError(502, 'UPSTREAM_ERROR', 'Native client video_read loop exceeded maximum rounds.');
@@ -328,12 +322,17 @@ export class ProxyServer {
         const eligibleForMedia = responses && !translated && !toClaude && req.method === 'POST' && p.protocol === 'openai-responses';
         const bridge = eligibleForMedia
           ? await prepareMediaBridge({ body, provider: p, model: body.model || baseModel, settings, signal, translated })
-          : { modified: false, hasAudio: false, hasClientVideo: false, hasServerVideo: false, videoIds: [] };
-        const hasAudio = eligibleForMedia && (bridge.hasAudio || requestHasInputAudio(body));
+          : emptyMediaBridge();
         const attemptHeaders: Record<string, string> = { ...headers };
         const hasFailover = i + 1 < list.length, retries = providerRetries(settings, hasFailover, log, signal, idle.touch);
         const readOnly = req.method === 'GET' || req.method === 'HEAD';
-        let audioRetries = 0;
+        const mediaRetry = mediaRetryHandler({ body, headers: attemptHeaders, provider: p, model: baseModel, bridge, signal });
+        const retryMedia = async (status: number, error: string | Wire) => {
+          if (!await mediaRetry.retry(status, error)) return false;
+          idle.touch();
+          log.retryCount = (log.retryCount ?? 0) + 1;
+          return true;
+        };
 
         for (;;) {
           signal.throwIfAborted();
@@ -364,9 +363,7 @@ export class ProxyServer {
           if (bridge.hasClientVideo) {
             const outcome = await this.forwardClientVideoHttp({
               url, body, headers: attemptHeaders, signal, touch: idle.touch, res, log, metrics, start,
-              firstResponse: upstream, hasAudio, dsh,
-              canAudioRetry: () => audioRetries < MAX_AUDIO_ROUTE_RETRIES,
-              onAudioRetry: () => { audioRetries++; rotateAudioRouteIdentity(body, attemptHeaders); },
+              firstResponse: upstream, dsh, retryMedia,
             });
             if (outcome === 'done') return;
             continue;
@@ -381,12 +378,10 @@ export class ProxyServer {
             return;
           }
           const contentType = upstream.headers.get('content-type') || '', isSse = /text\/event-stream/i.test(contentType);
-          if (hasAudio && audioRetries < MAX_AUDIO_ROUTE_RETRIES) {
-            if (!upstream.ok && (upstream.status === 400 || upstream.status === 422)) {
+          if (mediaRetry.pending) {
+            if (!upstream.ok && [400, 404, 422].includes(upstream.status)) {
               const errBuf = await readBodyBytes(upstream, 64 * 1024, true, idle.touch);
-              if (isAudioUnsupportedRouteError(upstream.status, errBuf.toString('utf8'))) {
-                audioRetries++; rotateAudioRouteIdentity(body, attemptHeaders); continue;
-              }
+              if (await retryMedia(upstream.status, errBuf.toString('utf8'))) continue;
               if (dsh) throw new ApiError(upstream.status, 'UPSTREAM_ERROR', `Provider returned HTTP ${upstream.status}.`);
               log.statusCode = upstream.status; res.status(upstream.status);
               this.copyResponseHeaders(upstream, res);
@@ -395,13 +390,13 @@ export class ProxyServer {
             }
             if (upstream.ok && isSse && upstream.body) {
               const buffered: Wire[] = [];
-              let retryAudio = false, flushed = false;
+              let retry = false, flushed = false;
               for await (const ev of sseFrames(upstream.body, MAX_WS_MESSAGE, idle.touch)) {
                 idle.touch();
                 signal.throwIfAborted();
                 if (!flushed) {
-                  if ((ev.type === 'response.failed' || ev.type === 'error') && isAudioUnsupportedRouteError(0, extractEventErrorDetail(ev))) {
-                    retryAudio = true; break;
+                  if (mediaError(ev) && await retryMedia(0, ev)) {
+                    retry = true; break;
                   }
                   buffered.push(ev);
                   if (ev.type === 'response.created' || ev.type === 'response.in_progress') continue;
@@ -423,9 +418,7 @@ export class ProxyServer {
                   if (['response.completed', 'response.incomplete', 'response.failed', 'error'].includes(ev.type)) break;
                 }
               }
-              if (retryAudio) {
-                audioRetries++; rotateAudioRouteIdentity(body, attemptHeaders); continue;
-              }
+              if (retry) continue;
               if (!flushed) {
                 log.statusCode = upstream.status; res.status(upstream.status);
                 this.copyResponseHeaders(upstream, res);
@@ -444,9 +437,7 @@ export class ProxyServer {
               const rawBuf = await readBodyBytes(upstream, MAX_WS_MESSAGE, false, idle.touch);
               let parsed: unknown;
               try { parsed = JSON.parse(rawBuf.toString('utf8')); } catch { /* opaque payload */ }
-              if (isRecord(parsed) && (parsed.status === 'failed' || isRecord(parsed.error)) && isAudioUnsupportedRouteError(upstream.status, extractEventErrorDetail(parsed))) {
-                audioRetries++; rotateAudioRouteIdentity(body, attemptHeaders); continue;
-              }
+              if (mediaError(parsed) && await retryMedia(upstream.status, parsed)) continue;
               log.statusCode = upstream.status; res.status(upstream.status);
               this.copyResponseHeaders(upstream, res);
               if (contentType) res.setHeader('Content-Type', contentType);
@@ -459,6 +450,16 @@ export class ProxyServer {
           res.status(upstream.status);
           this.copyResponseHeaders(upstream, res);
           if ((dsh || gemini || anthropic || translated) && !upstream.ok) {
+            if (gemini) {
+              let message = `Provider returned HTTP ${upstream.status}.`;
+              try {
+                const raw = await readBodyBytes(upstream, 16 * 1024, true, idle.touch);
+                const parsed: unknown = JSON.parse(raw.toString('utf8'));
+                const detail = isRecord(parsed) ? extractEventErrorDetail(parsed) : '';
+                if (detail) message = all.reduce((text, item) => item.apiKey ? text.replaceAll(item.apiKey, '[REDACTED]') : text, redactRecognizable(detail)).slice(0, 2000);
+              } catch { }
+              throw new ApiError(upstream.status, 'UPSTREAM_ERROR', message);
+            }
             await upstream.body?.cancel(); throw new ApiError(upstream.status, 'UPSTREAM_ERROR', `Provider returned HTTP ${upstream.status}.`);
           }
           if (translated) {

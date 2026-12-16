@@ -9,6 +9,7 @@ import { useStudio } from '../lib/studio';
 import { DirectBypassBadge } from '../components/DirectBypassPanel';
 import FastModeBar from '../components/FastModeBar';
 import RouteManager from '../components/RouteManager';
+import StartupNetworkBanner from '../components/StartupNetworkBanner';
 import { Badge, Btn, Choices, Empty, IconBtn, Metric, Notice, Section, Skeleton, Table, Toggle } from '../components/ui';
 
 function SettingsForm({ proxy }: { proxy: ProxyStatus }) {
@@ -258,6 +259,7 @@ function ProxyControls() {
         {direct.error && <Notice tone="bad" retry={direct.reload}>{direct.error}</Notice>}
         {status?.config.enabled && status.config.mode === 'physical-nic' && status.error && <Notice tone="bad">{status.error}</Notice>}
       </section>
+      <StartupNetworkBanner />
       <section className="stack">
         <Section title="客户端一键代理接管" />
         <div className="grouped-list">

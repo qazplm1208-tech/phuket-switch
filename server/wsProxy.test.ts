@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
@@ -12,6 +13,7 @@ import { DEFAULT_PROXY_SETTINGS } from '../shared/constants.js';
 import type { CreateProviderRequest } from '../shared/types.js';
 import { isRecord } from './common.js';
 import { SwitchDb } from './db.js';
+import { clearMediaBridgeCaches, findMediaBinary } from './mediaBridge.js';
 import { ProxyServer } from './proxyServer.js';
 import type { Wire } from './translatedSse.js';
 import { acceptWebSocket, connectWebSocket, MAX_WS_MESSAGE, WsHandshakeError, type WebSocketConnection } from './wsCodec.js';
@@ -412,6 +414,97 @@ test('upgrade guards, local loop prevention, shutdown during a turn, and disable
   const post = await fetch(base + '/v1/responses', { method: 'POST', headers: { 'content-type': 'application/json' }, body: encode({ model, input, stream: true }) });
   assert.equal(post.status, 200); assert.match(await post.text(), /response.completed/); assert.equal(db.logs().items[0].transport, 'http');
 });
+
+function localMedia(kind: 'video' | 'audio') {
+  const ffmpeg = findMediaBinary('ffmpeg');
+  assert.ok(ffmpeg, 'ffmpeg is required to generate the local media fixture');
+  const filePath = path.join(root, kind === 'video' ? 'local clip.mp4' : 'local tone.wav');
+  const source = kind === 'video'
+    ? ['testsrc=size=96x64:rate=10:duration=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p']
+    : ['sine=frequency=440:sample_rate=16000:duration=1'];
+  execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', ...source, filePath], { windowsHide: true });
+  return { filePath, input: [{ role: 'user', content: `Describe "${filePath}"` }] };
+}
+
+function assertMediaRetry(kind: 'video' | 'audio', filePath: string, native: Wire, compatible: Wire) {
+  const before: Wire[] = native.input[0].content;
+  const after: Wire[] = compatible.input[0].content;
+  assert.deepEqual(after[0], before[0]);
+  if (kind === 'video') {
+    assert.deepEqual(native.tools, [{ type: 'video_read', execution: 'client' }]);
+    assert.ok(before.some(part => part.type === 'input_video_reference' && part.execution === 'client'));
+    assert.ok(!compatible.tools?.some((tool: Wire) => tool.type === 'video_read'));
+    assert.ok(!after.some(part => part.type === 'input_video_reference'));
+    assert.ok(after.filter(part => part.type === 'input_image' && part.image_url.startsWith('data:image/jpeg;base64,')).length > 1);
+    assert.ok(after.some(part => part.type === 'input_text' && /Video Frame 1\/\d+ @ 00:00\.0/.test(part.text)));
+  } else {
+    assert.ok(before.some(part => part.type === 'input_audio' && part.audio_url.startsWith('data:audio/wav;base64,')));
+    assert.deepEqual(after.map(part => part.type), ['input_text', 'input_text']);
+    assert.ok(after[1].text.includes(filePath));
+    assert.match(after[1].text, /pcm_s16le.*16000 Hz/);
+  }
+}
+
+for (const kind of ['video', 'audio'] as const) {
+  const error = kind === 'video'
+    ? { code: 'invalid_request_error', message: 'Unsupported tool type: video_read' }
+    : { code: 'codex_unsupported_capability', message: 'Capability unavailable' };
+
+  test(`WS retries rejected local ${kind} in compatibility mode and keeps the same client session usable`, async context => {
+    context.after(clearMediaBridgeCaches);
+    const media = localMedia(kind);
+    const provider = await upstream({ frame: async (socket, _frame, attempt) => {
+      if (attempt === 1) {
+        await socket.sendText(encode({ type: 'response.created', response: { id: 'resp_rejected' } }));
+        await socket.sendText(encode({ type: 'error', status: 400, error }));
+        return;
+      }
+      for (const event of events(`resp_media_${attempt}`)) await socket.sendText(encode(event));
+    } });
+    add(provider.baseUrl);
+    const client = await connect();
+    assert.deepEqual(await turn(client, { input: media.input }), events('resp_media_2'));
+    assert.equal(provider.frames.length, 2);
+    assertMediaRetry(kind, media.filePath, provider.frames[0], provider.frames[1]);
+    const log = db.logs().items[0];
+    assert.equal(log.statusCode, 200);
+    assert.equal(log.retryCount, 1);
+    assert.equal(log.transport, 'websocket');
+
+    assert.deepEqual(await turn(client, { previous_response_id: 'resp_media_2' }), events('resp_media_3'));
+    assert.equal(provider.frames[2].previous_response_id, 'resp_media_2');
+    assert.deepEqual(provider.frames[2].input, input);
+    assert.ok(!provider.frames[2].tools?.some((tool: Wire) => tool.type === 'video_read'));
+    assert.deepEqual(await turn(client, { previous_response_id: 'resp_media_3', input: media.input }), events('resp_media_4'));
+    assert.equal(provider.frames.length, 4);
+    assertMediaRetry(kind, media.filePath, provider.frames[0], provider.frames[3]);
+    assert.equal(provider.posts.length, 0);
+    await client.close();
+  });
+
+  test(`HTTP /v1/responses retries local ${kind} after a capability 400 and returns only the successful response`, async context => {
+    context.after(clearMediaBridgeCaches);
+    const media = localMedia(kind);
+    const expected = end('resp_http_media').response;
+    const provider = await upstream({ post: (_call, response) => {
+      const first = provider.posts.length === 1;
+      response.writeHead(first ? 400 : 200, { 'content-type': 'application/json' }).end(encode(first ? { error } : expected));
+    } });
+    add(provider.baseUrl);
+    const response = await fetch(base + '/v1/responses', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: encode({ model, input: media.input, stream: false }),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), expected);
+    assert.deepEqual(provider.posts.map(call => call.url), ['/v1/responses', '/v1/responses']);
+    assertMediaRetry(kind, media.filePath, provider.posts[0].body, provider.posts[1].body);
+    const log = db.logs().items[0];
+    assert.equal(log.statusCode, 200);
+    assert.equal(log.retryCount, 1);
+    assert.equal(log.transport, 'http');
+  });
+}
 
 test('WS /v1/responses (native WS + HTTP SSE fallback) passes video_read, input_video_reference, input_audio and video_* call events verbatim and drops oversized history cleanly', async () => {
   assert.equal(MAX_WS_MESSAGE, 128 * 1024 * 1024);

@@ -5,15 +5,13 @@ import { codexSupportsWebSockets } from './configSync.js';
 import type { SwitchDb } from './db.js';
 import { readJson } from './httpClient.js';
 import {
+  emptyMediaBridge,
   executeClientVideoCalls,
   extractEventErrorDetail,
   hasClientVideoCalls,
-  isAudioUnsupportedRouteError,
-  MAX_AUDIO_ROUTE_RETRIES,
   MAX_VIDEO_TOOL_ROUNDS,
+  mediaRetryHandler,
   prepareMediaBridge,
-  requestHasInputAudio,
-  rotateAudioRouteIdentity,
 } from './mediaBridge.js';
 import { responseShell } from './protocolJson.js';
 import { anthropicEventTranslator, anthropicToResponsesResponse } from './protocolTranslator.js';
@@ -52,7 +50,6 @@ async function readUpstreamStatus(response: Response, redact: (text: string) => 
   return new UpstreamStatus(response.status, code, message, response.headers.get('retry-after'));
 }
 class SocketClosedBeforeEvent extends Error {}
-class AudioRouteRetry extends Error {}
 function isHttpPreviousResponseIdError(status: number, message: string) {
   return status === 400 && /previous_response_id/i.test(message) && /http|api[- ]?key/i.test(message);
 }
@@ -92,6 +89,7 @@ async function* socketEvents(ws: WebSocketConnection, body: Wire): AsyncGenerato
 function* snapshotEvents(value: Wire, model: string): Generator<Wire> {
   // A provider may ignore stream:true. Codex needs item.done events as well as the final envelope.
   if (terminal.has(value.type)) { yield value; return; }
+  if (value.status === 'failed' || isRecord(value.error)) { yield { type: 'response.failed', response: value }; return; }
   if (!Array.isArray(value.output) && typeof value.output_text !== 'string') throw upstreamError();
   const shell = responseShell(model);
   if (typeof value.id === 'string') shell.id = value.id;
@@ -139,6 +137,22 @@ interface LastResponse { id: string; provider: string; items: unknown[]; bytes: 
 interface Prewarm { items: unknown[]; bytes: number; instructions: unknown; tools: unknown }
 function inputItems(input: unknown): unknown[] {
   return Array.isArray(input) ? input : typeof input === 'string' ? [{ role: 'user', content: input }] : [];
+}
+
+async function* checkedEvents(events: AsyncIterable<Delivery>, check: (event: Wire) => number, bufferStart: boolean) {
+  const buffered: Delivery[] = [];
+  for await (const delivery of events) {
+    check(delivery.event);
+    if (bufferStart && ['response.created', 'response.in_progress'].includes(delivery.event.type)) {
+      buffered.push(delivery);
+      continue;
+    }
+    bufferStart = false;
+    yield* buffered;
+    buffered.length = 0;
+    yield delivery;
+  }
+  yield* buffered;
 }
 
 class ResponsesSession {
@@ -246,18 +260,18 @@ class ResponsesSession {
               translated: a.toClaude,
               sessionHasClientVideo: !stale && this.sessionVideoIds.size > 0,
             })
-          : { modified: false, hasAudio: false, hasClientVideo: false, hasServerVideo: false, videoIds: [] };
-        for (const vid of bridge.videoIds) this.sessionVideoIds.add(vid);
-        const currentTurnInput = inputItems(a.toClaude ? body.input : a.body.input);
+          : emptyMediaBridge();
+        if (bridge.usedVideoFallback) this.sessionVideoIds.clear();
+        let currentTurnInput = inputItems(a.toClaude ? body.input : a.body.input);
         const inputBytes = requestBytes + (prewarmed?.bytes ?? 0);
-        const enrichedRequestBytes = bridge.modified ? Math.max(inputBytes, Buffer.byteLength(JSON.stringify(currentTurnInput))) : inputBytes;
+        let enrichedRequestBytes = bridge.modified ? Math.max(inputBytes, Buffer.byteLength(JSON.stringify(currentTurnInput))) : inputBytes;
         const fullInput = () => prior ? prior.items.concat(currentTurnInput) : currentTurnInput;
-        const hasAudio = !a.toClaude && p.protocol === 'openai-responses' && (bridge.hasAudio || requestHasInputAudio(a.body));
         const turnHeaders = { ...this.headers };
+        const mediaRetry = mediaRetryHandler({ body: a.body, headers: turnHeaders, provider: p, model: plan.model, bridge, signal });
         const hasFailover = i + 1 < list.length, retries = providerRetries(settings, hasFailover, log, signal, idle.touch);
         const canHybrid = (status: number) => !!a.retryModel && a.body.model !== a.retryModel && [502, 503].includes(status);
         const cacheTurn = a.toClaude || raw.store === false;
-        let audioRetries = 0, wsReconnected = false, forceExpanded = false;
+        let wsReconnected = false, forceExpanded = false;
 
         for (;;) {
           signal.throwIfAborted(); a.updateModelLog();
@@ -281,13 +295,15 @@ class ResponsesSession {
             const status = errorStatus(event);
             if (delivered || !firstRound || (event.type !== 'error' && event.type !== 'response.failed')) return status;
             const message = extractEventErrorDetail(event);
-            const code = event.error?.code ?? event.response?.error?.code ?? event.code;
+            const code = event.error?.code ?? event.response?.error?.code ?? event.code ?? event.error?.type ?? event.response?.error?.type;
+            if (mediaRetry.shouldRetry(status, message, code)) {
+              throw new UpstreamStatus(status, typeof code === 'string' ? redact(code) : undefined, redact(message));
+            }
             if (intercept(status)) throw new UpstreamStatus(status);
             if (activeWs ? wsReconnected && prior && !forceExpanded && isPreviousResponseNotFoundError(status, code, message)
               : isHttpPreviousResponseIdError(status, message)) {
               throw new UpstreamStatus(status, typeof code === 'string' ? redact(code) : undefined, redact(message));
             }
-            if (hasAudio && audioRetries < MAX_AUDIO_ROUTE_RETRIES && isAudioUnsupportedRouteError(status, message)) throw new AudioRouteRetry();
             return status;
           };
           try {
@@ -366,6 +382,9 @@ class ResponsesSession {
                 }
               }
 
+              if (!bridge.usedVideoFallback && finalEvents.at(-1)?.event.type === 'response.completed') {
+                for (const videoId of bridge.videoIds) this.sessionVideoIds.add(videoId);
+              }
               for (const { event, text } of finalEvents) {
                 signal.throwIfAborted();
                 const status = errorStatus(event);
@@ -390,8 +409,8 @@ class ResponsesSession {
             const outputItems: Wire[] = [];
             const cacheBytes = (prior?.bytes ?? 0) + enrichedRequestBytes;
             let outputItemsBytes = 0;
-            for await (const { event, text } of events) {
-              const status = checkEvent(event);
+            for await (const { event, text } of checkedEvents(events, checkEvent, mediaRetry.pending)) {
+              const status = errorStatus(event);
               metrics.firstByteMs ??= elapsed(start); metrics.observe(event);
               if (metrics.failed) log.error = 'Provider stream failed.';
               log.statusCode = status || (metrics.failed ? 502 : 200);
@@ -425,6 +444,15 @@ class ResponsesSession {
               continue;
             }
             if (e instanceof UpstreamStatus) {
+              if (await mediaRetry.retry(e.status, e.message, e.code)) {
+                idle.touch();
+                if (bridge.usedVideoFallback) this.sessionVideoIds.clear();
+                if (activeWs && prior) wsReconnected = true;
+                currentTurnInput = inputItems(a.body.input).slice(forceExpanded ? prior?.items.length ?? 0 : 0);
+                enrichedRequestBytes = Math.max(inputBytes, Buffer.byteLength(JSON.stringify(currentTurnInput)));
+                log.retryCount = (log.retryCount ?? 0) + 1;
+                continue;
+              }
               const httpRejected = !activeWs && isHttpPreviousResponseIdError(e.status, e.message);
               const lostOnReconnect = activeWs && wsReconnected && isPreviousResponseNotFoundError(e.status, e.code, e.message);
               if ((httpRejected || lostOnReconnect) && prior && !forceExpanded) {
@@ -439,11 +467,6 @@ class ResponsesSession {
                 }
                 throw new ApiError(400, 'previous_response_not_found', 'Upstream HTTP fallback does not support previous_response_id; resend full input.');
               }
-            }
-            if (hasAudio && audioRetries < MAX_AUDIO_ROUTE_RETRIES && (e instanceof AudioRouteRetry || (e instanceof UpstreamStatus && isAudioUnsupportedRouteError(e.status, e.message)))) {
-              audioRetries++;
-              rotateAudioRouteIdentity(a.body, turnHeaders);
-              continue;
             }
             if (e instanceof UpstreamStatus && canHybrid(e.status)) { a.body.model = a.retryModel; log.fastFallback = true; continue; }
             if (retries.available && (attempt.timedOut || (e instanceof UpstreamStatus && retryable(e.status)) || isPreDeliveryNetworkError(e))) {

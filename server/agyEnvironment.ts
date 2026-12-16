@@ -7,11 +7,35 @@ export const agyEnvNote = () => process.platform === 'win32'
   ? '请重新打开终端运行 agy；新终端会读取用户环境变量 GEMINI_API_KEY 和 GOOGLE_GEMINI_BASE_URL。'
   : 'agy 不读取 .env。请在启动 agy 的终端配置 GEMINI_API_KEY 和 GOOGLE_GEMINI_BASE_URL，并重新打开终端。';
 const readScript = `@{ GEMINI_API_KEY = [Environment]::GetEnvironmentVariable('GEMINI_API_KEY','User'); GOOGLE_GEMINI_BASE_URL = [Environment]::GetEnvironmentVariable('GOOGLE_GEMINI_BASE_URL','User') } | ConvertTo-Json -Compress`;
-const writeScript = `[Environment]::SetEnvironmentVariable('GOOGLE_GEMINI_BASE_URL',$env:PHUKET_AGY_URL,'User'); [Environment]::SetEnvironmentVariable('GEMINI_API_KEY',$env:PHUKET_AGY_KEY,'User')`;
+const writeScript = String.raw`
+$path = 'HKCU:\Environment'
+if (-not (Test-Path -LiteralPath $path)) { New-Item -Path $path -Force | Out-Null }
+$values = @{ GOOGLE_GEMINI_BASE_URL = $env:PHUKET_AGY_URL; GEMINI_API_KEY = $env:PHUKET_AGY_KEY }
+foreach ($name in $values.Keys) {
+  if (-not [string]::IsNullOrEmpty($values[$name])) {
+    Set-ItemProperty -LiteralPath $path -Name $name -Value $values[$name] -Type String
+  } elseif ((Get-Item -LiteralPath $path).GetValueNames() -contains $name) {
+    Remove-ItemProperty -LiteralPath $path -Name $name
+  }
+}
+try {
+  Add-Type -Namespace Phuket -Name EnvironmentChange -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+private static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, UIntPtr wParam, string lParam, uint flags, uint timeout, out UIntPtr result);
+public static void Notify() {
+  System.Threading.Tasks.Task.Run(() => {
+    UIntPtr result;
+    SendMessageTimeout(new IntPtr(0xffff), 0x001a, UIntPtr.Zero, "Environment", 0x0002, 1000, out result);
+  }).Wait(1500);
+}
+"@
+  [Phuket.EnvironmentChange]::Notify()
+} catch {}
+`;
 function powershell(script: string, values?: AgyEnv) {
   try {
     return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); " + script], {
-      windowsHide: true, timeout: 10_000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true, timeout: 20_000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
       env: values ? { ...process.env, PHUKET_AGY_URL: values.GOOGLE_GEMINI_BASE_URL ?? '', PHUKET_AGY_KEY: values.GEMINI_API_KEY ?? '' } : process.env,
     });
   } catch { throw conflict('无法读取或更新 Windows 用户环境变量，请检查权限。'); }

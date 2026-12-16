@@ -52,6 +52,8 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 | `GET /api/network/direct-bypass` | `{ refreshAdapters?: boolean }` | 200 | `DirectBypassStatus` |
 | `PUT /api/network/direct-bypass` | `UpdateDirectBypassRequest` | 200 | `DirectBypassStatus` |
 | `POST /api/network/direct-bypass/probe` | `DirectBypassProbeRequest` | 200 | `DirectBypassProbeResult` |
+| `GET /api/network/startup-check` | `NoBody` | 200 | `StartupNetworkCheckResult` |
+| `POST /api/network/startup-check` | `StartupNetworkCheckRequest` | 200 | `StartupNetworkCheckResult` |
 | `GET /api/direct-download` | `NoBody` | 200 | `DirectDownloadStatus` |
 | `POST /api/direct-download/preview-diff` | `ApplyDirectDownloadRequest` | 200 | `DirectDownloadDiffPreview` |
 | `POST /api/direct-download/apply` | `ApplyDirectDownloadRequest` | 200 | `ApplyDirectDownloadResult` |

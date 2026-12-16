@@ -86,7 +86,7 @@ function GroupCard({
         {imagePrompt ? (
           <Badge tone="blue">Codex 原生生图 · OpenAI 兼容</Badge>
         ) : (
-          <Badge>{g.adapterCategory === 'antigravity' ? '反重力 · 多协议' : g.adapterCategory === 'gemini' ? 'Gemini · 多协议' : g.protocol === 'anthropic-messages' ? 'Anthropic' : 'GPT 原生'}</Badge>
+          <Badge>{g.adapterCategory === 'antigravity' ? '反重力 · 多协议' : g.adapterCategory === 'gemini' ? (g.supportedAppTypes.includes('antigravity') ? 'Gemini / 反重力' : 'Gemini · 多协议') : g.protocol === 'anthropic-messages' ? 'Anthropic' : 'GPT 原生'}</Badge>
         )}
         {groupApp(g) === 'deepseek-harness' && supportedGroup(g) && <Badge tone="blue">DeepSeek Harness</Badge>}
         {ultraFast && <Badge tone="amber">UltraFast 专属</Badge>}
@@ -183,7 +183,16 @@ export default function GroupsAndKeys() {
       (g.is_exclusive &&
         Array.isArray(s.session?.account?.allowed_groups) &&
         !s.session.account.allowed_groups.includes(g.id)));
-  const shown = plazaGroups.filter((g) => category === 'all' || category === g.adapterCategory);
+  // 反重力分类同时展示专用分组与原生支持反重力的 Gemini 分组；Gemini 分类也包含反重力分组。
+  const shown = plazaGroups.filter(
+    (g) =>
+      category === 'all' ||
+      (category === 'antigravity'
+        ? g.adapterCategory === 'antigravity' || g.supportedAppTypes.includes('antigravity')
+        : category === 'gemini'
+          ? g.adapterCategory === 'gemini' || g.adapterCategory === 'antigravity'
+          : category === g.adapterCategory),
+  );
   const media = groups.filter((g) => g.adapterCategory === 'media_coming_soon');
   const offline =
     !!r.error || (groups.length > 0 && groups.every((g) => g.status === 'unknown' && !g.models.length));
@@ -297,7 +306,13 @@ export default function GroupsAndKeys() {
       {manual && (
         <ProviderFormModal
           group={manual}
-          initialApp={manual.supportedAppTypes.includes(s.client) ? s.client : groupApp(manual)}
+          initialApp={
+            category === 'antigravity' && manual.supportedAppTypes.includes('antigravity')
+              ? 'antigravity'
+              : manual.supportedAppTypes.includes(s.client)
+                ? s.client
+                : groupApp(manual)
+          }
           close={() => setManual(null)}
           saved={(p) => s.selectClient(p.appType)}
         />

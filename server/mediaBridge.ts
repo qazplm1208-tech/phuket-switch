@@ -82,12 +82,33 @@ export interface VideoRegistryLike {
   has?(videoId: string): boolean;
 }
 
+interface BridgedMediaRef {
+  filePath: string;
+  size: number;
+  mtimeMs: number;
+  label: Wire;
+  part: Wire;
+  probe: MediaProbeResult | null;
+}
+
 export interface MediaBridgeResult {
   modified: boolean;
   hasAudio: boolean;
   hasClientVideo: boolean;
   hasServerVideo: boolean;
   videoIds: string[];
+  bridgedVideos: BridgedMediaRef[];
+  bridgedAudios: BridgedMediaRef[];
+  injectedVideoTool: boolean;
+  usedVideoFallback: boolean;
+  usedAudioFallback: boolean;
+}
+
+export function emptyMediaBridge(): MediaBridgeResult {
+  return {
+    modified: false, hasAudio: false, hasClientVideo: false, hasServerVideo: false, videoIds: [],
+    bridgedVideos: [], bridgedAudios: [], injectedVideoTool: false, usedVideoFallback: false, usedAudioFallback: false,
+  };
 }
 
 export interface PrepareMediaBridgeOptions {
@@ -113,7 +134,13 @@ interface CachedServerFile {
   fileId: string;
 }
 
-type CachedMediaEntry = CachedAudioPayload | CachedServerFile;
+interface CachedFrames {
+  kind: 'frames';
+  frames: { time: number; image: string }[];
+  subtitles: string;
+}
+
+type CachedMediaEntry = CachedAudioPayload | CachedServerFile | CachedFrames;
 
 class BoundedLruCache<V> {
   private readonly entries = new Map<string, { value: V; bytes: number }>();
@@ -168,6 +195,31 @@ class BoundedLruCache<V> {
 
 const mediaPayloadCache = new BoundedLruCache<CachedMediaEntry>(MAX_CACHE_ENTRIES, MAX_CACHE_BYTES);
 const videoRegistry = new BoundedLruCache<VideoRegistryEntry>(MAX_VIDEO_REGISTRY_ENTRIES, 4 * 1024 * 1024);
+const providerCapabilities = new Map<string, { videoUnsupported?: number; audioUnsupported?: number }>();
+const capabilityTtl = 15 * 60_000;
+
+function capabilityKey(provider: Provider, model: string): string {
+  const fingerprint = createHash('sha256').update(provider.apiKey).digest('hex').slice(0, 12);
+  return `${provider.id}:${provider.baseUrl}:${fingerprint}:${model}`;
+}
+
+export function clearProviderMediaCapabilities(providerId?: string): void {
+  if (providerId === undefined) providerCapabilities.clear();
+  else for (const key of providerCapabilities.keys()) if (key.startsWith(`${providerId}:`)) providerCapabilities.delete(key);
+}
+
+export function markProviderMediaUnsupported(provider: Provider, model: string, kind: 'video' | 'audio'): void {
+  const now = Date.now();
+  for (const [key, entry] of providerCapabilities) {
+    if (Math.max(entry.videoUnsupported ?? 0, entry.audioUnsupported ?? 0) <= now) providerCapabilities.delete(key);
+  }
+  const key = capabilityKey(provider, model);
+  providerCapabilities.set(key, { ...providerCapabilities.get(key), [`${kind}Unsupported`]: now + capabilityTtl });
+}
+
+export function isProviderMediaUnsupported(provider: Provider, model: string, kind: 'video' | 'audio'): boolean {
+  return (providerCapabilities.get(capabilityKey(provider, model))?.[`${kind}Unsupported`] ?? 0) > Date.now();
+}
 
 export function getVideoRegistry(): VideoRegistryLike {
   return videoRegistry;
@@ -176,6 +228,7 @@ export function getVideoRegistry(): VideoRegistryLike {
 export function clearMediaBridgeCaches(): void {
   mediaPayloadCache.clear();
   videoRegistry.clear();
+  clearProviderMediaCapabilities();
 }
 
 const binaryCache = new Map<'ffmpeg' | 'ffprobe', string | null>();
@@ -528,6 +581,8 @@ export interface MediaProbeResult {
   hasAudio: boolean;
   durationSeconds: number | null;
   videoMetadata: VideoMetadata | null;
+  audioDetails?: string;
+  subtitleIndex?: number;
 }
 
 export async function probeMedia(filePath: string, signal?: AbortSignal): Promise<MediaProbeResult | null> {
@@ -579,11 +634,21 @@ export async function probeMedia(filePath: string, signal?: AbortSignal): Promis
     }
   }
 
+  const subtitle = streams.find(stream => stream.codec_type === 'subtitle' && /^(subrip|ass|ssa|mov_text|webvtt|text)$/.test(stream.codec_name));
+  const tags = Object.entries({ ...format.tags, ...audioStream?.tags })
+    .filter(([name, value]) => /^(title|artist|album|lyrics(?:-.*)?|comment)$/i.test(name) && typeof value === 'string')
+    .map(([name, value]) => `${name}: ${value}`).join('; ').slice(0, 4000);
   return {
     hasVideo: !!videoMetadata,
     hasAudio,
     durationSeconds,
     videoMetadata,
+    subtitleIndex: subtitle?.index,
+    audioDetails: audioStream ? [
+      durationSeconds && `时长 ${durationSeconds.toFixed(2)} s`, `编码 ${audioStream.codec_name ?? '未知'}`,
+      audioStream.sample_rate && `采样率 ${audioStream.sample_rate} Hz`, audioStream.channels && `声道 ${audioStream.channels}`,
+      (audioStream.bit_rate ?? format.bit_rate) && `码率 ${audioStream.bit_rate ?? format.bit_rate} bps`, tags,
+    ].filter(Boolean).join('，') : undefined,
   };
 }
 
@@ -683,7 +748,7 @@ export function deterministicVideoId(filePath: string, mtimeMs: number, size: nu
 }
 
 async function uploadServerVideoFile(filePath: string, st: fs.Stats, ext: string, provider: Provider, settings: ProxySettings, signal?: AbortSignal): Promise<string> {
-  const cacheKey = `server-file:${provider.id}:${filePath}:${st.mtimeMs}:${st.size}`;
+  const cacheKey = `server-file:${capabilityKey(provider, '')}:${filePath}:${st.mtimeMs}:${st.size}`;
   const cached = mediaPayloadCache.get(cacheKey);
   if (cached && cached.kind === 'server-file') return cached.fileId;
 
@@ -766,19 +831,16 @@ function collectTextFromContent(content: unknown): string {
 
 export async function prepareMediaBridge(options: PrepareMediaBridgeOptions): Promise<MediaBridgeResult> {
   const { body, provider, model, settings, signal, translated = false, sessionHasClientVideo = false } = options;
-  const result: MediaBridgeResult = {
-    modified: false,
-    hasAudio: requestHasInputAudio(body),
-    hasClientVideo: false,
-    hasServerVideo: false,
-    videoIds: [],
-  };
+  const result = emptyMediaBridge();
+  result.hasAudio = requestHasInputAudio(body);
   if (!isMediaBridgeEligible(provider, model, settings, translated)) return result;
 
+  const fallbackVideo = isProviderMediaUnsupported(provider, model, 'video');
+  const fallbackAudio = isProviderMediaUnsupported(provider, model, 'audio');
   const existingTool = existingVideoReadTool(body.tools);
   const configuredMode: VideoBridgeMode = settings.videoBridgeMode === 'server' ? 'server' : 'client';
   // Respect an explicit caller-supplied video_read execution mode; never inject conflicting client tool.
-  const effectiveVideoMode: VideoBridgeMode = existingTool.execution ?? configuredMode;
+  let effectiveVideoMode: VideoBridgeMode = existingTool.execution ?? configuredMode;
 
   const isStringInput = typeof body.input === 'string';
   const inputList: unknown[] = Array.isArray(body.input)
@@ -842,19 +904,34 @@ export async function prepareMediaBridge(options: PrepareMediaBridgeOptions): Pr
         kind = 'audio';
       }
 
+      const source = { filePath, size: st.size, mtimeMs: st.mtimeMs };
       if (kind === 'audio') {
-        const { part, label } = await buildNativeAudioPart(filePath, st, ext, probed, signal);
-        injectedParts.push({ type: 'input_text', text: label }, part);
+        const native = fallbackAudio ? { label: '', part: {} } : await buildNativeAudioPart(filePath, st, ext, probed, signal);
+        const label = { type: 'input_text', text: native.label };
+        injectedParts.push(label, native.part);
+        result.bridgedAudios.push({ ...source, label, part: native.part, probe: probed });
         result.hasAudio = true;
-      } else if (effectiveVideoMode === 'server') {
-        const fileId = await uploadServerVideoFile(filePath, st, ext, provider, settings, signal);
-        injectedParts.push(
-          { type: 'input_text', text: `[Phuket Media Bridge] Attached native server video: ${path.basename(filePath)} (file_id=${fileId}).` },
-          { type: 'input_video_reference', execution: 'server', file_id: fileId },
-        );
-        result.hasServerVideo = true;
-      } else {
-        // Official client video_read execution (NO keyframe downgrade!)
+        continue;
+      }
+      if (effectiveVideoMode === 'server' && !fallbackVideo) {
+        try {
+          const fileId = await uploadServerVideoFile(filePath, st, ext, provider, settings, signal);
+          const label = { type: 'input_text', text: `[Phuket Media Bridge] Attached native server video: ${path.basename(filePath)} (file_id=${fileId}).` };
+          const part = { type: 'input_video_reference', execution: 'server', file_id: fileId };
+          injectedParts.push(label, part);
+          result.bridgedVideos.push({ ...source, label, part, probe: probed });
+          result.hasServerVideo = true;
+          continue;
+        } catch (error) {
+          if (!(error instanceof ApiError) || ![400, 404, 405, 415, 422, 501].includes(error.status)) throw error;
+          effectiveVideoMode = 'client';
+          if (existingTool.execution === 'server') {
+            body.tools = body.tools.slice();
+            body.tools[existingTool.index] = { ...body.tools[existingTool.index], execution: 'client' };
+          }
+        }
+      }
+      if (effectiveVideoMode === 'client' || fallbackVideo) {
         if (!findMediaBinary('ffprobe') || !findMediaBinary('ffmpeg')) {
           throw new ApiError(503, 'FFMPEG_NOT_FOUND', `FFmpeg and FFprobe are required for native client video_read (${path.basename(filePath)}).`);
         }
@@ -868,14 +945,14 @@ export async function prepareMediaBridge(options: PrepareMediaBridgeOptions): Pr
           size: st.size,
           metadata: probed.videoMetadata,
         };
-        videoRegistry.set(videoId, entry, Buffer.byteLength(filePath) + 128);
-        injectedParts.push(
-          {
-            type: 'input_text',
-            text: `[Phuket Media Bridge] Attached native video: ${path.basename(filePath)} (video_id=${videoId}, ${probed.videoMetadata.duration_seconds}s, ${probed.videoMetadata.width}x${probed.videoMetadata.height}).`,
-          },
-          { type: 'input_video_reference', execution: 'client', video_id: videoId },
-        );
+        if (!fallbackVideo) videoRegistry.set(videoId, entry, Buffer.byteLength(filePath) + 128);
+        const label = {
+          type: 'input_text',
+          text: `[Phuket Media Bridge] Attached native video: ${path.basename(filePath)} (video_id=${videoId}, ${probed.videoMetadata.duration_seconds}s, ${probed.videoMetadata.width}x${probed.videoMetadata.height}).`,
+        };
+        const part = { type: 'input_video_reference', execution: 'client', video_id: videoId };
+        injectedParts.push(label, part);
+        result.bridgedVideos.push({ ...source, label, part, probe: probed });
         result.hasClientVideo = true;
         result.videoIds.push(videoId);
       }
@@ -893,6 +970,7 @@ export async function prepareMediaBridge(options: PrepareMediaBridgeOptions): Pr
   // Multi-turn continuation: if this session already attached a client video and continues via previous_response_id
   if (sessionHasClientVideo && !result.hasClientVideo && typeof body.previous_response_id === 'string' && body.previous_response_id && existingTool.execution !== 'server') {
     result.hasClientVideo = true;
+    result.injectedVideoTool = existingTool.index === -1;
   }
 
   if (anyModified) {
@@ -900,7 +978,7 @@ export async function prepareMediaBridge(options: PrepareMediaBridgeOptions): Pr
     result.modified = true;
   }
 
-  if (result.hasClientVideo && existingTool.execution !== 'server') {
+  if (result.hasClientVideo && (existingTool.execution !== 'server' || effectiveVideoMode === 'client')) {
     ensureVideoReadTool(body, 'client');
     result.modified = true;
   } else if (result.hasServerVideo) {
@@ -908,7 +986,126 @@ export async function prepareMediaBridge(options: PrepareMediaBridgeOptions): Pr
     result.modified = true;
   }
 
+  if (result.bridgedVideos.length && existingTool.index === -1) result.injectedVideoTool = true;
+  if (fallbackVideo || fallbackAudio) await applyMediaCompatibilityFallback({ body, bridge: result, fallbackVideo, fallbackAudio, signal });
   return result;
+}
+
+const maxFrameBytes = 8 * 1024 * 1024;
+
+async function fallbackFrames(ref: BridgedMediaRef, count: number, signal?: AbortSignal): Promise<CachedFrames> {
+  const key = `frames:${deterministicVideoId(ref.filePath, ref.mtimeMs, ref.size)}:${count}`;
+  const cached = mediaPayloadCache.get(key);
+  if (cached?.kind === 'frames') return cached;
+  const value: CachedFrames = { kind: 'frames', frames: [], subtitles: '' };
+  const ffmpeg = findMediaBinary('ffmpeg');
+  const metadata = ref.probe?.videoMetadata;
+  if (!ffmpeg || !metadata || !count) return value;
+  let bytes = 0;
+  await withTempDir(async dir => {
+    for (const time of computeFrameTimestamps(0, metadata.duration_seconds, count)) {
+      const target = path.join(dir, `${value.frames.length}.jpg`);
+      try {
+        await runExecFile(ffmpeg, ['-y', '-v', 'error', '-ss', String(time), '-i', ref.filePath, '-map', '0:V:0',
+          '-frames:v', '1', '-vf', "scale='min(960,iw)':-2", '-q:v', '4', target], signal);
+        const size = (await fs.promises.stat(target)).size;
+        if (bytes + 4 * Math.ceil(size / 3) > maxFrameBytes) break;
+        const image = await fs.promises.readFile(target, 'base64');
+        if (!image) continue;
+        bytes += image.length;
+        value.frames.push({ time, image });
+      } catch {
+        signal?.throwIfAborted();
+        if (!value.frames.length) break;
+      }
+    }
+    if (ref.probe?.subtitleIndex !== undefined) {
+      try {
+        const { stdout } = await runExecFile(ffmpeg, ['-v', 'error', '-i', ref.filePath, '-map', `0:${ref.probe.subtitleIndex}`, '-f', 'srt', 'pipe:1'], signal);
+        value.subtitles = stdout.trim().slice(0, 4000);
+      } catch { signal?.throwIfAborted(); }
+    }
+  });
+  if (value.frames.length) mediaPayloadCache.set(key, value, bytes + Buffer.byteLength(value.subtitles));
+  return value;
+}
+
+function frameTime(seconds: number): string {
+  const tenths = Math.round(seconds * 10);
+  return `${String(Math.floor(tenths / 600)).padStart(2, '0')}:${((tenths % 600) / 10).toFixed(1).padStart(4, '0')}`;
+}
+
+async function probeBridgedFile(ref: BridgedMediaRef, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  const current = await fs.promises.lstat(ref.filePath).catch(() => null);
+  if (!current?.isFile() || current.size !== ref.size || current.mtimeMs !== ref.mtimeMs) {
+    throw new ApiError(400, 'MEDIA_CHANGED', 'The local media file changed during the request.');
+  }
+  ref.probe ??= await probeMedia(ref.filePath, signal);
+  signal?.throwIfAborted();
+}
+
+function canFallbackVideo(bridge: MediaBridgeResult): boolean {
+  return !bridge.usedVideoFallback && (bridge.bridgedVideos.length > 0 || bridge.injectedVideoTool);
+}
+
+function canFallbackAudio(bridge: MediaBridgeResult): boolean {
+  return !bridge.usedAudioFallback && bridge.bridgedAudios.length > 0;
+}
+
+export async function applyMediaCompatibilityFallback(options: {
+  body: Wire; bridge: MediaBridgeResult; fallbackVideo: boolean; fallbackAudio: boolean; signal?: AbortSignal;
+}): Promise<void> {
+  const { body, bridge, fallbackVideo, fallbackAudio, signal } = options;
+  const replacements = new Map<Wire, Wire[]>();
+  if (fallbackVideo && canFallbackVideo(bridge)) {
+    let remaining = 12, bytes = maxFrameBytes;
+    for (const [index, ref] of bridge.bridgedVideos.entries()) {
+      await probeBridgedFile(ref, signal);
+      const metadata = ref.probe?.videoMetadata;
+      const duration = metadata?.duration_seconds ?? 0;
+      const count = Math.min(duration <= 10 ? 6 : duration <= 60 ? 10 : 12,
+        Math.ceil(remaining / (bridge.bridgedVideos.length - index)), Math.ceil(duration * (metadata?.source_fps ?? 1)));
+      const sample = await fallbackFrames(ref, bytes > 0 ? count : 0, signal);
+      const frames = sample.frames.filter(frame => {
+        if (frame.image.length > bytes) return false;
+        bytes -= frame.image.length;
+        return true;
+      });
+      remaining -= frames.length;
+      const info = metadata ? `${duration} s，${metadata.width}x${metadata.height}，${metadata.source_fps} fps，${metadata.has_audio ? '含' : '无'}音轨` : `${ref.size} bytes`;
+      const notice = `[Phuket Media Bridge · 视频兼容模式] 上游通道暂不支持原生 video_read，${frames.length ? `已用内置 FFmpeg 抽取 ${frames.length} 帧画面（input_image）并附时间戳` : '未能附加画面'}。${path.basename(ref.filePath)}：${info}。原文件：${ref.filePath}。如需更细帧率或音轨分析可用本地工具读取原文件。`;
+      const parts: Wire[] = [{ type: 'input_text', text: notice }];
+      for (const [position, frame] of frames.entries()) {
+        parts.push({ type: 'input_text', text: `[Video Frame ${position + 1}/${frames.length} @ ${frameTime(frame.time)}]` },
+          { type: 'input_image', image_url: `data:image/jpeg;base64,${frame.image}` });
+      }
+      if (sample.subtitles) parts.push({ type: 'input_text', text: `内嵌字幕：\n${sample.subtitles}` });
+      replacements.set(ref.label, parts);
+      replacements.set(ref.part, []);
+    }
+    if (Array.isArray(body.tools)) body.tools = body.tools.filter((tool: Wire) => tool?.type !== 'video_read');
+    bridge.hasClientVideo = bridge.hasServerVideo = false;
+    bridge.videoIds = [];
+    bridge.usedVideoFallback = bridge.modified = true;
+  }
+  if (fallbackAudio && canFallbackAudio(bridge)) {
+    for (const ref of bridge.bridgedAudios) {
+      await probeBridgedFile(ref, signal);
+      const text = `[Phuket Media Bridge · 音频兼容模式] 当前上游通道（如 Codex OAuth）不支持原生 input_audio 输入，已自动移除原生音频负载避免 400 报错。原文件：${ref.filePath}\n元信息：${path.extname(ref.filePath)}，${ref.size} bytes${ref.probe?.audioDetails ? `，${ref.probe.audioDetails}` : ''}。\n若需原生音频理解请切换到支持原生音频的 OpenAI API Key / Gemini 通道，或在本地对原文件执行转写。`;
+      replacements.set(ref.label, [{ type: 'input_text', text }]);
+      replacements.set(ref.part, []);
+    }
+    bridge.usedAudioFallback = bridge.modified = true;
+  }
+  if (replacements.size && Array.isArray(body.input)) {
+    for (const item of body.input) {
+      if (Array.isArray(item?.content) && item.content.some((part: Wire) => replacements.has(part))) {
+        item.content = item.content.flatMap((part: Wire) => replacements.get(part) ?? [part]);
+      }
+    }
+    bridge.hasAudio = requestHasInputAudio(body);
+  }
 }
 
 export function hasClientVideoCalls(outputItems: unknown): boolean {
@@ -1235,6 +1432,61 @@ export function requestHasInputAudio(body: Wire): boolean {
 export function isAudioUnsupportedRouteError(status: number, detail: string): boolean {
   if (status !== 0 && status !== 200 && status !== 400 && status !== 422) return false;
   return /audio input is not supported by this model/i.test(detail);
+}
+
+const unsupportedMedia = /codex_unsupported_capability|codex\s*暂不支持.*(?:视频|音频)|supports text,\s*image,\s*and file input/i;
+
+export function isVideoUnsupportedError(status: number, detail: string, code = ''): boolean {
+  const text = `${code} ${detail}`;
+  return [0, 200, 400, 404, 422].includes(status) && (unsupportedMedia.test(text)
+    || /unsupported tool type:\s*video_read|(?:unsupported|invalid|unknown).*(?:video_read|input_video_reference)/i.test(text));
+}
+
+export function isAudioPermanentUnsupportedError(status: number, detail: string, code = ''): boolean {
+  const text = `${code} ${detail}`;
+  return [0, 200, 400, 422].includes(status) && (unsupportedMedia.test(text) || /(?:unsupported|invalid|unknown).*input_audio/i.test(text));
+}
+
+export function mediaRetryHandler(options: {
+  body: Wire; headers: Record<string, string>; provider: Provider; model: string; bridge: MediaBridgeResult; signal: AbortSignal;
+}) {
+  const { body, headers, provider, model, bridge, signal } = options;
+  let audioRetries = 0;
+  const classify = (status: number, error: string | Wire, code?: string) => {
+    const detail = typeof error === 'string' ? error : extractEventErrorDetail(error);
+    if (typeof error !== 'string') {
+      const nested = error.error ?? error.response?.error;
+      code = nested?.code ?? error.code ?? nested?.type;
+      const reportedStatus = Number(error.status_code ?? nested?.status_code ?? nested?.status ?? error.status);
+      if (reportedStatus >= 400 && reportedStatus < 600) status = reportedStatus;
+    }
+    const fallbackVideo = canFallbackVideo(bridge) && isVideoUnsupportedError(status, detail, code);
+    const transient = bridge.hasAudio && isAudioUnsupportedRouteError(status, detail);
+    const fallbackAudio = canFallbackAudio(bridge) && (isAudioPermanentUnsupportedError(status, detail, code)
+      || (transient && audioRetries >= MAX_AUDIO_ROUTE_RETRIES));
+    if (fallbackVideo || fallbackAudio) return { fallbackVideo, fallbackAudio };
+    if (transient && audioRetries < MAX_AUDIO_ROUTE_RETRIES) return 'rotate';
+    return undefined;
+  };
+  return {
+    get pending() {
+      return canFallbackVideo(bridge) || canFallbackAudio(bridge) || (bridge.hasAudio && audioRetries < MAX_AUDIO_ROUTE_RETRIES);
+    },
+    shouldRetry(status: number, detail: string, code?: string) { return !!classify(status, detail, code); },
+    async retry(status: number, error: string | Wire, code?: string): Promise<boolean> {
+      const action = classify(status, error, code);
+      if (!action) return false;
+      if (action === 'rotate') {
+        audioRetries++;
+        rotateAudioRouteIdentity(body, headers);
+      } else {
+        if (action.fallbackVideo) markProviderMediaUnsupported(provider, body.model || model, 'video');
+        if (action.fallbackAudio) markProviderMediaUnsupported(provider, body.model || model, 'audio');
+        await applyMediaCompatibilityFallback({ body, bridge, signal, ...action });
+      }
+      return true;
+    },
+  };
 }
 
 export function extractEventErrorDetail(event: Wire): string {

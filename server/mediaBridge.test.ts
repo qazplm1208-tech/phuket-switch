@@ -12,6 +12,7 @@ import { DEFAULT_PROXY_SETTINGS } from '../shared/constants.js';
 import type { Provider, ProxySettings } from '../shared/types.js';
 import { SwitchDb } from './db.js';
 import {
+  applyMediaCompatibilityFallback,
   buildVideoFrameFilters,
   clearMediaBridgeCaches,
   computeFrameTimestamps,
@@ -19,8 +20,12 @@ import {
   extractLocalMediaPaths,
   findMediaBinary,
   getVideoRegistry,
+  isAudioPermanentUnsupportedError,
   isAudioUnsupportedRouteError,
   isMediaBridgeEligible,
+  isProviderMediaUnsupported,
+  isVideoUnsupportedError,
+  mediaRetryHandler,
   prepareMediaBridge,
   resetMediaBinaryCache,
 } from './mediaBridge.js';
@@ -235,6 +240,124 @@ test('prepareMediaBridge handles native audio fast-path, PCM format, FLAC transc
   assert.equal(webmVidRes.videoIds.length, 1);
   assert.deepEqual(webmVidBody.tools, [{ type: 'video_read', execution: 'client' }]);
   assert.equal(webmVidBody.input[0].content.some((c: Wire) => c.type === 'input_video_reference' && c.execution === 'client'), true);
+});
+
+test('media rejection classifiers separate permanent capability errors from transient audio route failures', () => {
+  for (const [message, code, video, audio] of [
+    ['Unsupported tool type: video_read', '', true, false],
+    ['Unsupported input_audio', '', false, true],
+    ['Capability unavailable', 'codex_unsupported_capability', true, true],
+    ['User codex supports text, image, and file input', '', true, true],
+    ['codex 暂不支持音频或视频输入', '', true, true],
+    ['Audio input is not supported by this model.', '', false, false],
+    ['Invalid request body', '', false, false],
+  ] as const) {
+    assert.equal(isVideoUnsupportedError(400, message, code), video, message);
+    assert.equal(isAudioPermanentUnsupportedError(400, message, code), audio, message);
+    assert.equal(isVideoUnsupportedError(503, message, code), false);
+    assert.equal(isAudioPermanentUnsupportedError(503, message, code), false);
+  }
+});
+
+test('video rejection replaces only native video with timestamped JPEGs and caches compatibility for the next turn', async () => {
+  const { mp4 } = generateFixtures(root);
+  const provider = makeProvider('http://127.0.0.1:9/v1');
+  const model = 'gpt-6.3-astra';
+  const options = { provider, model, settings: DEFAULT_PROXY_SETTINGS };
+  const body: Wire = { model, tools: [{ type: 'web_search' }], input: [{ role: 'user', content: `Watch "${mp4}"` }] };
+  const nextBody = structuredClone(body);
+  const bridge = await prepareMediaBridge({ ...options, body });
+  assert.equal(bridge.hasClientVideo, true);
+  assert.equal(body.tools.at(-1).type, 'video_read');
+  assert.equal(body.input[0].content.at(-1).type, 'input_video_reference');
+  const retry = mediaRetryHandler({ provider, model, body, bridge, headers: {}, signal: new AbortController().signal });
+  assert.equal(await retry.retry(400, 'Unsupported tool type: video_read'), true);
+  assert.equal(await retry.retry(400, 'Unsupported tool type: video_read'), false);
+  assert.equal(bridge.usedVideoFallback, true);
+  assert.equal(bridge.hasClientVideo, false);
+  assert.deepEqual(bridge.videoIds, []);
+  assert.deepEqual(body.tools, nextBody.tools);
+  const parts: Wire[] = body.input[0].content;
+  assert.equal(parts[0].text, nextBody.input[0].content);
+  assert.ok(!parts.some(part => part.type === 'input_video_reference'));
+  const images = parts.filter(part => part.type === 'input_image');
+  assert.ok(images.length > 1);
+  assert.equal(new Set(images.map(part => part.image_url)).size, images.length);
+  let previous = -1;
+  for (const image of images) {
+    const label = parts[parts.indexOf(image) - 1];
+    assert.equal(label.type, 'input_text');
+    const stamp = /@ 00:(\d{2}\.\d)\]/.exec(label.text);
+    assert.ok(stamp && Number(stamp[1]) > previous && Number(stamp[1]) < 2);
+    previous = Number(stamp[1]);
+    assert.match(image.image_url, /^data:image\/jpeg;base64,/);
+    const jpeg = Buffer.from(image.image_url.split(',')[1], 'base64');
+    assert.equal(jpeg.readUInt16BE(), 0xffd8);
+    assert.equal(jpeg.readUInt16BE(jpeg.length - 2), 0xffd9);
+  }
+  assert.equal(isProviderMediaUnsupported(provider, model, 'video'), true);
+  assert.equal(isProviderMediaUnsupported(provider, model, 'audio'), false);
+  assert.equal(isProviderMediaUnsupported(provider, 'gpt-6.2-sol', 'video'), false);
+  const next = await prepareMediaBridge({ ...options, body: nextBody });
+  assert.equal(next.usedVideoFallback, true);
+  assert.equal(next.hasClientVideo, false);
+  assert.deepEqual(nextBody, body);
+});
+
+test('audio rejection replaces input_audio with local path and ffprobe metadata, including on the next turn', async () => {
+  const { wav } = generateFixtures(root);
+  const provider = makeProvider('http://127.0.0.1:9/v1');
+  const model = 'gpt-6.3-astra';
+  const options = { provider, model, settings: DEFAULT_PROXY_SETTINGS };
+  const body: Wire = { model, input: [{ role: 'user', content: `Hear "${wav}"` }] };
+  const nextBody = structuredClone(body);
+  const bridge = await prepareMediaBridge({ ...options, body });
+  assert.equal(bridge.hasAudio, true);
+  assert.equal(body.input[0].content.at(-1).type, 'input_audio');
+  const retry = mediaRetryHandler({ provider, model, body, bridge, headers: {}, signal: new AbortController().signal });
+  assert.equal(await retry.retry(400, 'Capability unavailable', 'codex_unsupported_capability'), true);
+  assert.equal(bridge.usedAudioFallback, true);
+  assert.equal(bridge.hasAudio, false);
+  const parts: Wire[] = body.input[0].content;
+  assert.deepEqual(parts.map(part => part.type), ['input_text', 'input_text']);
+  assert.equal(parts[0].text, nextBody.input[0].content);
+  assert.ok(parts[1].text.includes(wav));
+  assert.match(parts[1].text, /1\.00 s.*pcm_s16le.*16000 Hz.*声道 1/);
+  assert.equal(isProviderMediaUnsupported(provider, model, 'audio'), true);
+  assert.equal(isProviderMediaUnsupported(provider, model, 'video'), false);
+  const next = await prepareMediaBridge({ ...options, body: nextBody });
+  assert.equal(next.usedAudioFallback, true);
+  assert.equal(next.hasAudio, false);
+  assert.deepEqual(nextBody, body);
+});
+
+test('server video upload 404 downgrades to client video_read and still allows image fallback', async () => {
+  const { mp4 } = generateFixtures(root);
+  const uploads: string[] = [];
+  const mock = http.createServer((req, res) => {
+    uploads.push(`${req.method} ${req.url}`);
+    req.resume();
+    res.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { message: 'Files not supported' } }));
+  });
+  await startServer(mock);
+  servers.push(mock);
+  const provider = makeProvider(addr(mock) + '/v1');
+  const model = 'gpt-6.3-astra';
+  const body: Wire = { model, input: [{ role: 'user', content: `Watch "${mp4}"` }] };
+  const settings: ProxySettings = { ...DEFAULT_PROXY_SETTINGS, videoBridgeMode: 'server' };
+  const bridge = await prepareMediaBridge({ body, provider, model, settings });
+  assert.deepEqual(uploads, ['POST /v1/files']);
+  assert.equal(bridge.hasServerVideo, false);
+  assert.equal(bridge.hasClientVideo, true);
+  assert.equal(isProviderMediaUnsupported(provider, model, 'video'), false);
+  assert.deepEqual(body.tools, [{ type: 'video_read', execution: 'client' }]);
+  assert.deepEqual(body.input[0].content.at(-1), { type: 'input_video_reference', execution: 'client', video_id: bridge.videoIds[0] });
+  assert.equal(getVideoRegistry().get(bridge.videoIds[0])?.filePath, mp4);
+  await applyMediaCompatibilityFallback({ body, bridge, fallbackVideo: true, fallbackAudio: false });
+  assert.equal(bridge.usedVideoFallback, true);
+  assert.equal(body.tools.length, 0);
+  assert.ok(body.input[0].content.some((part: Wire) => part.type === 'input_image'));
+  assert.ok(!body.input[0].content.some((part: Wire) => part.type === 'input_video_reference'));
 });
 
 test('executeClientVideoCalls enforces crop-before-scale, strictly increasing timestamps, WAV audio, silent omit & diagnostic errors', async () => {
@@ -473,11 +596,16 @@ test('HTTP and WS /v1/responses run end-to-end client video_read loop, server up
   const errHttp = await fetch(base + '/v1/responses', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model: 'gpt-6.3-astra', store: false, metadata: { test_case: 'unsupported_video_tool' }, input: [{ role: 'user', content: `Watch "${f.mp4}"` }] }),
+    body: JSON.stringify({
+      model: 'gpt-6.3-astra', store: false, metadata: { test_case: 'unsupported_video_tool' },
+      tools: [{ type: 'video_read', execution: 'client' }],
+      input: [{ role: 'user', content: [{ type: 'input_video_reference', execution: 'client', video_id: 'vid_caller' }] }],
+    }),
   });
   assert.equal(errHttp.status, 400);
   const errJson = await errHttp.json() as Wire;
   assert.match(errJson.error.message, /Unsupported tool type: video_read/);
+  assert.equal(httpBodies.filter(body => body.metadata?.test_case === 'unsupported_video_tool').length, 1);
 
   // Test D: WS client video_read loop (stateful previous_response_id continuation across 3 rounds)
   const ws: WebSocketConnection = await connectWebSocket(new URL(base.replace('http:', 'ws:') + '/v1/responses'), {}, AbortSignal.timeout(10_000));

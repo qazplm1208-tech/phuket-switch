@@ -4,6 +4,7 @@ import { directBypassModes, directDownloadModes, directDownloadTargets, paymentS
 import { apps, canonicalApp } from './db.js';
 import { MODEL_SLUG } from '../shared/constants.js';
 import { httpBase, normalizeLoginEmail, normalizeLoginPassword, normalizeLoginToken } from './common.js';
+import { isLoopbackUrl } from './upstreamTransport.js';
 
 export const appType = z.enum(apps).transform(canonicalApp), target = z.enum(['claude','codex']);
 const text = z.string().trim().min(1).max(512).regex(/^[^\r\n\0]+$/);
@@ -53,6 +54,9 @@ export const directBypassProbe = z.strictObject({ url: z.string().max(4096).refi
   const url = URL.parse(s);
   return !!url && /^https?:\/\/[^/@?#]+(?:[/?#]|$)/i.test(s) && !/[\s\\\x00-\x1f\x7f]/.test(s) && !url.username && !url.password;
 }, '测试地址必须是无用户名和密码的 HTTP 或 HTTPS 网址。').optional() });
+export const startupNetworkCheck = z.strictObject({ url: z.string().max(2048).refine(value =>
+  /^https?:\/\/[^/@?#]+(?:[/?#]|$)/i.test(value) && httpBase(value) && !isLoopbackUrl(new URL(value)),
+'测试地址必须是无用户名和密码的非本地回环 HTTP 或 HTTPS 网址。').optional() });
 
 const downloadTargets = z.array(z.enum(directDownloadTargets)).min(1).max(directDownloadTargets.length)
   .refine(ids => new Set(ids).size === ids.length, 'Duplicate direct-download target.');
