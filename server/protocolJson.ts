@@ -1,8 +1,39 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { GptFastConfig, Provider } from '../shared/types.js';
 import { bad, isRecord, upstreamError } from './common.js';
 import { rewriteResponses } from './fastMode.js';
 import type { Wire } from './translatedSse.js';
+
+const EPHEMERAL_CACHE = { type: 'ephemeral' } as const;
+
+function firstUserText(items: unknown): string {
+  for (const m of records(items)) {
+    if (m.role !== 'user') continue;
+    const t = text(m.content).trim();
+    if (t) return t.slice(0, 1024);
+  }
+  return typeof items === 'string' ? items.trim().slice(0, 1024) : '';
+}
+
+/** Deterministic conversation key derived from static system + first user prefix when no session header exists. */
+export function deriveConversationCacheKey(systemText: string, messagesOrInput: unknown): string | undefined {
+  const sys = systemText.trim().slice(0, 2048);
+  const first = firstUserText(messagesOrInput);
+  if (!sys && !first) return undefined;
+  return `ps_${createHash('sha256').update(sys).update('\0').update(first).digest('hex').slice(0, 32)}`;
+}
+
+function extractClaudeSessionId(body: Wire, headerSessionId?: string): string | undefined {
+  const fromHeader = typeof headerSessionId === 'string' ? headerSessionId.trim() : '';
+  if (fromHeader) return fromHeader;
+  const userId = isRecord(body.metadata) && typeof body.metadata.user_id === 'string' ? body.metadata.user_id.trim() : '';
+  if (userId) {
+    const match = /(?:^|_)session_([A-Za-z0-9-]{8,128})$/i.exec(userId);
+    if (match) return match[1];
+    return userId.length <= 128 ? userId : `ps_${createHash('sha256').update(userId).digest('hex').slice(0, 32)}`;
+  }
+  return deriveConversationCacheKey(text(body.system), body.messages);
+}
 
 export const records = (v: unknown): Wire[] => Array.isArray(v) ? v.filter(isRecord) : [];
 const text = (v: unknown): string => typeof v === 'string' ? v : records(v).map(b => b.text).filter(s => typeof s === 'string').join('\n');
@@ -37,7 +68,7 @@ function messageBlocks(content: unknown): Wire[] {
   return result;
 }
 
-export function anthropicToResponsesRequest(body: Wire, targetModel: string, provider: Provider, fastConfig: GptFastConfig): Wire {
+export function anthropicToResponsesRequest(body: Wire, targetModel: string, provider: Provider, fastConfig: GptFastConfig, headerSessionId?: string): Wire {
   const input: Wire[] = [];
   for (const m of records(body.messages)) {
     const assistant = m.role === 'assistant';
@@ -61,6 +92,8 @@ export function anthropicToResponsesRequest(body: Wire, targetModel: string, pro
     type: 'function', name: t.name, description: t.description, parameters: t.input_schema,
   }));
   const out: Wire = { model: targetModel, input, ...sampling(body), store: false };
+  const cacheKey = extractClaudeSessionId(body, headerSessionId);
+  if (cacheKey) out.prompt_cache_key = cacheKey;
   if (body.system != null) out.instructions = text(body.system);
   if (body.max_tokens != null) out.max_output_tokens = body.max_tokens;
   if (tools.length) out.tools = tools;
@@ -71,7 +104,7 @@ export function anthropicToResponsesRequest(body: Wire, targetModel: string, pro
   return rewriteResponses(out, fastConfig, provider);
 }
 
-export function responsesToAnthropicRequest(body: Wire, targetModel: string): Wire {
+export function responsesToAnthropicRequest(body: Wire, targetModel: string, headerSessionId?: string): Wire {
   const system = [text(body.instructions)].filter(Boolean), messages: { role: string; content: Wire[] }[] = [];
   const add = (role: string, content: Wire[]) => {
     if (!content.length) return;
@@ -90,10 +123,18 @@ export function responsesToAnthropicRequest(body: Wire, targetModel: string): Wi
   }
   // Messages requires tool results first in the merged user turn.
   for (const m of messages) if (m.role === 'user') m.content.sort((a, b) => Number(b.type === 'tool_result') - Number(a.type === 'tool_result'));
+  // Place a rolling ephemeral cache breakpoint on the final content block so subsequent turns hit the cached prefix.
+  const lastTurn = messages.at(-1);
+  if (lastTurn && lastTurn.content.length) {
+    lastTurn.content[lastTurn.content.length - 1] = { ...lastTurn.content[lastTurn.content.length - 1], cache_control: { ...EPHEMERAL_CACHE } };
+  }
   const out: Wire = { model: targetModel, messages, max_tokens: body.max_output_tokens ?? 8192, ...sampling(body) };
-  if (system.length) out.system = system.join('\n\n');
-  const tools = records(body.tools).filter(t => t.type === 'function' && t.name).map(t => ({ name: t.name, description: t.description, input_schema: t.parameters ?? objectSchema() }));
+  if (system.length) out.system = [{ type: 'text', text: system.join('\n\n'), cache_control: { ...EPHEMERAL_CACHE } }];
+  const sessionKey = (typeof body.prompt_cache_key === 'string' && body.prompt_cache_key.trim()) || (typeof headerSessionId === 'string' && headerSessionId.trim()) || '';
+  if (sessionKey) out.metadata = { user_id: sessionKey };
+  const tools: Wire[] = records(body.tools).filter(t => t.type === 'function' && t.name).map(t => ({ name: t.name, description: t.description, input_schema: t.parameters ?? objectSchema() }));
   if (tools.length) {
+    tools[tools.length - 1] = { ...tools[tools.length - 1], cache_control: { ...EPHEMERAL_CACHE } };
     out.tools = tools;
     const c = body.tool_choice;
     if (c === 'auto' || c === 'none') out.tool_choice = { type: c };

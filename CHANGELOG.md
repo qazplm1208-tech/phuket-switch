@@ -1,5 +1,15 @@
 # Phuket Switch
 
+## v1.5.1
+
+- **修复本地代理导致的 Prompt 缓存失效与上游分片横跳**：
+  - **Codex WebSocket & HTTP 会话/粘性头完整透传**：白名单补齐下划线 `session_id`、`thread_id`、`conversation_id` 及 `x-codex-turn-state`、`x-codex-routing-hint`、`x-codex-window-id`、`x-codex-installation-id`、`x-codex-root-turn-id`、`x-codex-beta-features`、`x-openai-subagent`、`user-agent`、`originator`（同时继续严格屏蔽 `x-codex-turn-metadata`、`x-openai-actor-authorization` 与 `cookie`）。HTTP 响应与 WebSocket `101` 握手均捕获并回传 `x-codex-turn-state`，断线重连与 HTTP 回退自动续传，彻底消除同会话在多账号/分片间漂移。
+  - **稳定会话 Identity 与完整 WS Prewarm 字段**：`ResponsesSession` 跨轮次持久化稳定会话 ID，HTTP 缺头请求改用确定性前缀哈希并补齐 `session_id` 头，杜绝每轮随机 `randomUUID()`；WS `Prewarm` 同步保留 `prompt_cache_key`、`prompt_cache_retention`、`reasoning` 等缓存与参数字段。
+  - **原生 Claude Code 粘性会话透传**：转发 `x-claude-code-session-id` 与 `x-app` 等头，保持多号池 CCMax/OAuth 场景的缓存亲和。
+  - **跨协议路由补齐缓存断点**：Codex → Claude 自动注入 Anthropic `cache_control: { type: 'ephemeral' }` 断点并映射 `x-claude-code-session-id` / `metadata.user_id`；Claude → GPT 从 `x-claude-code-session-id` / `metadata.user_id` 或稳定前缀派生固定 `prompt_cache_key` 与 `session_id` 请求头。
+
+---
+
 ## v1.5.0
 
 - **内置「AI 配置助手」轻量 Harness（大白话自动配置）**：侧边栏新增「AI 配置助手」工作台，纯内置零外部 CLI 依赖，Windows / macOS 开箱即用；默认自动绑定 PhuketAI **DeepSeek 分组**（`Deepseek-1017` / `deepseek-v4.1-flash`，自动适配 `/v1/chat/completions` 并保留思考模式 `reasoning_content`），支持随时在顶部切换为任意本地供应商、PhuketAI 分组或自定义端点（自动兼容 OpenAI Chat Completions / OpenAI Responses SSE / Anthropic Messages / Gemini Native）。打字用日常大白话即可自动完成客户端供应商配置与切换、Codex 极速/Only astra/上下文设置、代理启停与接管、网络直连与 DNS、跨协议路由、Codex 原生生图及日志排障，全程展示执行步骤、自动备份配置并严格脱敏隐藏 API 密钥。

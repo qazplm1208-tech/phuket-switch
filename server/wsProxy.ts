@@ -1,6 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { Provider } from '../shared/types.js';
-import { ApiError, bad, createIdleTimeout, elapsed, isRecord, redactRecognizable, upstreamError } from './common.js';
+import { ApiError, bad, createIdleTimeout, elapsed, isRecord, own, redactRecognizable, upstreamError } from './common.js';
 import { codexSupportsWebSockets } from './configSync.js';
 import type { SwitchDb } from './db.js';
 import { readJson } from './httpClient.js';
@@ -15,7 +16,7 @@ import {
 } from './mediaBridge.js';
 import { responseShell } from './protocolJson.js';
 import { anthropicEventTranslator, anthropicToResponsesResponse } from './protocolTranslator.js';
-import { planInference, providerRetries, recordInferenceLog, retryable } from './proxyRouting.js';
+import { extractSessionHeader, planInference, providerRetries, recordInferenceLog, retryable, SAFE_OPENAI_CLIENT_HEADERS } from './proxyRouting.js';
 import { StreamMetrics } from './streamMetrics.js';
 import { sseFrames, type Wire } from './translatedSse.js';
 import { adaptiveFetch, isPreDeliveryNetworkError, readBodyBytes } from './upstreamTransport.js';
@@ -64,8 +65,8 @@ function errorStatus(ev: Wire) {
 }
 function safeClientHeaders(req: IncomingMessage) {
   const headers: Record<string, string> = {};
-  for (const name of ['session-id', 'thread-id', 'x-client-request-id', 'user-agent', 'originator']) {
-    const value = req.headers[name]; if (typeof value === 'string') headers[name] = value;
+  for (const name of SAFE_OPENAI_CLIENT_HEADERS) {
+    const value = req.headers[name]; if (typeof value === 'string' && value.trim()) headers[name] = value;
   }
   return headers;
 }
@@ -104,12 +105,14 @@ function* snapshotEvents(value: Wire, model: string): Generator<Wire> {
   const status = value.status === 'incomplete' || value.status === 'failed' ? value.status : 'completed';
   yield { type: `response.${status}`, sequence_number, response: { ...shell, ...value, output, status } };
 }
-async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, model: string, signal: AbortSignal, redact: (text: string) => string, touch: () => void, intercept: (status: number) => boolean, expandedInput?: unknown[]): AsyncGenerator<Delivery> {
+async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, model: string, signal: AbortSignal, redact: (text: string) => string, touch: () => void, intercept: (status: number) => boolean, expandedInput?: unknown[], onTurnState?: (value: string) => void): AsyncGenerator<Delivery> {
   const { generate: _generate, ...body } = a.body;
   if (expandedInput && !a.toClaude) { body.input = expandedInput; delete body.previous_response_id; }
   const response = await adaptiveFetch(a.url, { method: 'POST', signal, redirect: 'error', body: JSON.stringify({ ...body, stream: true }),
     headers: { ...(a.toClaude ? {} : safeHeaders), ...a.headers, 'content-type': 'application/json', accept: 'text/event-stream' } });
   touch();
+  const nextTurnState = response.headers.get('x-codex-turn-state')?.trim();
+  if (nextTurnState) onTurnState?.(nextTurnState);
   if (intercept(response.status)) {
     // A failed gateway may leave its body open. Only wait for details on the final rejection.
     await response.body?.cancel();
@@ -134,7 +137,20 @@ async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, mode
 
 const historyLimit = 32 * 1024 * 1024;
 interface LastResponse { id: string; provider: string; items: unknown[]; bytes: number }
-interface Prewarm { items: unknown[]; bytes: number; instructions: unknown; tools: unknown }
+interface Prewarm {
+  items: unknown[];
+  bytes: number;
+  instructions: unknown;
+  tools: unknown;
+  prompt_cache_key: unknown;
+  prompt_cache_retention: unknown;
+  reasoning: unknown;
+  text: unknown;
+  parallel_tool_calls: unknown;
+  tool_choice: unknown;
+  include: unknown;
+  service_tier: unknown;
+}
 function inputItems(input: unknown): unknown[] {
   return Array.isArray(input) ? input : typeof input === 'string' ? [{ role: 'user', content: input }] : [];
 }
@@ -162,6 +178,8 @@ class ResponsesSession {
   private readonly prewarms = new Map<string, Prewarm>();
   private readonly headers: Record<string, string>;
   private readonly sessionVideoIds = new Set<string>();
+  private sessionIdentity?: string;
+  private turnState?: string;
   private upstream?: { provider: Provider; url: string; ws: WebSocketConnection };
   private previousProvider?: string;
   // Only the last continuation is cached, in memory. Stateless HTTP providers (especially
@@ -178,6 +196,8 @@ class ResponsesSession {
   constructor(private readonly db: SwitchDb, req: IncomingMessage, private readonly path: string, private readonly originalUrl: string,
     private readonly client: WebSocketConnection, private readonly onTurn: () => void) {
     this.headers = safeClientHeaders(req);
+    this.sessionIdentity = extractSessionHeader(k => this.headers[k]);
+    this.turnState = this.headers['x-codex-turn-state'];
   }
   private async retire() {
     const old = this.upstream; this.upstream = undefined; await old?.ws.close();
@@ -191,7 +211,9 @@ class ResponsesSession {
     try {
       const url = new URL(a.url);
       // The codec accepts HTTP(S) endpoint URLs too; the dialer validates scheme and userinfo.
-      const ws = await connectWebSocket(url, { ...headers, 'openai-beta': beta, Authorization: a.headers.Authorization }, dialing.signal);
+      const ws = await connectWebSocket(url, { ...headers, ...(this.turnState ? { 'x-codex-turn-state': this.turnState } : {}), 'openai-beta': beta, Authorization: a.headers.Authorization }, dialing.signal);
+      const upstreamTurnState = ws.responseHeaders['x-codex-turn-state'];
+      if (typeof upstreamTurnState === 'string' && upstreamTurnState.trim()) this.turnState = upstreamTurnState.trim();
       this.upstream = { provider: p, url: a.url, ws }; return ws;
     } catch {
       signal.throwIfAborted();
@@ -212,11 +234,26 @@ class ResponsesSession {
     const id = raw.previous_response_id, prewarmed = this.prewarms.get(id);
     if (prewarmed) {
       body.input = prewarmed.items.concat(inputItems(raw.input));
-      if (body.instructions === undefined) body.instructions = prewarmed.instructions;
-      if (body.tools === undefined) body.tools = prewarmed.tools;
+      for (const field of ['instructions', 'tools', 'prompt_cache_key', 'prompt_cache_retention', 'reasoning', 'text', 'parallel_tool_calls', 'tool_choice', 'include', 'service_tier'] as const) {
+        if (body[field] === undefined && prewarmed[field] !== undefined) body[field] = prewarmed[field];
+      }
     }
+    const meta = own(body.client_metadata);
+    const bodyIdentity = (typeof body.prompt_cache_key === 'string' && body.prompt_cache_key.trim())
+      || (typeof meta.session_id === 'string' && meta.session_id.trim())
+      || (typeof meta.thread_id === 'string' && meta.thread_id.trim())
+      || undefined;
+    if (bodyIdentity) this.sessionIdentity = bodyIdentity;
+    else if (!this.sessionIdentity) this.sessionIdentity = randomUUID();
+    // Reset turn-scoped sticky token when a new root turn starts without a client-supplied token.
+    if (!id && !prewarm && !this.headers['x-codex-turn-state']) this.turnState = undefined;
+    const baseTurnHeaders: Record<string, string> = {
+      ...this.headers,
+      ...(!this.headers['session_id'] && !this.headers['session-id'] && this.sessionIdentity ? { session_id: this.sessionIdentity } : {}),
+      ...(this.turnState ? { 'x-codex-turn-state': this.turnState } : {}),
+    };
     const plan = planInference(this.db, { method: 'POST', path: this.path, originalUrl: this.originalUrl,
-      body: { ...body, stream: true }, get: k => this.headers[k] }, settings);
+      body: { ...body, stream: true }, get: k => baseTurnHeaders[k.toLowerCase()] }, settings);
     const { log } = plan; log.transport = 'websocket';
     const metrics = new StreamMetrics(start), idle = prewarm ? undefined : createIdleTimeout(settings.requestTimeoutMs);
     this.active = new AbortController();
@@ -242,9 +279,14 @@ class ResponsesSession {
         if (stale) delete a.body.previous_response_id;
         else if (a.toClaude && id && !prior && !prewarm) throw new ApiError(400, 'previous_response_not_found', 'Send the full input for this Messages turn.');
         if (!idle) {
-          if (eligible && !this.fallback.has(p.id)) await this.connection(p, a, signal, upgradeMs);
+          if (eligible && !this.fallback.has(p.id)) await this.connection(p, a, signal, upgradeMs, baseTurnHeaders);
           const response = responseShell(a.body.model || plan.model); this.remember(response.id, null);
-          this.prewarms.set(response.id, { items: inputItems(raw.input), bytes: requestBytes, instructions: raw.instructions, tools: raw.tools });
+          this.prewarms.set(response.id, {
+            items: inputItems(raw.input), bytes: requestBytes, instructions: raw.instructions, tools: raw.tools,
+            prompt_cache_key: raw.prompt_cache_key, prompt_cache_retention: raw.prompt_cache_retention,
+            reasoning: raw.reasoning, text: raw.text, parallel_tool_calls: raw.parallel_tool_calls,
+            tool_choice: raw.tool_choice, include: raw.include, service_tier: raw.service_tier,
+          });
           if (this.prewarms.size > 8) this.prewarms.delete(this.prewarms.keys().next().value!);
           await this.client.sendText(JSON.stringify({ type: 'response.created', sequence_number: 0, response }));
           await this.client.sendText(JSON.stringify({ type: 'response.completed', sequence_number: 1, response: { ...response, status: 'completed', usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 } } }));
@@ -266,7 +308,7 @@ class ResponsesSession {
         const inputBytes = requestBytes + (prewarmed?.bytes ?? 0);
         let enrichedRequestBytes = bridge.modified ? Math.max(inputBytes, Buffer.byteLength(JSON.stringify(currentTurnInput))) : inputBytes;
         const fullInput = () => prior ? prior.items.concat(currentTurnInput) : currentTurnInput;
-        const turnHeaders = { ...this.headers };
+        const turnHeaders = { ...baseTurnHeaders };
         const mediaRetry = mediaRetryHandler({ body: a.body, headers: turnHeaders, provider: p, model: plan.model, bridge, signal });
         const hasFailover = i + 1 < list.length, retries = providerRetries(settings, hasFailover, log, signal, idle.touch);
         const canHybrid = (status: number) => !!a.retryModel && a.body.model !== a.retryModel && [502, 503].includes(status);
@@ -288,7 +330,10 @@ class ResponsesSession {
               idle.touch();
               return socketEvents(activeWs, outgoing);
             }
-            return httpEvents({ ...a, body: outgoing }, turnHeaders, plan.model, attempt.signal, redact, received, intercept, expandedForHttp);
+            return httpEvents({ ...a, body: outgoing }, turnHeaders, plan.model, attempt.signal, redact, received, intercept, expandedForHttp, ts => {
+              this.turnState = ts;
+              turnHeaders['x-codex-turn-state'] = ts;
+            });
           };
           const checkEvent = (event: Wire) => {
             attempt.signal.throwIfAborted(); received();

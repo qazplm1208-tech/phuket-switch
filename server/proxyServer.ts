@@ -184,7 +184,7 @@ export class ProxyServer {
     if (!res.write(chunk)) await once(res, 'drain', { signal });
   }
   private copyResponseHeaders(upstream: Response, res: LocalResponse) {
-    for (const k of ['retry-after', 'request-id', 'x-request-id']) {
+    for (const k of ['retry-after', 'request-id', 'x-request-id', 'x-codex-turn-state', 'x-codex-routing-hint', 'x-reasoning-included']) {
       const v = upstream.headers.get(k);
       if (v) res.setHeader(k, v);
     }

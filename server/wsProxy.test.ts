@@ -184,7 +184,7 @@ test('prewarm history is FIFO bounded and explicit overrides win on translated M
     assert.equal(out.at(-1)?.type, 'response.completed');
     const { messages, system, tools, previous_response_id } = u.posts[i].body;
     assert.deepEqual(messages[0].content.map((part: Wire) => part.text), i ? [`warm${i}`, 'next'] : ['next']);
-    assert.equal(system, i === 2 ? 'new' : i === 1 ? 'context' : undefined);
+    assert.deepEqual(system, i === 2 ? [{ type: 'text', text: 'new', cache_control: { type: 'ephemeral' } }] : i === 1 ? [{ type: 'text', text: 'context', cache_control: { type: 'ephemeral' } }] : undefined);
     assert.equal(tools?.[0]?.name, i === 1 ? 'lookup' : undefined); assert.equal(previous_response_id, undefined);
   }
 });
@@ -305,7 +305,7 @@ test('Codex model route to Claude translates Anthropic HTTP SSE into incremental
   db.setState('modelRoutes', [{ enabled: true, id: 'test', sourceClient: 'codex', sourceModel: 'alias', targetProviderId: p.id, targetModel: 'claude-sonnet' }]);
   const ws = await connect('/v1/responses/?example=1'); const out = await turn(ws, { model: 'alias', instructions: 'system', tools: [{ type: 'function', name: 'read' }] });
   assert.equal(u.upgrades.length, 0); const [call] = u.posts; assert.equal(call.url, '/v1/messages?example=1'); assert.equal(call.headers['x-api-key'], p.apiKey); assert.equal(call.headers.authorization, undefined);
-  assert.equal(call.body.model, 'claude-sonnet'); assert.equal(call.body.stream, true); assert.equal(call.body.messages[0].content[0].text, input[0].content); assert.equal(call.body.system, 'system');
+  assert.equal(call.body.model, 'claude-sonnet'); assert.equal(call.body.stream, true); assert.equal(call.body.messages[0].content[0].text, input[0].content); assert.deepEqual(call.body.system, [{ type: 'text', text: 'system', cache_control: { type: 'ephemeral' } }]);
   assert.equal(out[0].type, 'response.created'); assert.equal(out[0].response.model, 'alias'); assert.equal(out.find(e => e.type === 'response.output_text.delta')?.delta, '你好');
   assert.equal(out.at(-1)!.response.output_text, '你好'); assert.deepEqual(out.map(e => e.sequence_number), out.map((_, i) => i));
   const previous = out.at(-1)!.response.id;

@@ -42,7 +42,13 @@ export class WebSocketConnection implements AsyncIterable<Message> {
   private queue: Message[] = [];
   private queuedBytes = 0;
   private wake?: (message: Message | null) => void;
-  constructor(private readonly socket: Socket, private readonly client: boolean, head: Buffer, private readonly limit = MAX_WS_MESSAGE) {
+  constructor(
+    private readonly socket: Socket,
+    private readonly client: boolean,
+    head: Buffer,
+    private readonly limit = MAX_WS_MESSAGE,
+    readonly responseHeaders: http.IncomingHttpHeaders = {},
+  ) {
     socket.setNoDelay(true); socket.pause();
     if (head.length) socket.unshift(head);
     this.closed = new Promise(resolve => socket.once('close', () => {
@@ -195,7 +201,7 @@ export async function connectWebSocket(url: URL, headers: Record<string, string>
           || h['sec-websocket-accept'] !== acceptKey(key) || h['sec-websocket-extensions'] !== undefined || h['sec-websocket-protocol'] !== undefined) {
           upgraded.destroy(); reject(new WsHandshakeError(res.statusCode!, h, '')); return;
         }
-        const ws = new WebSocketConnection(upgraded, true, head);
+        const ws = new WebSocketConnection(upgraded, true, head, MAX_WS_MESSAGE, h);
         const abort = () => ws.terminate();
         signal.addEventListener('abort', abort, { once: true });
         void ws.closed.then(() => signal.removeEventListener('abort', abort));

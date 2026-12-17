@@ -378,11 +378,11 @@ test('Codex routes Responses JSON to Claude, merges adjacent roles, skips built-
   assert.deepEqual(calls.map(c => c.headers['x-api-key']), ['primary-key', 'backup-key']);
   for (const c of calls) {
     assert.equal(c.path, '/v1/messages'); assert.equal(c.headers['user-agent'], 'claude-cli/2.1.0 (external, cli)'); assert.equal(c.headers['anthropic-version'], '2023-06-01'); assert.equal(c.headers.authorization, undefined);
-    assert.equal(c.body.model, 'claude-real'); assert.equal(c.body.system, 'initial\n\ndev\n\npolicy'); assert.equal(c.body.max_tokens, 8192); assert.equal(c.body.stream, false);
-    assert.deepEqual(c.body.tools, [{ name: 'lookup', input_schema: { type: 'object', properties: {} } }]); assert.deepEqual(c.body.tool_choice, { type: 'any' });
+    assert.equal(c.body.model, 'claude-real'); assert.deepEqual(c.body.system, [{ type: 'text', text: 'initial\n\ndev\n\npolicy', cache_control: { type: 'ephemeral' } }]); assert.equal(c.body.max_tokens, 8192); assert.equal(c.body.stream, false);
+    assert.deepEqual(c.body.tools, [{ name: 'lookup', input_schema: { type: 'object', properties: {} }, cache_control: { type: 'ephemeral' } }]); assert.deepEqual(c.body.tool_choice, { type: 'any' });
     assert.deepEqual(c.body.messages, [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'YWJj' } }, { type: 'text', text: 'prior' }] },
       { role: 'assistant', content: [{ type: 'text', text: 'checking' }, { type: 'tool_use', id: 'tool1', name: 'lookup', input: { n: 1 } }] },
-      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tool1', content: 'found' }, { type: 'text', text: 'continue' }] }]);
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tool1', content: 'found' }, { type: 'text', text: 'continue', cache_control: { type: 'ephemeral' } }] }]);
   }
   assert.match(output.id, /^resp_/); assert.equal(output.object, 'response'); assert.equal(output.model, 'alias'); assert.equal(output.status, 'completed'); assert.equal(output.output_text, 'answer');
   assert.deepEqual(output.output[0].summary, [{ type: 'summary_text', text: 'plan' }]); assert.equal(output.output[1].content[0].text, 'answer'); assert.equal(output.output[2].call_id, 'tool2'); assert.equal(output.output[2].arguments, '{"n":2}');

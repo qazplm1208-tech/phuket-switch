@@ -8,7 +8,60 @@ import type { SwitchDb } from './db.js';
 import { astraDedicatedModels, fallbackCodexModels, hybridBase, missingAstraOnlyMessage, missingUltraFastMessage, parseVirtualSpeedModel, resolveAstraOnlyProvider, resolveRequestSpeedMode, resolveUltraFastProvider, rewriteResponses, speedMenuModels } from './fastMode.js';
 import { isLoopbackUrl } from './upstreamTransport.js';
 import { anthropicToResponsesRequest, responsesToAnthropicRequest } from './protocolTranslator.js';
+import { deriveConversationCacheKey } from './protocolJson.js';
 import type { StreamMetrics } from './streamMetrics.js';
+
+/** Safe client session, sticky-routing, and cache-affinity headers forwarded to OpenAI/Codex upstreams. */
+export const SAFE_OPENAI_CLIENT_HEADERS = [
+  'session_id',
+  'session-id',
+  'thread_id',
+  'thread-id',
+  'x-session-id',
+  'x-thread-id',
+  'conversation_id',
+  'x-codex-turn-state',
+  'x-codex-routing-hint',
+  'x-codex-window-id',
+  'x-codex-installation-id',
+  'x-codex-root-turn-id',
+  'x-codex-beta-features',
+  'x-openai-subagent',
+  'x-client-request-id',
+  'user-agent',
+  'originator',
+] as const;
+
+/** Safe client session and protocol headers forwarded to Anthropic/Claude upstreams. */
+export const SAFE_ANTHROPIC_CLIENT_HEADERS = [
+  'anthropic-version',
+  'anthropic-beta',
+  'anthropic-dangerous-direct-browser-access',
+  'user-agent',
+  'x-claude-code-session-id',
+  'x-app',
+  'x-session-id',
+  'session-id',
+  'session_id',
+  'x-client-request-id',
+] as const;
+
+export function pickSafeHeaders(get: (name: string) => string | undefined, names: readonly string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const name of names) {
+    const value = get(name);
+    if (typeof value === 'string' && value.trim()) out[name] = value;
+  }
+  return out;
+}
+
+export function extractSessionHeader(get: (name: string) => string | undefined): string | undefined {
+  for (const name of ['session-id', 'session_id', 'thread-id', 'thread_id', 'x-session-id', 'x-thread-id', 'conversation_id', 'x-claude-code-session-id']) {
+    const value = get(name)?.trim();
+    if (value) return value;
+  }
+  return undefined;
+}
 
 export const isClaude = (route: string) => route === '/v1/messages' || route === '/v1/messages/count_tokens';
 type GeminiApp = 'gemini' | 'antigravity';
@@ -109,7 +162,7 @@ export function planInference(db: SwitchDb, req: InferenceRequest, settings: Pro
   const discovery = route === '/v1/models';
   const claudeDiscovery = discovery && !dsh && (isDesktop || !!req.get('anthropic-version'));
   const anthropic = isDesktop || isClaude(route) || claudeDiscovery, responses = route === '/v1/responses', gptRequest = responses || route === '/v1/chat/completions';
-  const headerIdentity = req.get('session-id') || req.get('thread-id') || req.get('session_id') || req.get('x-session-id') || req.get('x-thread-id') || req.get('conversation_id');
+  const headerIdentity = extractSessionHeader(k => req.get(k));
   const readOnly = req.method === 'GET' || req.method === 'HEAD';
   const raw = readOnly ? {} : req.body;
   if (!isRecord(raw) || raw.model !== undefined && (typeof raw.model !== 'string' || raw.model.length > 256 || /[\r\n]/.test(raw.model))) throw bad('Expected a JSON object and a valid model name.');
@@ -193,7 +246,7 @@ export function planInference(db: SwitchDb, req: InferenceRequest, settings: Pro
     Object.assign(log, { providerId: p.id, providerName: p.name, appType: dsh || anthropic || target || native?.[1] ? client : p.appType, protocol: p.protocol, translatedFrom: translated ? sourceProtocol : undefined, failoverCount: i });
     const countTokens = translated && route === '/v1/messages/count_tokens';
     const routedModel = target && !i ? baseModel : claudeModel(baseModel, p);
-    const outgoing: Record<string, any> = countTokens ? input : translated ? (toClaude ? responsesToAnthropicRequest(translatedInput ? { ...input, input: translatedInput } : input, routedModel) : anthropicToResponsesRequest(input, baseModel, p, cfg))
+    const outgoing: Record<string, any> = countTokens ? input : translated ? (toClaude ? responsesToAnthropicRequest(translatedInput ? { ...input, input: translatedInput } : input, routedModel, headerIdentity) : anthropicToResponsesRequest(input, baseModel, p, cfg, headerIdentity))
       : dsh ? (rule && !gemini ? { ...input, model: baseModel } : { ...input })
       : gptRequest ? rewriteResponses(target ? { ...input, model: baseModel } : input, cfg, p, !!virtual.forcedMode || forcedMode === 'ultrafast', forcedMode)
       : anthropic ? { ...input, model: target ? routedModel : claudeModel(model, p) } : { ...input };
@@ -201,14 +254,31 @@ export function planInference(db: SwitchDb, req: InferenceRequest, settings: Pro
     const path = translated ? (toClaude ? '/v1/messages' : '/v1/responses') + (query === -1 ? '' : upstreamOriginalUrl.slice(query)) : gemini && rule
       ? upstreamOriginalUrl.replace(/^\/v1beta\/models\/[^/:?]+/, () => `/v1beta/models/${encodeURIComponent(rule.targetModel)}`) : upstreamOriginalUrl;
     const url = `${p.protocol === 'gemini-native' ? stripV1Beta(p.baseUrl) : stripV1(p.baseUrl)}${path}`;
-    const body = req.method === 'POST' && !toClaude && (responses || translated) ? withPhuketResponsesIdentity(outgoing, url, headerIdentity) : outgoing;
+    const stableIdentity = (typeof outgoing.prompt_cache_key === 'string' && outgoing.prompt_cache_key.trim())
+      || headerIdentity
+      || (req.method === 'POST' && !toClaude && (responses || translated)
+        ? deriveConversationCacheKey(typeof outgoing.instructions === 'string' ? outgoing.instructions : '', outgoing.input)
+        : undefined);
+    const body = req.method === 'POST' && !toClaude && (responses || translated) ? withPhuketResponsesIdentity(outgoing, url, stableIdentity) : outgoing;
     const endpoint = new URL(url);
     if (isLoopbackUrl(endpoint) && Number(endpoint.port || (endpoint.protocol === 'https:' ? 443 : 80)) === settings.port) throw conflict('A provider must not point back to the proxy.');
     const headers: Record<string, string> = toClaude ? {
-      'x-api-key': p.apiKey, 'anthropic-version': (!translated && req.get('anthropic-version')) || '2023-06-01',
-      ...(!translated && req.get('user-agent') ? { 'user-agent': req.get('user-agent')! } : {}),
-      ...(translated ? { 'user-agent': 'claude-cli/2.1.0 (external, cli)' } : req.get('anthropic-beta') ? { 'anthropic-beta': req.get('anthropic-beta')! } : {}),
-    } : { Authorization: `Bearer ${p.apiKey}`, ...(p.protocol === 'gemini-native' ? { 'x-goog-api-key': p.apiKey } : {}) };
+      ...(translated
+        ? {
+            'user-agent': 'claude-cli/2.1.0 (external, cli)',
+            ...(stableIdentity ? { 'x-claude-code-session-id': stableIdentity } : {}),
+          }
+        : pickSafeHeaders(k => req.get(k), SAFE_ANTHROPIC_CLIENT_HEADERS)),
+      'x-api-key': p.apiKey,
+      'anthropic-version': (!translated && req.get('anthropic-version')) || '2023-06-01',
+    } : {
+      ...(p.protocol !== 'gemini-native' ? pickSafeHeaders(k => req.get(k), SAFE_OPENAI_CLIENT_HEADERS) : {}),
+      Authorization: `Bearer ${p.apiKey}`,
+      ...(p.protocol === 'gemini-native' ? { 'x-goog-api-key': p.apiKey } : {}),
+    };
+    if (!toClaude && p.protocol !== 'gemini-native' && (responses || translated) && stableIdentity && !headers['session_id'] && !headers['session-id']) {
+      headers['session_id'] = stableIdentity;
+    }
     if (!readOnly) headers['content-type'] = req.get('content-type') || 'application/json';
     if (req.get('accept')) headers.accept = req.get('accept')!;
     if (translated) headers.accept = input.stream ? 'text/event-stream' : 'application/json';
