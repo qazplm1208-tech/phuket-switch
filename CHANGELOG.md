@@ -1,5 +1,12 @@
 # Phuket Switch
 
+## v1.4.11
+
+- **新增 Codex 上下文窗口与自动压缩阈值设置**：在「供应商 → Codex」与「本地代理 → 极速模式」两处新增统一的 Codex 上下文设置栏，支持 `跟随默认 / 200K / 272K / 500K / 1M / 1.05M` 快捷预设、自定义 tokens（`32,000–2,000,000`）及自动压缩阈值（含一键设为 `90%`）；保存后同步写入 `~/.codex/config.toml`（`model_context_window` / `model_auto_compact_token_limit`，恢复默认时无损移除）与 `phuket-switch-model-catalog.json`（保留 `auto_compact_token_limit` 且不再被 Diff 预览误脱敏，`gpt-6.3-*` 默认 `1,050,000` 上下文）。
+- **明确 Antigravity CLI 名称与适用范围**：将客户端与分组广场中的 `Antigravity` / `反重力` 显示名称统一更新为 `Antigravity CLI` / `反重力 CLI`，明确说明仅同步终端版 `agy`（Antigravity 桌面端官方暂不支持自定义 `GOOGLE_GEMINI_BASE_URL`）。
+
+---
+
 ## v1.4.10
 
 - **视频与音频上游兼容自动回退**：保留官方 OpenAI API Key 的原生 `video_read` 与 `input_audio` 优先路径；当 Codex OAuth 等上游渠道返回 `Unsupported tool type: video_read` 或 `codex_unsupported_capability`（`codex 暂不支持音频或视频输入`）时，HTTP 与 WebSocket 代理在返回客户端前自动拦截并透明重试——视频通过内置 FFmpeg 抽取带时间戳关键帧（`input_image`，并附分辨率/时长/内嵌字幕摘录），音频自动移除原生音频负载并附带 `ffprobe` 元信息与原文件路径；增加 15 分钟供应商能力缓存并修复 WebSocket 会话 `sessionVideoIds` 污染问题。
