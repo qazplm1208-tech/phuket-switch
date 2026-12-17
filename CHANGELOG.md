@@ -1,5 +1,12 @@
 # Phuket Switch
 
+## v1.5.0
+
+- **内置「AI 配置助手」轻量 Harness（大白话自动配置）**：侧边栏新增「AI 配置助手」工作台，纯内置零外部 CLI 依赖，Windows / macOS 开箱即用；默认自动绑定 PhuketAI **DeepSeek 分组**（`Deepseek-1017` / `deepseek-v4.1-flash`，自动适配 `/v1/chat/completions` 并保留思考模式 `reasoning_content`），支持随时在顶部切换为任意本地供应商、PhuketAI 分组或自定义端点（自动兼容 OpenAI Chat Completions / OpenAI Responses SSE / Anthropic Messages / Gemini Native）。打字用日常大白话即可自动完成客户端供应商配置与切换、Codex 极速/Only astra/上下文设置、代理启停与接管、网络直连与 DNS、跨协议路由、Codex 原生生图及日志排障，全程展示执行步骤、自动备份配置并严格脱敏隐藏 API 密钥。
+- **新增零模型依赖「离线救急工具箱」**：在 AI 配置助手右侧常驻本地救急面板，即使 DeepSeek 或所有模型不可达、余额不足或代理卡死，也能不依赖 AI 一键完成**全面体检、双路测网与自动清 DNS、网络直连切换、重启本地代理、紧急解除故障接管**与**恢复最近配置备份**；当模型调用失败时自动提示并引导进入离线救急。
+
+---
+
 ## v1.4.11
 
 - **新增 Codex 上下文窗口与自动压缩阈值设置**：在「供应商 → Codex」与「本地代理 → 极速模式」两处新增统一的 Codex 上下文设置栏，支持 `跟随默认 / 200K / 272K / 500K / 1M / 1.05M` 快捷预设、自定义 tokens（`32,000–2,000,000`）及自动压缩阈值（含一键设为 `90%`）；保存后同步写入 `~/.codex/config.toml`（`model_context_window` / `model_auto_compact_token_limit`，恢复默认时无损移除）与 `phuket-switch-model-catalog.json`（保留 `auto_compact_token_limit` 且不再被 Diff 预览误脱敏，`gpt-6.3-*` 默认 `1,050,000` 上下文）。

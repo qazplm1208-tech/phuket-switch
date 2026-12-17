@@ -1,5 +1,5 @@
 import { useId, useRef, useState } from 'react';
-import { ArrowLeftRight, ArrowRight, BookOpen, Check, ChevronDown, Download, Gauge, KeyRound, Sparkles } from 'lucide-react';
+import { ArrowLeftRight, ArrowRight, BookOpen, Bot, Check, ChevronDown, Download, Gauge, KeyRound, Sparkles } from 'lucide-react';
 import type { PagePath } from '../lib/display';
 import { messageOf } from '../lib/resource';
 import { useStudio } from '../lib/studio';
@@ -7,6 +7,8 @@ import { Btn, Modal, Notice } from './ui';
 
 export type TutorialMode = 'welcome' | 'update' | 'manual';
 const chapters = [
+  { name: 'AI 自动配置与离线救急', icon: Bot, path: '/assistant', tab: '', destination: 'AI 配置助手',
+    body: '直接用大白话打字就能自动配好客户端、Codex 上下文/Only astra、本地代理、跨协议路由与网络直连。内置轻量引擎默认使用 DeepSeek 分组（随时可改）；即使网络或模型不可用，右侧「离线救急工具箱」也能一键体检、清 DNS、切直连、重启代理或回滚备份。' },
   { name: '分组与密钥管理', icon: KeyRound, path: '/groups', tab: '', destination: '分组与密钥',
     body: '登录 PhuketAI 账户即可同步分组与密钥。在分组广场选择一个分组，创建或导入密钥。不使用 PhuketAI？在「供应商」选择「添加配置」，手动填写自己的端点与密钥。' },
   { name: '客户端一键切源', icon: ArrowLeftRight, path: '/', tab: '', destination: '供应商',
@@ -37,8 +39,8 @@ export default function TutorialModal({ mode, version, close }: { mode: Tutorial
   }
   return <Modal className="tutorial-modal" focusDialog eyebrow={`工作台指南  /  v${version}`} title={title} close={() => void finish()} busy={saving}
     footer={<Btn kind="primary" icon={Check} busy={saving} onClick={() => void finish()}>{mode === 'welcome' ? '开始使用' : '我知道了'}</Btn>}>
-    {mode === 'update' && <div className="guide-highlight"><Sparkles size={19} /><div><b>新版亮点</b>
-      <p>六个客户端现在共用一个切源总览，可直接检查模型、代理接管状态和故障转移队列。</p></div></div>}
+    {mode === 'update' && <div className="guide-highlight"><Sparkles size={19} /><div><b>v{version} 新版亮点</b>
+      <p>全新内置「AI 配置助手」（默认 DeepSeek 分组，随时可改），用大白话就能自动配好各项设置；附带零模型依赖「离线救急工具箱」，连不上时也能一键排障与恢复。</p></div></div>}
     <ol className="guide-chapters">{chapters.map((c, i) => <li key={c.path + c.tab}>
       <button type="button" className="chapter-button" aria-expanded={i === chapter} aria-controls={`${id}-${i}`} disabled={saving} onClick={() => setChapter(i)}>
         <span className="chapter-number">0{i + 1}</span><c.icon size={17} /><b>{c.name}</b><ChevronDown size={15} />

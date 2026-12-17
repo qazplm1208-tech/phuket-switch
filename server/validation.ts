@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { isIP } from 'node:net';
-import { directBypassModes, directDownloadModes, directDownloadTargets, paymentStatuses } from '../shared/types.js';
+import { assistantRescueActions, assistantSourceModes, assistantWireApis, directBypassModes, directDownloadModes, directDownloadTargets, paymentStatuses } from '../shared/types.js';
 import { apps, canonicalApp } from './db.js';
 import { MODEL_SLUG } from '../shared/constants.js';
 import { httpBase, normalizeLoginEmail, normalizeLoginPassword, normalizeLoginToken } from './common.js';
@@ -142,3 +142,33 @@ export const importCc = z.strictObject({ sourceIds: z.array(text).max(10000).opt
 export const numericId = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(z.int().positive());
 export const workbenchModels = z.strictObject({ keyId: numericId });
 export const connectionCheck = z.strictObject({ keyId: z.int().positive(), providerId: text.optional(), model: model.regex(MODEL_SLUG), localTarget: z.enum(['direct','proxy']).optional() });
+export const updateAssistantConfig = z.strictObject({
+  source: z.enum(assistantSourceModes),
+  providerId: text.nullable().optional(),
+  groupId: z.int().positive().nullable().optional(),
+  protocol: protocol.optional(),
+  wireApi: z.enum(assistantWireApis).optional(),
+  baseUrl: z.string().max(4096).refine(httpBase, '请输入有效的 HTTP 或 HTTPS 端点地址。').optional(),
+  model: model.optional(),
+  apiKey: provider.shape.apiKey,
+  phuketKeyId: provider.shape.phuketKeyId,
+  autoCreatePhuketKey: provider.shape.autoCreatePhuketKey,
+}).superRefine((r, ctx) => {
+  if (!oneKeySource(r)) ctx.addIssue({ code: 'custom', ...keySourceError });
+  if (r.source === 'provider' && !r.providerId) ctx.addIssue({ code: 'custom', path: ['providerId'], message: '请选择一个已保存的本地供应商。' });
+  if (r.source === 'phuket-group' && !r.groupId) ctx.addIssue({ code: 'custom', path: ['groupId'], message: '请选择一个 PhuketAI 分组。' });
+  if (r.source === 'custom' && !r.baseUrl) ctx.addIssue({ code: 'custom', path: ['baseUrl'], message: '自定义模式需要填写端点地址。' });
+});
+export const assistantChat = z.strictObject({
+  messages: z.array(z.strictObject({
+    role: z.enum(['user', 'assistant']),
+    content: z.string().trim().min(1).max(32_000),
+  })).min(1).max(40),
+  mode: z.enum(['auto', 'configure', 'rescue']).optional(),
+  autoBindKey: z.boolean().optional(),
+});
+export const assistantRescue = z.strictObject({
+  action: z.enum(assistantRescueActions),
+  appType: appType.optional(),
+  backupId: text.optional(),
+});

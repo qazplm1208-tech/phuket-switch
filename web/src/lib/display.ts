@@ -1,4 +1,4 @@
-import { Activity, Asterisk, BarChart3, Boxes, Cable, Gauge, KeyRound, Layers2, Orbit, Settings2, Sparkles, SquareTerminal, Waypoints } from 'lucide-react';
+import { Activity, Asterisk, BarChart3, Bot, Boxes, Cable, Gauge, KeyRound, Layers2, Orbit, Settings2, Sparkles, SquareTerminal, Waypoints } from 'lucide-react';
 import type {
   AppType,
   ChannelMonitorStatus,
@@ -20,6 +20,7 @@ export const nicLabels = (mac: boolean) => mac
 
 export const NAV = [
   { path: '/', name: '供应商', section: 'Providers', icon: Layers2 },
+  { path: '/assistant', name: 'AI 配置助手', section: 'AI Assistant', icon: Bot },
   { path: '/groups', name: '分组与密钥', section: 'Credentials', icon: KeyRound },
   { path: '/usage', name: '用量', section: 'Usage', icon: BarChart3 },
   { path: '/monitor', name: '通道监控', section: 'Channels', icon: Activity },

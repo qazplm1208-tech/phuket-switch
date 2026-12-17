@@ -1,6 +1,6 @@
 import type { AppType, ClaudeModelMap, GptFastConfig, PhuketApiKeyView, PhuketGroup, PhuketGroupMetadata, ProtocolType, ProxySettings, SpeedMode } from './types.js';
 
-export const APP_VERSION = '1.4.11';
+export const APP_VERSION = '1.5.0';
 export const GITHUB_REPO_OWNER = 'qazplm1208-tech';
 export const GITHUB_REPO_NAME = 'phuket-switch';
 export const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}`;
@@ -10,6 +10,9 @@ export const PHUKET_BASE_URL = 'https://ai.pukitcore.com';
 export const PHUKET_GPT_BASE_URL = 'https://ai.pukitcore.com/v1';
 export const PHUKET_GEMINI_BASE_URL = PHUKET_BASE_URL;
 export const PHUKET_ANTIGRAVITY_BASE_URL = `${PHUKET_BASE_URL}/antigravity`;
+export const DEFAULT_ASSISTANT_GROUP_ID = 127;
+export const DEFAULT_ASSISTANT_GROUP_NAME = 'Deepseek-1017';
+export const DEFAULT_ASSISTANT_MODEL = 'deepseek-v4.1-flash';
 
 export function protocolForApp(app: AppType): ProtocolType {
   switch (app) {

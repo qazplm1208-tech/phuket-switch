@@ -711,6 +711,137 @@ export interface StartupNetworkCheckResult {
   recommendation: StartupNetworkRecommendation | null;
 }
 
+export const assistantSourceModes = ['auto-deepseek', 'provider', 'phuket-group', 'custom'] as const;
+export type AssistantSourceMode = typeof assistantSourceModes[number];
+export const assistantWireApis = ['auto', 'openai-completions', 'openai-responses', 'anthropic-messages', 'gemini-native'] as const;
+export type AssistantWireApi = typeof assistantWireApis[number];
+export type AssistantMessageRole = 'user' | 'assistant';
+
+/** Sanitized assistant configuration (never exposes raw API keys). */
+export interface AssistantConfig {
+  source: AssistantSourceMode;
+  providerId: string | null;
+  groupId: number | null;
+  groupName: string;
+  protocol: ProtocolType;
+  wireApi: AssistantWireApi;
+  baseUrl: string;
+  model: string;
+  keyId: number | null;
+  keyName: string;
+  maskedKey: string;
+  hasKey: boolean;
+  updatedAt: string | null;
+}
+
+export interface AssistantResolvedTarget {
+  ready: boolean;
+  sourceLabel: string;
+  providerId: string | null;
+  providerName: string | null;
+  groupId: number | null;
+  groupName: string | null;
+  protocol: ProtocolType;
+  wireApi: Exclude<AssistantWireApi, 'auto'>;
+  baseUrl: string;
+  model: string;
+  maskedKey: string;
+  canAutoBindPhuketKey: boolean;
+  warning: string | null;
+}
+
+export interface AssistantStatus {
+  config: AssistantConfig;
+  resolved: AssistantResolvedTarget;
+  availableModels: string[];
+}
+
+export interface UpdateAssistantConfigRequest {
+  source: AssistantSourceMode;
+  providerId?: string | null;
+  groupId?: number | null;
+  protocol?: ProtocolType;
+  wireApi?: AssistantWireApi;
+  baseUrl?: string;
+  model?: string;
+  apiKey?: string;
+  phuketKeyId?: number;
+  autoCreatePhuketKey?: boolean;
+}
+
+export interface AssistantChatMessage {
+  role: AssistantMessageRole;
+  content: string;
+}
+
+export interface AssistantToolStep {
+  id: string;
+  tool: string;
+  label: string;
+  summary: string;
+  ok: boolean;
+  mutated: boolean;
+  durationMs: number;
+  detail?: string;
+}
+
+export interface AssistantChatRequest {
+  messages: AssistantChatMessage[];
+  mode?: 'auto' | 'configure' | 'rescue';
+  autoBindKey?: boolean;
+}
+
+export interface AssistantChatResponse {
+  reply: string;
+  steps: AssistantToolStep[];
+  changed: boolean;
+  refreshTopics: string[];
+  modelUsed: string;
+  sourceLabel: string;
+  rescueSuggested: boolean;
+  usage?: {
+    inputTokens: number | null;
+    outputTokens: number | null;
+  };
+  errorCode?: string;
+}
+
+export const assistantRescueActions = [
+  'diagnose_all',
+  'run_network_check',
+  'enable_direct_bypass',
+  'disable_direct_bypass',
+  'restart_proxy',
+  'disable_broken_takeover',
+  'restore_latest_backup',
+] as const;
+export type AssistantRescueAction = typeof assistantRescueActions[number];
+
+export interface AssistantRescueRequest {
+  action: AssistantRescueAction;
+  appType?: AppType;
+  backupId?: string;
+}
+
+export interface AssistantRescueFinding {
+  id: string;
+  severity: 'ok' | 'warn' | 'error';
+  title: string;
+  detail: string;
+  recommendedAction?: AssistantRescueAction;
+  recommendedAppType?: AppType;
+}
+
+export interface AssistantRescueResponse {
+  action: AssistantRescueAction;
+  ok: boolean;
+  summary: string;
+  changed: boolean;
+  findings: AssistantRescueFinding[];
+  steps: AssistantToolStep[];
+  refreshTopics: string[];
+}
+
 export interface ProxyStatus {
   takeover: ProxyTakeoverState;
   running: boolean;
@@ -989,6 +1120,10 @@ export interface ApiContract {
   'POST /api/network/direct-bypass/probe': Route<DirectBypassProbeRequest, DirectBypassProbeResult>;
   'GET /api/network/startup-check': Route<NoBody, StartupNetworkCheckResult>;
   'POST /api/network/startup-check': Route<StartupNetworkCheckRequest, StartupNetworkCheckResult>;
+  'GET /api/assistant/status': Route<NoBody, AssistantStatus>;
+  'PUT /api/assistant/config': Route<UpdateAssistantConfigRequest, AssistantStatus>;
+  'POST /api/assistant/chat': Route<AssistantChatRequest, AssistantChatResponse>;
+  'POST /api/assistant/rescue': Route<AssistantRescueRequest, AssistantRescueResponse>;
   'GET /api/direct-download': Route<NoBody, DirectDownloadStatus>;
   'POST /api/direct-download/preview-diff': Route<ApplyDirectDownloadRequest, DirectDownloadDiffPreview>;
   'POST /api/direct-download/apply': Route<ApplyDirectDownloadRequest, ApplyDirectDownloadResult>;

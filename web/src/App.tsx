@@ -9,6 +9,7 @@ import LoginModal from './components/LoginModal';
 import TutorialModal from './components/TutorialModal';
 import { Btn, Empty, Modal, Skeleton } from './components/ui';
 import SwitchHub from './pages/SwitchHub';
+const AssistantView = lazy(() => import('./pages/AssistantView'));
 const Groups = lazy(() => import('./pages/GroupsAndKeys'));
 const UsageView = lazy(() => import('./pages/UsageView'));
 const Monitors = lazy(() => import('./pages/ChannelMonitor'));
@@ -67,6 +68,7 @@ export default function App() {
             <div><div className="eyebrow" lang="en">{page.section}</div><h1>{page.name}</h1></div></header>}
           <Suspense fallback={<Skeleton rows={3} />}>
             {s.path === '/' ? <SwitchHub />
+              : s.path === '/assistant' ? <AssistantView />
               : s.path === '/groups' ? <Groups key={s.identity} />
               : s.path === '/usage' ? <UsageView key={s.identity} />
               : s.path === '/monitor' ? <Monitors />

@@ -32,13 +32,17 @@ async function send<R extends Route>(
   const timer = AbortSignal.timeout(
     path.startsWith('/api/lab/')
       ? 600_000
-      : path === '/api/network/startup-check'
-        ? 60_000
-        : path === '/api/fast-mode/setup-ultrafast' || path === '/api/fast-mode/setup-astra-only' ||
-        path === '/api/providers/refresh-models' ||
-        path === '/api/phuket/login' || path.endsWith('/connection') || path.endsWith('/test') || path.endsWith('/probe-local')
-        ? 180_000
-        : 45_000,
+      : path === '/api/assistant/chat'
+        ? 300_000
+        : path === '/api/assistant/rescue'
+          ? 90_000
+          : path === '/api/network/startup-check'
+            ? 60_000
+            : path === '/api/fast-mode/setup-ultrafast' || path === '/api/fast-mode/setup-astra-only' ||
+            path === '/api/providers/refresh-models' ||
+            path === '/api/phuket/login' || path.endsWith('/connection') || path.endsWith('/test') || path.endsWith('/probe-local')
+            ? 180_000
+            : 45_000,
   );
   let response: Response;
   try {
@@ -143,6 +147,10 @@ export const api = {
   startupNetworkCheck: (s?: AbortSignal) => send('GET /api/network/startup-check', undefined, {}, s),
   runStartupNetworkCheck: (body: Input<'POST /api/network/startup-check'> = {}) =>
     send('POST /api/network/startup-check', body),
+  assistantStatus: (s?: AbortSignal) => send('GET /api/assistant/status', undefined, {}, s),
+  updateAssistantConfig: (body: Input<'PUT /api/assistant/config'>) => send('PUT /api/assistant/config', body),
+  assistantChat: (body: Input<'POST /api/assistant/chat'>) => send('POST /api/assistant/chat', body),
+  assistantRescue: (body: Input<'POST /api/assistant/rescue'>) => send('POST /api/assistant/rescue', body),
   proxy: (s?: AbortSignal) => send('GET /api/proxy/status', undefined, {}, s),
   proxySettings: (body: Input<'PUT /api/proxy/settings'>) => send('PUT /api/proxy/settings', body),
   startProxy: () => send('POST /api/proxy/start', undefined),

@@ -17,6 +17,7 @@ import { runChatTest, runLocalProbe, runSpeedCompare } from './speedLab.js';
 import { applyPrompt, deleteMcp, listMcp, listSkills, upsertMcp } from './extensions.js';
 import { applyDirectDownload, getDirectDownloadStatus, previewDirectDownload, removeDirectDownload, testDirectDownload } from './directDownloadManager.js';
 import { applyImagePrompt, getImagePromptStatus, removeImagePrompt } from './imagePrompt.js';
+import { getAssistantStatus, runAssistantChat, runAssistantRescue, updateAssistantConfig } from './aiAssistant.js';
 import { detectCcSwitch, importCcSwitch } from './ccSwitchImport.js';
 import { diagnosticKey, runConnectionCheck } from './diagnostics.js';
 import * as v from './validation.js';
@@ -32,7 +33,7 @@ export function createRuntime(options: { db?: SwitchDb; fetch?: typeof fetch; ph
   const db = options.db ?? new SwitchDb(), proxy = new ProxyServer(db), phuket = new PhuketClient(db, options.fetch, options.phuketBaseUrl);
   const directBypass = new DirectBypassManager(db, options.directBypass);
   const startupNetworkCheck = new StartupNetworkChecker(db, directBypass, options.startupNetworkCheck);
-  return { db, proxy, phuket, directBypass, startupNetworkCheck, close: async () => {
+  return { db, proxy, phuket, directBypass, startupNetworkCheck, fetch: options.fetch, close: async () => {
     startupNetworkCheck.close();
     try { await proxy.stop(); } finally { await directBypass.close(); db.close(); }
   } };
@@ -75,6 +76,10 @@ export function createManagementApp(webRoot = defaultWebRoot, runtime = createRu
   route('POST /api/network/direct-bypass/probe', 200, v.directBypassProbe, req => runtime.directBypass.probe(req));
   route('GET /api/network/startup-check', 200, null, () => runtime.startupNetworkCheck.getResult());
   route('POST /api/network/startup-check', 200, v.startupNetworkCheck, req => runtime.startupNetworkCheck.run(req));
+  route('GET /api/assistant/status', 200, null, () => getAssistantStatus(db));
+  route('PUT /api/assistant/config', 200, v.updateAssistantConfig, req => updateAssistantConfig(runtime, req));
+  route('POST /api/assistant/chat', 200, v.assistantChat, req => runAssistantChat(runtime, req));
+  route('POST /api/assistant/rescue', 200, v.assistantRescue, req => runAssistantRescue(runtime, req));
   route('GET /api/direct-download', 200, null, () => getDirectDownloadStatus(db));
   route('POST /api/direct-download/preview-diff', 200, v.applyDirectDownload, req => previewDirectDownload(db, req));
   route('POST /api/direct-download/apply', 200, v.applyDirectDownload, req => applyDirectDownload(db, req));
@@ -167,6 +172,10 @@ export function createManagementApp(webRoot = defaultWebRoot, runtime = createRu
         ...(config.astraOnlyProviderId === id ? { astraOnlyProviderId: null, routeAstraToOnlyAstra: false } : {}) };
     };
     db.transaction(() => {
+      const assistant = db.state('aiAssistant');
+      if (assistant.providerId === id) {
+        db.setState('aiAssistant', { ...assistant, providerId: null, updatedAt: now() });
+      }
       const config = unbind(db.state('fastMode'));
       if (config) saveFastConfig(config);
       for (const p of db.providers()) {

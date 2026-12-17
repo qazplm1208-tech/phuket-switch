@@ -54,6 +54,10 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 | `POST /api/network/direct-bypass/probe` | `DirectBypassProbeRequest` | 200 | `DirectBypassProbeResult` |
 | `GET /api/network/startup-check` | `NoBody` | 200 | `StartupNetworkCheckResult` |
 | `POST /api/network/startup-check` | `StartupNetworkCheckRequest` | 200 | `StartupNetworkCheckResult` |
+| `GET /api/assistant/status` | `NoBody` | 200 | `AssistantStatus` |
+| `PUT /api/assistant/config` | `UpdateAssistantConfigRequest` | 200 | `AssistantStatus` |
+| `POST /api/assistant/chat` | `AssistantChatRequest` | 200 | `AssistantChatResponse` |
+| `POST /api/assistant/rescue` | `AssistantRescueRequest` | 200 | `AssistantRescueResponse` |
 | `GET /api/direct-download` | `NoBody` | 200 | `DirectDownloadStatus` |
 | `POST /api/direct-download/preview-diff` | `ApplyDirectDownloadRequest` | 200 | `DirectDownloadDiffPreview` |
 | `POST /api/direct-download/apply` | `ApplyDirectDownloadRequest` | 200 | `ApplyDirectDownloadResult` |

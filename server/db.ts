@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite';
-import { DEFAULT_GPT_FAST_CONFIG, DEFAULT_PROXY_SETTINGS, PHUKET_BASE_URL, PHUKET_GPT_BASE_URL } from '../shared/constants.js';
-import type { DirectBypassConfig, AppSettings, AppType, ConfigBackupItem, CreatePromptRequest, CreateProviderRequest, GptFastConfig, ImagePromptConfig, ModelRouteRule, PhuketAccount, PromptPreset, Provider, ProviderView, ProxyRequestLog, ProxySettings, ProxyTakeoverState, UpdatePromptRequest, UpdateProviderRequest } from '../shared/types.js';
+import { DEFAULT_ASSISTANT_GROUP_ID, DEFAULT_ASSISTANT_GROUP_NAME, DEFAULT_ASSISTANT_MODEL, DEFAULT_GPT_FAST_CONFIG, DEFAULT_PROXY_SETTINGS, PHUKET_BASE_URL, PHUKET_GPT_BASE_URL } from '../shared/constants.js';
+import type { AssistantConfig, DirectBypassConfig, AppSettings, AppType, ConfigBackupItem, CreatePromptRequest, CreateProviderRequest, GptFastConfig, ImagePromptConfig, ModelRouteRule, PhuketAccount, PromptPreset, Provider, ProviderView, ProxyRequestLog, ProxySettings, ProxyTakeoverState, UpdatePromptRequest, UpdateProviderRequest } from '../shared/types.js';
 import { directDownloadTargets, type DirectDownloadConfig } from '../shared/types.js';
 import { assertNotCcSwitch, conflict, getDataDir, missing, now } from './common.js';
 export { getDataDir } from './common.js';
@@ -33,6 +33,7 @@ interface State {
   codexIncludeRoutedModels: boolean;
   codexCatalogRouteSlugs: string[];
   imagePrompt: ImagePromptConfig & { apiKey: string };
+  aiAssistant: AssistantConfig & { apiKey: string };
 }
 const defaults: State = {
   modelRoutes: [],
@@ -45,6 +46,7 @@ const defaults: State = {
   proxyTakeover: { claude: false, codex: false, 'gpt-native': false, 'claude-desktop': false, gemini: false, antigravity: false, 'deepseek-harness': false },
   phuketSession: null, proxyOriginalConfigs: {}, antigravityModelBindings: {}, codexIncludeRoutedModels: false, codexCatalogRouteSlugs: [],
   imagePrompt: { enabled: false, codexNative: false, groupId: 32, groupName: '生图-image', baseUrl: PHUKET_GPT_BASE_URL, defaultModel: 'gpt-image-2', models: [], keyId: null, keyName: '', apiKey: '', maskedKey: '', targets: { codex: true, claude: false }, updatedAt: null },
+  aiAssistant: { source: 'auto-deepseek', providerId: null, groupId: DEFAULT_ASSISTANT_GROUP_ID, groupName: DEFAULT_ASSISTANT_GROUP_NAME, protocol: 'openai-responses', wireApi: 'auto', baseUrl: PHUKET_GPT_BASE_URL, model: DEFAULT_ASSISTANT_MODEL, keyId: null, keyName: '', apiKey: '', maskedKey: '', hasKey: false, updatedAt: null },
 };
 const columns = {
   id: 'TEXT PRIMARY KEY', appType: 'TEXT NOT NULL', name: 'TEXT NOT NULL', protocol: 'TEXT NOT NULL', baseUrl: 'TEXT NOT NULL', apiKey: 'TEXT NOT NULL', maskedKey: 'TEXT',
@@ -77,9 +79,11 @@ function migratePhuketBaseUrls(sql: DatabaseSync) {
     const migrated = migratedPhuketBaseUrl(baseUrl);
     if (migrated !== undefined) setProvider.run(migrated, id);
   }
-  const image = sql.prepare("SELECT json_extract(value,'$.baseUrl') AS baseUrl FROM kv_state WHERE key='imagePrompt' AND json_valid(value)").get();
-  const migrated = migratedPhuketBaseUrl(image?.baseUrl);
-  if (migrated !== undefined) sql.prepare("UPDATE kv_state SET value=json_set(value,'$.baseUrl',?) WHERE key='imagePrompt'").run(migrated);
+  for (const key of ['imagePrompt', 'aiAssistant'] as const) {
+    const row = sql.prepare("SELECT json_extract(value,'$.baseUrl') AS baseUrl FROM kv_state WHERE key=? AND json_valid(value)").get(key);
+    const migrated = migratedPhuketBaseUrl(row?.baseUrl);
+    if (migrated !== undefined) sql.prepare("UPDATE kv_state SET value=json_set(value,'$.baseUrl',?) WHERE key=?").run(migrated, key);
+  }
 }
 function migrateClientState(sql: DatabaseSync) {
   sql.exec(`UPDATE providers SET isCurrent=0 WHERE appType='claude-desktop' AND isCurrent=1
@@ -149,6 +153,7 @@ export class SwitchDb {
     if (key === 'proxySettings') return { ...defaults.proxySettings, ...stored };
     if (key === 'settings') return { ...defaults.settings, ...stored };
     if (key === 'imagePrompt') return { ...defaults.imagePrompt, ...stored, targets: { ...defaults.imagePrompt.targets, ...stored.targets } };
+    if (key === 'aiAssistant') return { ...defaults.aiAssistant, ...stored };
     return key === 'proxyTakeover' ? { ...defaults.proxyTakeover, ...stored } : stored;
   }
   setState<K extends keyof State>(key: K, value: State[K]) { this.sql.prepare('UPDATE kv_state SET value=? WHERE key=?').run(JSON.stringify(value), key); }
