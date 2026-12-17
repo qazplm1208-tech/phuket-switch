@@ -6,6 +6,7 @@ import { api } from '../api/client';
 import { useResource } from '../lib/resource';
 import { useStudio } from '../lib/studio';
 import ClientOverview, { liveState, providerModel } from '../components/ClientOverview';
+import CodexContextBar from '../components/CodexContextBar';
 import ProviderCard from '../components/ProviderCard';
 import ProviderFormModal from '../components/ProviderFormModal';
 import { Badge, Btn, Empty, Notice, Section, Skeleton } from '../components/ui';
@@ -54,6 +55,7 @@ export default function SwitchHub() {
     </section>
     {live?.warnings.map((w, i) => <Notice key={i}>{w}</Notice>)}
     {s.overview.error && <Notice retry={s.overview.reload}>{s.overview.error}</Notice>}
+    {a === 'codex' && <CodexContextBar compact />}
     <section className="hub-section">
       <Section title={`${appName[a]} 供应商`} count={count} actions={<>
         <Btn icon={FolderInput} onClick={() => s.navigate('/groups')}>从分组添加</Btn>

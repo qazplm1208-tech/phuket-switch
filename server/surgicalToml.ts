@@ -58,10 +58,15 @@ function insertion(text: string, at: number, lines: string): Edit {
   const nl = eol(text);
   return { start: at, end: at, text: (at && !/[\n\uFEFF]/.test(text[at - 1]) ? nl : '') + lines + nl };
 }
-export function updateTomlFields(text: string, table: string[], fields: Record<string, string | boolean>): string {
+export function updateTomlFields(text: string, table: string[], fields: Record<string, string | number | boolean | null>): string {
   const all = spans(text), edits: Edit[] = [], add: string[] = [];
   for (const [key, val] of Object.entries(fields)) {
     const path = [...table, key], found = all.find(s => !s.header && same(s.path, path));
+    if (val === null) {
+      if (found) edits.push({ start: found.start, end: found.end, text: '' });
+      continue;
+    }
+    if (typeof val === 'number' && !Number.isFinite(val)) throw conflict('Invalid numeric TOML value.');
     const literal = typeof val === 'string' ? JSON.stringify(val) : String(val);
     if (found) edits.push({ start: found.value, end: found.valueEnd, text: literal });
     else add.push(`${quoteKey(key)} = ${literal}`);
@@ -96,6 +101,8 @@ export function redactToml(text: string) {
   for (const s of spans(text)) {
     if (s.header) continue;
     const value = text.slice(s.value, s.valueEnd);
+    const key = s.path.at(-1) ?? '';
+    if ((key === 'model_context_window' || key === 'model_auto_compact_token_limit') && /^\d+$/.test(value.trim())) continue;
     // Inline tables may contain arbitrary credentials, so mask the entire value.
     if (s.path.some(secretField) || /[{}]/.test(value) || /(?:token|secret|api.key|password|bearer)/i.test(value)) edits.push({ start: s.value, end: s.valueEnd, text: '"[REDACTED]"' });
   }

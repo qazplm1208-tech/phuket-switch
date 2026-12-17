@@ -56,13 +56,14 @@ function mergeInputModalities(slug: string, existing: string[]) {
   if (isExtendedReasoningModel(slug) && !merged.includes('audio')) merged.push('audio');
   return merged;
 }
+const defaultContextWindow = (slug: string) => /^gpt-6\.3(?:-|$)/i.test(slug) ? 1050000 : 272000;
 const catalogEntry = (slug: string, priority: number, opts: CatalogEntryOptions = {}): CatalogEntry => ({
   slug, display_name: slug, description: slug, priority, visibility: 'list', supported_in_api: true, shell_type: 'shell_command',
   default_reasoning_level: 'high', supported_reasoning_levels: reasoningLevels(slug), base_instructions: baseInstructions,
   supports_reasoning_summaries: true, default_reasoning_summary: 'none', support_verbosity: false,
   truncation_policy: { mode: 'bytes', limit: 10000 }, supports_parallel_tool_calls: false, experimental_supported_tools: [],
-  input_modalities: opts.inputModalities ?? (isExtendedReasoningModel(slug) ? ['text', 'image', 'audio'] : ['text', 'image']), context_window: opts.contextWindow ?? 272000,
-  max_context_window: opts.contextWindow ?? 272000, effective_context_window_percent: 95,
+  input_modalities: opts.inputModalities ?? (isExtendedReasoningModel(slug) ? ['text', 'image', 'audio'] : ['text', 'image']), context_window: opts.contextWindow ?? defaultContextWindow(slug),
+  max_context_window: opts.contextWindow ?? defaultContextWindow(slug), effective_context_window_percent: 95,
   supports_image_detail_original: false, supports_search_tool: false, additional_speed_tiers: [], service_tiers: [],
   availability_nux: null, upgrade: null,
 });
@@ -95,6 +96,8 @@ function normalizeCatalogEntry(entry: unknown, index: number, priority?: number)
     input_modalities: mergeInputModalities(slug, stringArray(source.input_modalities, fallback.input_modalities)), context_window: finiteNumber(source.context_window, fallback.context_window),
     max_context_window: finiteNumber(source.max_context_window, source.context_window && typeof source.context_window === 'number' ? source.context_window : fallback.max_context_window),
     effective_context_window_percent: finiteNumber(source.effective_context_window_percent, fallback.effective_context_window_percent),
+    ...(typeof source.auto_compact_token_limit === 'number' && Number.isFinite(source.auto_compact_token_limit) && source.auto_compact_token_limit > 0
+      ? { auto_compact_token_limit: Math.trunc(source.auto_compact_token_limit) } : {}),
     supports_image_detail_original: typeof source.supports_image_detail_original === 'boolean' ? source.supports_image_detail_original : fallback.supports_image_detail_original,
     supports_search_tool: typeof source.supports_search_tool === 'boolean' ? source.supports_search_tool : fallback.supports_search_tool,
     additional_speed_tiers: stringArray(source.additional_speed_tiers, fallback.additional_speed_tiers), service_tiers: tiers,
@@ -140,9 +143,26 @@ function catalog(provider: Provider, fast: GptFastConfig, routes: ModelRouteRule
   const effectiveFastModels = effectiveSpeedMode(fast) === 'fast' && fast.strategy !== 'tier_only'
     ? nativeSlugs.flatMap(baseModel => Object.hasOwn(fast.fastModelMap, baseModel) ? [fast.fastModelMap[baseModel]] : []) : [];
   const menu = speedMenuModels([...nativeSlugs, ...effectiveFastModels], includeSpeedVariants, ultraFastProvider);
+  const contextOverride = typeof fast.codexContextWindow === 'number' && Number.isFinite(fast.codexContextWindow) ? Math.trunc(fast.codexContextWindow) : null;
+  const compactOverride = typeof fast.codexAutoCompactTokenLimit === 'number' && Number.isFinite(fast.codexAutoCompactTokenLimit) ? Math.trunc(fast.codexAutoCompactTokenLimit) : null;
+  const applyContextOverrides = (entry: CatalogEntry, slug: string) => {
+    if (/image/i.test(slug)) return entry;
+    if (contextOverride !== null) {
+      entry.context_window = contextOverride;
+      entry.max_context_window = Math.max(Number.isFinite(entry.max_context_window) ? entry.max_context_window : 0, contextOverride);
+      if (compactOverride !== null) entry.auto_compact_token_limit = compactOverride;
+      else if (typeof entry.auto_compact_token_limit === 'number' && entry.auto_compact_token_limit >= contextOverride) {
+        entry.auto_compact_token_limit = Math.floor(contextOverride * 0.9);
+      }
+    } else if (compactOverride !== null) {
+      const cap = Math.max(16_000, (Number.isFinite(entry.context_window) ? entry.context_window : 272000) - 1);
+      entry.auto_compact_token_limit = Math.min(compactOverride, cap);
+    }
+    return entry;
+  };
   const models = menu.filter(row => !includeRoutedModels || !routed.has(row.baseModel)).map(({ slug, baseModel, mode }, index) => {
     const priority = index + 1;
-    const entry = normalizeCatalogEntry(metadata.get(baseModel) ?? catalogEntry(baseModel, priority), index, priority);
+    const entry = applyContextOverrides(normalizeCatalogEntry(metadata.get(baseModel) ?? catalogEntry(baseModel, priority), index, priority), baseModel);
     if (/^(?:gpt-(?!image-)|codex(?:-|$)|o[1-9](?:-|$))/i.test(baseModel)) Object.assign(entry, nativeSpeedTiers);
     if (!mode) return entry;
     return { ...entry, slug, visibility: 'list', supported_in_api: true,
@@ -155,6 +175,7 @@ function catalog(provider: Provider, fast: GptFastConfig, routes: ModelRouteRule
     entry.visibility = 'list'; entry.supported_in_api = true;
     if (!Number.isFinite(entry.context_window) || entry.context_window < 200000) entry.context_window = 200000;
     if (!Number.isFinite(entry.max_context_window) || entry.max_context_window < entry.context_window) entry.max_context_window = entry.context_window;
+    applyContextOverrides(entry, slug);
     models.push(entry);
   }
   const base = documents[0] ?? { version: 4 };
@@ -315,7 +336,11 @@ export function providerPlan(p: Provider, fast: GptFastConfig, proxyRoot?: strin
   const model = proxyRoot && fast.catalogSpeedVariants !== false ? selected : parseVirtualSpeedModel(selected).baseModel;
   const headers = Object.fromEntries(Object.entries(own(customCodexProvider(existing).http_headers))
     .filter(([name, value]) => name.toLowerCase() !== CODEX_IMAGE_ACTOR_HEADER && typeof value === 'string'));
-  let top = updateTomlFields(current, [], { service_tier: codexConfigTier(fast), model_provider: 'custom', model, model_catalog_json: 'phuket-switch-model-catalog.json' });
+  let top = updateTomlFields(current, [], {
+    service_tier: codexConfigTier(fast), model_provider: 'custom', model, model_catalog_json: 'phuket-switch-model-catalog.json',
+    model_context_window: typeof fast.codexContextWindow === 'number' && Number.isFinite(fast.codexContextWindow) ? Math.trunc(fast.codexContextWindow) : null,
+    model_auto_compact_token_limit: typeof fast.codexAutoCompactTokenLimit === 'number' && Number.isFinite(fast.codexAutoCompactTokenLimit) ? Math.trunc(fast.codexAutoCompactTokenLimit) : null,
+  });
   if (codexNativeImage) {
     top = updateTomlFields(top, ['features'], { image_generation: true });
     headers[CODEX_IMAGE_ACTOR_HEADER] = CODEX_IMAGE_ACTOR_TOKEN;
@@ -349,7 +374,7 @@ export function applyProvider(db: SwitchDb, p: Provider, options: { fast?: GptFa
 function redactJson(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(redactJson);
   if (!isRecord(value)) return value;
-  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, secretField(k) || /headers/i.test(k) ? '[REDACTED]' : redactJson(v)]));
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, (k === 'auto_compact_token_limit' && typeof v === 'number') ? v : secretField(k) || /headers/i.test(k) ? '[REDACTED]' : redactJson(v)]));
 }
 export function previewProviderDiff(db: SwitchDb, p: Provider, proxyRoot?: string): ConfigDiffPreview {
   const plan = planForProvider(db, p, p.codexFastConfig ?? db.state('fastMode'), proxyRoot);

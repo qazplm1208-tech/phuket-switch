@@ -37,7 +37,7 @@ export const appName: Record<AppType, string> = {
   'gpt-native': 'GPT Native',
   'claude-desktop': 'Claude Desktop',
   gemini: 'Gemini CLI',
-  antigravity: 'Antigravity',
+  antigravity: 'Antigravity CLI',
   'deepseek-harness': 'DeepSeek Harness',
 };
 export const isClaude = (app: AppType) => app === 'claude' || app === 'claude-desktop';

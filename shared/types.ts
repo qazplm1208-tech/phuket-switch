@@ -24,6 +24,10 @@ export interface GptFastConfig {
   respectClientServiceTier?: boolean;
   /** Offer model-menu speed variants only when Codex points at the local proxy. */
   catalogSpeedVariants?: boolean;
+  /** Optional Codex model_context_window override in tokens (null/undefined = model default). */
+  codexContextWindow?: number | null;
+  /** Optional Codex model_auto_compact_token_limit override in tokens (null/undefined = auto/default). */
+  codexAutoCompactTokenLimit?: number | null;
 }
 
 /** Missing entries leave that Claude model selection unchanged. */

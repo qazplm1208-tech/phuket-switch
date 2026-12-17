@@ -15,6 +15,13 @@ export const fast = z.strictObject({
   reasoningEffort: z.enum(['none','low','medium','high','xhigh','max','ultra']).optional(), injectCodexCatalogFast: z.boolean(), fastModelMap: z.record(safeKey, model),
   astraOnlyProviderId: z.string().min(1).max(128).nullable().optional(), routeAstraToOnlyAstra: z.boolean().optional(),
   speedMode: z.enum(['standard','fast','ultrafast']).optional(), ultraFastProviderId: text.nullable().optional(), respectClientServiceTier: z.boolean().optional(), catalogSpeedVariants: z.boolean().optional(),
+  codexContextWindow: z.int().min(32_000).max(2_000_000).nullable().optional(),
+  codexAutoCompactTokenLimit: z.int().min(16_000).max(2_000_000).nullable().optional(),
+}).superRefine((cfg, ctx) => {
+  if (typeof cfg.codexContextWindow === 'number' && typeof cfg.codexAutoCompactTokenLimit === 'number'
+      && cfg.codexAutoCompactTokenLimit >= cfg.codexContextWindow) {
+    ctx.addIssue({ code: 'custom', path: ['codexAutoCompactTokenLimit'], message: '自动压缩阈值必须小于上下文窗口大小。' });
+  }
 });
 const claudeMap = z.strictObject({ defaultModel: model, sonnet: model, haiku: model, opus: model }).partial();
 const provider = z.strictObject({ appType, name: text, protocol, baseUrl: z.string().max(4096).refine(httpBase), apiKey: z.string().min(1).max(16384).regex(/^[\x21-\x7e]+$/).optional(), phuketKeyId: z.int().positive().optional(), autoCreatePhuketKey: z.boolean().optional(), phuketGroupId: z.int().positive().optional(), phuketGroupName: text.optional(), phuketPlatform: text.optional(), rateMultiplier: z.number().nonnegative().optional(), model: model.optional(), claudeModelMap: claudeMap.optional(), codexFastConfig: fast.optional(), availableModels: z.array(model).max(4096).optional(), inFailoverQueue: z.boolean().optional(), priority: z.int().optional(), notes: z.string().max(8192).optional() });

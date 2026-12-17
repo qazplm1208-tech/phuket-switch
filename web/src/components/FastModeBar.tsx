@@ -15,6 +15,7 @@ import { useAction, useFeedback } from '../lib/feedback';
 import { messageOf, useResource } from '../lib/resource';
 import { useStudio } from '../lib/studio';
 import { Badge, Btn, Choices, IconBtn } from './ui';
+import CodexContextBar from './CodexContextBar';
 
 const speeds = [
   ['standard', '标准'],
@@ -154,6 +155,7 @@ export default function FastModeBar() {
     if (await write({ ...cfg, fastModelMap: map })) notify(`已自动填充 ${Object.keys(map).length} 个模型映射`);
   }
   return (
+    <div className="stack">
     <section className="fast-bar card" data-speed={s.fastReady ? mode : undefined} aria-label="Codex 速度设置">
       <div className="fast-row">
         <b>速度</b>
@@ -297,5 +299,7 @@ export default function FastModeBar() {
         </div>
       </div>
     </section>
+    <CodexContextBar />
+    </div>
   );
 }

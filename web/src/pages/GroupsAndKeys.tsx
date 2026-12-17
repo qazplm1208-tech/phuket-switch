@@ -19,7 +19,7 @@ const categories = [
   ['claude', 'Claude'],
   ['gpt', 'GPT'],
   ['gemini', 'Gemini'],
-  ['antigravity', '反重力'],
+  ['antigravity', '反重力 CLI'],
   ['domestic', '国产模型'],
   ['grok', 'Grok'],
   ['image_prompt', '生图适配'],
@@ -86,7 +86,7 @@ function GroupCard({
         {imagePrompt ? (
           <Badge tone="blue">Codex 原生生图 · OpenAI 兼容</Badge>
         ) : (
-          <Badge>{g.adapterCategory === 'antigravity' ? '反重力 · 多协议' : g.adapterCategory === 'gemini' ? (g.supportedAppTypes.includes('antigravity') ? 'Gemini / 反重力' : 'Gemini · 多协议') : g.protocol === 'anthropic-messages' ? 'Anthropic' : 'GPT 原生'}</Badge>
+          <Badge>{g.adapterCategory === 'antigravity' ? '反重力 CLI · 多协议' : g.adapterCategory === 'gemini' ? (g.supportedAppTypes.includes('antigravity') ? 'Gemini / 反重力 CLI' : 'Gemini · 多协议') : g.protocol === 'anthropic-messages' ? 'Anthropic' : 'GPT 原生'}</Badge>
         )}
         {groupApp(g) === 'deepseek-harness' && supportedGroup(g) && <Badge tone="blue">DeepSeek Harness</Badge>}
         {ultraFast && <Badge tone="amber">UltraFast 专属</Badge>}

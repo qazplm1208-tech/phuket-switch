@@ -108,6 +108,9 @@
 .astra-route-strip > strong { font-size: 12px; }
 .astra-route-strip select { width: auto; max-width: min(100%, 20em); }
 .astra-route-strip .codex-menu-note { flex-basis: 100%; }
+.codex-context-fields .context-input { width: 148px; height: 28px; font-size: 12px; }
+.codex-context-fields .codex-menu-note { flex-basis: 100%; }
+.codex-context-error { padding: 0 12px 10px; }
 .codex-menu-enable.btn {
   min-height: 28px;
   height: auto;

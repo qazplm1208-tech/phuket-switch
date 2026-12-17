@@ -148,6 +148,8 @@ export function createManagementApp(webRoot = defaultWebRoot, runtime = createRu
       ...(syncSpeedMenu ? { catalogSpeedVariants: cfg.catalogSpeedVariants, ultraFastProviderId: cfg.ultraFastProviderId } : {}),
       ...(cfg.astraOnlyProviderId !== undefined ? { astraOnlyProviderId: cfg.astraOnlyProviderId } : {}),
       ...(cfg.routeAstraToOnlyAstra !== undefined ? { routeAstraToOnlyAstra: cfg.routeAstraToOnlyAstra } : {}),
+      ...(cfg.codexContextWindow !== undefined ? { codexContextWindow: cfg.codexContextWindow } : {}),
+      ...(cfg.codexAutoCompactTokenLimit !== undefined ? { codexAutoCompactTokenLimit: cfg.codexAutoCompactTokenLimit } : {}),
     };
     if ((Object.keys(fields) as (keyof typeof fields)[]).some(k => fields[k] !== pref[k])) {
       db.updateProvider(current.id, { codexFastConfig: { ...pref, ...fields } });
