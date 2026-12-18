@@ -20,6 +20,7 @@ export const canonicalApp = (app: AppType) => app === 'claude-desktop' ? 'claude
 /** Private local state, not a management response DTO. Older sessions contain only token and account. */
 export interface PhuketSession { token: string; refreshToken?: string; expiresAt?: number; account: PhuketAccount }
 interface State {
+  networkRouting: import('../shared/types.js').NetworkRouteConfig;
   modelRoutes: ModelRouteRule[];
   fastMode: GptFastConfig;
   settings: AppSettings;
@@ -36,6 +37,7 @@ interface State {
   aiAssistant: AssistantConfig & { apiKey: string };
 }
 const defaults: State = {
+  networkRouting: { mode: 'inherit', allowDirect: false, allowProxy: false, proxyId: null },
   modelRoutes: [],
   fastMode: DEFAULT_GPT_FAST_CONFIG,
   settings: { theme: 'system', language: 'zh-CN', backupBeforeSwitch: true, autoCheckUpdates: true, autoSilentUpdate: true, seenTutorialVersion: '', defaultGptFastConfig: DEFAULT_GPT_FAST_CONFIG },

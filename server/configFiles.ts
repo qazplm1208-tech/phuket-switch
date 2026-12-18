@@ -1,3 +1,4 @@
+import { sanitizeImagePrompt, IMAGE_PROMPT_START } from './imagePromptText.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -95,6 +96,24 @@ function snapshot(db: SwitchDb, appType: AppType, reason: string, originals: Ori
   } catch (e) { fs.rmSync(dir, { recursive: true, force: true }); throw e; }
   return id;
 }
+function safePromptBytes(db: SwitchDb, file: string, content: Buffer | null) {
+  if (!content || !content.includes(IMAGE_PROMPT_START)) return content;
+  const f = cliPaths();
+  if (file !== f.codexPrompt && file !== f.claudePrompt) return content;
+  return Buffer.from(sanitizeImagePrompt(content.toString('utf8'), db.state('imagePrompt'), db.state('proxySettings').port));
+}
+
+export function migrateImagePrompts(db: SwitchDb) {
+  const f = cliPaths();
+  const plan: Plan = new Map();
+  for (const file of [f.codexPrompt, f.claudePrompt]) {
+    const original = managedBytes(file);
+    const clean = safePromptBytes(db, file, original);
+    if (original && clean && !original.equals(clean)) plan.set(file, clean);
+  }
+  if (plan.size) commitFiles(db, plan.has(f.codexPrompt) ? 'codex' : 'claude', '更新生图提示词，移除明文凭据', plan);
+}
+
 export function commitFiles(db: SwitchDb, app: AppType, reason: string, plan: Plan, { forceSnapshot = false, createBackup = true } = {}): SystemApplyResult {
   const agy = app === 'antigravity' ? plan.antigravity : undefined;
   const previous = agy ? { bindings: db.state('antigravityModelBindings'), env: readAgyEnv() } : undefined;
@@ -103,7 +122,7 @@ export function commitFiles(db: SwitchDb, app: AppType, reason: string, plan: Pl
   const originals: Original[] = [], changes: Original[] = [];
   for (const [file, value] of plan) {
     checkTarget(file);
-    const content = bytes(file), next = typeof value === 'string' ? Buffer.from(value) : value;
+    const content = bytes(file), next = safePromptBytes(db, file, typeof value === 'string' ? Buffer.from(value) : value);
     const changed = next === null ? content !== null : !content?.equals(next);
     if (changed || forceSnapshot || envChanged) originals.push({ file, content });
     if (changed) changes.push({ file, content: next });
@@ -111,7 +130,7 @@ export function commitFiles(db: SwitchDb, app: AppType, reason: string, plan: Pl
   const previousDownload = plan.directDownload ? { config: db.state('directDownload') } : undefined;
   const downloadChanged = plan.directDownload && JSON.stringify(previousDownload?.config) !== JSON.stringify(plan.directDownload.config);
   if (!originals.length && !downloadChanged && !envChanged) return { ...notApplied(), ...note };
-  const backupId = forceSnapshot || createBackup ? snapshot(db, app, reason, originals, previous, previousDownload) : null;
+  const backupId = forceSnapshot || createBackup ? snapshot(db, app, reason, originals.map(({ file, content }) => ({ file, content: safePromptBytes(db, file, content) })), previous, previousDownload) : null;
   const written = new Set<string>();
   let writingEnv = false;
   try {

@@ -1,3 +1,4 @@
+import { migrateImagePrompts } from './configFiles.js';
 import http from 'node:http';
 import { Socket } from 'node:net';
 import { acceptWebSocket, MAX_WS_MESSAGE, rejectUpgrade, type WebSocketConnection } from './wsCodec.js';
@@ -16,6 +17,7 @@ import { readJson } from './httpClient.js';
 import {
   emptyMediaBridge,
   executeClientVideoCalls,
+  scopedVideoRegistry,
   extractEventErrorDetail,
   hasClientVideoCalls,
   MAX_VIDEO_TOOL_ROUNDS,
@@ -26,7 +28,7 @@ import { StreamMetrics } from './streamMetrics.js';
 import { sseFrames, type Wire } from './translatedSse.js';
 import { responsesToAnthropicResponse, anthropicToResponsesResponse, streamResponsesToAnthropicSse, streamAnthropicToResponsesSse } from './protocolTranslator.js';
 
-import { dshPrefix, geminiRoute, isClaude, isDesktopPath, isDshPath, planInference, providerRetries, recordInferenceLog, retryable } from './proxyRouting.js';
+import { dshPrefix, geminiRoute, isClaude, isDesktopPath, isDshPath, planInference, providerRetries, recordInferenceLog, rejectBackup, retryable } from './proxyRouting.js';
 
 function mediaError(value: unknown): value is Wire {
   return isRecord(value) && (value.type === 'error' || value.type === 'response.failed' || value.status === 'failed' || isRecord(value.error));
@@ -137,6 +139,7 @@ export class ProxyServer {
         if (rebind && old.running) await this.listen();
         const codex = wsChanged && this.db.current('codex');
         if (codex) applyProvider(this.db, codex, { proxyRoot: this.configRoot('codex') });
+        if (rebind) migrateImagePrompts(this.db);
       } catch (e) {
         if (rebind && old.running) await this.close();
         this.db.setState('proxySettings', old.settings);
@@ -193,9 +196,11 @@ export class ProxyServer {
     url: string; body: Wire; headers: Record<string, string>; signal: AbortSignal; res: LocalResponse;
     log: ProxyRequestLog; metrics: StreamMetrics; start: number; firstResponse: Response;
     dsh: boolean; touch: () => void;
+    videoIds: string[];
     retryMedia: ReturnType<typeof mediaRetryHandler>['retry'];
   }): Promise<'done' | 'retry'> {
     const { url, body, headers, signal, touch, res, log, metrics, start, firstResponse, dsh, retryMedia } = ctx;
+    const registry = scopedVideoRegistry(ctx.videoIds, () => this.db.state('proxySettings'));
     let roundBody: Wire = { ...body };
     let accumulatedInput: unknown[] = Array.isArray(body.input) ? body.input.slice() : typeof body.input === 'string' ? [{ role: 'user', content: body.input }] : [];
     for (let round = 0; round < MAX_VIDEO_TOOL_ROUNDS; round++) {
@@ -238,7 +243,7 @@ export class ProxyServer {
           if (hasClientVideoCalls(output)) {
             if (round + 1 >= MAX_VIDEO_TOOL_ROUNDS) throw new ApiError(502, 'UPSTREAM_ERROR', 'Native client video_read loop exceeded maximum rounds.');
             touch();
-            const toolOutputs = await executeClientVideoCalls(output, undefined, signal);
+            const toolOutputs = await executeClientVideoCalls(output, registry, signal);
             touch();
             if (toolOutputs.length) {
               accumulatedInput = accumulatedInput.concat(output, toolOutputs);
@@ -274,7 +279,7 @@ export class ProxyServer {
       if (value.status !== 'failed' && hasClientVideoCalls(output)) {
         if (round + 1 >= MAX_VIDEO_TOOL_ROUNDS) throw new ApiError(502, 'UPSTREAM_ERROR', 'Native client video_read loop exceeded maximum rounds.');
         touch();
-        const toolOutputs = await executeClientVideoCalls(output, undefined, signal);
+        const toolOutputs = await executeClientVideoCalls(output, registry, signal);
         touch();
         if (toolOutputs.length) {
           accumulatedInput = accumulatedInput.concat(output, toolOutputs);
@@ -305,6 +310,7 @@ export class ProxyServer {
     this.count++;
     const disconnected = new AbortController(), idle = createIdleTimeout(settings.requestTimeoutMs);
     const signal = AbortSignal.any([disconnected.signal, idle.signal]);
+    let forwardedTerminal = false;
     const abort = () => { if (!res.writableEnded) disconnected.abort(); };
     res.on('close', abort);
     const metrics = new StreamMetrics(start);
@@ -313,6 +319,8 @@ export class ProxyServer {
       if (!list.length && discovery) { log.statusCode = 200; res.json(modelList(localNames)); return; }
       if (!list.length) throw new ApiError(503, 'NO_PROVIDER', 'No active provider is available for this protocol.');
       for (const [i, p] of list.entries()) {
+        // HTTP 请求没有可供跨供应商展开的本地历史，增量请求必须由客户端补全。
+        if (i > 0 && input.previous_response_id) throw new ApiError(400, 'previous_response_not_found', '当前供应商无法续接，请重新发送完整上下文。');
         const { countTokens, toClaude, translated, baseModel, url, body, headers, retryModel, updateModelLog } = prepare(p, i);
         if (countTokens) {
           log.statusCode = 200; log.effectiveModel = baseModel;
@@ -338,13 +346,14 @@ export class ProxyServer {
           signal.throwIfAborted();
           updateModelLog();
           let upstream: Response;
-          const attempt = retries.watchFirstByte();
+          log.upstreamTransport = 'http';
+          const attempt = retries.watchFirstByte(readOnly);
           try {
             upstream = await adaptiveFetch(url, { method: req.method, headers: attemptHeaders, body: readOnly ? undefined : JSON.stringify(body), signal: attempt.signal, redirect: 'error' })
               .finally(attempt.clear);
           } catch (err) {
             // An accepted POST that later drops the connection is not safe to replay.
-            if (!signal.aborted && !res.headersSent && retries.available && (attempt.timedOut || readOnly || isPreDeliveryNetworkError(err))) {
+            if (!signal.aborted && !res.headersSent && retries.available && (readOnly || isPreDeliveryNetworkError(err))) {
               if (hasFailover) break;
               await retries.wait(); continue;
             }
@@ -352,6 +361,11 @@ export class ProxyServer {
             throw new ApiError(502, 'UPSTREAM_ERROR', 'Unable to reach the provider.');
           }
           idle.touch();
+          if (i > 0 && !res.headersSent && rejectBackup(this.db, p, model, upstream.status)) {
+            await upstream.body?.cancel();
+            if (hasFailover) break;
+            throw new ApiError(503, 'NO_HEALTHY_PROVIDER', '主供应商暂不可用，备用供应商拒绝了请求。请检查备用分组和密钥。');
+          }
           if (!res.headersSent && retryModel && body.model !== retryModel && [502, 503].includes(upstream.status)) {
             await upstream.body?.cancel(); body.model = retryModel; log.fastFallback = true; continue;
           }
@@ -363,7 +377,7 @@ export class ProxyServer {
           if (bridge.hasClientVideo) {
             const outcome = await this.forwardClientVideoHttp({
               url, body, headers: attemptHeaders, signal, touch: idle.touch, res, log, metrics, start,
-              firstResponse: upstream, dsh, retryMedia,
+              firstResponse: upstream, dsh, retryMedia, videoIds: bridge.videoIds,
             });
             if (outcome === 'done') return;
             continue;
@@ -485,15 +499,27 @@ export class ProxyServer {
               idle.touch();
               metrics.firstByteMs ??= elapsed(start);
               if (isSse) metrics.push(value); else if ((size += value.length) <= 256 * 1024) json.push(value);
-              if (!res.write(value)) await once(res, 'drain', { signal });
+              const accepted = res.write(value);
+              if (isSse && metrics.terminal) forwardedTerminal = true;
+              if (!accepted) await once(res, 'drain', { signal });
             }
           } finally { reader.releaseLock(); }
           if (isSse) metrics.finish(); else if (size && size <= 256 * 1024) try { metrics.observe(JSON.parse(Buffer.concat(json).toString('utf8'))); } catch { /* opaque upstream payload */ }
+          if (!upstream.ok) {
+            let code = '';
+            try {
+              const info = JSON.parse(Buffer.concat(json).toString('utf8'));
+              const raw = info?.error?.code ?? info?.code;
+              if (typeof raw === 'string' && /^[a-z][a-z0-9_]{1,63}$/i.test(raw)) code = ' · ' + raw;
+            } catch { /* 非结构化错误不写入日志 */ }
+            log.error = `上游 HTTP ${upstream.status}${code}`;
+          }
           res.end(); return;
         }
       }
       throw new ApiError(502, 'UPSTREAM_ERROR', 'No provider could complete this request.');
     } catch (e) {
+      if (forwardedTerminal && disconnected.signal.aborted) return;
       const err = disconnected.signal.aborted ? new ApiError(499, 'CLIENT_CLOSED', 'Client disconnected.') : idle.timedOut ? new ApiError(504, 'TIMEOUT', 'Provider request timed out.') : e instanceof ApiError ? e : new ApiError(502, 'UPSTREAM_ERROR', 'Provider stream failed.');
       log.error = err.message; log.statusCode = err.status; disconnected.abort();
       if (!res.headersSent && !res.destroyed) {
@@ -502,6 +528,10 @@ export class ProxyServer {
     } finally {
       idle.clear();
       res.off('close', abort);
+      if (responses && !log.translatedFrom && log.statusCode >= 200 && log.statusCode < 300 &&
+          /text\/event-stream/i.test(String(res.getHeader('content-type'))) && !metrics.terminal) {
+        log.statusCode = 502; log.outcome = 'truncated'; log.error = '上游响应流提前结束，未收到完成事件。';
+      }
       if (settings.logRequests) recordInferenceLog(this.db, log, all, metrics, start);
     }
   }

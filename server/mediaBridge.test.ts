@@ -17,6 +17,7 @@ import {
   clearMediaBridgeCaches,
   computeFrameTimestamps,
   executeClientVideoCalls,
+  scopedVideoRegistry,
   extractLocalMediaPaths,
   findMediaBinary,
   getVideoRegistry,
@@ -125,7 +126,7 @@ beforeEach(async () => {
   await startServer(probe);
   proxyPort = (probe.address() as AddressInfo).port;
   await stopServer(probe);
-  await proxy.updateSettings({ ...DEFAULT_PROXY_SETTINGS, port: proxyPort, requestTimeoutMs: 15_000 });
+  await proxy.updateSettings({ ...DEFAULT_PROXY_SETTINGS, mediaAllowedRoots: [root], port: proxyPort, requestTimeoutMs: 15_000 });
   base = (await proxy.start()).baseUrl!;
 });
 
@@ -181,7 +182,7 @@ test('extractLocalMediaPaths handles Codex headings, file:// URIs, spaces, TypeS
 });
 
 test('isMediaBridgeEligible activates only for OpenAI GPT/Astra/Codex models on openai-responses', () => {
-  const settings: ProxySettings = { ...DEFAULT_PROXY_SETTINGS, mediaBridgeEnabled: true };
+  const settings: ProxySettings = { ...DEFAULT_PROXY_SETTINGS, mediaAllowedRoots: [root], mediaBridgeEnabled: true };
   const p = makeProvider('http://127.0.0.1:9/v1');
   for (const ok of ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-5.4-codex', 'codex-mini', 'o3']) {
     assert.equal(isMediaBridgeEligible(p, ok, settings), true, ok);
@@ -199,7 +200,7 @@ test('prepareMediaBridge handles native audio fast-path, PCM format, FLAC transc
   fs.mkdirSync(dir, { recursive: true });
   const f = generateFixtures(dir);
   const p = makeProvider('http://127.0.0.1:9/v1');
-  const settings: ProxySettings = { ...DEFAULT_PROXY_SETTINGS, mediaBridgeEnabled: true, videoBridgeMode: 'client' };
+  const settings: ProxySettings = { ...DEFAULT_PROXY_SETTINGS, mediaAllowedRoots: [root], mediaBridgeEnabled: true, videoBridgeMode: 'client' };
 
   // Boilerplate and native input_audio items must be untouched
   const passthroughInput = [
@@ -221,6 +222,15 @@ test('prepareMediaBridge handles native audio fast-path, PCM format, FLAC transc
       content: `Listen to:\n## a: ${f.wav}\n## b: ${f.pcm}\n## c: ${f.flac}\n## d: ${f.webmAudio}`,
     }],
   };
+  const blocked = structuredClone(audioBody);
+  const denied = await prepareMediaBridge({body: blocked, provider: p, model: 'gpt-6.3-astra', settings: DEFAULT_PROXY_SETTINGS});
+  assert.equal(denied.modified, false);
+  assert.deepEqual(blocked, audioBody);
+  const history = { input: [...audioBody.input, {role:'assistant',content:'ok'}, {role:'user',content:'new'}] };
+  assert.equal((await prepareMediaBridge({body: history, provider:p, model:'gpt-6.3-astra',settings})).modified, false);
+  const attachment = {input: '# Files mentioned by the user:\n## sample.wav: ' + f.wav};
+  await assert.rejects(prepareMediaBridge({body:attachment,provider:p,model:'gpt-6.3-astra',settings: DEFAULT_PROXY_SETTINGS}),
+    (e: any) => e.code === 'MEDIA_NOT_AUTHORIZED');
   const audioRes = await prepareMediaBridge({ body: audioBody, provider: p, model: 'gpt-6.3-astra', settings });
   assert.equal(audioRes.modified, true);
   assert.equal(audioRes.hasAudio, true);
@@ -263,7 +273,7 @@ test('video rejection replaces only native video with timestamped JPEGs and cach
   const { mp4 } = generateFixtures(root);
   const provider = makeProvider('http://127.0.0.1:9/v1');
   const model = 'gpt-6.3-astra';
-  const options = { provider, model, settings: DEFAULT_PROXY_SETTINGS };
+  const options = { provider, model, settings: { ...DEFAULT_PROXY_SETTINGS, mediaAllowedRoots: [root] } };
   const body: Wire = { model, tools: [{ type: 'web_search' }], input: [{ role: 'user', content: `Watch "${mp4}"` }] };
   const nextBody = structuredClone(body);
   const bridge = await prepareMediaBridge({ ...options, body });
@@ -308,7 +318,7 @@ test('audio rejection replaces input_audio with local path and ffprobe metadata,
   const { wav } = generateFixtures(root);
   const provider = makeProvider('http://127.0.0.1:9/v1');
   const model = 'gpt-6.3-astra';
-  const options = { provider, model, settings: DEFAULT_PROXY_SETTINGS };
+  const options = { provider, model, settings: { ...DEFAULT_PROXY_SETTINGS, mediaAllowedRoots: [root] } };
   const body: Wire = { model, input: [{ role: 'user', content: `Hear "${wav}"` }] };
   const nextBody = structuredClone(body);
   const bridge = await prepareMediaBridge({ ...options, body });
@@ -344,7 +354,7 @@ test('server video upload 404 downgrades to client video_read and still allows i
   const provider = makeProvider(addr(mock) + '/v1');
   const model = 'gpt-6.3-astra';
   const body: Wire = { model, input: [{ role: 'user', content: `Watch "${mp4}"` }] };
-  const settings: ProxySettings = { ...DEFAULT_PROXY_SETTINGS, videoBridgeMode: 'server' };
+  const settings: ProxySettings = { ...DEFAULT_PROXY_SETTINGS, mediaAllowedRoots: [root], videoBridgeMode: 'server' };
   const bridge = await prepareMediaBridge({ body, provider, model, settings });
   assert.deepEqual(uploads, ['POST /v1/files']);
   assert.equal(bridge.hasServerVideo, false);
@@ -365,7 +375,7 @@ test('executeClientVideoCalls enforces crop-before-scale, strictly increasing ti
   fs.mkdirSync(dir, { recursive: true });
   const f = generateFixtures(dir);
   const p = makeProvider('http://127.0.0.1:9/v1');
-  const settings: ProxySettings = { ...DEFAULT_PROXY_SETTINGS, videoBridgeMode: 'client' };
+  const settings: ProxySettings = { ...DEFAULT_PROXY_SETTINGS, mediaAllowedRoots: [root], videoBridgeMode: 'client' };
 
   // Filter order verification
   const filterRes = buildVideoFrameFilters({ x: 10, y: 12, width: 80, height: 60 }, { width: 40, height: 30 }, { duration_seconds: 2, width: 160, height: 120, has_audio: true, source_fps: 10 });
@@ -384,6 +394,10 @@ test('executeClientVideoCalls enforces crop-before-scale, strictly increasing ti
   const res = await prepareMediaBridge({ body, provider: p, model: 'gpt-6.3-astra', settings });
   assert.equal(res.videoIds.length, 2);
   const [vidWithAudio, vidSilent] = res.videoIds;
+  const scoped = scopedVideoRegistry([vidWithAudio], () => settings);
+  assert.equal(scoped.get(vidWithAudio)?.videoId, vidWithAudio);
+  assert.equal(scoped.get(vidSilent), undefined);
+  assert.equal(scopedVideoRegistry([vidWithAudio], () => DEFAULT_PROXY_SETTINGS).get(vidWithAudio), undefined);
 
   // Deterministic video_id on repeat
   const body2: Wire = { model: 'gpt-6.3-astra', input: [{ role: 'user', content: `## v1: ${f.mp4}` }] };

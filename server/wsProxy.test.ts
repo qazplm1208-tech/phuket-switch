@@ -37,7 +37,7 @@ beforeEach(async () => {
   process.env.PHUKET_SWITCH_HOME = path.join(root, 'db'); process.env.PHUKET_SWITCH_USER_HOME = path.join(root, 'home');
   db = new SwitchDb(); proxy = new ProxyServer(db);
   const probe = http.createServer(); await start(probe); const port = (probe.address() as AddressInfo).port; await stop(probe);
-  await proxy.updateSettings({ ...DEFAULT_PROXY_SETTINGS, port, requestTimeoutMs: 3000 }); base = (await proxy.start()).baseUrl!;
+  await proxy.updateSettings({ ...DEFAULT_PROXY_SETTINGS, mediaAllowedRoots: [root], port, requestTimeoutMs: 3000 }); base = (await proxy.start()).baseUrl!;
 });
 afterEach(async () => {
   try { await proxy.stop(); await Promise.all(servers.map(stop)); db.close(); assert.deepEqual(failures, []); }
@@ -181,9 +181,14 @@ test('prewarm history is FIFO bounded and explicit overrides win on translated M
   assert.equal(u.posts.length, 0); assert.equal(proxy.getStatus().requestCount, 0);
   for (const [i, id] of ids.slice(0, 3).entries()) {
     const out = await turn(ws, { previous_response_id: id, input: 'next', ...(i === 2 ? { instructions: 'new', tools: [] } : {}) });
+    if (i === 0) {
+      assert.equal(out.at(-1)?.error.code, 'previous_response_not_found');
+      assert.equal(u.posts.length, 0);
+      continue;
+    }
     assert.equal(out.at(-1)?.type, 'response.completed');
-    const { messages, system, tools, previous_response_id } = u.posts[i].body;
-    assert.deepEqual(messages[0].content.map((part: Wire) => part.text), i ? [`warm${i}`, 'next'] : ['next']);
+    const { messages, system, tools, previous_response_id } = u.posts[i - 1].body;
+    assert.deepEqual(messages[0].content.map((part: Wire) => part.text), [`warm${i}`, 'next']);
     assert.deepEqual(system, i === 2 ? [{ type: 'text', text: 'new', cache_control: { type: 'ephemeral' } }] : i === 1 ? [{ type: 'text', text: 'context', cache_control: { type: 'ephemeral' } }] : undefined);
     assert.equal(tools?.[0]?.name, i === 1 ? 'lookup' : undefined); assert.equal(previous_response_id, undefined);
   }
@@ -195,12 +200,13 @@ test('Fast, UltraFast and Only astra share HTTP routing/rewrite; a provider swit
   const ws = await connect();
   await turn(ws, { model: `${model}--fast`, service_tier: 'default' }); await turn(ws, { model: `${model}--ultrafast`, previous_response_id: 'resp_ws_1' });
   await turn(ws, { model: 'gpt-6.2-astra', service_tier: 'default', previous_response_id: 'resp_ws_2' });
-  await turn(ws, { model: 'gpt-6.2-astra', previous_response_id: 'resp_ws_1' });
+  const lost = await turn(ws, { model: 'gpt-6.2-astra', previous_response_id: 'resp_ws_1' });
+  assert.equal(lost[0].error.code, 'previous_response_not_found');
   await turn(ws, { service_tier: 'priority', previous_response_id: 'resp_ws_3' });
   db.setState('fastMode', { ...db.state('fastMode'), routeAstraToOnlyAstra: true, respectClientServiceTier: true });
   await turn(ws, { service_tier: 'default' });
   assert.deepEqual(u.upgrades.map(r => r.headers.authorization), [normal,ultra,astra,normal].map(p => auth(p.apiKey)));
-  assert.deepEqual(u.frames.map(f => [f.model, f.service_tier]), [[model,'priority'],[model,'ultrafast'],['gpt-6.2-astra','priority'],['gpt-6.2-astra','priority'],[model,'priority'],[model,'default']]);
+  assert.deepEqual(u.frames.map(f => [f.model, f.service_tier]), [[model,'priority'],[model,'ultrafast'],['gpt-6.2-astra','priority'],[model,'priority'],[model,'default']]);
   assert.ok(u.frames.every(f => !Object.hasOwn(f, 'previous_response_id'))); assert.deepEqual(u.peers.map(w => w.isOpen), [false,false,false,true]);
   const routed = add(u.baseUrl, { appType: 'gpt-native', model: 'routed-model' }, false);
   db.setState('modelRoutes', [{ id: 'alias', enabled: true, sourceClient: 'codex', sourceModel: 'alias', targetProviderId: routed.id, targetModel: 'exact-target' }]);
@@ -208,30 +214,42 @@ test('Fast, UltraFast and Only astra share HTTP routing/rewrite; a provider swit
   assert.equal(u.upgrades.at(-1)!.headers.authorization, auth(routed.apiKey)); assert.equal(u.frames.at(-1)!.model, 'exact-target'); assert.equal(u.frames.at(-1)!.previous_response_id, undefined);
 });
 
-for (const mode of ['404','426','early close'] as const) test(`${mode}: falls back to HTTP SSE before delivery and remembers the provider for this session`, async () => {
-  const u = await upstream(mode === 'early close' ? { frame: async ws => { await ws.close(1011, 'upstream unavailable'); } } : { reject: Number(mode) });
+for (const mode of ['404','426'] as const) test(`${mode}: falls back to HTTP SSE before delivery and remembers the provider for this session`, async () => {
+  const u = await upstream({ reject: Number(mode) });
   const p = add(u.baseUrl); const ws = await connect('/v1/responses/?a=1', { 'session-id': 'test-session', 'x-codex-local': 'not-for-upstream' });
   for (const i of [1,2]) assert.deepEqual(await turn(ws), events(`resp_http_${i}`));
-  assert.equal(u.upgrades.length, 1); assert.equal(u.frames.length, mode === 'early close' ? 1 : 0); assert.equal(u.posts.length, 2);
+  assert.equal(u.upgrades.length, 1); assert.equal(u.frames.length, 0); assert.equal(u.posts.length, 2);
   for (const call of u.posts) {
     assert.equal(call.url, '/v1/responses?a=1'); assert.equal(call.headers.authorization, auth(p.apiKey));
     assert.equal(call.headers.accept, 'text/event-stream'); assert.equal(call.headers['x-codex-local'], undefined); assert.equal(call.headers['session-id'], 'test-session');
     assert.equal(call.body.stream, true); assert.deepEqual(call.body.input, input); assert.equal(call.body.type, undefined); assert.equal(call.body.generate, undefined);
   }
-  assert.deepEqual(db.logs().items.map(l => [l.transport, l.statusCode]), [['websocket',200],['websocket',200]]);
+  assert.deepEqual(db.logs().items.map(l => [l.transport, l.upstreamTransport, l.statusCode]), [['websocket','http',200],['websocket','http',200]]);
 });
 
-test('a reused WS closing before its first event reconnects once before considering HTTP', async () => {
+test('上游收到推理请求后静默断开，不盲目重发或改走 HTTP', async () => {
   const u = await upstream({ frame: async (ws, _frame, n) => {
     if (n === 2) return ws.close(1011);
     await ws.sendText(encode(end(`resp_${n}`)));
   } });
   add(u.baseUrl); const ws = await connect();
   assert.deepEqual(await turn(ws), [end('resp_1')]);
-  assert.deepEqual(await turn(ws, { previous_response_id: 'resp_1' }), [end('resp_3')]);
-  assert.equal(u.upgrades.length, 2); assert.equal(u.posts.length, 0);
-  assert.deepEqual(u.frames[2], u.frames[1]); assert.equal(u.frames[2].previous_response_id, 'resp_1');
-  assert.equal(db.logs().items[0].retryCount, 1);
+  const failure = await turn(ws, { previous_response_id: 'resp_1' });
+  assert.equal(failure.at(-1)?.status, 502);
+  assert.equal(u.upgrades.length, 1); assert.equal(u.posts.length, 0);
+  assert.equal(u.frames.length, 2);
+  assert.equal(db.logs().items[0].retryCount, undefined);
+});
+
+test('上游 1013 无可用账号且未回事件时允许同供应商退至 HTTP', async () => {
+  const u = await upstream({frame: async ws => ws.close(1013, 'no available account')});
+  add(u.baseUrl);
+  const client = await connect();
+  assert.deepEqual(await turn(client), events('resp_http_1'));
+  assert.equal(u.frames.length, 1);
+  assert.equal(u.posts.length, 1);
+  const log = db.logs().items[0];
+  assert.deepEqual([log.upstreamTransport, log.retryCount], ['http', 1]);
 });
 
 test('a reconnected WS missing the previous response gets full input once without exposing response.failed', async () => {
@@ -239,19 +257,20 @@ test('a reconnected WS missing the previous response gets full input once withou
   const u = await upstream({ frame: async (ws, _frame, n) => {
     if (n === 1) {
       await ws.sendText(encode({ type: 'response.output_item.done', item }));
-      return ws.sendText(encode(end('prior')));
+      await ws.sendText(encode(end('prior')));
+      return ws.close(1000);
     }
-    if (n === 2) return ws.close(1011);
-    if (n === 3) return ws.sendText(encode({ type: 'response.failed', response: { error: { status: 400, code: 'previous_response_not_found' } } }));
+    if (n === 2) return ws.sendText(encode({ type: 'response.failed', response: { error: { status: 400, code: 'previous_response_not_found' } } }));
     await ws.sendText(encode(end()));
   } });
   add(u.baseUrl); const ws = await connect();
   await turn(ws, { store: false });
+  await delay(60);
   assert.deepEqual(await turn(ws, { previous_response_id: 'prior', input: 'again' }), [end()]);
-  assert.equal(u.frames.length, 4); assert.equal(u.posts.length, 0);
-  assert.equal(u.frames[2].previous_response_id, 'prior'); assert.equal(u.frames[3].previous_response_id, undefined);
-  assert.deepEqual(u.frames[3].input, [...input, item, { role: 'user', content: 'again' }]);
-  assert.equal(db.logs().items[0].retryCount, 2);
+  assert.equal(u.frames.length, 3); assert.equal(u.posts.length, 0);
+  assert.equal(u.frames[1].previous_response_id, 'prior'); assert.equal(u.frames[2].previous_response_id, undefined);
+  assert.deepEqual(u.frames[2].input, [...input, item, { role: 'user', content: 'again' }]);
+  assert.equal(db.logs().items[0].retryCount, 1);
 });
 
 const unsupportedPrevious = { code: 'invalid_request_error', message: 'previous_response_id requires an OpenAI API-key account for HTTP requests' };
@@ -269,19 +288,54 @@ test('HTTP fallback expands cached input after rejection and requests a full res
   assert.deepEqual(u.posts[2].body.input, [...input, item, { role: 'user', content: 'follow up' }]);
   assert.equal(db.logs().items[0].retryCount, 1); assert.equal(db.logs().items[0].statusCode, 200);
   const missing = await turn(ws, { previous_response_id: 'not_cached' });
-  assert.deepEqual(missing, [{ type: 'error', status: 400, error: { code: 'previous_response_not_found', message: 'Upstream HTTP fallback does not support previous_response_id; resend full input.' } }]);
+  assert.deepEqual(missing, [{ type: 'error', status: 400, error: { code: 'previous_response_not_found', message: '无法续接上轮响应，请使用完整上下文重新发送。' } }]);
   assert.equal(u.upgrades.length, 1); assert.equal(u.posts.length, 4);
 });
 
-test('transient HTTP fallback can restore WS when a first SSE error rejects previous_response_id', async () => {
-  const u = await upstream({
-    frame: async (ws, _frame, n) => n === 1 ? ws.close(1011) : ws.sendText(encode(end())),
-    post: (_call, res) => res.writeHead(200, { 'content-type': 'text/event-stream' }).end(sse({ type: 'error', status: 400, error: unsupportedPrevious })),
-  });
+test('WS 的会话失效报错仅用已知完整历史补发一次，未知历史请求客户端重发', async () => {
+  const u = await upstream({ frame: async (ws, frame, n) => {
+    const event = frame.previous_response_id
+      ? { type: 'error', status: 400, error: { message: 'previous_response_id is not available for this user' } }
+      : end('r' + n);
+    await ws.sendText(encode(event));
+  } });
   add(u.baseUrl); const ws = await connect();
-  assert.deepEqual(await turn(ws, { previous_response_id: 'uncached' }), [end()]);
-  assert.equal(u.upgrades.length, 2); assert.equal(u.posts.length, 1); assert.equal(u.frames[1].previous_response_id, 'uncached');
-  assert.equal(db.logs().items[0].retryCount, 1);
+  await turn(ws, { store: false });
+  assert.deepEqual(await turn(ws, { previous_response_id: 'r1', input: 'next' }), [end('r3')]);
+  assert.deepEqual(u.frames[2].input, [...input, { role:'user', content: 'next' }]);
+  assert.equal(u.frames[2].previous_response_id, undefined);
+  assert.equal((await turn(ws, { previous_response_id: 'unknown' }))[0].error.code, 'previous_response_not_found');
+  assert.equal(u.frames.length, 4);
+});
+
+test('WS 换组和故障转移必须带上完整历史，不能转发旧账号路由头或私有响应项', async () => {
+  const first = await upstream({frame: async (ws, _, n) => {
+    if (n === 1) return ws.sendText(encode({type:'response.completed',response:{...end('a').response,output:[
+      {type:'reasoning', encrypted_content:'private'}, {role:'assistant',content:'answer',id:'old'}
+    ]}}));
+    await ws.sendText(encode({type:'error',status:503,error:{message:'busy'}}));
+  }});
+  const second = await upstream();
+  add(first.baseUrl);
+  add(second.baseUrl,{inFailoverQueue:true},false);
+  const ws = await connect('/v1/responses',{'x-codex-turn-state':'old-state','x-codex-routing-hint':'old-hint'});
+  await turn(ws, {store:false});
+  await turn(ws,{store:false,previous_response_id:'a',input:'next'});
+  assert.deepEqual(second.frames[0].input,[...input,{role:'assistant',content:'answer'},{role:'user',content:'next'}]);
+  assert.equal(second.frames[0].previous_response_id,undefined);
+  assert.equal(second.upgrades[0].headers['x-codex-turn-state'],undefined);
+  assert.equal(second.upgrades[0].headers['x-codex-routing-hint'],undefined);
+  assert.equal(db.logs().items[0].failoverCount,1);
+});
+
+test('WS 降级后区分客户端协议、上游协议、请求档位和实际档位', async () => {
+  const u = await upstream({ reject:426, post:(_, res) => res.writeHead(200, {'content-type':'text/event-stream'})
+    .end(sse({type:'response.completed', response:{...end().response, service_tier:'default'}})) });
+  add(u.baseUrl);
+  await turn(await connect(), {service_tier:'priority'});
+  const log = db.logs().items[0];
+  assert.deepEqual([log.transport, log.upstreamTransport, log.serviceTier, log.actualServiceTier, log.outcome],
+    ['websocket','http','priority','default','completed']);
 });
 
 test('DeepSeek Harness domestic provider skips WS, strips client prefix, and bridges a non-SSE JSON response', async () => {
@@ -364,7 +418,7 @@ test('WS HTTP fallback spends exactly the configured budget and relays only the 
   assert.equal(u.posts.length, 3); assert.equal(u.upgrades.length, 1); assert.equal(db.logs().items[0].retryCount, 2);
 });
 
-for (const fallback of [false, true]) test(`WS first-byte timeout retries a silent ${fallback ? 'HTTP fallback' : 'WS'} without leaking a 504`, async t => {
+for (const fallback of [false, true]) test(`等待首字时不重复提交 ${fallback ? 'HTTP fallback' : 'WS'} without leaking a 504`, async t => {
   const old = process.env.PHUKET_SWITCH_FIRST_BYTE_RETRY_MS;
   process.env.PHUKET_SWITCH_FIRST_BYTE_RETRY_MS = '150';
   t.after(() => {
@@ -373,14 +427,14 @@ for (const fallback of [false, true]) test(`WS first-byte timeout retries a sile
   });
   const u = await upstream({
     reject: fallback ? 426 : undefined,
-    frame: async (ws, _frame, n) => { if (n > 1) await ws.sendText(encode(end())); },
-    post: (_call, res) => { if (u.posts.length > 1) res.writeHead(200, { 'content-type': 'text/event-stream' }).end(sse(end())); },
+    frame: async ws => { await delay(260); await ws.sendText(encode(end())); },
+    post: (_call, res) => { setTimeout(() => res.writeHead(200, { 'content-type': 'text/event-stream' }).end(sse(end())), 260); },
   });
   add(u.baseUrl);
   await proxy.updateSettings({ ...proxy.getStatus().settings, requestTimeoutMs: 1500 });
   assert.deepEqual(await turn(await connect()), [end()]);
-  assert.equal(u.upgrades.length, fallback ? 1 : 2); assert.equal(u.posts.length, fallback ? 2 : 0);
-  assert.equal(db.logs().items[0].retryCount, 1); assert.equal(db.logs().items[0].statusCode, 200);
+  assert.equal(u.upgrades.length, 1); assert.equal(u.posts.length + u.frames.length, 1);
+  assert.equal(db.logs().items[0].retryCount, undefined); assert.equal(db.logs().items[0].statusCode, 200);
 });
 
 test('WS never retries a 503 after the client has received the first event', async () => {

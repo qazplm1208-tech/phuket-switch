@@ -93,7 +93,7 @@ const QUICK_PROMPTS: ReadonlyArray<{ label: string; prompt: string; mode: 'auto'
 
 const RESCUE_ACTION_LABEL: Record<AssistantRescueAction, string> = {
   diagnose_all: '一键全面体检',
-  run_network_check: '双路测网 + 清 DNS',
+  run_network_check: '双路测网与 DNS 检查',
   enable_direct_bypass: '开启网络直连',
   disable_direct_bypass: '改走系统代理',
   restart_proxy: '重启本地代理',
@@ -460,7 +460,7 @@ function AssistantSettingsModal({
 
 export default function AssistantView() {
   const s = useStudio();
-  const { notify } = useFeedback();
+  const { notify, confirm } = useFeedback();
   const { pending, run } = useAction();
   const statusRes = useResource('assistant-status', api.assistantStatus);
   const directBypassRes = useResource('assistant-direct-bypass', signal =>
@@ -490,7 +490,7 @@ export default function AssistantView() {
     if (!topics.length) return;
     s.refreshAll();
     if (topics.includes('directBypass')) directBypassRes.reload();
-    if (topics.includes('startupNetwork')) void s.recheckStartupNetwork().catch(() => {});
+    if (topics.includes('startupNetwork')) void s.readStartupNetwork().catch(() => {});
     statusRes.reload();
   }
 
@@ -514,11 +514,16 @@ export default function AssistantView() {
         content: item.content,
       }));
       try {
-        const res = await api.assistantChat({
+        let res = await api.assistantChat({
           messages: payloadMessages,
           mode: effectiveMode,
           autoBindKey: true,
         });
+        while (res.approval) {
+          const { id, preview } = res.approval;
+          const approved = await confirm('确认助手操作', preview, '确认执行');
+          res = await api.assistantDecision({id, approved});
+        }
         const assistantEntry: UiChatEntry = {
           id: `a_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
           role: 'assistant',
@@ -559,6 +564,7 @@ export default function AssistantView() {
 
   function triggerRescue(action: AssistantRescueAction, appType?: AppType) {
     void run(`rescue:${action}`, async () => {
+      if (action !== 'diagnose_all' && !await confirm('确认救急操作', RESCUE_ACTION_LABEL[action] + (appType ? ' · ' + appType : ''), '确认执行')) return;
       const res = await api.assistantRescue({ action, ...(appType ? { appType } : {}) });
       setRescueResult(res);
       setRescueHighlight(false);
@@ -637,7 +643,7 @@ export default function AssistantView() {
                   <div>
                     <h2>用大白话直接说，我帮你配好</h2>
                     <p className="muted">
-                      默认使用 DeepSeek 分组（可在上方随时修改）。每次改动都会自动备份原配置，不放心随时一键回滚。
+                      默认使用 DeepSeek 分组（可在上方随时修改）。只读查询直接执行。写入配置或创建密钥前会先展示变更，等待你确认。
                     </p>
                   </div>
                 </div>
@@ -694,7 +700,7 @@ export default function AssistantView() {
                               disabled={rescuing}
                               onClick={() => triggerRescue('run_network_check')}
                             >
-                              双路测网清 DNS
+                              双路测网与 DNS 检查
                             </Btn>
                             <Btn icon={Settings2} onClick={() => setSettingsOpen(true)}>
                               切换其他模型
@@ -796,7 +802,7 @@ export default function AssistantView() {
               disabled={rescuing}
               onClick={() => triggerRescue('run_network_check')}
             >
-              双路测网 + 自动清 DNS
+              双路测网与 DNS 检查
             </Btn>
             <Btn
               icon={RefreshCw}

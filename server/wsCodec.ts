@@ -32,6 +32,8 @@ function closePayload(code: number, reason: string) {
 /** One message reader, any number of writers. Control frames are serviced even between turns. */
 export class WebSocketConnection implements AsyncIterable<Message> {
   readonly closed: Promise<void>;
+  // 不保存上游自由文本，只识别明确的接单前拒绝。
+  noAvailableAccount = false;
   private closing = false;
   private ended = false;
   private stopReading = false;
@@ -94,6 +96,8 @@ export class WebSocketConnection implements AsyncIterable<Message> {
     if (op === 8) {
       if (data.length === 1 || (data.length >= 2 && !validCode(data.readUInt16BE()))) return this.fail(1002);
       if (data.length > 2 && !isUtf8(data.subarray(2))) return this.fail(1007);
+      this.noAvailableAccount = data.length > 2 && data.readUInt16BE() === 1013 &&
+        data.subarray(2).toString('utf8').trim().toLowerCase() === 'no available account';
       this.stopReading = true; this.beginClose(data); this.socket.end(); return;
     }
     if (op === 9) { if (!this.closing) void this.write(10, data).catch(() => this.terminate()); return; }

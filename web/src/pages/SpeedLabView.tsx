@@ -36,8 +36,11 @@ function Comparison({ r }: { r: SpeedCompareResult }) {
       <div className="metrics channel-metrics">
         <Metric label="标准中位耗时" value={ms(r.standardMedianMs)} />
         <Metric label="Fast 中位耗时" value={ms(r.fastMedianMs)} />
-        <Metric label="加速比" value={r.speedup == null ? '—' : `${num(r.speedup)}×`} />
+        <Metric label="耗时比（标准 / Fast）" value={r.speedup == null ? '—' : `${num(r.speedup)}×`} />
       </div>
+      {r.samples.some(v => v.ok && v.mode === 'fast' && v.actualServiceTier === 'default') &&
+        <Notice>上游将部分 Fast 请求按标准档返回。本次耗时比不能证明 Fast 加速生效。</Notice>}
+      <small>HTTP 直测 · 解码速度按可见文本流的首末时间估算，单批返回时不估算。缓存比例取自上游用量。</small>
       {r.samples.some((v) => v.ok) && (
         <>
           <div className="chart-key">
@@ -65,7 +68,10 @@ function Comparison({ r }: { r: SpeedCompareResult }) {
               <td>
                 <code>{v.effectiveModel}</code>
                 <small>
-                  {num(v.tokensPerSec)} tokens/s
+                  全程 {num(v.tokensPerSec)} · 解码 {num(v.decodeTokensPerSec)} tok/s
+                </small>
+                <small>
+                  上游 {v.actualServiceTier ?? '未知'} · 缓存 {v.cacheHitRatePct == null ? '未知' : v.cacheHitRatePct + '%'}
                 </small>
               </td>
               <td>{ms(v.firstTokenMs)}</td>
@@ -225,7 +231,7 @@ function Runner({ chatMode, providers, groups }: { chatMode: boolean; providers:
               </Badge>
               <Badge>{reply.effectiveModel}</Badge>
               <Badge>{ms(reply.latencyMs)}</Badge>
-              {reply.serviceTier && <Badge>{reply.serviceTier === 'default' ? '标准' : 'Fast'}</Badge>}
+              {reply.serviceTier && <Badge>请求 {reply.serviceTier} · 上游 {reply.actualServiceTier ?? '未知'}</Badge>}
             </div>
             <pre className="chat-text">{reply.text || reply.error || '没有文本内容'}</pre>
             <small>

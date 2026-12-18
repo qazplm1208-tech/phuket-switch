@@ -16,6 +16,7 @@ function SettingsForm({ proxy }: { proxy: ProxyStatus }) {
   const s = useStudio(),
     { notify } = useFeedback(),
     { pending, run } = useAction();
+  const [roots, setRoots] = useState((proxy.settings.mediaAllowedRoots ?? []).join('\n'));
   const [v, set] = useState<ProxySettings>(proxy.settings),
     locked = Object.values(proxy.takeover).some(Boolean);
   return (
@@ -53,7 +54,7 @@ function SettingsForm({ proxy }: { proxy: ProxyStatus }) {
           onChange={(e) => set({ ...v, requestTimeoutMs: Number(e.target.value) })}
         />
       </label>
-      <label className="inline" title="仅在尚未向客户端返回数据时，拦截 408、429、部分 5xx 错误或上游长时间无响应并自动重试。设为 0 可关闭。">
+      <label className="inline" title="仅在尚未向客户端返回数据时，对明确的临时错误或未送达的请求自动重试。已发送的推理请求不会因等待首字而重发。设为 0 可关闭。">
         报错自动重试
         <input
           type="number"
@@ -89,11 +90,27 @@ function SettingsForm({ proxy }: { proxy: ProxyStatus }) {
         />
         OpenAI WebSocket
       </label>
+      <details style={{width:'100%'}}>
+        <summary>本地音视频授权 · {v.mediaAllowedRoots?.length ?? 0} 个目录</summary>
+        <p className="footnote">仅在最新用户消息中读取以下目录内的音视频。提到完整路径即可触发发送，请只授权专用文件夹。留空关闭本地读取，直接上传的附件不受影响。</p>
+        <label className="check">
+          <input type="checkbox" checked={v.mediaBridgeEnabled !== false} onChange={e => set({...v,mediaBridgeEnabled:e.target.checked})} />
+          允许从授权目录读取附件
+        </label>
+        <textarea aria-label="媒体授权目录" style={{width:'100%'}} rows={3} placeholder="每行一个本地文件夹的绝对路径" value={roots}
+          onChange={e => { setRoots(e.target.value); set({...v,mediaAllowedRoots:[...new Set(e.target.value.split(/\r?\n/).map(r => r.trim()).filter(Boolean))]}); }} />
+      </details>
       <Btn type="submit" busy={!!pending} disabled={JSON.stringify(v) === JSON.stringify(proxy.settings)}>
         保存
       </Btn>
     </form>
   );
+}
+const outcomeName = {completed:'完成',incomplete:'未完成',failed:'失败',cancelled:'已取消',truncated:'流中断'};
+function tierLabel(tier?: string) {
+  if (tier === 'default') return '标准';
+  if (tier === 'priority' || tier === 'fast') return 'Fast';
+  return tier === 'ultrafast' ? 'UltraFast' : tier || '未知';
 }
 function Logs() {
   const r = useResource('logs', (sig) => api.logs({ limit: 100 }, sig)),
@@ -154,11 +171,13 @@ function Logs() {
                   <code>{l.model || '—'}</code>
                   <ArrowRight size={12} />
                   <code>{l.effectiveModel || '—'}</code>
-                  {(['priority', 'fast'].includes(l.serviceTier || '') ||
-                    l.effectiveModel.endsWith('-fast') ||
-                    l.fastFallback) && <Badge tone="amber">Fast</Badge>}
+                  {l.serviceTier && <Badge>请求 {tierLabel(l.serviceTier)} · 上游 {tierLabel(l.actualServiceTier)}</Badge>}
+                  {l.transport && <Badge>{l.transport === 'websocket' ? 'WS' : 'HTTP'} → {l.upstreamTransport === 'websocket' ? 'WS' : l.upstreamTransport === 'http' ? 'HTTP' : '未知'}</Badge>}
+                  {l.outcome && <Badge tone={l.outcome === 'completed' ? 'good' : 'amber'}>{outcomeName[l.outcome]}</Badge>}
+                  {l.cacheHitRatePct != null && <Badge>缓存 {l.cacheHitRatePct}%</Badge>}
                   {l.translatedFrom && <span title={l.translatedFrom === 'anthropic-messages' ? 'Anthropic → Responses' : 'Responses → Anthropic'}><Badge>跨协议</Badge></span>}
-                  {l.transport === 'websocket' && <Badge>WS</Badge>}
+                  {l.fallbackReason === 'ws_no_account' && <Badge tone="amber">WS 暂无可用账号</Badge>}
+                  {l.fallbackReason === 'ws_unavailable' && <Badge>WS 握手未成功</Badge>}
                   {l.fastFallback && <Badge>已回退</Badge>}
                   {l.failoverCount > 0 && <Badge>故障转移 ×{l.failoverCount}</Badge>}
                   {!!l.retryCount && <Badge tone="amber">重试 ×{l.retryCount}</Badge>}
@@ -253,6 +272,7 @@ function ProxyControls() {
           <Toggle label="启用绕过代理直连" on={!!status?.config.enabled} disabled={!status || !!pending}
             change={() => status && void run('direct', async () => {
               direct.replace(await api.updateDirectBypass({ enabled: !status.config.enabled }));
+              void s.recheckStartupNetwork().catch(() => {});
             })} />
           <Btn kind="ghost" icon={ArrowRight} onClick={() => s.navigate('/extensions', 'preferences')}>详细设置</Btn>
         </div>

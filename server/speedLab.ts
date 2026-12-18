@@ -25,7 +25,8 @@ async function measure(p: Provider, body: Record<string, any>, timeout: number, 
     else if (/text\/event-stream/i.test(res.headers.get('content-type') ?? '') && res.body) {
       const reader = res.body.getReader();
       try { for (;;) { const { value, done } = await reader.read(); if (done) break; metrics.push(value); } metrics.finish(); } finally { reader.releaseLock(); }
-      if (metrics.failed) error = 'Upstream reported a stream failure.';
+      if (metrics.failed) error = '上游报告流式响应失败。';
+      else if (!metrics.terminal) error = '上游响应未完整结束。';
     } else { metrics.observe(await readJson(res)); if (metrics.failed) error = 'Upstream reported an inference failure.'; }
   } catch { error = signal.aborted ? 'Request timed out.' : 'Unable to complete the provider request.'; }
   return { metrics, latencyMs: elapsed(start), statusCode, error, effectiveModel: geminiModel ?? String(wireBody.model) };
@@ -51,7 +52,8 @@ export async function runSpeedCompare(db: SwitchDb, req: SpeedCompareRequest): P
   for (let run = 1; run <= (req.runs ?? 1); run++) for (const mode of ['standard','fast'] as const) {
     const body = responses(p, model, req.prompt ?? DEFAULT_SPEED_COMPARE_PROMPT, req.maxOutputTokens ?? DEFAULT_SPEED_COMPARE_MAX_OUTPUT_TOKENS, mode === 'fast' ? fast : undefined, true);
     const { metrics, latencyMs, statusCode, error, effectiveModel } = await measure(p, body, timeout, 256, mode === 'fast' && fast.strategy === 'hybrid' ? model : undefined);
-    samples.push({ mode, run, model, effectiveModel, serviceTier: (body.service_tier ?? 'default') as ServiceTier, ok: !error, latencyMs, statusCode, firstTokenMs: metrics.firstTokenMs, outputTokens: metrics.outputTokens, tokensPerSec: metrics.outputTokens !== null && latencyMs > 0 ? 1000 * metrics.outputTokens / latencyMs : null, previewText: metrics.text, ...(error ? { error } : {}) });
+    samples.push({ mode, run, model, effectiveModel, actualServiceTier: metrics.actualServiceTier,
+      cacheHitRatePct: metrics.cacheHitRatePct, decodeTokensPerSec: metrics.decodeTokensPerSec, serviceTier: (body.service_tier ?? 'default') as ServiceTier, ok: !error, latencyMs, statusCode, firstTokenMs: metrics.firstTokenMs, outputTokens: metrics.outputTokens, tokensPerSec: metrics.outputTokens !== null && latencyMs > 0 ? 1000 * metrics.outputTokens / latencyMs : null, previewText: metrics.text, ...(error ? { error } : {}) });
   }
   const med = (mode: string) => median(samples.filter(s => s.ok && s.mode === mode).map(s => s.latencyMs));
   const standardMedianMs = med('standard'), fastMedianMs = med('fast');
@@ -65,7 +67,7 @@ export async function runChatTest(db: SwitchDb, req: ChatTestRequest): Promise<C
   const body: Record<string, any> = gemini ? { contents: [{ role: 'user', parts: [{ text: req.prompt }] }], generationConfig: { maxOutputTokens: max } }
     : anthropic ? { model, max_tokens: max, messages: [{ role: 'user', content: req.prompt }] } : responses(p, model, req.prompt, max, fast, !!req.fastConfig);
   const { metrics, latencyMs, statusCode, error, effectiveModel } = await measure(p, body, db.state('proxySettings').requestTimeoutMs, 512 * 1024, !anthropic && !gemini ? hybridBase(model, fast) : undefined, gemini ? model : undefined);
-  return { providerId: p.id, testedAt, model, protocol: p.protocol, effectiveModel, text: metrics.text, ok: !error, statusCode, latencyMs, ...(body.service_tier ? { serviceTier: body.service_tier } : {}), ...(metrics.inputTokens === null ? {} : { inputTokens: metrics.inputTokens }), ...(metrics.outputTokens === null ? {} : { outputTokens: metrics.outputTokens }), ...(error ? { error } : {}) };
+  return { providerId: p.id, testedAt, model, protocol: p.protocol, effectiveModel, actualServiceTier: metrics.actualServiceTier, text: metrics.text, ok: !error, statusCode, latencyMs, ...(body.service_tier ? { serviceTier: body.service_tier } : {}), ...(metrics.inputTokens === null ? {} : { inputTokens: metrics.inputTokens }), ...(metrics.outputTokens === null ? {} : { outputTokens: metrics.outputTokens }), ...(error ? { error } : {}) };
 }
 export async function runLocalProbe(db: SwitchDb, req: LocalProbeRequest): Promise<LocalProbeResult> {
   const p = db.provider(req.providerId), start = performance.now(), testedAt = now(), model = selectedModel(p, req.model);

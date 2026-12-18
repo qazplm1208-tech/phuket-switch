@@ -49,6 +49,7 @@ export default function DirectBypassPanel() {
       if (patch.interfaceName !== undefined) setNic(null);
       if (patch.dnsServers !== undefined) setDns(null);
       setResult(null);
+      void s.recheckStartupNetwork().catch(() => {});
     });
   }
   function probe() {
@@ -75,7 +76,7 @@ export default function DirectBypassPanel() {
         ? ' 可改用「仅跳过系统代理」，无需 Python 或物理网卡。' : ' 网卡检测不影响「仅跳过系统代理」模式。'}</Notice>}
       <div className="grouped-list">
         <div className="setting-row">
-          <div className="grow"><b>启用绕过代理直连</b><small>开启后，PhuketAI 请求、本地代理转发与测速可绕过系统代理直接发送。</small></div>
+          <div className="grow"><b>启用绕过代理直连</b><small>仅控制本应用原有直连方式。上方服务专用策略优先，系统路由可能经过 TUN。</small></div>
           <Toggle label="启用绕过代理直连" on={config.enabled} disabled={busy} change={() => save({ enabled: !config.enabled })} />
         </div>
         <div className="setting-row">
@@ -113,12 +114,12 @@ export default function DirectBypassPanel() {
         </div>
         <form className="setting-row direct-fields" onSubmit={e => { e.preventDefault(); probe(); }}>
           <Field label="测试地址（可选）"><input value={url} disabled={busy} placeholder={PHUKET_BASE_URL} onChange={e => { setUrl(e.target.value); setResult(null); }} /></Field>
-          <Btn icon={Activity} type="submit" busy={pending === 'probe'} disabled={busy}>测试直连</Btn>
+          <Btn icon={Activity} type="submit" busy={pending === 'probe'} disabled={busy}>测试当前路径</Btn>
         </form>
         {result && <div className="setting-row" role="status">
           <Badge tone={result.ok ? 'good' : 'bad'}>{result.ok ? '可达' : '测试失败'}</Badge>
           <div className="grow"><b>{result.statusCode != null ? `HTTP ${result.statusCode}` : '无 HTTP 响应'} · {ms(result.latencyMs)}</b>
-            <small>{result.bypassUsed ? '已使用直连' : '未使用直连'}{result.route && ` · ${result.route.name}`}{result.error && ` · ${result.error}`}</small>
+            <small>{result.bypassUsed ? (result.mode === 'physical-nic' ? '已使用网卡桥' : '系统路由，可能经过 TUN') : '未指定直连'}{result.route && ` · ${result.route.name}`}{result.error && ` · ${result.error}`}</small>
           </div>
         </div>}
       </div>

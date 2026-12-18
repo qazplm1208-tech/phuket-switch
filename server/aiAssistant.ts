@@ -833,10 +833,10 @@ const TOOL_DEFS: ToolDef[] = [
     },
   },
   {
-    name: 'run_network_diagnosis_and_dns_flush',
-    label: '运行双路网络检测与 DNS 清理',
+    name: 'run_network_diagnosis',
+    label: '运行双路网络检测与 DNS 检查',
     description:
-      'Run dual-path network probe comparing direct connection vs system proxy. Automatically flushes OS DNS cache and re-probes if both fail.',
+      '只读比较服务的直连和现有代理，检查 DNS 与连接耗时，不清理系统缓存，不更改线路。',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
@@ -1145,7 +1145,7 @@ async function executeTool(
             error: l.error ? scrubAssistantText(l.error, secrets) : null,
           })),
           cliWarnings: liveStates.map(s => ({ appType: s.appType, warnings: s.warnings })),
-          startupNetworkCheck: startupNetworkCheck.getResult(),
+          startupNetworkCheck: startupNetworkCheck.getResult().report,
         },
         summary: `检查近 ${items.length} 条代理日志，发现 ${errors.length} 条异常`,
         mutated: false,
@@ -1527,12 +1527,12 @@ async function executeTool(
       };
     }
 
-    case 'run_network_diagnosis_and_dns_flush': {
+    case 'run_network_diagnosis': {
       const result = await startupNetworkCheck.run({});
       return {
-        output: result,
+        output: { report: result.report },
         summary: result.recommendation?.title || '已完成直连与代理双路网络检测',
-        mutated: Boolean(result.dnsFlush?.succeeded),
+        mutated: false,
         topics: ['startupNetwork'],
       };
     }
@@ -1638,13 +1638,13 @@ function buildSystemPrompt(mode: 'auto' | 'configure' | 'rescue'): string {
     modeHint,
     '核心工作准则：',
     '1. 修改前先调用 inspect_workspace_state / list_providers / list_phuket_groups / inspect_recent_errors 掌握真实状态，绝不凭空编造 providerId、groupId 或模型名。',
-    '2. 凡是能通过工具自动完成的配置或修复，请直接执行，不要只输出教程让用户手动点。每次修改 Phuket Switch 都会自动备份配置文件。',
-    '3. 当用户说「连不上 / 报错 / 504 / 不能用 / 救急」时，请按顺序排查：近期错误日志 -> 本地代理与接管状态 -> 双路网络检测与 DNS 清理 -> 供应商连通性，然后自动修复（例如开启/关闭直连、重启代理、解除故障接管、切换到健康供应商或恢复备份）。',
+    '2. 凡是能通过工具自动完成的配置或修复，请直接执行，不要只输出教程让用户手动点。所有变更均由用户确认后执行，以工具返回为准。',
+    '3. 当用户说「连不上 / 报错 / 504 / 不能用 / 救急」时，请按顺序排查：近期错误日志 -> 本地代理与接管状态 -> 双路网络检测与 DNS 检查 -> 供应商连通性，然后自动修复（例如开启/关闭直连、重启代理、解除故障接管、切换到健康供应商或恢复备份）。',
     '4. 常见需求速查：',
     '   - 便宜好用的 GPT Astra：可推荐 Only astra（gid=155）配合代理接管；高速可用 UltraFast（gid=153）或 Fast 模式；',
     '   - Codex 上下文设置：使用 configure_codex_options 的 codexContextWindow 与 codexAutoCompactTokenLimit（自动压缩阈值必须小于上下文窗口）；',
     '   - 跨协议使用（例如在 Codex 用 Claude 模型或在 Claude Code 用 GPT）：使用 configure_cross_protocol_routes（autoPopulate + syncCodexCatalog）；',
-    '   - 国内网络代理不稳定或直连更快：先跑 run_network_diagnosis_and_dns_flush，再按建议调用 configure_direct_bypass。',
+    '   - 国内网络代理不稳定或直连更快：先跑 run_network_diagnosis，再按建议调用 configure_direct_bypass。',
     '5. 严禁输出任何原始 API 密钥或登录 Token。回复保持简洁、有条理、通俗易懂，最后清晰列出「做了什么改动」以及「是否需要重启对应 CLI 生效」。',
   ].join('\n');
 }
@@ -2063,10 +2063,54 @@ async function callGeminiTurn(
 
 // ── Main Chat Agentic Harness Entrypoint ─────────────────────────────────────
 
-export async function runAssistantChat(
-  runtime: AssistantRuntime,
-  req: AssistantChatRequest,
-): Promise<AssistantChatResponse> {
+// 仅可直接调用只读工具。变更由后端保存原始参数，前端只提交一次性确认编号。
+const readOnlyTools = new Set([
+  'inspect_workspace_state', 'list_providers', 'list_phuket_groups', 'inspect_recent_errors',
+  'list_backups', 'test_provider_connection', 'run_network_diagnosis',
+]);
+type ChatFlow = AsyncGenerator<AssistantChatResponse, AssistantChatResponse, boolean>;
+type PendingChange = { flow: ChatFlow; timer: NodeJS.Timeout };
+const pendingChanges = new WeakMap<SwitchDb, Map<string, PendingChange>>();
+
+function describeChange(tc: LlmToolCall, secrets: string[]) {
+  const detail = JSON.stringify(tc.args, (key, value) => {
+    if (/key|authorization|password|credential|cookie|^token$/i.test(key) && !/^(?:phuketKeyId|autoCreatePhuketKey)$/i.test(key)) return '[已隐藏]';
+    if (/url/i.test(key) && typeof value === 'string') {
+      try { return new URL(value).origin; } catch { return '[地址无效]'; }
+    }
+    return value;
+  });
+  const hint = tc.name === 'configure_client_provider' || tc.name === 'configure_codex_image_gen' ||
+    tc.name === 'configure_codex_options' ? '（可能绑定或新建密钥并写入客户端）' : '';
+  return scrubAssistantText((TOOL_LABEL.get(tc.name) ?? tc.name) + hint + ' ' + detail, secrets);
+}
+
+async function advanceChat(runtime: AssistantRuntime, flow: ChatFlow, decision?: boolean) {
+  const result = decision === undefined ? await flow.next() : await flow.next(decision);
+  if (result.done) return result.value;
+  const pending = pendingChanges.get(runtime.db) ?? new Map<string, PendingChange>();
+  const id = result.value.approval!.id;
+  if (pending.size >= 8) throw conflict('待确认的请求过多，请先处理已有的配置预览。');
+  const timer = setTimeout(() => pending.delete(id), 120_000).unref();
+  pending.set(id, { flow, timer });
+  pendingChanges.set(runtime.db, pending);
+  return result.value;
+}
+
+export function runAssistantChat(runtime: AssistantRuntime, req: AssistantChatRequest) {
+  return advanceChat(runtime, chatFlow(runtime, req));
+}
+
+export function decideAssistantAction(runtime: AssistantRuntime, req: { id: string; approved: boolean }) {
+  const pending = pendingChanges.get(runtime.db);
+  const action = pending?.get(req.id);
+  if (!pending || !action) throw conflict('这次操作已取消、已确认或已过期，请重新发起。');
+  pending.delete(req.id);
+  clearTimeout(action.timer);
+  return advanceChat(runtime, action.flow, req.approved);
+}
+
+async function* chatFlow(runtime: AssistantRuntime, req: AssistantChatRequest): ChatFlow {
   const { db, phuket } = runtime;
   const send = runtime.fetch;
   const mode = req.mode ?? 'auto';
@@ -2076,7 +2120,14 @@ export async function runAssistantChat(
 
   // Auto-bind DeepSeek or PhuketAI group key if user hasn't bound one yet and is logged in.
   let { target } = resolveExecutionTarget(db);
+  const progress = (reply: string, preview?: string): AssistantChatResponse => ({
+    reply, steps: [...steps], changed: mutatedAny, refreshTopics: [...refreshSet],
+    modelUsed: target.model, sourceLabel: target.sourceLabel, rescueSuggested: false,
+    ...(preview && { approval: { id: randomUUID(), preview } }),
+  });
   if (!target.ready && target.canAutoBindPhuketKey && req.autoBindKey !== false) {
+    const approved = yield progress('等待确认绑定助手模型。', `为「${target.groupName || DEFAULT_ASSISTANT_GROUP_NAME}」复用可用密钥，无可用密钥时将新建一把，并保存为助手凭据。`);
+    if (!approved) return progress('已取消绑定，未调用模型。');
     const bindStart = performance.now();
     try {
       const cfg = storedConfig(db);
@@ -2108,6 +2159,8 @@ export async function runAssistantChat(
           mutated: true,
           durationMs: elapsed(bindStart),
         });
+        mutatedAny = true;
+        refreshSet.add('keys');
         target = resolveExecutionTarget(db).target;
       }
     } catch (err) {
@@ -2150,6 +2203,7 @@ export async function runAssistantChat(
 
   const systemPrompt = buildSystemPrompt(mode);
   const secrets = collectSecrets(db, [target.apiKey]);
+  const messages = req.messages.map(m => ({...m, content:scrubAssistantText(m.content, secrets)}));
   const startedAt = performance.now();
   let wireApi: ConcreteWireApi = target.wireApi;
   let totalIn = 0;
@@ -2160,11 +2214,11 @@ export async function runAssistantChat(
   // Per-protocol conversation state across tool rounds
   const compMessages: Record<string, unknown>[] = [
     { role: 'system', content: systemPrompt },
-    ...req.messages.map(m => ({ role: m.role, content: m.content })),
+    ...messages.map(m => ({ role: m.role, content: m.content })),
   ];
-  const respInput: unknown[] = req.messages.map(m => ({ role: m.role, content: m.content }));
-  const anthMessages: Record<string, unknown>[] = req.messages.map(m => ({ role: m.role, content: m.content }));
-  const gemContents: Record<string, unknown>[] = req.messages.map(m => ({
+  const respInput: unknown[] = messages.map(m => ({ role: m.role, content: m.content }));
+  const anthMessages: Record<string, unknown>[] = messages.map(m => ({ role: m.role, content: m.content }));
+  const gemContents: Record<string, unknown>[] = messages.map(m => ({
     role: m.role === 'assistant' ? 'model' : 'user',
     parts: [{ text: m.content }],
   }));
@@ -2245,7 +2299,13 @@ export async function runAssistantChat(
         gemContents.push({ role: 'model', parts: turn.rawGeminiParts ?? [] });
       }
 
-      // Execute each requested tool and feed scrubbed results back
+      const changes = turn.toolCalls.filter(call => !readOnlyTools.has(call.name));
+      if (changes.length) {
+        const preview = changes.map(call => describeChange(call, collectSecrets(db, secrets))).join('\n');
+        if (preview.length > 4096) return progress('本次变更过多，请拆成几项后重新发送。未执行本轮变更。');
+        const approved = yield progress('等待确认配置变更。', preview);
+        if (!approved) return progress('已取消本轮变更。此前已确认的步骤保持不变。');
+      }
       const anthToolResults: Record<string, unknown>[] = [];
       const gemFunctionResponses: Record<string, unknown>[] = [];
 
@@ -2330,7 +2390,7 @@ export async function runAssistantChat(
     const advice =
       errorCode === 'INSUFFICIENT_BALANCE'
         ? '当前分组余额不足。你可以点击上方「切换模型」换用其他可用供应商，或直接使用下方「离线救急工具箱」处理本地配置与网络问题。'
-        : '当前助手模型暂时不可达。你可以先点击下方「离线救急工具箱」一键体检、双路测网清 DNS、切换直连或重启代理（无需 AI 也能工作），或者在上方「切换模型」改用其他可用分组。';
+        : '当前助手模型暂时不可达。你可以先点击下方「离线救急工具箱」一键体检、双路测网检查 DNS、切换直连或重启代理（无需 AI 也能工作），或者在上方「切换模型」改用其他可用分组。';
 
     return {
       reply: `模型调用失败：${detail}\n\n${advice}`,
@@ -2425,7 +2485,7 @@ export async function runAssistantRescue(
     if (forceNetworkProbe || net.status !== 'completed') {
       const t0 = performance.now();
       net = await startupNetworkCheck.run({});
-      pushStep('run_network_check', '双路网络检测（直连 vs 代理）', net.recommendation?.title || '检测完成', true, Boolean(net.dnsFlush?.succeeded), t0);
+      pushStep('run_network_check', '双路网络检测（直连 vs 代理）', net.recommendation?.title || '检测完成', true, false, t0);
       refreshSet.add('startupNetwork');
     }
     const rec = net.recommendation;
@@ -2504,7 +2564,7 @@ export async function runAssistantRescue(
       refreshSet.add('startupNetwork');
       const rec = result.recommendation;
       const summary = rec ? `${rec.title}：${rec.summary}` : '已完成直连与系统代理双路检测。';
-      pushStep('run_network_check', '双路测网与自动清 DNS', rec?.title || '检测完成', rec?.kind !== 'all_failed', Boolean(result.dnsFlush?.succeeded), start);
+      pushStep('run_network_check', '双路测网与 DNS 检查', rec?.title || '检测完成', rec?.kind !== 'all_failed', false, start);
       if (rec) {
         const bypassOn = db.state('directBypass').enabled;
         findings.push({

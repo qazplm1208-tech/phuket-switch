@@ -8,9 +8,8 @@ import type { ProxyServer } from './proxyServer.js';
 import { cliPaths, commitFiles, managedText, textFile } from './configFiles.js';
 import type { PhuketClient } from './phuketClient.js';
 
-export const IMAGE_PROMPT_START = '<!-- PHUKET_SWITCH_IMAGE_GEN_START -->';
-export const IMAGE_PROMPT_END = '<!-- PHUKET_SWITCH_IMAGE_GEN_END -->';
-const PLACEHOLDER_KEY = '<写入时自动获取生图分组 API 密钥>';
+import { IMAGE_PROMPT_START, IMAGE_PROMPT_END, renderImagePromptBlock } from './imagePromptText.js';
+export { IMAGE_PROMPT_START, IMAGE_PROMPT_END, renderImagePromptBlock };
 const targetFiles = (target: ImagePromptTarget) => target === 'codex' ? cliPaths().codexPrompt : cliPaths().claudePrompt;
 const targets = ['codex', 'claude'] as const satisfies readonly ImagePromptTarget[];
 
@@ -39,75 +38,6 @@ export function stripImagePromptBlock(existing: string | null | undefined) {
   if (before) return `${before}\n`;
   if (after) return `${after}${existing.endsWith('\n') ? '\n' : ''}`;
   return '';
-}
-
-function renderKey(config: ImagePromptConfig & { apiKey?: string }) {
-  return config.apiKey || config.maskedKey || PLACEHOLDER_KEY;
-}
-
-export function renderImagePromptBlock(config: ImagePromptConfig & { apiKey?: string }) {
-  const baseUrl = config.baseUrl.replace(/\/+$/, ''), models = config.models.length ? config.models : [config.defaultModel];
-  const modelList = models.map(model => `\`${model}\``).join('、');
-  const key = renderKey(config);
-  return `${IMAGE_PROMPT_START}
-## PhuketAI 生图适配（${config.groupName}）
-
-你可以通过 PhuketAI 的 OpenAI 兼容 Images API 完成图片生成和编辑。收到生图或图片编辑请求时，不要拒绝，也不要只返回文字说明；请在终端运行脚本调用接口，把结果保存为本地文件，再向用户报告文件路径和实际使用的模型。
-
-### 连接信息
-- API Base URL：\`${baseUrl}\`
-- 文生图：\`POST ${baseUrl}/images/generations\`
-- 图生图 / 参考图编辑：\`POST ${baseUrl}/images/edits\`，使用 \`multipart/form-data\`，字段包括 \`model\`、\`prompt\`、\`image\` 或 \`image[]\`、\`size\`、\`quality\`、\`output_format\`
-- 模型查询：\`GET ${baseUrl}/models\`
-- 生图专用 API 密钥：\`${key}\`，请求头使用 \`Authorization: Bearer ${key}\`；该密钥只用于生图分组，不要用于普通聊天
-- 默认生图模型：\`${config.defaultModel}\`
-- 可选生图模型：${modelList}
-
-### 使用规则
-- \`size\` 可选 \`auto\`、\`1024x1024\`、\`1536x1024\`、\`1024x1536\`
-- \`quality\` 可选 \`auto\`、\`low\`、\`medium\`、\`high\`
-- \`output_format\` 可选 \`png\`、\`jpeg\`、\`webp\`；\`n\` 使用 \`1\`（默认值）
-- 请求超时时间至少 180 秒
-- 优先解码响应 \`data[0].b64_json\`；如果返回 \`data[0].url\`，下载该 URL。直接保存为本地文件，例如 \`generated-image.png\`，不要把原始 Base64 打印到聊天中；完成后报告输出文件路径和使用的模型
-- 不要在回复、日志或提交的文件中泄露完整 API 密钥
-
-### Python 3 调用示例
-下面的零依赖脚本调用文生图接口，同时兼容 Base64 和 URL 响应：
-
-\`\`\`python
-import base64
-import json
-import urllib.request
-
-api_key = ${JSON.stringify(key)}
-base_url = ${JSON.stringify(baseUrl)}
-payload = {
-    "model": ${JSON.stringify(config.defaultModel)},
-    "prompt": "在这里替换为用户的图片描述",
-    "size": "1024x1024",
-    "quality": "auto",
-    "output_format": "png",
-    "n": 1,
-}
-request = urllib.request.Request(
-    base_url + "/images/generations",
-    data=json.dumps(payload).encode("utf-8"),
-    headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
-    method="POST",
-)
-with urllib.request.urlopen(request, timeout=180) as response:
-    result = json.load(response)
-item = result["data"][0]
-if item.get("b64_json"):
-    image_bytes = base64.b64decode(item["b64_json"])
-else:
-    with urllib.request.urlopen(item["url"], timeout=180) as image_response:
-        image_bytes = image_response.read()
-with open("generated-image.png", "wb") as image_file:
-    image_file.write(image_bytes)
-print("generated-image.png")
-\`\`\`
-${config.customInstructions?.trim() ? `\n### 补充要求\n${config.customInstructions.trim()}\n` : ''}${IMAGE_PROMPT_END}`;
 }
 
 function fallbackImageGroup(id?: number): PhuketGroup | null {
@@ -151,7 +81,7 @@ export function getImagePromptStatus(db: SwitchDb, proxy: ProxyServer, liveTarge
     keyName: value.keyName, maskedKey: apiKeyForConfig(value.apiKey), targets: value.targets,
     ...(value.customInstructions ? { customInstructions: value.customInstructions } : {}), updatedAt: value.updatedAt,
   };
-  return { config, codexNative, liveTargets, previewMarkdown: renderImagePromptBlock({ ...config, apiKey: config.maskedKey || PLACEHOLDER_KEY }) };
+  return { config, codexNative, liveTargets, previewMarkdown: renderImagePromptBlock(config, settings.port) };
 }
 
 async function keyFromListed(phuket: PhuketClient, token: string, groupId: number, previous: number | null) {
@@ -230,7 +160,7 @@ export async function applyImagePrompt(db: SwitchDb, phuket: PhuketClient, proxy
   const plan = new Map<string, string>(), results: SystemApplyResult[] = [];
   if (codexNative && req.cleanupLegacyCodexPrompt !== false && !reqTargets.includes('codex')) stripPrompt(plan, 'codex');
   if (reqTargets.length) {
-    const block = renderImagePromptBlock(config);
+    const block = renderImagePromptBlock(config, proxy.getStatus().settings.port);
     for (const target of reqTargets) {
       const file = targetFiles(target);
       plan.set(file, mergeImagePromptBlock(managedText(file), block));

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { StartupNetworkCheckResult, StartupNetworkProbeOutcome } from '../shared/types.js';
 import { createManagementApp, createRuntime } from './app.js';
-import { flushDnsCache, type StartupNetworkCheckOptions } from './startupNetworkCheck.js';
+import { type StartupNetworkCheckOptions } from './startupNetworkCheck.js';
 
 function outcome(latencyMs: number | null): StartupNetworkProbeOutcome {
   const ok = latencyMs !== null;
@@ -18,7 +18,7 @@ function fixture(context: TestContext, options: StartupNetworkCheckOptions = {})
   process.env.PHUKET_SWITCH_HOME = root;
   const runtime = createRuntime({ startupNetworkCheck: {
     probeDirect: async () => outcome(40), probeProxy: async () => outcome(200),
-    flushDns: async () => { throw new Error('unexpected flush'); }, ...options,
+    ...options,
   } });
   context.after(async () => {
     try { await runtime.close(); } finally {
@@ -61,29 +61,17 @@ test('healthy direct connection with no proxy stays silent', async context => {
   assert.equal(result.dnsFlush, null);
 });
 
-for (const recovered of [true, false]) {
-  test(`both paths fail, flush DNS once and ${recovered ? 'recover' : 'remain offline'}`, async context => {
-    let flushes = 0, directCalls = 0, proxyCalls = 0;
-    const { startupNetworkCheck } = fixture(context, {
-      probeDirect: async () => { directCalls++; return outcome(flushes && recovered ? 45 : null); },
-      probeProxy: async () => { proxyCalls++; return outcome(null); },
-      flushDns: async () => {
-        flushes++;
-        return { attempted: true, succeeded: true, command: 'fixture', flushedAt: new Date().toISOString(), error: null };
-      },
-    });
-    const result = await startupNetworkCheck.run();
-    assert.deepEqual([flushes, directCalls, proxyCalls], [1, 2, 2]);
-    assert.equal(result.initialDirect?.ok, false);
-    assert.equal(result.initialProxy?.ok, false);
-    assert.equal(result.dnsFlush?.succeeded, true);
-    assert.equal(result.recheckedAfterFlush, true);
-    assert.equal(result.direct?.ok, recovered);
-    assert.equal(result.recommendation?.kind, recovered ? 'recovered_after_dns_flush' : 'all_failed');
-    assert.equal(result.recommendation?.suggestedDirectBypassEnabled, recovered ? true : null);
-    assert.equal(result.recommendation?.needsAttention, true);
-  });
-}
+test('双路均失败时只提供诊断，绝不更改系统配置或重复探测', async context => {
+  let calls = 0;
+  const fail = async () => { calls++; return outcome(null); };
+  const { startupNetworkCheck } = fixture(context,{ probeDirect:fail, probeProxy:fail });
+  const result = await startupNetworkCheck.run();
+  assert.equal(calls,2);
+  assert.equal(result.dnsFlush,null);
+  assert.equal(result.recheckedAfterFlush,false);
+  assert.equal(result.recommendation?.kind,'all_failed');
+  assert.match(result.report,/未修改|未更改/);
+});
 
 test('runOnStartup shares pending work and does not rerun after completion', async context => {
   let calls = 0;
@@ -112,34 +100,9 @@ test('close aborts both in-flight probes without starting DNS recovery', async c
   assert.equal(result.recommendation, null);
 });
 
-test('DNS flush uses platform commands, Linux fallback, and handles unsupported platforms', async () => {
-  const signal = new AbortController().signal;
-  for (const [platform, expected] of [
-    ['win32', ['ipconfig.exe /flushdns']],
-    ['darwin', ['dscacheutil -flushcache', 'killall -HUP mDNSResponder']],
-    ['linux', ['resolvectl flush-caches', 'systemd-resolve --flush-caches']],
-    ['freebsd', []],
-  ] as const) {
-    const commands: string[] = [];
-    const result = await flushDnsCache(platform, signal, async (file, args, options) => {
-      assert.equal(options.windowsHide, true);
-      assert.equal(options.signal, signal);
-      commands.push([file, ...args].join(' '));
-      if (file === 'resolvectl') throw new Error('not installed');
-    });
-    assert.deepEqual(commands, expected);
-    assert.equal(result.succeeded, !!expected.length);
-    assert.equal(result.attempted, !!expected.length);
-  }
-  const denied = await flushDnsCache('win32', signal, async () => { throw new Error('denied'); });
-  assert.equal(denied.attempted, true);
-  assert.equal(denied.succeeded, false);
-  assert.ok(denied.error);
-});
-
 test('GET reads cached startup result; POST validates and runs the requested target', async context => {
   const targets: string[] = [];
-  const runtime = fixture(context, { probeDirect: async url => { targets.push(url.href); return outcome(20); } });
+  const runtime = fixture(context, { targetUrl:'https://example.com',probeDirect: async url => { targets.push(url.href); return outcome(20); } });
   const server = createServer(createManagementApp(undefined, runtime));
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   context.after(() => new Promise<void>(resolve => server.close(() => resolve())));
@@ -151,14 +114,15 @@ test('GET reads cached startup result; POST validates and runs the requested tar
   assert.equal((await read()).status, 'idle');
   for (const url of ['http://127.0.0.1/', 'file:///tmp', 'https://user:pass@example.com/']) assert.equal((await post({ url })).status, 400);
   assert.deepEqual(targets, []);
-  const url = 'https://example.com/check';
+  assert.equal((await post({url:'https://unconfigured.invalid/arbitrary'})).status,400);
+  const url = 'https://example.com';
   const response = await post({ url });
   assert.equal(response.status, 200);
   const result = await response.json() as StartupNetworkCheckResult;
   assert.equal(result.status, 'completed');
   assert.equal(result.targetUrl, url);
   assert.deepEqual(await read(), result);
-  assert.deepEqual(targets, [url]);
+  assert.deepEqual(targets, [url + '/']);
   assert.equal((await post({})).status, 200);
   assert.equal(targets.length, 2);
 });

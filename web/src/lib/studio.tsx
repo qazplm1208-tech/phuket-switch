@@ -8,7 +8,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import type { AppSettings, AppType, GptFastConfig, PhuketAuthStatus, StartupNetworkCheckResult } from '@shared/types';
+import type { AppSettings, AppType, GptFastConfig, NetworkRouteConfig, PhuketAuthStatus, StartupNetworkCheckResult } from '@shared/types';
 import type { DesktopUpdateState } from '../desktop';
 import { DEFAULT_GPT_FAST_CONFIG, GITHUB_RELEASES_URL, PHUKET_BASE_URL } from '@shared/constants';
 import { api } from '../api/client';
@@ -61,18 +61,19 @@ function useStudioState() {
     path === '/proxy' || (path === '/extensions' && (tab === 'preferences' || tab === 'updates')) ? 'direct-bypass' : null,
     signal => api.directBypass({ refreshAdapters: false }, signal),
   );
-  // 启动网络检测：静默拉取一次，服务端尚未完成时每 1.5 秒轮询，最多 32 次（约 48 秒，覆盖 DNS 刷新与复检的最坏耗时）。
+  // 只读取本次启动结果，手动诊断和策略变更才请求复测。
   const [startupNetwork, setStartupNetwork] = useState<StartupNetworkCheckResult | null>(null);
   const [startupNetworkRunning, setStartupNetworkRunning] = useState(false);
   const startupNotified = useRef(false);
   const startupRequest = useRef(0);
   const loadStartupNetwork = useCallback(
-    async (recheck: boolean): Promise<StartupNetworkCheckResult | void> => {
+    async (recheck: boolean, config?: NetworkRouteConfig): Promise<StartupNetworkCheckResult | void> => {
       const id = ++startupRequest.current;
       setStartupNetworkRunning(true);
       try {
-        let result = recheck ? await api.runStartupNetworkCheck({}) : await api.startupNetworkCheck();
-        for (let attempt = 0; attempt < 32 && (result.status === 'idle' || result.status === 'running'); attempt++) {
+        let result = config ? await api.updateNetworkRoute(config)
+          : recheck ? await api.runStartupNetworkCheck({}) : await api.startupNetworkCheck();
+        for (let attempt = 0; attempt < 16 && result.status === 'running'; attempt++) {
           if (id !== startupRequest.current) return;
           setStartupNetwork(result);
           await new Promise((resolve) => window.setTimeout(resolve, 1500));
@@ -99,12 +100,20 @@ function useStudioState() {
     [notify],
   );
   const recheckStartupNetwork = useCallback(() => loadStartupNetwork(true), [loadStartupNetwork]);
+  const setNetworkRoute = useCallback((cfg: NetworkRouteConfig) => loadStartupNetwork(true,cfg), [loadStartupNetwork]);
   const startupChecked = useRef(false);
   useEffect(() => {
     if (startupChecked.current) return;
     startupChecked.current = true;
     void loadStartupNetwork(false).catch(() => {});
   }, [loadStartupNetwork]);
+  // 刷新后台择优结果只读本地状态，不额外发起网络探测。
+  usePoll(() => {
+    const id = startupRequest.current;
+    void api.startupNetworkCheck().then(result => {
+      if (startupRequest.current === id) setStartupNetwork(result);
+    }).catch(() => {});
+  }, 15_000, !startupNetworkRunning && (path === '/proxy' || (path === '/extensions' && tab === 'preferences')));
   const sessionBase = auth.data ?? overview.data?.phuket ?? null;
   const identity = `${epoch}:${sessionBase?.authenticated ? (sessionBase.account?.id ?? 'account') : 'guest'}`;
   const account = useResource(sessionBase?.authenticated ? 'account:' + identity : null, api.account);
@@ -288,6 +297,8 @@ function useStudioState() {
     startupNetwork,
     startupNetworkRunning,
     recheckStartupNetwork,
+    readStartupNetwork: () => loadStartupNetwork(false),
+    setNetworkRoute,
     fast,
     fastResource,
     fastReady: !!storedFast,

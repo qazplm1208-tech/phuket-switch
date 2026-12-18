@@ -175,10 +175,18 @@ test('assistant defaults to DeepSeek-1017, executes plain-language tool loop, pr
       assert.ok(!JSON.stringify(st.json).includes('sk-deepseek-super-secret-key-9999'));
 
       // Run plain-language auto-config chat
-      const chat = await callApi('assistant/chat', 'POST', {
+      const plan = await callApi('assistant/chat', 'POST', {
         messages: [{ role: 'user', content: '把 Codex 上下文设为 500K，自动压缩 450K，顺便把网络直连打开' }],
         mode: 'configure',
       });
+      assert.equal(plan.status,200);
+      assert.equal(plan.json.changed,false);
+      assert.match(plan.json.approval.preview,/500000/);
+      assert.ok(!JSON.stringify(plan.json).includes('sk-deepseek-super-secret-key-9999'));
+      assert.equal(db.state('directBypass').enabled, false);
+      const decision={id:plan.json.approval.id,approved:true};
+      const chat = await callApi('assistant/decision','POST',decision);
+      assert.equal((await callApi('assistant/decision','POST',decision)).status,409);
       assert.equal(chat.status, 200);
       assert.equal(chat.json.changed, true);
       assert.equal(chat.json.rescueSuggested, false);
@@ -289,9 +297,18 @@ test('assistant supports switching models (OpenAI Responses SSE & Anthropic) and
       assert.equal(cfgGpt.status, 200);
       assert.equal(cfgGpt.json.resolved.wireApi, 'openai-responses');
 
-      const r1 = await callApi('assistant/chat', 'POST', {
+      const pending = await callApi('assistant/chat','POST',{messages:[{role:'user',content:'修改代理设置'}]});
+      const before = db.state('proxySettings');
+      const cancelled = await callApi('assistant/decision','POST',{id:pending.json.approval.id, approved:false});
+      assert.equal(cancelled.json.changed,false);
+      assert.deepEqual(db.state('proxySettings'),before);
+      assert.equal((await callApi('assistant/decision','POST',{id:pending.json.approval.id,approved:true})).status,409);
+      responsesTurn = 0;
+      const plan = await callApi('assistant/chat', 'POST', {
         messages: [{ role: 'user', content: '把代理自动重试改成 3 次' }],
       });
+      assert.equal(plan.json.changed,false);
+      const r1 = await callApi('assistant/decision','POST',{id:plan.json.approval.id,approved:true});
       assert.equal(r1.status, 200);
       assert.equal(r1.json.changed, true);
       assert.equal(db.state('proxySettings').autoRetryCount, 3);
@@ -330,22 +347,12 @@ test('assistant supports switching models (OpenAI Responses SSE & Anthropic) and
 test('offline emergency rescue works with zero LLM dependency: diagnose, restart proxy, disable takeover, flip direct bypass, restore backup', async () => {
   await withIsolatedEnv(async () => {
     const db = new SwitchDb();
-    let flushCount = 0;
-    let probeCall = 0;
-
     const runtime = createRuntime({
       db,
       directBypass: { systemRoute: true },
       startupNetworkCheck: {
-        probeDirect: async () => {
-          probeCall++;
-          return probeCall === 1 ? failProbe('EAI_AGAIN') : okProbe(28);
-        },
+        probeDirect: async () => okProbe(28),
         probeProxy: async () => failProbe('ECONNREFUSED', 'http://127.0.0.1:7890'),
-        flushDns: async () => {
-          flushCount++;
-          return { attempted: true, succeeded: true, command: 'ipconfig /flushdns', flushedAt: new Date().toISOString(), error: null };
-        },
       },
     });
     const app = createManagementApp(undefined, runtime);
@@ -394,7 +401,7 @@ test('offline emergency rescue works with zero LLM dependency: diagnose, restart
       const diag = await callApi('assistant/rescue', 'POST', { action: 'diagnose_all' });
       assert.equal(diag.status, 200);
       assert.equal(diag.json.ok, true);
-      assert.equal(flushCount, 1);
+      assert.equal(runtime.startupNetworkCheck.getResult().dnsFlush, null);
       assert.ok(diag.json.findings.some((f: any) => f.id === 'proxy-stopped-with-takeover' && f.recommendedAction === 'restart_proxy'));
       assert.ok(diag.json.findings.some((f: any) => f.id === 'recent-proxy-errors'));
       assert.ok(diag.json.findings.some((f: any) => f.id === 'network-check' && f.recommendedAction === 'enable_direct_bypass'));

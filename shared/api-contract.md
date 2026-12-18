@@ -42,6 +42,12 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 
 `GET /api/network/direct-bypass?refreshAdapters=false` reads the current config, bridge state and last known adapters without starting or waiting for adapter discovery. Omit the parameter (or pass `true`) to refresh the physical adapter inventory.
 
+### 网络优化
+
+- `GET /api/network/startup-check` 仅读取结果，`POST /api/network/startup-check` 以空对象复测。服务源取自应用配置，不允许通过接口指定其他目标。旧字段 `dnsFlush` 和 `recheckedAfterFlush` 分别保持空值和假。
+- `PUT /api/network/routing` 使用 `mode`、`allowDirect`、`allowProxy`、`proxyId`。后两种代理相关模式须从诊断结果取得已检测出口标识，不能传代理 URL。自动模式需要两项明确授权。恢复 `inherit` 不重写原有直连配置。
+- `routing` 列出策略、当前出口及原因。`dns` 仅含解析类型、数量和耗时。`direct` 与 `proxy` 各记录首页、API 初次及再次请求的分段时间。`report` 是可复制的中文脱敏文本。
+
 <!-- Generated route tables -->
 
 ## Management
@@ -53,10 +59,12 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 | `PUT /api/network/direct-bypass` | `UpdateDirectBypassRequest` | 200 | `DirectBypassStatus` |
 | `POST /api/network/direct-bypass/probe` | `DirectBypassProbeRequest` | 200 | `DirectBypassProbeResult` |
 | `GET /api/network/startup-check` | `NoBody` | 200 | `StartupNetworkCheckResult` |
+| `PUT /api/network/routing` | `NetworkRouteConfig` | 200 | `StartupNetworkCheckResult` |
 | `POST /api/network/startup-check` | `StartupNetworkCheckRequest` | 200 | `StartupNetworkCheckResult` |
 | `GET /api/assistant/status` | `NoBody` | 200 | `AssistantStatus` |
 | `PUT /api/assistant/config` | `UpdateAssistantConfigRequest` | 200 | `AssistantStatus` |
 | `POST /api/assistant/chat` | `AssistantChatRequest` | 200 | `AssistantChatResponse` |
+| `POST /api/assistant/decision` | `{ id: string; approved: boolean }` | 200 | `AssistantChatResponse` |
 | `POST /api/assistant/rescue` | `AssistantRescueRequest` | 200 | `AssistantRescueResponse` |
 | `GET /api/direct-download` | `NoBody` | 200 | `DirectDownloadStatus` |
 | `POST /api/direct-download/preview-diff` | `ApplyDirectDownloadRequest` | 200 | `DirectDownloadDiffPreview` |

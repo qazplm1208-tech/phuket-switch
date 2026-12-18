@@ -478,3 +478,37 @@
 .markdown-editor {
   min-height: 170px;
 }
+
+.cache-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 8px; }
+.cache-filters select { min-width: 0; width: 100%; }
+.cache-trend { display: flex; align-items: end; gap: 4px; height: 66px; border-bottom: 1px solid var(--border); }
+.cache-trend button { display: flex; align-items: end; height: 100%; flex: 1; max-width: 64px; background: none; border: 0; padding: 0; color: inherit; }
+.cache-trend button span { display: block; width: 100%; border-radius: 3px 3px 0 0; background: currentColor; opacity: .7; }
+.cache-trend button:hover span { opacity: 1; }
+
+.net-optimizer {
+  container-type: inline-size;
+  color: var(--text);
+  font-size: 13px;
+}
+.net-optimizer .net-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.net-optimizer .net-head { padding: 12px 14px; }
+.net-optimizer .net-head .grow { flex: 1 1 180px; }
+.net-optimizer small { display: block; font-size: 12px; color: var(--secondary); line-height: 1.55; overflow-wrap: anywhere; }
+.net-paths { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; margin: 0 14px; }
+.net-path { background: var(--soft); border-radius: 9px; padding: 12px; min-width: 0; }
+.net-path > small { margin: 4px 0 10px; }
+.net-times { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 6px; }
+.net-times strong { display: block; font-size: 13px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; margin-top: 2px; }
+.net-detail { padding: 12px 14px; display: grid; gap: 5px; }
+.net-policy { margin-left: auto; }
+.net-policy select { min-width: 138px; }
+.net-advice { color: var(--text); padding: 0; margin: 3px 0; line-height: 1.6; }
+.net-report { border-top: 1px solid var(--border); padding-top: 7px; margin-top: 4px; }
+.net-report summary { color: var(--secondary); cursor: pointer; font-size: 12px; }
+.net-report pre { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; background: var(--soft); border-radius: 8px; font-size: 12px; padding: 12px; line-height: 1.75; margin: 8px 0 0; }
+@container (max-width: 640px) {
+  .net-paths { grid-template-columns: minmax(0,1fr); }
+  .net-head .grow { flex-basis: calc(100% - 32px); min-width: 0; }
+  .net-detail .net-policy { margin-left: 0; flex: 1 1 150px; }
+}

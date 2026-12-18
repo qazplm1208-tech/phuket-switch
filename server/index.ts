@@ -1,13 +1,16 @@
+import { migrateImagePrompts } from './configFiles.js';
 import { DEFAULT_PROXY_SETTINGS, DEFAULT_SERVER_PORT } from '../shared/constants.js';
 import { createManagementApp, createRuntime } from './app.js';
 
 const runtime = createRuntime(), host = DEFAULT_PROXY_SETTINGS.host;
+try { migrateImagePrompts(runtime.db); }
+catch { console.warn('未能迁移旧生图提示词，请检查 Codex 和 Claude 的配置文件权限并重新应用。'); }
 const port = Number(process.env.PHUKET_SWITCH_PORT || DEFAULT_SERVER_PORT);
 const server = createManagementApp(undefined, runtime).listen(port, host, () => {
   console.log(`Phuket Switch: http://${host}:${port}`);
   const direct = runtime.db.state('directBypass');
-  const resumeDirect = direct.enabled && direct.mode === 'physical-nic' ? runtime.directBypass.syncFromConfig().catch(() => {}) : Promise.resolve();
-  void resumeDirect.then(() => runtime.startupNetworkCheck.runOnStartup());
+  if (direct.enabled && direct.mode === 'physical-nic') void runtime.directBypass.syncFromConfig().catch(() => {});
+  void runtime.startupNetworkCheck.runOnStartup();
   // Persistent takeover must still work after a workstation restart.
   if (Object.values(runtime.db.state('proxyTakeover')).some(Boolean)) void runtime.proxy.start().catch(() => console.error('Could not resume the local proxy. Check its port in settings.'));
 });

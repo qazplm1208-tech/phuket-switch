@@ -1,3 +1,4 @@
+import { migrateImagePrompts } from './configFiles.js';
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -488,6 +489,65 @@ test('HTTP does not replay ordinary client errors or a dropped accepted POST on 
   }
 });
 
+test('HTTP 故障转移跳过不兼容、重复和冷却中的凭据，隔离路由状态', async () => {
+  const keys: string[] = [];
+  const baseUrl = await mock(async (req,res) => {
+    await bodyOf(req);
+    const key = (req.headers.authorization ?? '').slice(7);
+    keys.push(key);
+    if (key === 'primary') return sendJson(res, {error:{code:'busy'}}, 503);
+    assert.equal(req.headers['x-codex-turn-state'], undefined);
+    assert.equal(req.headers['x-codex-routing-hint'], undefined);
+    if (key === 'invalid') return sendJson(res, {error:{code:'GROUP_DELETED'}}, 403);
+    sendJson(res, {status:'completed', service_tier:'default', output:[]});
+  });
+  const profile = (apiKey: string, priority: number, model = 'gpt-6.3-astra') =>
+    create('codex',{baseUrl,apiKey,priority,model,availableModels:[model],inFailoverQueue:true});
+  await activate((await profile('primary', 1)).id);
+  await profile('primary',2); await profile('wrong',3,'grok-test');
+  await profile('invalid',4); await profile('healthy',5);
+  await proxyPort(); const proxy=await api('proxy/start','POST');
+  for (let n=0;n<2;n++) {
+    const res=await fetch(proxy.baseUrl+'/v1/responses',{method:'POST',headers:{'content-type':'application/json','x-codex-turn-state':'private','x-codex-routing-hint':'old'},
+      body:JSON.stringify({model:'gpt-6.3-astra',input:'ok',service_tier:'priority'})});
+    assert.equal(res.status,200); await res.json();
+    const log=runtime.db.logs().items[0];
+    assert.deepEqual([log.upstreamTransport,log.serviceTier,log.actualServiceTier],['http','priority','default']);
+  }
+  assert.deepEqual(keys,['primary','invalid','healthy','primary','healthy']);
+});
+
+test('HTTP SSE 日志识别应用失败、截断和正常完成', async () => {
+  const baseUrl = await mock(async (req,res) => {
+    const body = await bodyOf(req);
+    res.writeHead(200, {'content-type':'text/event-stream'});
+    res.write('data: {"type":"response.created"}\n\n');
+    if (body.input === 'failed') res.write('data: {"type":"response.failed","response":{"error":{"code":"server_error"}}}\n\n');
+    if (body.input === 'ok') res.write('data: {"type":"response.completed","response":{"service_tier":"default"}}\n\n');
+    res.end();
+  });
+  const p = await create('codex', {baseUrl}), post = await startRouted([routed('codex','alias',p.id)]);
+  for (const [input, status, outcome] of [['failed',502,'failed'], ['cut',502,'truncated'], ['ok',200,'completed']]) {
+    const res = await post('/v1/responses',{model:'alias',input,stream:true});
+    await res.text();
+    const l = runtime.db.logs().items[0];
+    assert.deepEqual([l.statusCode,l.outcome],[status,outcome]);
+  }
+});
+
+test('超出用量解析上限的 SSE 完成事件不误判为断流', async () => {
+  const data = JSON.stringify({type:'response.completed',response:{output_text:'a'.repeat(320000)}});
+  const baseUrl=await mock(async (req,res) => {
+    await bodyOf(req);
+    res.writeHead(200, {'content-type':'text/event-stream'});
+    res.end('data: ' + data + '\n\n');
+  });
+  const p=await create('codex',{baseUrl}),post=await startRouted([routed('codex','alias',p.id)]);
+  const res=await post('/v1/responses',{model:'alias',input:'hello',stream:true});
+  await res.text();
+  assert.equal(runtime.db.logs().items[0].outcome,'completed');
+});
+
 test('HTTP allows a safe GET or HEAD retry after a dropped connection to the only provider', async () => {
   const calls: string[] = [];
   const baseUrl = await mock((req, res) => {
@@ -507,7 +567,7 @@ test('HTTP allows a safe GET or HEAD retry after a dropped connection to the onl
   assert.deepEqual(calls, ['GET', 'GET', 'HEAD', 'HEAD']);
 });
 
-test('HTTP first-byte timeout aborts a silent attempt and succeeds without a client-visible 504', async t => {
+test('HTTP 推理超过旧首字等待期也不重复提交', async t => {
   const old = process.env.PHUKET_SWITCH_FIRST_BYTE_RETRY_MS;
   process.env.PHUKET_SWITCH_FIRST_BYTE_RETRY_MS = '150';
   t.after(() => {
@@ -517,16 +577,18 @@ test('HTTP first-byte timeout aborts a silent attempt and succeeds without a cli
   let attempts = 0, closed = false;
   const baseUrl = await mock(async (req, res) => {
     await bodyOf(req);
-    if (++attempts === 1) { res.once('close', () => { closed = true; }); return; }
+    attempts++;
+    res.once('close', () => { if (!res.writableEnded) closed = true; });
+    await new Promise(resolve => setTimeout(resolve, 260));
     sendJson(res, { recovered: true });
   });
   const p = await create('codex', { baseUrl }), post = await startRouted([routed('codex', 'alias', p.id)]);
   await api('proxy/settings', 'PUT', { ...runtime.db.state('proxySettings'), requestTimeoutMs: 1500 });
   const result = await post('/v1/responses', { model: 'alias', input: 'test' });
   assert.equal(result.status, 200); assert.deepEqual(await result.json(), { recovered: true });
-  assert.equal(attempts, 2); assert.ok(closed);
+  assert.equal(attempts, 1); assert.ok(!closed);
   const [log] = (await api('proxy/logs')).items;
-  assert.equal(log.retryCount, 1); assert.equal(log.statusCode, 200);
+  assert.equal(log.retryCount, undefined); assert.equal(log.statusCode, 200);
 });
 
 test('HTTP retries translated, Anthropic, Gemini and DeepSeek Harness statuses before protocol error conversion', async () => {
@@ -967,7 +1029,7 @@ test('image prompt auto-acquires an active image key, preserves AGENTS.md, and r
   await api('phuket/login', 'POST', { email: 'image@example.test', password: 'fixture' });
   const applied = await api('image-prompt/apply', 'POST', { targets: ['codex'], defaultModel: 'gpt-image-2.5' });
   const content = read(f.codexPrompt);
-  assert.ok(content.startsWith(original)); assert.ok(content.includes(imageExistingKey)); assert.ok(content.includes('https://ai.pukitcore.com/v1/images/generations')); assert.ok(content.includes('gpt-image-2.5'));
+  assert.ok(content.startsWith(original)); assert.ok(!content.includes(imageExistingKey)); assert.ok(content.includes(`http://127.0.0.1:${runtime.db.state('proxySettings').port}/v1/images/generations`)); assert.ok(content.includes('gpt-image-2.5'));
   assert.equal(content.split(IMAGE_PROMPT_START).length - 1, 1); assert.equal(content.split(IMAGE_PROMPT_END).length - 1, 1);
   assert.equal(applied.status.config.defaultModel, 'gpt-image-2.5'); assert.equal(applied.status.liveTargets.codex.injected, true); assert.ok(applied.system.backupId);
   assert.ok((await api('backups')).some((b: any) => b.id === applied.system.backupId));
@@ -981,7 +1043,7 @@ test('image prompt creates a missing image key for group 32 and writes the minte
   const applied = await api('image-prompt/apply', 'POST', { targets: ['codex'], defaultModel: 'gpt-image-2.5', autoCreatePhuketKey: true });
   const created = calls.find(c => c.path === '/api/v1/keys' && c.method === 'POST');
   assert.deepEqual(created?.body, { name: 'phuket-switch-image', group_id: 32 });
-  assert.ok(read(f.codexPrompt).includes(imageCreatedKey)); assert.ok(applied.system.backupId);
+  assert.ok(!read(f.codexPrompt).includes(imageCreatedKey)); assert.ok(applied.system.backupId);
   assert.ok(!JSON.stringify(applied).includes(imageCreatedKey)); assert.ok(!JSON.stringify(await api('image-prompt')).includes(imageCreatedKey));
 });
 
@@ -997,7 +1059,25 @@ test('image prompt re-apply replaces one marker block and prompt presets preserv
   const preset = await api('extensions/prompts', 'POST', { appType: 'codex', name: 'Manual', content: 'Manual preset content\n' }, 201);
   await api(`extensions/prompts/${preset.id}/apply`, 'POST');
   const presetContent = read(f.codexPrompt);
-  assert.ok(presetContent.startsWith('Manual preset content\n')); assert.equal(presetContent.split(IMAGE_PROMPT_START).length - 1, 1); assert.equal(presetContent.split(IMAGE_PROMPT_END).length - 1, 1); assert.ok(presetContent.includes(imageExistingKey));
+  assert.ok(presetContent.startsWith('Manual preset content\n')); assert.equal(presetContent.split(IMAGE_PROMPT_START).length - 1, 1); assert.equal(presetContent.split(IMAGE_PROMPT_END).length - 1, 1); assert.ok(!presetContent.includes(imageExistingKey));
+});
+
+test('旧生图提示词原位迁移，恢复备份也不会写回旧密钥', async () => {
+  const f = cliPaths(), before = '保留首行\n', after = '\n用户的其他内容。\n';
+  const legacy = before + IMAGE_PROMPT_START + '\n生图专用 API 密钥：' + imageExistingKey + '\n### 补充要求\n保留我的要求\n' + IMAGE_PROMPT_END + after;
+  file(f.codexPrompt, legacy);
+  file(f.claudePrompt, '无生图设置');
+  migrateImagePrompts(runtime.db);
+  const fresh = read(f.codexPrompt);
+  assert.ok(fresh.startsWith(before) && fresh.endsWith(after) && fresh.includes('保留我的要求'));
+  assert.ok(!fresh.includes(imageExistingKey) && fresh.includes('127.0.0.1:'));
+  assert.equal(read(f.claudePrompt), '无生图设置');
+  const [backup] = runtime.db.backups();
+  migrateImagePrompts(runtime.db);
+  assert.equal(runtime.db.backups().length, 1);
+  file(f.codexPrompt, before);
+  await api(`backups/${backup.id}/restore`, 'POST', {});
+  assert.equal(read(f.codexPrompt), fresh);
 });
 
 test('image prompt remove strips only its marker block and backup restore brings it back', async () => {
@@ -1022,7 +1102,7 @@ test('native images start Codex takeover, sync feature and actor, and remove onl
   const f = cliPaths(), original = 'Keep my instructions.\n', port = await proxyPort();
   file(f.codex, '[features]\nmy_feature = true # keep comment\n'); file(f.codexPrompt, original);
   await api('image-prompt/apply', 'POST', { targets: ['codex', 'claude'], apiKey: imageExistingKey });
-  assert.ok(read(f.codexPrompt).includes(imageExistingKey));
+  assert.ok(!read(f.codexPrompt).includes(imageExistingKey));
   await activate((await create('codex')).id);
   const applied = await enableNativeImages();
   assert.deepEqual(applied.status.codexNative, { enabled: true, configuredInCodex: true, proxyTakeover: true, proxyRunning: true,
@@ -1073,7 +1153,7 @@ test('native images support explicit legacy opt-in and non-destructive cleanup o
   await activate((await create('codex')).id); await proxyPort();
   const f = cliPaths();
   await api('image-prompt/apply', 'POST', { codexNative: true, targets: ['codex'], apiKey: imageExistingKey });
-  const legacyPrompt = read(f.codexPrompt); assert.ok(legacyPrompt.includes(imageExistingKey));
+  const legacyPrompt = read(f.codexPrompt); assert.ok(!legacyPrompt.includes(imageExistingKey));
   const kept = await api('image-prompt/apply', 'POST', { codexNative: true, cleanupLegacyCodexPrompt: false });
   assert.equal(read(f.codexPrompt), legacyPrompt); assert.ok(kept.status.codexNative.ready);
   const disabled = await api('image-prompt/apply', 'POST', { codexNative: false, targets: ['claude'] });
@@ -1920,7 +2000,7 @@ test('lab uses streamed Responses and real token arrival, with protocol-aware ch
     if (req.url === '/v1/messages') { res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ content: [{ type: 'text', text: 'Claude answer' }], usage: { input_tokens: 2, output_tokens: 3 } })); return; }
     res.writeHead(200, { 'content-type': 'text/event-stream' }).write(': keepalive\n\nevent: response.created\ndata: {}\n\n');
     await new Promise(r => setTimeout(r, 18)); res.write('data: {"type":"response.output_text.delta","delta":"Lab text"}\n\n');
-    res.end('data: {"type":"response.completed","response":{"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}}\n\n');
+    res.end('data: {"type":"response.completed","response":{"service_tier":"default","usage":{"input_tokens":2,"input_tokens_details":{"cached_tokens":1},"output_tokens":3,"total_tokens":5}}}\n\n');
   });
   // Discovery and key usage use the injected client; inference below uses a real HTTP socket.
   upstream = (u, init) => { assert.equal(new Headers(init.headers).get('authorization'), `Bearer ${rawKey}`); return u.pathname === '/v1/models' ? json({ data: [{ id: 'gpt-6-astra' }, { id: 'kimi-k3' }] }) : json({ data: { remaining: 11, usage: { today: { requests: 2, total_tokens: 64 }, total: { actual_cost: 2.2 } } } }); };
@@ -1935,7 +2015,7 @@ test('lab uses streamed Responses and real token arrival, with protocol-aware ch
     assert.equal(calls.at(-1)!.body.service_tier, enabled ? 'priority' : 'default');
     assert.ok(!Object.hasOwn(calls.at(-1)!.body, 'reasoning'));
   }
-  for (const sample of comparison.samples) { assert.equal(sample.ok, true); assert.equal(sample.outputTokens, 3); assert.equal(sample.previewText, 'Lab text'); assert.ok(sample.firstTokenMs >= 10 && sample.firstTokenMs <= sample.latencyMs); assert.ok(sample.tokensPerSec > 0); }
+  for (const sample of comparison.samples) { assert.equal(sample.ok, true); assert.equal(sample.outputTokens, 3); assert.equal(sample.previewText, 'Lab text'); assert.equal(sample.actualServiceTier,'default'); assert.equal(sample.cacheHitRatePct,50); assert.equal(sample.decodeTokensPerSec,null); assert.ok(sample.firstTokenMs >= 10 && sample.firstTokenMs <= sample.latencyMs); assert.ok(sample.tokensPerSec > 0); }
   assert.equal(comparison.speedup, comparison.standardMedianMs / comparison.fastMedianMs); assert.ok(calls.every(c => c.body.stream === true && c.body.store === false));
   const chat = await api('lab/chat-test', 'POST', { providerId: p.id, model: 'kimi-k3', prompt: 'ping' }); assert.equal(chat.text, 'Lab text'); assert.equal(chat.outputTokens, 3); assert.equal(calls.at(-1)!.body.service_tier, undefined);
   const claude = await create('claude', { baseUrl: url + '/v1' }); const cc = await api('lab/chat-test', 'POST', { providerId: claude.id, prompt: 'ping' }); assert.equal(cc.text, 'Claude answer'); assert.equal(cc.inputTokens, 2); assert.equal(calls.at(-1)!.headers['user-agent'], 'claude-cli/2.1.0'); assert.equal(calls.at(-1)!.headers['x-api-key'], rawKey);

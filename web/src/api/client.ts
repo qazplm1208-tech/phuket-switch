@@ -32,7 +32,7 @@ async function send<R extends Route>(
   const timer = AbortSignal.timeout(
     path.startsWith('/api/lab/')
       ? 600_000
-      : path === '/api/assistant/chat'
+      : path === '/api/assistant/chat' || path === '/api/assistant/decision'
         ? 300_000
         : path === '/api/assistant/rescue'
           ? 90_000
@@ -144,12 +144,14 @@ export const api = {
   directBypass: (q: Input<'GET /api/network/direct-bypass'>, s?: AbortSignal) => send('GET /api/network/direct-bypass', q, {}, s),
   updateDirectBypass: (body: Input<'PUT /api/network/direct-bypass'>) => send('PUT /api/network/direct-bypass', body),
   probeDirectBypass: (body: Input<'POST /api/network/direct-bypass/probe'> = {}) => send('POST /api/network/direct-bypass/probe', body),
+  updateNetworkRoute: (body: Input<'PUT /api/network/routing'>) => send('PUT /api/network/routing', body),
   startupNetworkCheck: (s?: AbortSignal) => send('GET /api/network/startup-check', undefined, {}, s),
   runStartupNetworkCheck: (body: Input<'POST /api/network/startup-check'> = {}) =>
     send('POST /api/network/startup-check', body),
   assistantStatus: (s?: AbortSignal) => send('GET /api/assistant/status', undefined, {}, s),
   updateAssistantConfig: (body: Input<'PUT /api/assistant/config'>) => send('PUT /api/assistant/config', body),
   assistantChat: (body: Input<'POST /api/assistant/chat'>) => send('POST /api/assistant/chat', body),
+  assistantDecision: (body: Input<'POST /api/assistant/decision'>) => send('POST /api/assistant/decision', body),
   assistantRescue: (body: Input<'POST /api/assistant/rescue'>) => send('POST /api/assistant/rescue', body),
   proxy: (s?: AbortSignal) => send('GET /api/proxy/status', undefined, {}, s),
   proxySettings: (body: Input<'PUT /api/proxy/settings'>) => send('PUT /api/proxy/settings', body),

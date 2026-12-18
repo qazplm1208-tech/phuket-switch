@@ -8,13 +8,13 @@ import { Btn, Modal, Notice } from './ui';
 export type TutorialMode = 'welcome' | 'update' | 'manual';
 const chapters = [
   { name: 'AI 自动配置与离线救急', icon: Bot, path: '/assistant', tab: '', destination: 'AI 配置助手',
-    body: '直接用大白话打字就能自动配好客户端、Codex 上下文/Only astra、本地代理、跨协议路由与网络直连。内置轻量引擎默认使用 DeepSeek 分组（随时可改）；即使网络或模型不可用，右侧「离线救急工具箱」也能一键体检、清 DNS、切直连、重启代理或回滚备份。' },
+    body: '用大白话提出需求，核对并确认助手建议后即可配置客户端、Codex 上下文/Only astra、本地代理、跨协议路由与网络直连。内置轻量引擎默认使用 DeepSeek 分组（随时可改）；即使网络或模型不可用，右侧「离线救急工具箱」也能一键体检、检查 DNS、切直连、重启代理或回滚备份。' },
   { name: '分组与密钥管理', icon: KeyRound, path: '/groups', tab: '', destination: '分组与密钥',
     body: '登录 PhuketAI 账户即可同步分组与密钥。在分组广场选择一个分组，创建或导入密钥。不使用 PhuketAI？在「供应商」选择「添加配置」，手动填写自己的端点与密钥。' },
   { name: '客户端一键切源', icon: ArrowLeftRight, path: '/', tab: '', destination: '供应商',
     body: '选择 Claude Code、Codex、GPT Native、Gemini CLI、Antigravity CLI 或 DeepSeek Harness，点击目标供应商的「切换启用」。默认在写入客户端前自动备份；需要回滚时，到「扩展与设置 → 配置备份」恢复。' },
   { name: '本地代理与极速加速', icon: Gauge, path: '/proxy', tab: '', destination: '本地代理',
-    body: '启动本地代理并接管客户端，将备用供应商加入故障转移队列。在「极速模式」配置 Fast 或绑定 UltraFast 专属通道，在「跨协议路由」按模型选择上游。右键托盘图标也能快速切换代理与速度。' },
+    body: '在「网络优化」可一键诊断，确认允许的出口后即可自动择优。在本地代理设置中授权媒体目录后，才能从本机路径读取音视频。请求日志区分客户端和上游协议、请求和返回档位。在「极速模式」配置 Fast 或绑定 UltraFast 专属通道，在「跨协议路由」按模型选择上游。右键托盘图标也能快速切换代理与速度。' },
   { name: '直链下载、用量与监控', icon: Download, path: '/extensions', tab: 'direct-download', destination: '扩展与设置 / AI 直连下载',
     body: '在「AI 直连下载」选择物理网卡，为客户端配置多线程 HTTP(S) 下载与 BT 种子 / 磁力直链下载。「用量」分别展示账户与本地代理用量图表；在「通道监控」检查延迟和可用率，在偏好设置中管理自动更新。' },
 ] as const satisfies ReadonlyArray<{ name: string; icon: typeof BookOpen; path: PagePath; tab: string; destination: string; body: string }>;
@@ -40,7 +40,7 @@ export default function TutorialModal({ mode, version, close }: { mode: Tutorial
   return <Modal className="tutorial-modal" focusDialog eyebrow={`工作台指南  /  v${version}`} title={title} close={() => void finish()} busy={saving}
     footer={<Btn kind="primary" icon={Check} busy={saving} onClick={() => void finish()}>{mode === 'welcome' ? '开始使用' : '我知道了'}</Btn>}>
     {mode === 'update' && <div className="guide-highlight"><Sparkles size={19} /><div><b>v{version} 新版亮点</b>
-      <p>全新内置「AI 配置助手」（默认 DeepSeek 分组，随时可改），用大白话就能自动配好各项设置；附带零模型依赖「离线救急工具箱」，连不上时也能一键排障与恢复。</p></div></div>}
+      <p>新增网络优化，可对比首页与 API 耗时，手动选择或授权自动择优。AI 助手写入前会请你确认。旧生图提示词改用本地代理，请轮换曾写入提示词的密钥。需要读取本地音视频时，请在「本地代理」授权专用目录。</p></div></div>}
     <ol className="guide-chapters">{chapters.map((c, i) => <li key={c.path + c.tab}>
       <button type="button" className="chapter-button" aria-expanded={i === chapter} aria-controls={`${id}-${i}`} disabled={saving} onClick={() => setChapter(i)}>
         <span className="chapter-number">0{i + 1}</span><c.icon size={17} /><b>{c.name}</b><ChevronDown size={15} />

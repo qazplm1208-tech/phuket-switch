@@ -603,6 +603,7 @@ export interface ProxySettings {
   logRequests: boolean;
   openaiWebSocket?: boolean;
   mediaBridgeEnabled?: boolean;
+  mediaAllowedRoots?: string[];
   videoBridgeMode?: VideoBridgeMode;
 }
 
@@ -657,7 +658,56 @@ export interface DirectBypassProbeResult {
   route: DirectBypassRouteInfo | null; error: string | null; testedAt: string;
 }
 
+export const serviceRouteModes = ['inherit', 'direct', 'proxy', 'auto'] as const;
+export type ServiceRouteMode = typeof serviceRouteModes[number];
+export type ServiceRoute = 'direct' | 'proxy';
+export interface NetworkRouteConfig {
+  mode: ServiceRouteMode;
+  /** 用户明确允许的候选，仅绑定已发现的代理，不接收自定义地址。 */
+  allowDirect: boolean;
+  allowProxy: boolean;
+  proxyId: string | null;
+}
+export interface NetworkRouteState {
+  config: NetworkRouteConfig;
+  active: ServiceRoute | 'inherit' | 'blocked';
+  reason: string;
+  selectedAt: string | null;
+  proxyId: string | null;
+  proxyLabel: string | null;
+  proxyRequired: boolean;
+  proxyExcluded: boolean;
+  directLabel: string;
+}
+export interface NetworkDnsEvidence {
+  kind: 'public' | 'virtual' | 'nonpublic' | 'mixed' | 'no-record' | 'timeout' | 'failed' | 'skipped';
+  addressCount: number;
+  ipv4: number;
+  ipv6: number;
+  durationMs: number | null;
+  tunnelHint: boolean;
+  detail: string;
+}
+export type NetworkStage = 'dns' | 'connect' | 'tunnel' | 'tls' | 'response' | 'read';
+export interface NetworkMeasurement {
+  ok: boolean;
+  statusCode: number | null;
+  latencyMs: number | null;
+  dnsMs: number | null;
+  connectMs: number | null;
+  tunnelMs: number | null;
+  tlsMs: number | null;
+  waitMs: number | null;
+  reused: boolean;
+  failedAt: NetworkStage | null;
+  error: string | null;
+}
 export interface StartupNetworkProbeOutcome {
+  /** 两次 API 入口探测共用同一个隔离连接池。 */
+  api?: NetworkMeasurement[];
+  website?: NetworkMeasurement;
+  label?: string;
+  skipped?: boolean;
   ok: boolean;
   configured: boolean;
   statusCode: number | null;
@@ -698,6 +748,9 @@ export interface StartupNetworkCheckRequest {
 }
 
 export interface StartupNetworkCheckResult {
+  dns: NetworkDnsEvidence | null;
+  routing: NetworkRouteState;
+  report: string;
   status: 'idle' | 'running' | 'completed';
   targetUrl: string;
   startedAt: string | null;
@@ -792,6 +845,7 @@ export interface AssistantChatRequest {
 }
 
 export interface AssistantChatResponse {
+  approval?: { id: string; preview: string };
   reply: string;
   steps: AssistantToolStep[];
   changed: boolean;
@@ -854,7 +908,13 @@ export interface ProxyStatus {
 
 /** Request metadata only. Never include headers, credentials or message content. */
 export interface ProxyRequestLog {
+  /** 客户端与最终上游的传输方式分别记录，旧日志无上游信息。 */
   transport?: 'http' | 'websocket';
+  upstreamTransport?: 'http' | 'websocket';
+  conversationTag?: string;
+  fallbackReason?: 'ws_unavailable' | 'ws_no_account' | 'protocol' | 'disabled';
+  actualServiceTier?: ServiceTier;
+  outcome?: 'completed' | 'incomplete' | 'failed' | 'truncated' | 'cancelled';
   id: string;
   createdAt: string;
   appType: AppType;
@@ -896,6 +956,9 @@ export interface SpeedCompareSample {
   model: string;
   effectiveModel: string;
   serviceTier: ServiceTier;
+  actualServiceTier?: ServiceTier;
+  cacheHitRatePct?: number | null;
+  decodeTokensPerSec?: number | null;
   latencyMs: number;
   firstTokenMs: number | null;
   outputTokens: number | null;
@@ -927,6 +990,7 @@ export interface ChatTestRequest {
 
 /** Non-streaming control-plane result (the proxy data plane can still stream). */
 export interface ChatTestResult extends LocalProbeResult {
+  actualServiceTier?: ServiceTier;
   text: string;
   effectiveModel: string;
   serviceTier?: ServiceTier;
@@ -1119,10 +1183,12 @@ export interface ApiContract {
   'PUT /api/network/direct-bypass': Route<UpdateDirectBypassRequest, DirectBypassStatus>;
   'POST /api/network/direct-bypass/probe': Route<DirectBypassProbeRequest, DirectBypassProbeResult>;
   'GET /api/network/startup-check': Route<NoBody, StartupNetworkCheckResult>;
+  'PUT /api/network/routing': Route<NetworkRouteConfig, StartupNetworkCheckResult>;
   'POST /api/network/startup-check': Route<StartupNetworkCheckRequest, StartupNetworkCheckResult>;
   'GET /api/assistant/status': Route<NoBody, AssistantStatus>;
   'PUT /api/assistant/config': Route<UpdateAssistantConfigRequest, AssistantStatus>;
   'POST /api/assistant/chat': Route<AssistantChatRequest, AssistantChatResponse>;
+  'POST /api/assistant/decision': Route<{ id: string; approved: boolean }, AssistantChatResponse>;
   'POST /api/assistant/rescue': Route<AssistantRescueRequest, AssistantRescueResponse>;
   'GET /api/direct-download': Route<NoBody, DirectDownloadStatus>;
   'POST /api/direct-download/preview-diff': Route<ApplyDirectDownloadRequest, DirectDownloadDiffPreview>;

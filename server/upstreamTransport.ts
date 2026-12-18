@@ -9,6 +9,8 @@ import { promisify } from 'node:util';
 import { publicConnectTarget } from './publicAddress.js';
 import { ApiError, isRecord } from './common.js';
 
+import { ProbeClock, RoutePool, openRoute, routeKey, type RouteRequest } from './routePool.js';
+
 const runFile = promisify(execFile);
 const settingsKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
 const unbracket = (host: string) => host.replace(/^\[|\]$/g, '');
@@ -80,12 +82,27 @@ export function isLoopbackUrl(url: URL) {
   return host === 'localhost' || host.endsWith('.localhost') || (isIP(host) === 4 && host.startsWith('127.')) || host === '::1' || /^::ffff:7f[\da-f]{2}:/.test(host);
 }
 export const connectAuthority = (url: URL) => `${url.hostname}:${portOf(url)}`;
-export type DirectPolicy = { kind: 'skip-proxy' } | { kind: 'bridge'; proxyUrl: URL; authorityGrant?: string };
+export type DirectPolicy = (
+  | { kind: 'skip-proxy' }
+  | { kind: 'bridge'; proxyUrl: URL; authorityGrant?: string }
+  | { kind: 'configured-proxy'; proxyUrl: URL; authorityGrant?: never }
+) & { onUnavailable?: () => void };
 export type PolicyResolver = (url: URL, signal?: AbortSignal) => Promise<DirectPolicy | undefined>;
 const resolvers = new Set<PolicyResolver>();
+const fallbackPool = new RoutePool();
+const routePools = new Map<PolicyResolver, RoutePool>();
+function currentPool() {
+  const current = [...resolvers].at(-1);
+  return current && routePools.get(current) || fallbackPool;
+}
 export function setDirectBypassResolver(resolver: PolicyResolver) {
   resolvers.add(resolver);
-  return () => { resolvers.delete(resolver); };
+  routePools.set(resolver, new RoutePool());
+  return () => {
+    resolvers.delete(resolver);
+    routePools.get(resolver)?.close();
+    routePools.delete(resolver);
+  };
 }
 function bypassesProxy(url: URL, list: string) {
   const host = unbracket(url.hostname.toLowerCase()).replace(/\.$/, '');
@@ -144,7 +161,7 @@ export function isPreDeliveryNetworkError(error: unknown): boolean {
   }
   return confirmed(error);
 }
-function tunnel(target: URL, proxy: URL, signal: AbortSignal, authorityGrant?: string, publicOnlyBridge = false) {
+function tunnel(target: URL, proxy: URL, signal: AbortSignal, authorityGrant?: string, publicOnlyBridge = false, clock?: ProbeClock) {
   return new Promise<Socket>((resolve, reject) => {
     const authority = connectAuthority(target);
     const headers: Record<string, string> = { host: authority };
@@ -152,6 +169,10 @@ function tunnel(target: URL, proxy: URL, signal: AbortSignal, authorityGrant?: s
     if (authorityGrant) headers['x-phuket-direct-target'] = authorityGrant;
     if (proxy.username || proxy.password) headers['proxy-authorization'] = 'Basic ' + Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString('base64');
     const connect = (proxy.protocol === 'https:' ? https : http).request({ hostname: unbracket(proxy.hostname), port: portOf(proxy), method: 'CONNECT', path: authority, headers, signal, agent: false });
+    if (clock) connect.once('socket', (socket: Socket) => {
+      observeConnect(socket, unbracket(proxy.hostname), clock);
+      socket.once('connect', () => clock.next('tunnel'));
+    });
     connect.once('error', reject);
     connect.once('connect', (res, socket, head) => {
       if (res.statusCode !== 200) {
@@ -164,28 +185,41 @@ function tunnel(target: URL, proxy: URL, signal: AbortSignal, authorityGrant?: s
   });
 }
 const noProxy = (url: URL) => bypassesProxy(url, [process.env.no_proxy, process.env.NO_PROXY].join(','));
-export async function detectConfiguredProxy(url: URL): Promise<URL | null> {
-  if (noProxy(url)) return null;
-  const env = envProxy(url), snapshot = proxyAddress(process.env.PHUKET_SYSTEM_PROXY);
-  if (env && env.href !== snapshot?.href) return env;
-  if (process.platform === 'win32') {
-    const settings = await readWindowsSettings();
-    if (settings && bypassesProxy(url, settings.bypass)) return null;
-    if (settings) return parseWindowsProxyServer(settings.server, url.protocol) ?? null;
+export interface ProxyDiscovery {
+  proxy: URL | null;
+  required: boolean;
+  excluded: boolean;
+  source: 'environment' | 'system' | 'none';
+}
+
+// 显式环境变量属于进程级策略，不能因测速或连接失败切回直连。
+export async function discoverProxy(url: URL): Promise<ProxyDiscovery> {
+  const empty = { proxy: null, required: false, excluded: false, source: 'none' } as const;
+  if (noProxy(url)) return { ...empty, excluded: true };
+  const snapshot = proxyAddress(process.env.PHUKET_SYSTEM_PROXY);
+  const raw = (url.protocol === 'https:' && (process.env.https_proxy || process.env.HTTPS_PROXY))
+    || process.env.http_proxy || process.env.HTTP_PROXY || process.env.all_proxy || process.env.ALL_PROXY;
+  const env = proxyAddress(raw);
+  if (raw && (!env || env.href !== snapshot?.href)) {
+    return { proxy: env ?? null, required: true, excluded: false, source: 'environment' };
   }
-  if (process.platform === 'darwin') return await readDarwinSettings() ?? snapshot ?? null;
-  return snapshot ?? null;
+  if (process.platform === 'win32') {
+    const settings = await windowsSettings();
+    if (settings && bypassesProxy(url, settings.bypass)) return { ...empty, excluded: true };
+    if (settings) return { ...empty, proxy: parseWindowsProxyServer(settings.server, url.protocol) ?? null, source: 'system' };
+  }
+  const system = process.platform === 'darwin' ? await darwinSettings() : undefined;
+  const proxy = system ?? snapshot;
+  return { ...empty, proxy: proxy ?? null, source: proxy ? 'system' : 'none' };
 }
-export function redactProxyUrl(proxy: URL): string {
-  return `${proxy.protocol}//${proxy.hostname}${proxy.port ? ':' + proxy.port : ''}`;
+
+export function transportKey(url: URL, policy?: DirectPolicy) {
+  if (!policy) return 'inherit';
+  if (policy.kind === 'skip-proxy') return 'direct';
+  return routeKey(url, policy.proxyUrl, policy.authorityGrant);
 }
-export function probeViaExplicitProxy(url: URL, proxy: URL, signal: AbortSignal): Promise<Response> {
-  return nodeRequest(url, { method: 'GET', redirect: 'manual' }, signal, proxy);
-}
-export function probeDirectSkipProxy(url: URL, signal: AbortSignal): Promise<Response> {
-  return nodeRequest(url, { method: 'GET', redirect: 'manual' }, signal, null);
-}
-function requestPolicy(url: URL, signal: AbortSignal, resolver = [...resolvers].at(-1)) {
+
+export function requestPolicy(url: URL, signal: AbortSignal, resolver = [...resolvers].at(-1)) {
   signal.throwIfAborted();
   return !isLoopbackUrl(url) ? resolver?.(url, signal) : undefined;
 }
@@ -200,25 +234,17 @@ export async function dialUpstreamSocket(input: URL, signal: AbortSignal, policy
   if (url.protocol === 'ws:') url.protocol = 'http:';
   if (url.protocol === 'wss:') url.protocol = 'https:';
   validateHttpUrl(url);
-  const secure = url.protocol === 'https:', host = unbracket(url.hostname);
+  const secure = url.protocol === 'https:';
   const policy = await requestPolicy(url, signal, policyForRequest);
   async function dial(proxy?: URL | null, grant?: string) {
-    signal.throwIfAborted();
-    let socket: Socket | undefined;
-    try {
-      if (proxy) socket = await tunnel(url, proxy, signal, grant);
-      else {
-        socket = createConnection({ host, port: Number(portOf(url)) });
-        await once(socket, 'connect', { signal });
-      }
-      signal.throwIfAborted();
-      if (secure) { socket = tlsToOrigin(socket, host); await once(socket, 'secureConnect', { signal }); }
-      return { socket, secure };
-    } catch (e) { socket?.destroy(); throw e; }
+    return { socket: await openOriginSocket(url, url, signal, proxy, grant), secure };
   }
   // Explicit physical/skip-proxy policies are fail-closed, just as for adaptiveFetch.
-  if (policy?.kind === 'bridge') return dial(policy.proxyUrl, policy.authorityGrant);
-  if (policy?.kind === 'skip-proxy' || noProxy(url)) return dial();
+  if (policy) {
+    try { return await (policy.kind === 'skip-proxy' ? dial() : dial(policy.proxyUrl, policy.authorityGrant)); }
+    catch (err) { noteUnavailable(policy, signal, err); throw err; }
+  }
+  if (noProxy(url)) return dial();
   try { return await dial(nativeEnvProxy(url)); }
   catch (e) {
     signal.throwIfAborted();
@@ -228,8 +254,50 @@ export async function dialUpstreamSocket(input: URL, signal: AbortSignal, policy
   }
 }
 
+// 只上报能确定尚未送达的连接故障。这里不重放请求，后续请求仍遵守原有重试预算。
+function noteUnavailable(policy: DirectPolicy, signal: AbortSignal, err: unknown) {
+  if (!signal.aborted && (isPreDeliveryNetworkError(err) || err instanceof ApiError && err.code === 'UPSTREAM_CONNECT_TIMEOUT')) {
+    policy.onUnavailable?.();
+  }
+}
+
 type DialRoute = { target: URL; publicOnlyBridge: boolean };
-async function nodeRequest(url: URL, init: RequestInit, signal: AbortSignal, proxy?: URL | null, authorityGrant?: string, dial?: DialRoute): Promise<Response> {
+function observeConnect(socket: Socket, host: string, clock: ProbeClock) {
+  if (isIP(host)) return;
+  clock.phase = 'dns';
+  socket.once('lookup', err => { if (!err) clock.next('connect'); });
+}
+
+async function openOriginSocket(url: URL, target: URL, signal: AbortSignal, proxy?: URL | null, grant?: string, publicOnly = false, clock?: ProbeClock) {
+  // 拨号与 TLS 单独限时，握手后解除计时，流式读取仍按代理的空闲超时处理。
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
+  deadline.throwIfAborted();
+  let socket: Socket | undefined;
+  try {
+    if (proxy) socket = await tunnel(target, proxy, deadline, grant, publicOnly, clock);
+    else {
+      const host = unbracket(target.hostname);
+      socket = createConnection({ host, port: Number(portOf(target)) });
+      if (clock) observeConnect(socket, host, clock);
+      await once(socket, 'connect', { signal: deadline });
+    }
+    deadline.throwIfAborted();
+    if (url.protocol === 'https:') {
+      clock?.next('tls');
+      socket = tlsToOrigin(socket, unbracket(url.hostname));
+      await once(socket, 'secureConnect', { signal: deadline });
+    }
+    deadline.throwIfAborted();
+    clock?.next('response');
+    return socket;
+  } catch (err) {
+    socket?.destroy();
+    if (!signal.aborted && deadline.aborted) throw new ApiError(504, 'UPSTREAM_CONNECT_TIMEOUT', '建立上游连接超时。');
+    throw err;
+  }
+}
+
+async function nodeRequest(url: URL, init: RequestInit, signal: AbortSignal, proxy?: URL | null, authorityGrant?: string, dial?: DialRoute, pool = currentPool(), clock?: ProbeClock): Promise<Response> {
   signal.throwIfAborted();
   const secure = url.protocol === 'https:', headers = new Headers(init.headers);
   headers.delete('proxy-authorization'); headers.set('accept-encoding', 'identity');
@@ -241,25 +309,46 @@ async function nodeRequest(url: URL, init: RequestInit, signal: AbortSignal, pro
     body = new Uint8Array(await encoded.arrayBuffer());
   }
   if (body != null && typeof body !== 'string' && !(body instanceof Uint8Array)) throw new TypeError('Expected a string or byte request body');
-  const target = dial?.target ?? url, host = unbracket(url.hostname);
+  const target = dial?.target ?? url;
   if (target !== url) headers.set('host', url.host);
-  const socket = proxy ? await tunnel(target, proxy, signal, authorityGrant, dial?.publicOnlyBridge) : undefined;
-  try {
-    signal.throwIfAborted();
-    return await new Promise<Response>((resolve, reject) => {
-      const req = (secure ? https : http).request(url, { method: init.method, headers: Object.fromEntries(headers), signal,
-        ...(target !== url ? { hostname: unbracket(target.hostname), servername: isIP(host) ? undefined : host } : {}),
-        ...(socket ? { createConnection: () => secure ? tlsToOrigin(socket, host) : socket } : { agent: false }),
-      }, res => {
-        const fields = new Headers();
-        for (let i = 0; i < res.rawHeaders.length; i += 2) fields.append(res.rawHeaders[i], res.rawHeaders[i + 1]);
-        const status = res.statusCode!, empty = init.method === 'HEAD' || [204, 205, 304].includes(status);
-        if (empty) res.resume();
-        resolve(new Response(empty ? null : Readable.toWeb(res), { status, headers: fields }));
-      });
-      req.once('error', reject); req.end(body ?? undefined);
+  signal.throwIfAborted();
+  const key = routeKey(url, proxy, authorityGrant, dial?.target, !!dial?.publicOnlyBridge);
+  const options: RouteRequest = {
+    method: init.method, headers: Object.fromEntries(headers), signal,
+    agent: pool.get(key, secure),
+    [openRoute]: () => openOriginSocket(url, target, signal, proxy, authorityGrant, dial?.publicOnlyBridge, clock),
+  };
+  return new Promise<Response>((resolve, reject) => {
+    const req = (secure ? https : http).request(url, options, res => {
+      const fields = new Headers();
+      for (let i = 0; i < res.rawHeaders.length; i += 2) fields.append(res.rawHeaders[i], res.rawHeaders[i + 1]);
+      const status = res.statusCode!, empty = init.method === 'HEAD' || [204, 205, 304].includes(status);
+      clock?.response(status);
+      if (empty) {
+        // HEAD 等无正文响应必须先释放套接字，紧接着的请求才能真正复用。
+        res.once('error',reject);
+        res.once('end', () => resolve(new Response(null, {status, headers:fields})));
+        res.resume();
+      } else resolve(new Response(Readable.toWeb(res), { status, headers: fields }));
     });
-  } catch (e) { socket?.destroy(); throw e; }
+    req.once('socket', socket => {
+      socket.setTimeout(0);
+      if (clock && req.reusedSocket) {
+        clock.data.reused = true;
+        clock.phase = 'response';
+      }
+    });
+    req.once('error', reject);
+    req.end(body ?? undefined);
+  });
+}
+
+// 探测和业务共用拨号逻辑，但不携带业务头、请求体、重试或自动重定向。
+export function probeOnRoute(url: URL, method: 'HEAD' | 'GET', policy: DirectPolicy, signal: AbortSignal, pool: RoutePool, clock: ProbeClock) {
+  validateHttpUrl(url);
+  const proxy = policy.kind === 'skip-proxy' ? null : policy.proxyUrl;
+  const grant = policy.kind === 'bridge' ? policy.authorityGrant : undefined;
+  return nodeRequest(url, { method, redirect: 'manual' }, signal, proxy, grant, undefined, pool, clock);
 }
 
 // Shared bounded reader: a login retry must not buffer an arbitrary proxy/HTML response.
@@ -323,9 +412,10 @@ export async function adaptiveFetch(input: string | URL, init: RequestInit & { s
     const viaNode = (proxy?: URL | null, grant?: string) => nodeRequest(url, init, signal, proxy, grant, dial);
     const bypass = noProxy(url);
     const loginProxy = !policy && !bypass && !retried && !redirects && init.method?.toUpperCase() === 'POST' && url.pathname === '/api/v1/auth/login' && typeof init.body === 'string' ? nativeEnvProxy(url) : undefined;
-    if (policy?.kind === 'bridge') response = await viaNode(policy.proxyUrl, policy.authorityGrant);
-    else if (policy?.kind === 'skip-proxy') response = await viaNode();
-    else if (local && !dial && !nativeEnvProxy(url)) response = await send(url, { ...init, redirect: 'manual' });
+    if (policy) {
+      try { response = policy.kind === 'skip-proxy' ? await viaNode() : await viaNode(policy.proxyUrl,policy.authorityGrant); }
+      catch (err) { noteUnavailable(policy, signal, err); throw err; }
+    } else if (local && !dial && !nativeEnvProxy(url)) response = await send(url, { ...init, redirect: 'manual' });
     else if (bypass) response = await viaNode();
     else try { response = dial ? await viaNode(nativeEnvProxy(url)) : await send(url, { ...init, redirect: 'manual' }); }
     catch (e) {

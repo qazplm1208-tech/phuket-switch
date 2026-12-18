@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 const root = path.resolve(import.meta.dirname, '..');
 const { version } = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
 const pages = [
-  ['/', '供应商', '客户端总览'], ['/groups', '分组与密钥', 'Smoke catalog'], ['/usage', '用量', '登录 PhuketAI 查看账户与调用明细'],
+  ['/', '供应商', '客户端总览'], ['/assistant', 'AI 配置助手', '离线救急工具箱'], ['/groups', '分组与密钥', 'Smoke catalog'], ['/usage', '用量', '登录 PhuketAI 查看账户与调用明细'],
   ['/monitor', '通道监控', '本地端点探活'], ['/proxy', '本地代理', '客户端一键代理接管'],
   ['/lab', '测速实验', '常见错误码排查指南'], ['/extensions', '扩展与设置', '尚未配置 MCP 服务器'],
 ];
@@ -27,7 +27,10 @@ async function launch() {
     process.env.PHUKET_SWITCH_HOME = path.join(dir, 'db');
     const { createManagementApp, createRuntime } = await import('../dist/server/app.js');
     // The public catalog and upstream provider are fixtures. All local management routes are real.
-    runtime = createRuntime({ directBypass: { systemRoute: true }, fetch: async url => {
+    const probe = async () => ({ok:true,configured:true,statusCode:401,latencyMs:40,error:null,testedAt:new Date().toISOString()});
+    runtime = createRuntime({ directBypass: { systemRoute: true },
+      startupNetworkCheck: {probeDirect:probe,probeProxy:probe,discover: async () => ({proxy:null,required:false,excluded:false,source:'none'})},
+      fetch: async url => {
       const endpoint = new URL(url);
       if (endpoint.hostname === 'upstream.invalid') {
         if (endpoint.pathname === '/v1/models') return Response.json({ data: [{ id: 'smoke-chat' }] });
@@ -47,12 +50,14 @@ async function launch() {
         { id: 32, name: 'Image', platform: 'openai', models: [{ name: 'gpt-image-2' }] },
       ] } });
     } });
+    await runtime.startupNetworkCheck.runOnStartup();
     runtime.db.setState('settings', { ...runtime.db.state('settings'), autoCheckUpdates: false });
     server = createManagementApp(undefined, runtime).listen(0, '127.0.0.1');
     await once(server, 'listening');
     const tmp = path.join(dir, 'tmp'), profile = path.join(dir, 'profile');
-    const env = { ...process.env, PHUKET_SWITCH_PORT: String(server.address().port), TMP: tmp, TEMP: tmp, TMPDIR: tmp,
+    const env = { ...process.env, APPDATA: profile, LOCALAPPDATA: profile, PHUKET_SWITCH_PORT: String(server.address().port), TMP: tmp, TEMP: tmp, TMPDIR: tmp,
       NODE_COMPILE_CACHE: path.join(tmp, 'compile'), XDG_CACHE_HOME: tmp, XDG_CONFIG_HOME: profile };
+    delete env.NODE_OPTIONS;
     delete env.ELECTRON_RUN_AS_NODE;
     delete env.PHUKET_DEV_URL;
     const child = spawn(createRequire(import.meta.url)('electron'), [
@@ -153,7 +158,7 @@ async function exercise({ app, dialog }) {
   assert.equal(await run('phuketDesktop.isElectron && typeof require === "undefined"'), true);
   assert.equal(win.isVisible(), false);
   assert.ok(!(await api('settings')).seenTutorialVersion);
-  assert.equal((await texts(`${guide} .chapter-button`)).length, 4);
+  assert.equal((await texts(`${guide} .chapter-button`)).length, 5);
   await click(`${guide} .modal-footer .btn`);
   await done();
   assert.equal((await api('settings')).seenTutorialVersion, version);
@@ -171,10 +176,10 @@ async function exercise({ app, dialog }) {
   await api('settings', { ...await api('settings'), seenTutorialVersion: '1.0.0' });
   await reload();
   await heading(`已更新至 v${version} · 使用教程与新版亮点`);
-  assert.deepEqual(await texts(`${guide} .guide-highlight b`), ['新版亮点']);
+  assert.deepEqual(await texts(`${guide} .guide-highlight b`), [`v${version} 新版亮点`]);
   await click(`${guide} li:first-child .chapter-body button`);
   await done();
-  assert.equal(await run('location.pathname'), '/groups');
+  assert.equal(await run('location.pathname'), '/assistant');
   assert.equal((await api('settings')).seenTutorialVersion, version);
   console.log(`PASS: first install, persisted dismissal, same-version reload, manual chapters and v1.0.0 → v${version}.`);
 
@@ -189,7 +194,7 @@ async function exercise({ app, dialog }) {
   for (const page of pages) {
     await navigate(page);
     if (page[0] === '/') {
-      assert.deepEqual(await texts('.client-heading b'), ['Claude Code', 'Codex', 'GPT Native', 'Gemini CLI', 'Antigravity', 'DeepSeek Harness']);
+      assert.deepEqual(await texts('.client-heading b'), ['Claude Code', 'Codex', 'GPT Native', 'Gemini CLI', 'Antigravity CLI', 'DeepSeek Harness']);
       await click('.client-tile[aria-label="DeepSeek Harness"]');
       await wait(`${one('main')}.innerText.includes('还没有 DeepSeek Harness 供应商')`, 'select DeepSeek Harness');
     } else if (page[0] === '/groups') {
@@ -213,6 +218,8 @@ async function exercise({ app, dialog }) {
       }
       await viewport(1280, 800);
     } else if (page[0] === '/proxy') {
+      await wait(`${one('.net-optimizer')}?.innerText.includes('复制脱敏报告')`, '网络诊断入口');
+      assert.equal(await run(`${one('[aria-label="服务出口策略"]')}.value`), 'inherit');
       const ws = 'input[name="openaiWebSocket"]';
       assert.equal(await run(`${one(ws)}.checked`), true, 'Responses WebSocket defaults on');
       // Exercise a real WS log without sending a prompt to an external provider or using a live port.
@@ -238,7 +245,7 @@ async function exercise({ app, dialog }) {
       const switchSelector = '[role="switch"][aria-label="启用绕过代理直连"]';
       await wait(`!${one(switchSelector)}.disabled && ${one('.direct-shortcut')}.innerText.includes('未启用')`, 'proxy bypass status');
       assert.equal(adapterScans, 0, 'proxy shortcut must not wait for NIC discovery');
-      assert.deepEqual(await texts('.setting-row:has([aria-label^="接管 "]) b'), ['Claude Code', 'Codex', 'Gemini CLI', 'Antigravity', 'DeepSeek Harness']);
+      assert.deepEqual(await texts('.setting-row:has([aria-label^="接管 "]) b'), ['Claude Code', 'Codex', 'Gemini CLI', 'Antigravity CLI', 'DeepSeek Harness']);
       await click('.direct-shortcut .btn');
       await wait(`${one('.direct-bypass')}?.innerText.includes('直连桥未运行') && !${one(switchSelector)}.disabled`, 'preferences bypass status');
       for (const theme of ['light', 'dark']) {
@@ -340,7 +347,7 @@ async function exercise({ app, dialog }) {
     assert.deepEqual(form, result, `${title}: card borders align`);
     assert.ok(await customChevrons(`${lab} select`), `${title}: single dropdown indicators`);
   }
-  await navigate(pages[6]);
+  await navigate(pages[7]);
   await click('main [role="tab"]:nth-child(3)');
   await wait(`!!${one('.image-prompt-config select')} && !!${one('.image-prompt-path')}`, 'image prompt fields and paths');
   const readyForNative = `document.querySelectorAll('.image-prompt-status-target').length === 3 && ${one('.image-prompt-targets input')}?.checked &&
@@ -357,9 +364,9 @@ async function exercise({ app, dialog }) {
   await viewport(1280, 800);
   assert.equal(await run(`getComputedStyle(${one('.image-prompt-config select')}).appearance`), 'none');
   assert.ok(await run(`Array.from(document.querySelectorAll('.image-prompt-path')).every(p => getComputedStyle(p).overflowWrap === 'anywhere' && p.scrollWidth <= p.clientWidth + 1)`));
-  await navigate(pages[3]);
+  await navigate(pages[4]);
   assert.equal(await run(`getComputedStyle(${one('.local-probes td:nth-child(4)')}).textAlign`), 'right');
-  await navigate(pages[2]);
+  await navigate(pages[3]);
   assert.deepEqual(usageReads, [], 'a current provider still does not unlock account usage');
   await navigate(pages[0]);
   for (const [width, height] of [[920, 620], [390, 780]]) {
@@ -371,7 +378,7 @@ async function exercise({ app, dialog }) {
   await reload();
   await navigate(['/usage', '用量', '账户概览']);
   await wait(`${one('.usage-view .metric:nth-child(4) strong')}?.textContent === '17'`, 'signed-in dashboard');
-  await navigate(pages[1]);
+  await navigate(pages[2]);
   await click('main [role="tab"]:nth-child(3)');
   await wait(`${one('main .metric:nth-child(4) strong')}?.textContent === '17'`, 'signed-in group usage');
   assert.ok(usageReads.length >= 2, 'both account dashboards read usage after login');

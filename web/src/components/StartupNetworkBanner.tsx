@@ -1,165 +1,118 @@
-import { Activity, Globe, RefreshCw, Wifi } from 'lucide-react';
-import type { StartupNetworkCheckResult, StartupNetworkProbeOutcome } from '@shared/types';
-import { api } from '../api/client';
-import { ms } from '../lib/display';
-import { useAction, useFeedback } from '../lib/feedback';
+import { useState } from 'react';
+import { Activity, Copy, Globe, RefreshCw, Route, Wifi } from 'lucide-react';
+import type { NetworkMeasurement, ServiceRouteMode, StartupNetworkProbeOutcome } from '@shared/types';
+import { ms, time } from '../lib/display';
+import { copyText, useAction, useFeedback } from '../lib/feedback';
 import { useStudio } from '../lib/studio';
 import { Badge, Btn } from './ui';
 
-/** 直连探测结果的状态徽标 */
-function DirectBadge({ probe }: { probe: StartupNetworkProbeOutcome | null }) {
-  if (!probe) return <Badge tone="muted">检测中</Badge>;
-  if (!probe.configured) return <Badge tone="muted">未配置</Badge>;
-  return <Badge tone={probe.ok ? 'good' : 'bad'}>{probe.ok ? '可达' : '不可达'}</Badge>;
+const modes = { inherit:'沿用原设置', direct:'仅直连路径', proxy:'仅已有代理', auto:'自动择优' } as const;
+const paths = {inherit:'原设置', direct:'直连路径', proxy:'已有代理', blocked:'已阻止切线'};
+
+function brief(sample?: NetworkMeasurement) {
+  if (!sample) return '未测';
+  if (!sample.ok) return sample.error ?? '不可达';
+  return ms(sample.latencyMs);
 }
 
-/** 代理探测结果的状态徽标 */
-function ProxyBadge({ probe }: { probe: StartupNetworkProbeOutcome | null }) {
-  if (!probe) return <Badge tone="muted">检测中</Badge>;
-  if (!probe.configured || !probe.proxyUrl) return <Badge tone="muted">未配置</Badge>;
-  return <Badge tone={probe.ok ? 'good' : 'bad'}>{probe.ok ? '可达' : '不可达'}</Badge>;
-}
-
-/** 拼接状态码、耗时与错误信息 */
-function probeDetail(probe: StartupNetworkProbeOutcome) {
-  if (!probe.ok) {
-    const fallback = [probe.statusCode != null ? `HTTP ${probe.statusCode}` : '', probe.latencyMs != null ? ms(probe.latencyMs) : '']
-      .filter(Boolean)
-      .join(' · ');
-    return probe.error || fallback || '连接失败';
-  }
-  return [
-    probe.statusCode != null ? `HTTP ${probe.statusCode}` : '已连接',
-    probe.latencyMs != null ? ms(probe.latencyMs) : '',
-  ]
-    .filter(Boolean)
-    .join(' · ');
-}
-
-/** 启动网络检测标题栏徽标 */
-function statusBadge(result: StartupNetworkCheckResult | null, running: boolean) {
-  if (running || !result || result.status !== 'completed') return { label: '检测中…', tone: 'muted' };
-  const rec = result.recommendation;
-  if (rec?.kind === 'all_failed') return { label: '异常', tone: 'bad' };
-  if (
-    rec?.kind === 'recovered_after_dns_flush' ||
-    (result.dnsFlush?.attempted && result.dnsFlush.succeeded && !rec?.needsAttention)
-  ) {
-    return { label: '已清空 DNS', tone: 'good' };
-  }
-  if (rec?.needsAttention) return { label: '建议切换', tone: 'amber' };
-  return { label: '正常', tone: 'good' };
+function PathCard({ item, proxy }: {item?: StartupNetworkProbeOutcome | null; proxy?: boolean}) {
+  const Icon = proxy ? Globe : Wifi;
+  const skipped = !item || item.skipped;
+  const state = !item ? '待检测' : item.skipped ? '未测' : item.ok ? (item.statusCode === 401 ? '可达 · 需鉴权' : '可达') : '异常';
+  const repeated = item?.api?.[1];
+  return (
+    <div className="net-path">
+      <div className="net-row">
+        <Icon size={15} />
+        <b>{proxy ? '已有代理' : '直连路径'}</b>
+        <Badge dot tone={skipped ? 'muted' : item.ok ? 'good' : 'bad'}>{state}</Badge>
+      </div>
+      <small>{skipped ? item?.error || '等待检测' : item.label}</small>
+      <div className="net-times">
+        <div><small>API 初次</small><strong>{brief(item?.api?.[0])}</strong></div>
+        <div><small>{repeated?.reused ? 'API 复用' : 'API 再次'}</small><strong>{brief(repeated)}</strong></div>
+        <div><small>首页</small><strong>{brief(item?.website)}</strong></div>
+      </div>
+    </div>
+  );
 }
 
 export default function StartupNetworkBanner() {
   const s = useStudio();
-  const { notify } = useFeedback();
+  const { notify, confirm } = useFeedback();
   const { pending, run } = useAction();
+  const [draft, setDraft] = useState<ServiceRouteMode | null>(null);
   const result = s.startupNetwork;
-  const running = s.startupNetworkRunning || result?.status === 'idle' || result?.status === 'running';
-  // 没有任何结果且未在检测时（例如旧版服务不支持该接口）不渲染占位卡片
-  if (!result && !running) return null;
-
-  const badge = statusBadge(result, running);
-  const direct = result?.direct ?? null;
-  const proxy = result?.proxy ?? null;
-  const rec = result?.recommendation ?? null;
-  const dnsFlush = result?.dnsFlush ?? null;
-  const bypassEnabled = s.directBypassResource.data?.config.enabled ?? null;
-  const applyTarget = rec?.suggestedDirectBypassEnabled ?? null;
-  const canApply = applyTarget !== null && bypassEnabled !== null && bypassEnabled !== applyTarget;
-
-  const directSummary = !direct
-    ? '等待检测…'
-    : [
-        direct.mode === 'physical-nic' ? '物理网卡直连' : '直接连接',
-        direct.route?.name,
-        probeDetail(direct),
-      ]
-        .filter(Boolean)
-        .join(' · ');
-  const proxySummary = !proxy
-    ? '等待检测…'
-    : [proxy.proxyUrl || '未检测到系统代理', probeDetail(proxy)].filter(Boolean).join(' · ');
-
-  function recheck() {
-    void run('recheck', async () => {
-      await s.recheckStartupNetwork();
-    });
-  }
-
-  function applyBypass() {
-    if (applyTarget === null) return;
-    void run('apply', async () => {
-      const saved = await api.updateDirectBypass({ enabled: applyTarget });
-      s.directBypassResource.replace(saved);
-      notify(
-        applyTarget ? '已开启直连' : '已改走系统代理',
-        applyTarget ? '已切换为绕过代理直连。' : '已关闭绕过代理直连，流量将走系统代理。',
-      );
-      await s.recheckStartupNetwork();
-    });
-  }
+  const routing = result?.routing;
+  const busy = !!pending || s.startupNetworkRunning || result?.status === 'running';
+  const cfg = routing?.config;
+  const choice = draft ?? cfg?.mode ?? 'inherit';
+  const needsProxy = choice === 'proxy' || choice === 'auto';
+  const blocked = (needsProxy && !routing?.proxyId) || (routing?.proxyRequired && (choice === 'auto' || choice === 'direct'));
+  const changed = choice !== cfg?.mode || (needsProxy && cfg?.proxyId !== routing?.proxyId);
+  const ready = result?.status === 'completed';
+  const selectRoute = (mode: ServiceRouteMode) => void run('route', async () => {
+    const proxy = mode === 'auto' || mode === 'proxy';
+    const direct = mode === 'auto' || mode === 'direct';
+    if (mode !== 'inherit') {
+      const lines = [direct && routing?.directLabel, proxy && routing?.proxyLabel].filter(Boolean);
+      const detail = [`仅影响 Phuket Switch 发往 ${result?.targetUrl} 的新请求。`,
+        '允许出口：' + lines.join('、') + '。',
+        mode === 'auto' ? '两条线路均被允许。仅当速度明显改善或当前出口不可用时切换。' :
+          '出口不可用时不会擅自改走另一条线路。',
+        '其他软件、系统代理和 DNS 设置不变。'].join('\n');
+      if (!await confirm('确认使用「' + modes[mode] + '」', detail, '允许并应用')) return;
+    }
+    await s.setNetworkRoute({mode, allowDirect:direct, allowProxy:proxy, proxyId:proxy ? routing?.proxyId ?? null : null});
+    setDraft(null);
+    notify(mode === 'inherit' ? '已恢复原有线路设置' : '已应用服务网络策略');
+  });
 
   return (
-    <section className="grouped-list startup-network" aria-label="启动网络检测">
-      <div className="setting-row">
-        <Activity size={16} />
+    <section className="grouped-list net-optimizer" aria-label="网络优化">
+      <div className="net-row net-head">
+        <Activity size={17}/>
         <div className="grow">
-          <b>启动网络检测</b>
-          <small>{result?.targetUrl ? `目标：${result.targetUrl}` : '正在检测直连与系统代理的可用性…'}</small>
+          <b>网络优化</b>
+          <small>{result?.targetUrl ?? '当前服务'}{result?.finishedAt && ' · ' + time(result.finishedAt, true)}</small>
         </div>
-        <span role="status">
-          <Badge tone={badge.tone} dot>
-            {badge.label}
+        <Btn icon={Copy} disabled={!ready || busy} onClick={() => void copyText(result?.report ?? '',notify)}>复制脱敏报告</Btn>
+        <Btn icon={RefreshCw} busy={pending === 'diagnose'} disabled={busy}
+          onClick={() => void run('diagnose', async () => { await s.recheckStartupNetwork(); })}>一键诊断</Btn>
+      </div>
+      <div className="net-paths">
+        <PathCard item={result?.direct}/>
+        <PathCard proxy item={result?.proxy}/>
+      </div>
+      <div className="net-detail">
+        <div className="net-row">
+          <Route size={15}/><b>服务出口</b>
+          <Badge tone={routing?.active === 'blocked' ? 'bad' : 'muted'}>
+            {routing ? paths[routing.active] : '读取中'}
           </Badge>
-        </span>
-        <Btn icon={RefreshCw} busy={pending === 'recheck'} disabled={!!pending} onClick={recheck}>
-          重新检测
-        </Btn>
+          <label className="net-policy">
+            <select aria-label="服务出口策略" value={choice} disabled={busy || !routing}
+              onChange={e => setDraft(e.target.value as ServiceRouteMode)}>
+              <option value="inherit">沿用原设置</option>
+              <option value="direct" disabled={routing?.proxyRequired}>仅直连路径</option>
+              <option value="proxy" disabled={!routing?.proxyId}>仅已有代理</option>
+              <option value="auto" disabled={!routing?.proxyId || routing?.proxyRequired}>自动择优</option>
+            </select>
+          </label>
+          <Btn kind="primary" disabled={busy || !changed || blocked || !routing} busy={pending === 'route'}
+            onClick={() => selectRoute(choice)}>应用</Btn>
+          {cfg && cfg.mode !== 'inherit' && <Btn kind="ghost" disabled={busy} onClick={() => selectRoute('inherit')}>恢复原设置</Btn>}
+        </div>
+        <small>{routing?.reason}{choice === 'auto' && ' 自动模式仅比较 API，至少相差 80 ms 且达到 20% 才切换，保持 5 分钟，故障除外。'}</small>
+        <small>DNS · {result?.dns?.detail ?? '待检查'}{result?.dns?.tunnelHint && ' 发现隧道网卡迹象，无法据此确定实际路径。'}</small>
+        {busy && <small role="status">正在更新诊断结果…</small>}
+        {ready && result.recommendation && result.recommendation.summary !== routing?.reason && <p className="net-advice">{routing?.reason && result.recommendation.summary.startsWith(routing.reason)
+          ? result.recommendation.summary.slice(routing.reason.length) : result.recommendation.summary}</p>}
+        {ready && <details className="net-report">
+          <summary>分段耗时和脱敏报告</summary>
+          <pre>{result.report}</pre>
+        </details>}
       </div>
-      <div className="setting-row" role="status">
-        <Wifi size={16} />
-        <div className="grow">
-          <b>直连检测</b>
-          <small>{directSummary}</small>
-        </div>
-        <DirectBadge probe={direct} />
-      </div>
-      <div className="setting-row" role="status">
-        <Globe size={16} />
-        <div className="grow">
-          <b>代理检测</b>
-          <small>{proxySummary}</small>
-        </div>
-        <ProxyBadge probe={proxy} />
-      </div>
-      {dnsFlush?.attempted && (
-        <div className="setting-row" role="status">
-          <Globe size={16} />
-          <div className="grow">
-            <b>已自动清理 DNS 缓存</b>
-            <small>
-              {`直连与代理均不可达，已自动执行 DNS 缓存清理（${dnsFlush.command ?? '—'}）${
-                dnsFlush.succeeded ? '并完成复测' : `（执行失败：${dnsFlush.error ?? '未知错误'}）`
-              }`}
-            </small>
-          </div>
-        </div>
-      )}
-      {rec && (
-        <div className="setting-row">
-          <div className="grow">
-            <b>{rec.title}</b>
-            <small>{rec.summary}</small>
-          </div>
-          {canApply && (
-            <Btn kind="primary" busy={pending === 'apply'} disabled={!!pending || running} onClick={applyBypass}>
-              {applyTarget ? '一键开启直连' : '一键改走代理'}
-            </Btn>
-          )}
-        </div>
-      )}
     </section>
   );
 }

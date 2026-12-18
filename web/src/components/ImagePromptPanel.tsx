@@ -151,11 +151,11 @@ export default function ImagePromptPanel() {
   const legacyPreview = (
     <>
       <div className="spread image-prompt-card-heading">
-        <p>已保存的系统提示词预览，密钥已打码。</p>
+        <p>提示词仅包含本地代理地址。</p>
         <Btn icon={Copy} disabled={!status.data?.previewMarkdown} onClick={() => void copyText(status.data?.previewMarkdown ?? '', notify)}>复制预览</Btn>
       </div>
       <pre className="skill-preview mono">{status.data?.previewMarkdown || '暂无预览内容。'}</pre>
-      <p className="footnote">仅所选的系统提示词文件会写入完整生图密钥。</p>
+      <p className="footnote">使用前请开启本地代理。由代理提供密钥，提示词不含密钥。旧版若写入过明文密钥，请在平台轮换。</p>
     </>
   );
   const loading = (status.loading && !status.data) || (groups.loading && !groups.data);

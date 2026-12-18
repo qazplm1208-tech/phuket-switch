@@ -148,7 +148,7 @@ td small { display: block; margin-top: 2px; }
 .modal-head h2 { font-size: 15.5px; }
 .modal-body { --modal-body-pad-y: 16px; --modal-body-pad-x: 18px; padding: var(--modal-body-pad-y) var(--modal-body-pad-x); min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .modal-foot { border-top: 1px solid var(--border); padding-top: 13px; }
-.dialog-copy { color: var(--secondary); overflow-wrap: anywhere; }
+.dialog-copy { white-space: pre-wrap; color: var(--secondary); overflow-wrap: anywhere; }
 .dialog-copy + .modal-foot { margin-top: 16px; }
 .toast-stack { position: fixed; z-index: 30; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 7px; align-items: flex-end; max-width: min(360px, calc(100vw - 36px)); max-height: calc(100dvh - 80px); overflow: auto; pointer-events: none; }
 .toast { pointer-events: auto; width: fit-content; max-width: 100%; display: flex; align-items: center; gap: 9px; padding: 9px 9px 9px 13px; background: var(--bg-elevated); border: 1px solid var(--strong-border); border-radius: var(--radius); box-shadow: var(--shadow-sm); }

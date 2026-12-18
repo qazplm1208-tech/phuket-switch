@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isAstraModel, isOnlyAstraGroup, isUltraFastGroup, providerModelNames } from '../shared/constants.js';
 import type { Provider, ProxyRequestLog, ProxySettings, ServiceTier } from '../shared/types.js';
@@ -10,6 +10,14 @@ import { isLoopbackUrl } from './upstreamTransport.js';
 import { anthropicToResponsesRequest, responsesToAnthropicRequest } from './protocolTranslator.js';
 import { deriveConversationCacheKey } from './protocolJson.js';
 import type { StreamMetrics } from './streamMetrics.js';
+
+// 仅为本次代理进程生成不可逆的短标签。不把会话原文、提示词哈希或密钥写入日志。
+const logSalt = randomBytes(32);
+
+function conversationTag(identity: unknown) {
+  if (typeof identity !== 'string' || !identity.trim()) return undefined;
+  return createHmac('sha256', logSalt).update(identity.trim()).digest('hex').slice(0, 12);
+}
 
 /** Safe client session, sticky-routing, and cache-affinity headers forwarded to OpenAI/Codex upstreams. */
 export const SAFE_OPENAI_CLIENT_HEADERS = [
@@ -100,12 +108,12 @@ export function providerRetries(settings: ProxySettings, hasFailover: boolean, l
   let sameRetries = 0;
   return {
     get available() { return hasFailover || sameRetries < maxSameRetries; },
-    watchFirstByte(terminateSocket?: () => void) {
+    watchFirstByte(readOnly: boolean) {
       // The last attempt still gets the full idle timeout. Never abort the parent request to retry.
       const timeout = new AbortController();
-      const timer = firstByteMs !== null && this.available ? setTimeout(() => {
-        timeout.abort(); terminateSocket?.();
-      }, firstByteMs).unref() : undefined;
+      // 只有幂等读取可以因等待首字节而重试。推理提交后静默不代表上游未收到。
+      const timer = readOnly && firstByteMs !== null && this.available
+        ? setTimeout(() => timeout.abort(), firstByteMs).unref() : undefined;
       return {
         signal: timer ? AbortSignal.any([signal, timeout.signal]) : signal,
         get timedOut() { return timeout.signal.aborted; },
@@ -120,6 +128,22 @@ export function providerRetries(settings: ProxySettings, hasFailover: boolean, l
       touch();
     },
   };
+}
+
+// 在内存中按实际端点和凭据区分供应商。同一凭据的重复卡片不应收到同一请求。
+export function providerScope(p: Provider) {
+  return createHash('sha256').update(JSON.stringify([p.protocol, p.baseUrl.replace(/\/+$/, ''), p.apiKey])).digest('hex');
+}
+
+const cooldowns = new WeakMap<SwitchDb, Map<string, number>>();
+const cooldownKey = (p: Provider, model: string) => providerScope(p) + ':' + model;
+export function rejectBackup(db: SwitchDb, p: Provider, model: string, status: number) {
+  if (![401, 403, 404].includes(status)) return false;
+  const until = cooldowns.get(db) ?? new Map<string, number>();
+  if (until.size >= 512) until.delete(until.keys().next().value!);
+  until.set(cooldownKey(p, model), Date.now() + 60_000);
+  cooldowns.set(db, until);
+  return true;
 }
 
 function claudeModel(model: string, p: Provider) {
@@ -208,6 +232,7 @@ export function planInference(db: SwitchDb, req: InferenceRequest, settings: Pro
     }
   }
   const log: ProxyRequestLog = { id: randomUUID(), createdAt: now(), protocol: sourceProtocol, appType: client, model, effectiveModel: model, providerId: null, statusCode: 503, latencyMs: 0, failoverCount: 0, fastFallback: false };
+  log.conversationTag = conversationTag(headerIdentity || input.client_metadata?.session_id || input.prompt_cache_key);
   function selectProviders() {
     if (dsh) {
       const first = target ?? (currentDsh?.protocol === sourceProtocol ? currentDsh : undefined);
@@ -233,7 +258,20 @@ export function planInference(db: SwitchDb, req: InferenceRequest, settings: Pro
         }
       }
     } else list = candidates(route, model, settings.failoverEnabled, all, anthropic, target);
-    return list;
+    const seen = new Set<string>();
+    const desired = rule?.targetModel ?? (model || list[0]?.model || '');
+    return list.filter((p, index) => {
+      const scope = providerScope(p);
+      if (seen.has(scope)) return false;
+      if (index > 0 && !discovery) {
+        if ((cooldowns.get(db)?.get(cooldownKey(p, model)) ?? 0) > Date.now()) return false;
+        // 未声明目录的自定义供应商保持兼容，已声明目录的备用必须能处理目标型号。
+        const requested = p.protocol === 'anthropic-messages' ? claudeModel(desired, p) : desired;
+        if (requested && p.availableModels?.length && p.model !== requested && !p.availableModels.includes(requested)) return false;
+      }
+      seen.add(scope);
+      return true;
+    });
   }
   function prepare(p: Provider, i: number, translatedInput?: unknown[]) {
     // A virtual selection requests this exact base model, not a legacy -fast substitution.
@@ -256,6 +294,7 @@ export function planInference(db: SwitchDb, req: InferenceRequest, settings: Pro
     const url = `${p.protocol === 'gemini-native' ? stripV1Beta(p.baseUrl) : stripV1(p.baseUrl)}${path}`;
     const stableIdentity = (typeof outgoing.prompt_cache_key === 'string' && outgoing.prompt_cache_key.trim())
       || headerIdentity
+      || (typeof outgoing.client_metadata?.session_id === 'string' ? outgoing.client_metadata.session_id.trim() : '')
       || (req.method === 'POST' && !toClaude && (responses || translated)
         ? deriveConversationCacheKey(typeof outgoing.instructions === 'string' ? outgoing.instructions : '', outgoing.input)
         : undefined);
@@ -276,6 +315,10 @@ export function planInference(db: SwitchDb, req: InferenceRequest, settings: Pro
       Authorization: `Bearer ${p.apiKey}`,
       ...(p.protocol === 'gemini-native' ? { 'x-goog-api-key': p.apiKey } : {}),
     };
+    if (i > 0) {
+      delete headers['x-codex-turn-state'];
+      delete headers['x-codex-routing-hint'];
+    }
     if (!toClaude && p.protocol !== 'gemini-native' && (responses || translated) && stableIdentity && !headers['session_id'] && !headers['session-id']) {
       headers['session_id'] = stableIdentity;
     }
@@ -295,6 +338,11 @@ export function recordInferenceLog(db: SwitchDb, log: ProxyRequestLog, all: Prov
   const safe = (v: string) => all.reduce((text, p) => p.apiKey ? text.replaceAll(p.apiKey, '[REDACTED]') : text, redactRecognizable(v));
   log.model = safe(log.model); log.effectiveModel = safe(log.effectiveModel); if (log.providerName) log.providerName = safe(log.providerName);
   if (log.error) log.error = safe(log.error);
-  db.addLog({ ...log, latencyMs: elapsed(start), ttftMs: metrics.firstTokenMs ?? metrics.firstByteMs,
+  if (metrics.failed) {
+    if (log.statusCode < 400) log.statusCode = metrics.failedStatus ?? 502;
+    log.error ??= '上游返回了失败事件。';
+  }
+  log.outcome = log.statusCode === 499 ? 'cancelled' : log.outcome ?? (log.statusCode >= 400 ? 'failed' : metrics.terminal);
+  db.addLog({ ...log, actualServiceTier: metrics.actualServiceTier, latencyMs: elapsed(start), ttftMs: metrics.firstTokenMs ?? metrics.firstByteMs,
     inputTokens: metrics.inputTokens, cachedTokens: metrics.cachedTokens, outputTokens: metrics.outputTokens, totalTokens: metrics.totalTokens, cacheHitRatePct: metrics.cacheHitRatePct });
 }

@@ -7,7 +7,7 @@ import tls from 'node:tls';
 import net, { type AddressInfo, type Socket } from 'node:net';
 import { test, type TestContext } from 'node:test';
 import { acceptWebSocket, connectWebSocket, WsHandshakeError } from './wsCodec.js';
-import { dialUpstreamSocket } from './upstreamTransport.js';
+import { adaptiveFetch, dialUpstreamSocket } from './upstreamTransport.js';
 
 async function listen(t: TestContext, s: net.Server = http.createServer()) {
   const sockets = new Set<Socket>(); s.on('connection', sock => { sockets.add(sock); sock.on('close', () => sockets.delete(sock)); });
@@ -116,7 +116,7 @@ test('client rejects an invalid accept and exposes bounded non-101 status, heade
   await assert.rejects(connectWebSocket(url, {}, deadline()), WsHandshakeError);
 });
 
-test('wss performs a verified TLS handshake through CONNECT, preserves origin SNI and never leaks the bridge grant', async t => {
+function localTlsIdentity() {
   // Public, deterministic test identity (P-256 scalar 1), scoped to .invalid and this test process.
   const cert = `-----BEGIN CERTIFICATE-----
 MIIBUzCB+6ADAgECAgEBMAoGCCqGSM49BAMCMCAxHjAcBgNVBAMMFXJlbGF5LmZp
@@ -129,6 +129,54 @@ YXkuZml4dHVyZS5pbnZhbGlkMAoGCCqGSM49BAMCA0cAMEQCIA5ox9QBhlkZLrRS
 UrtlGqtOdw==
 -----END CERTIFICATE-----`;
   const key = createPrivateKey({ format: 'der', type: 'sec1', key: Buffer.from('30310201010420' + '00'.repeat(31) + '01a00a06082a8648ce3d030107', 'hex') }).export({ format: 'pem', type: 'sec1' });
+  return {cert,key};
+}
+
+test('HTTPS 转发复用 CONNECT 与 TLS，按目标、代理凭据隔离，读取和取消不污染后续连接', async t => {
+  const {cert,key}=localTlsIdentity();
+  let handshakes=0, tunnels=0;
+  const seen: string[]=[];
+  const remote=https.createServer({cert,key},(req,res)=>{
+    assert.equal(req.headers['proxy-authorization'],undefined);
+    assert.equal(req.headers['x-phuket-direct-target'],undefined);
+    seen.push(req.headers.host!);
+    res.writeHead(200,{'content-type':'text/plain'});
+    if (req.url==='/hold') { res.write('start'); return; }
+    res.end('ok');
+  });
+  remote.on('secureConnection',()=>handshakes++);
+  const dest=await listen(t,remote);
+  const relay=http.createServer(), via=await listen(t,relay);
+  const proxy=new URL('http://127.0.0.1:'+via.port);
+  relay.on('connect',(req,socket)=>{
+    tunnels++;
+    const target=net.connect(Number(dest.port),'127.0.0.1',()=>{
+      socket.write('HTTP/1.1 200 OK\r\n\r\n');
+      socket.pipe(target).pipe(socket);
+    });
+    socket.on('close',()=>target.destroy());socket.on('error',()=>target.destroy());target.on('error',()=>socket.destroy());
+  });
+  const ca=tls.getCACertificates('default'); tls.setDefaultCACertificates([cert]); t.after(()=>tls.setDefaultCACertificates(ca));
+  const call=(suffix:string, signal=deadline()) => adaptiveFetch('https://relay.fixture.invalid'+suffix,
+    {method:'GET',signal},fetch,async()=>({kind:'configured-proxy',proxyUrl:proxy}));
+  for(const suffix of ['/a','/b','/c']) assert.equal(await (await call(suffix)).text(),'ok');
+  assert.equal(handshakes,1); assert.equal(tunnels,1);
+  assert.equal(await (await call(':444/other')).text(),'ok');
+  assert.equal(handshakes,2);
+  proxy.password='different';
+  assert.equal(await (await call('/d')).text(),'ok');
+  assert.equal(handshakes,3);
+  const abort=new AbortController(), held=await call('/hold',abort.signal);
+  const result=held.text(); abort.abort();
+  await assert.rejects(result);
+  assert.equal(await (await call('/after')).text(),'ok');
+  assert.equal(handshakes,4);
+  assert.deepEqual(seen,['relay.fixture.invalid','relay.fixture.invalid','relay.fixture.invalid','relay.fixture.invalid:444',
+    'relay.fixture.invalid','relay.fixture.invalid','relay.fixture.invalid']);
+});
+
+test('wss performs a verified TLS handshake through CONNECT, preserves origin SNI and never leaks the bridge grant', async t => {
+  const {cert,key}=localTlsIdentity();
   const serverNames: string[] = [];
   const remote = https.createServer({ cert, key, SNICallback: (name, cb) => { serverNames.push(name); cb(null, tls.createSecureContext({ cert, key })); } }), dest = await listen(t, remote), connects: string[] = [];
   const relay = http.createServer(), proxyUrl = await listen(t, relay); proxyUrl.protocol = 'http:';

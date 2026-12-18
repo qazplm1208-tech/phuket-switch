@@ -1,8 +1,30 @@
 # Phuket Switch
 
-**v1.5.1 · Windows x64 / macOS arm64（Apple Silicon）与 x64（Intel）**　[下载正式版](https://github.com/qazplm1208-tech/phuket-switch/releases/latest) · [更新日志](CHANGELOG.md) · [本地 API](shared/api-contract.md)
+**v1.5.3 · Windows x64 / macOS arm64（Apple Silicon）与 x64（Intel）**　[下载正式版](https://github.com/qazplm1208-tech/phuket-switch/releases/latest) · [更新日志](CHANGELOG.md) · [本地 API](shared/api-contract.md)
 
 Phuket Switch 是面向 [PhuketAI](https://ai.pukitcore.com) 的 Windows 和 macOS 桌面工作台。在本机管理供应商、切换客户端、接管代理、检查分组额度与渠道状态；也可为不同工具配置自己的兼容端点。
+
+## 1.5.3 网络优化
+
+打开「本地代理 → 代理与接管」或「扩展与设置 → 偏好设置」，在「网络优化」点击「一键诊断」。报告可直接复制。启动自动诊断不发送用户密钥、对话内容或推理请求，只访问当前服务的模型列表和首页。系统代理自身要求的认证只会发给已配置代理。
+
+| 策略 | 说明 |
+| --- | --- |
+| 沿用原设置 | 默认。保留原有直连开关、代理和例外规则，可随时恢复。 |
+| 仅直连路径 | 已启用物理网卡时沿用物理网卡桥，否则使用不显式指定代理的系统路由，可能经过 TUN。 |
+| 仅已有代理 | 需确认当前已配置的 HTTP(S) 代理。代理失效时不回退直连，代理地址有变化须再次确认。 |
+| 自动择优 | 需同时批准两个出口。按 API 首次及再次请求的平均延迟比较。差异需至少 80 ms 且达到 20%，5 分钟保持期内不因小幅波动切换，明确失效除外。启动、手动诊断、距上次检测满 10 分钟后的新请求会触发复查。 |
+
+- 仅影响本程序发往当前 PhuketAI 服务源的请求。第三方供应商、更新下载器、系统代理、DNS 与 Hosts 不变。显式环境代理优先，命中强制代理策略时不检测直连。
+- API 返回 401 表示登录前已到达鉴权入口，不能证明模型可用。首页用 HEAD 检查，不测试登录、静态资源、生成速度或账单。代理隧道耗时可能包含代理侧的 DNS 和目标建连，无法单独拆出。
+- DNS 只调用系统解析器，不向公共 DNS 额外查询。CDN 多地址、虚拟网卡和 Fake-IP 均为观察信息。对比异常时先查看哪个阶段耗时高，再决定是否改变本客户端策略。
+
+## 1.5.2 升级说明
+
+- 旧生图提示词改用本机代理，保留用户自定义内容。首次打开会清理受管区块，已发送的历史对话及旧备份可能仍含旧密钥，建议轮换。脚本生图需要先启动本地代理。
+- 需要从本机路径读取音视频时，在「本地代理 → 本地音视频授权」添加专用目录并保存。默认留空，已有多模态请求仍会透传。
+- 「用量 → 本地代理」可筛选会话和上游传输。会话标签由进程临时密钥生成，不记录会话原文。仅在上游提供档位时显示实际值。缓存命中率按输入词元加权。
+- AI 助手执行写操作前会请求确认，确认仅对当前批次有效，两分钟后过期。此前已确认并完成的变更不随取消撤销。
 
 ## 安装与更新
 
@@ -10,10 +32,10 @@ Phuket Switch 是面向 [PhuketAI](https://ai.pukitcore.com) 的 Windows 和 mac
 
 | 发行包 | 首次使用 | 之后怎样更新 |
 | --- | --- | --- |
-| `Phuket.Switch.Setup.1.5.1.exe`（NSIS 安装版） | 运行安装向导，选择目录，使用开始菜单或桌面快捷方式启动 | 默认在后台下载并校验更新，正常退出应用时静默安装。也可在「偏好设置 → 软件更新」确认立即重启安装，或关闭「后台静默更新」改为手动下载和安装。 |
-| `Phuket.Switch.1.5.1.exe`（便携版） | 将单文件放到可写目录，直接运行，无需安装 | 同一面板会显示新版说明和下载入口。下载后退出旧程序，再手动替换；不会自动覆盖运行中的文件。 |
-| `Phuket.Switch.1.5.1-arm64.dmg` / `Phuket.Switch.1.5.1-x64.dmg`（macOS） | Apple Silicon 选 `arm64`，Intel 选 `x64`。打开磁盘映像，将 Phuket Switch 拖到「应用程序」。 | 「软件更新」会在浏览器中打开对应架构的新版下载；退出旧版后手动替换应用。 |
-| `Phuket.Switch.1.5.1-arm64.zip` / `Phuket.Switch.1.5.1-x64.zip`（macOS） | 选择同架构的 ZIP，解压后把 `.app` 移到「应用程序」。 | 与 DMG 相同，不会在后台安装。 |
+| `Phuket.Switch.Setup.1.5.3.exe`（NSIS 安装版） | 运行安装向导，选择目录，使用开始菜单或桌面快捷方式启动 | 默认在后台下载并校验更新，正常退出应用时静默安装。也可在「偏好设置 → 软件更新」确认立即重启安装，或关闭「后台静默更新」改为手动下载和安装。 |
+| `Phuket.Switch.1.5.3.exe`（便携版） | 将单文件放到可写目录，直接运行，无需安装 | 同一面板会显示新版说明和下载入口。下载后退出旧程序，再手动替换；不会自动覆盖运行中的文件。 |
+| `Phuket.Switch.1.5.3-arm64.dmg` / `Phuket.Switch.1.5.3-x64.dmg`（macOS） | Apple Silicon 选 `arm64`，Intel 选 `x64`。打开磁盘映像，将 Phuket Switch 拖到「应用程序」。 | 「软件更新」会在浏览器中打开对应架构的新版下载；退出旧版后手动替换应用。 |
+| `Phuket.Switch.1.5.3-arm64.zip` / `Phuket.Switch.1.5.3-x64.zip`（macOS） | 选择同架构的 ZIP，解压后把 `.app` 移到「应用程序」。 | 与 DMG 相同，不会在后台安装。 |
 
 macOS 应用包包含完整的 ad-hoc 签名，但未做 Developer ID 签名或公证。若从浏览器下载后因隔离标记无法打开，先核实应用来自上述官方 Release，再运行 `xattr -cr "/Applications/Phuket Switch.app"` 并重新打开即可。无需自行重签名或关闭系统 Gatekeeper。
 
@@ -26,7 +48,7 @@ macOS 应用包包含完整的 ad-hoc 签名，但未做 Developer ID 签名或�
 | 范围 | 支持内容 |
 | --- | --- |
 | 六类客户端 | Claude（CLI / 桌面端）、Codex、Gemini CLI、Antigravity、DeepSeek Harness、Grok / 国产（GPT 原生）。切换供应商前可预览配置差异。Claude 也可通过 Anthropic Messages 使用 PhuketAI Gemini 分组的模型。 |
-| AI 配置助手 | 内置零依赖轻量 Harness，默认使用 DeepSeek 分组（可随时切换其他分组、本地供应商或自定义端点），用大白话打字即可自动完成配置与故障排障；常驻零模型依赖「离线救急工具箱」，断网或余额不足也能一键体检、清 DNS、切直连、重启代理或回滚备份。 |
+| AI 配置助手 | 内置零依赖轻量 Harness，默认使用 DeepSeek 分组（可随时切换其他分组、本地供应商或自定义端点），用大白话打字即可自动完成配置与故障排障；常驻零模型依赖「离线救急工具箱」，断网或余额不足也能一键体检、检查 DNS、切直连、重启代理或回滚备份。 |
 | 本地代理 | 按客户端接管、故障转移、模型路由、标准 / Fast / UltraFast 与 Codex 目录同步。OpenAI Responses 默认使用 WebSocket 长连接，不支持时自动回退 HTTP SSE；支持 Anthropic Messages ↔ OpenAI Responses 跨协议转换与 Gemini 原生转发。 |
 | Astra 分流 | 默认关闭。在 Codex 速度栏选择「一键配置并启用 Only astra」可复用或新建分组密钥并开启代理接管。标准 / Fast 的 Astra 模型优先使用 Only astra（分组 155，参考倍率 0.08x）；其他模型仍走当前分组，UltraFast 仍走 Pro500 ultrafast。 |
 | 网络直连 | 默认关闭。「扩展与设置 → 偏好设置」可绑定 Windows 或 macOS 物理网卡（Wi-Fi / 有线网卡）、自选 DNS 并测试直连；也可仅跳过 HTTP 代理，沿用系统路由。在「本地代理」可快速开关。 |
@@ -91,4 +113,4 @@ npm.cmd run build
 
 本地打包请在对应系统上运行 `npm run dist:win` 或 `npm run dist:mac`（均为 `--publish never`，无需 `GH_TOKEN`）。Windows 的 `release/` 下应有两个 `.exe`、安装包的 `.blockmap` 和 `latest.yml`；macOS 会生成 `arm64` 和 `x64` 各一份 DMG 与 ZIP。`win-unpacked/resources/app-update.yml` 是内嵌更新源配置，不单独上传。完成测试并退出应用后，可删除临时测试目录；上述 macOS 终端退出时会自动清理。
 
-维护者发版时同步 `package.json`、锁文件、`shared/constants.ts` 中的版本与变更记录，验证后推送对应的稳定标签（如 `v1.5.1`）。[发布工作流](.github/workflows/release.yml) 在 Windows 和 macOS 分别检查标签、运行测试并打包；两端均成功后才将八个文件上传至该标签的同一个 GitHub Release。也可对已有标签手动运行。不要把发布令牌写入应用或配置文件。
+维护者发版时同步 `package.json`、锁文件、`shared/constants.ts` 中的版本与变更记录，验证后推送对应的稳定标签（如 `v1.5.3`）。[发布工作流](.github/workflows/release.yml) 在 Windows 和 macOS 分别检查标签、运行测试并打包；Windows 和 macOS 独立上传产物到同一个 GitHub Release。也可对已有标签手动运行。不要把发布令牌写入应用或配置文件。

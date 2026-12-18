@@ -1,12 +1,14 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { PHUKET_BASE_URL } from '../shared/constants.js';
-import type { StartupDnsFlushResult, StartupNetworkCheckRequest, StartupNetworkCheckResult, StartupNetworkProbeOutcome, StartupNetworkRecommendation } from '../shared/types.js';
-import { ApiError, elapsed, now } from './common.js';
+import type {
+  NetworkRouteConfig, StartupNetworkCheckRequest, StartupNetworkCheckResult,
+  StartupNetworkProbeOutcome, StartupNetworkRecommendation,
+} from '../shared/types.js';
+import { bad, conflict, now } from './common.js';
 import type { SwitchDb } from './db.js';
 import type { DirectBypassManager } from './directBypass.js';
-import { adaptiveFetch, detectConfiguredProxy, networkTags, probeDirectSkipProxy, probeViaExplicitProxy, redactProxyUrl } from './upstreamTransport.js';
 import { startupNetworkCheck } from './validation.js';
+import { checkPath, formatNetworkReport, inspectDns, withDeadline, type Lookup } from './networkDiagnostics.js';
+import { chooseExit, score, ServiceRouter, type Discover } from './serviceRouting.js';
 
 type Probe = (url: URL, signal: AbortSignal) => Promise<StartupNetworkProbeOutcome>;
 export interface StartupNetworkCheckOptions {
@@ -14,162 +16,159 @@ export interface StartupNetworkCheckOptions {
   timeoutMs?: number;
   probeDirect?: Probe;
   probeProxy?: Probe;
-  flushDns?: (platform: NodeJS.Platform, signal: AbortSignal) => Promise<StartupDnsFlushResult>;
-  platform?: NodeJS.Platform;
+  lookup?: Lookup;
+  discover?: Discover;
+  time?: () => number;
 }
 
-const commands: Partial<Record<NodeJS.Platform, string[][]>> = {
-  win32: [['ipconfig.exe', '/flushdns']], darwin: [['dscacheutil', '-flushcache']],
-  linux: [['resolvectl', 'flush-caches'], ['systemd-resolve', '--flush-caches']],
-};
-type RunCommand = (file: string, args: string[], options: { windowsHide: boolean; timeout: number; signal: AbortSignal }) => Promise<unknown>;
-function failedFlush(command: string | null, attempted = true): StartupDnsFlushResult {
-  return { attempted, succeeded: false, command, flushedAt: attempted ? now() : null,
-    error: attempted ? '无法清空 DNS 缓存，请检查系统命令和权限。' : '当前系统不支持自动清空 DNS 缓存。' };
-}
-export async function flushDnsCache(platform: NodeJS.Platform, signal: AbortSignal, execute: RunCommand = promisify(execFile)): Promise<StartupDnsFlushResult> {
-  const options = { windowsHide: true, timeout: 8000, signal };
-  let command: string | null = null;
-  for (const [file, ...args] of commands[platform] ?? []) {
-    signal.throwIfAborted();
-    command = [file, ...args].join(' ');
-    try { await execute(file, args, options); } catch { continue; }
-    if (platform === 'darwin') await execute('killall', ['-HUP', 'mDNSResponder'], options).catch(() => {});
-    return { attempted: true, succeeded: true, command, flushedAt: now(), error: null };
-  }
-  return failedFlush(command, !!command);
+function skipped(label: string, error: string, configured = false): StartupNetworkProbeOutcome {
+  return { ok:false, skipped:true, configured, label, latencyMs:null, statusCode:null, error, testedAt:now() };
 }
 
-function idle(targetUrl: string): StartupNetworkCheckResult {
-  return { status: 'idle', targetUrl, startedAt: null, finishedAt: null, direct: null, proxy: null,
-    initialDirect: null, initialProxy: null, dnsFlush: null, recheckedAfterFlush: false, recommendation: null };
-}
-function probeError(error: unknown, signal: AbortSignal): string {
-  if (signal.aborted) return signal.reason?.name === 'TimeoutError' ? '连接超时' : '检测已取消';
-  if (error instanceof ApiError && ['DIRECT_BYPASS_UNAVAILABLE', 'UPSTREAM_PROXY'].includes(error.code)) return error.message;
-  const code = networkTags(error).find(tag => /^E[A-Z_]{2,32}$/.test(tag));
-  return code ? `连接失败（${code}）` : '连接失败';
-}
-
-function recommend(result: StartupNetworkCheckResult, currentEnabled: boolean): StartupNetworkRecommendation | null {
-  const { direct, proxy, dnsFlush } = result;
+export function recommendNetwork(result: StartupNetworkCheckResult, currentDirect: boolean): StartupNetworkRecommendation | null {
+  const { direct, proxy, dns, routing } = result;
   if (!direct || !proxy) return null;
-  const proxyFaster = direct.latencyMs !== null && proxy.latencyMs !== null &&
-    proxy.latencyMs + 80 < direct.latencyMs && proxy.latencyMs < direct.latencyMs * 0.7;
-  const flushStatus = dnsFlush?.succeeded ? '已自动清空 DNS 缓存' : dnsFlush?.error ?? '未清空 DNS 缓存';
-  if (result.recheckedAfterFlush && (direct.ok || proxy.ok)) {
-    const recovered = [direct.ok && `直连（${direct.latencyMs} ms）`, proxy.ok && `代理（${proxy.latencyMs} ms）`].filter(Boolean).join('、');
-    return { kind: 'recovered_after_dns_flush', title: dnsFlush?.succeeded ? '已自动清空 DNS 缓存并恢复连接' : '复测时连接已恢复',
-      summary: `首次检测直连失败（${result.initialDirect?.error}），代理不可用（${result.initialProxy?.error}）。${flushStatus}，复测时${recovered}已恢复。`,
-      suggestedDirectBypassEnabled: direct.ok && (!proxy.ok || !proxyFaster), needsAttention: true };
+  const restricted = routing.proxyRequired || routing.config.mode === 'proxy';
+  const problem = (summary: string): StartupNetworkRecommendation => ({
+    kind:'all_failed', title:'当前网络需要检查', summary, needsAttention:true, suggestedDirectBypassEnabled:null,
+  });
+  if (routing.active === 'blocked') return problem(routing.reason);
+  if (!direct.ok && !proxy.ok) {
+    const hint = restricted ? '检查已配置的代理和访问策略，未改走直连。'
+      : dns && ['timeout','no-record','failed'].includes(dns.kind) ? '检查系统解析与网络连接，未更改 DNS。'
+      : direct.website?.ok || proxy.website?.ok ? '首页可达，请检查 API 路径、访问策略或服务状态。'
+      : '请检查网络、证书或服务状态，未更改系统设置。';
+    return problem('API 入口未通过检测。' + hint);
   }
-  if (!direct.ok && !proxy.ok) return {
-    kind: 'all_failed', title: dnsFlush?.succeeded ? '直连与代理均不可达（已自动清空 DNS 缓存）' : '直连与代理均不可达',
-    summary: `直连不可达（${direct.error}），代理不可用（${proxy.error}）。${flushStatus}。请检查本地网络连接和路由器、确认系统代理端口已开启，或在「网络直连」指定物理网卡与公共 DNS（223.5.5.5 / 119.29.29.29）。`,
-    suggestedDirectBypassEnabled: null, needsAttention: true,
+  const preferred = currentDirect ? 'direct' : 'proxy';
+  const choice = chooseExit(score(direct), score(proxy), preferred, false);
+  const selected = choice.selected === 'direct';
+  const manual = routing.config.mode === 'direct' || routing.config.mode === 'proxy';
+  const mismatch = manual && !(routing.active === 'direct' ? direct.ok : proxy.ok);
+  const canSuggest = routing.config.mode === 'inherit' && !restricted && proxy.configured;
+  const suggest = canSuggest && currentDirect !== selected;
+  const websiteIssue = [direct,proxy].some(r => r.ok && r.website && !r.website.ok);
+  const extra = websiteIssue ? '首页探测异常，网页与 API 的访问结果不同。'
+    : !proxy.configured ? '未测代理，无法得出两条线路的速度差。' : '';
+  const altered = routing.config.mode === 'auto' && routing.proxyId !== routing.config.proxyId;
+  const summary = routing.config.mode === 'auto' ? routing.reason : mismatch ? '当前指定出口不可用，可手动切换或恢复原设置。'
+    : restricted ? '仅测试指定代理，未尝试直连。'
+    : suggest ? choice.reason + (selected ? '建议选择直连路径。' : '建议选择已有代理。') : choice.reason;
+  return {
+    kind: selected ? (suggest ? 'use_direct' : 'keep_direct') : (suggest ? 'use_proxy' : 'keep_proxy'),
+    title: altered ? '代理配置已变化' : mismatch ? '指定出口未通过检测' : suggest ? (selected ? '建议使用直连路径' : '建议使用已有代理') : '网络诊断已完成',
+    summary: summary + extra,
+    suggestedDirectBypassEnabled: canSuggest ? selected : null,
+    needsAttention: suggest || altered || mismatch,
   };
-  if (!proxy.ok && !proxy.configured) return {
-    kind: 'keep_direct', title: '直连网络正常', summary: `直连可达（${direct.latencyMs} ms），未检测到系统代理，当前网络状态良好。`,
-    suggestedDirectBypassEnabled: null, needsAttention: false,
-  };
-  const useProxy = !direct.ok || (proxy.ok && proxyFaster);
-  const preference = useProxy
-    ? { kind: currentEnabled ? 'use_proxy' : 'keep_proxy', suggestedDirectBypassEnabled: false, needsAttention: currentEnabled } as const
-    : { kind: currentEnabled ? 'keep_direct' : 'use_direct', suggestedDirectBypassEnabled: true, needsAttention: !currentEnabled } as const;
-  if (!proxy.ok) return {
-    ...preference, title: currentEnabled ? '直连正常（系统代理当前不可达）' : '建议开启「网络直连（绕过代理）」',
-    summary: `直连可达（${direct.latencyMs} ms），但系统代理（${proxy.proxyUrl}）不可达（${proxy.error}）。建议开启网络直连以避免请求失败。`,
-  };
-  if (!direct.ok) return {
-    ...preference, title: currentEnabled ? '建议关闭直连、改走系统代理' : '系统代理网络正常',
-    summary: `直连不可达（${direct.error}），经过代理（${proxy.proxyUrl}）可达（${proxy.latencyMs} ms）。${currentEnabled ? '当前已开启网络直连，建议关闭并改走系统代理。' : '当前走系统代理，连接正常。'}`,
-  };
-  const comparison = `直连 ${direct.latencyMs} ms，代理 ${proxy.latencyMs} ms（${proxy.proxyUrl}）。`;
-  if (proxyFaster) return { ...preference, title: currentEnabled ? '系统代理更快，建议关闭直连' : '系统代理连接良好',
-    summary: `${comparison}经过代理延迟更低，建议使用系统代理。` };
-  const faster = direct.latencyMs !== null && proxy.latencyMs !== null && direct.latencyMs < proxy.latencyMs;
-  return { ...preference, title: currentEnabled ? '网络直连状态良好' : faster ? '直连更快更稳，建议开启直连' : '建议开启网络直连',
-    summary: `${comparison}${faster ? '直连延迟更低且减少代理抖动' : '代理没有明显的延迟优势，直连可减少代理抖动'}，建议使用网络直连。` };
 }
 
 export class StartupNetworkChecker {
   private readonly shutdown = new AbortController();
   private result: StartupNetworkCheckResult;
   private running?: Promise<StartupNetworkCheckResult>;
-
+  private readonly router: ServiceRouter;
+  private readonly target: URL;
   constructor(private readonly db: SwitchDb, private readonly directBypass: DirectBypassManager, private readonly options: StartupNetworkCheckOptions = {}) {
-    this.result = idle(options.targetUrl ?? PHUKET_BASE_URL);
+    // 目标取自服务配置，诊断接口不接收新域名、用户信息、查询串或自定义代理。
+    this.target = new URL(new URL(options.targetUrl ?? PHUKET_BASE_URL).origin);
+    this.router = new ServiceRouter(db, directBypass, this.target, () => { void this.run().catch(() => {}); },
+      options.discover, options.time);
+    directBypass.setServicePolicy((url, signal) => this.router.resolve(url,signal));
+    this.result = this.idle();
   }
-  getResult(): StartupNetworkCheckResult { return structuredClone(this.result); }
+  private idle(): StartupNetworkCheckResult {
+    return {status:'idle', targetUrl:this.target.origin, startedAt:null, finishedAt:null, direct:null, proxy:null,
+      initialDirect:null, initialProxy:null, dnsFlush:null, recheckedAfterFlush:false, recommendation:null,
+      dns:null, routing:this.router.state(), report:''};
+  }
+  getResult(): StartupNetworkCheckResult {
+    const result = structuredClone(this.result);
+    if (!this.shutdown.signal.aborted) {
+      result.routing = this.router.state();
+      if (result.status === 'completed' && result.direct && result.proxy)
+        result.recommendation = recommendNetwork(result, this.db.state('directBypass').enabled);
+    }
+    result.report = formatNetworkReport(result);
+    return result;
+  }
   close() { this.shutdown.abort(); }
   runOnStartup(): Promise<StartupNetworkCheckResult> {
     return this.result.status === 'completed' ? Promise.resolve(this.getResult()) : this.run();
   }
+  async update(config: NetworkRouteConfig) {
+    if (this.running) await this.running;
+    this.shutdown.signal.throwIfAborted();
+    await this.router.update(config);
+    return this.run();
+  }
   run(req: StartupNetworkCheckRequest = {}): Promise<StartupNetworkCheckResult> {
-    if (this.running) return this.running;
-    if (this.shutdown.signal.aborted) return Promise.resolve(this.getResult());
     const parsed = startupNetworkCheck.safeParse(req);
     if (!parsed.success) return Promise.reject(parsed.error);
-    this.result = { ...idle(parsed.data.url ?? this.options.targetUrl ?? PHUKET_BASE_URL), status: 'running', startedAt: now() };
+    if (parsed.data.url && new URL(parsed.data.url).origin !== this.target.origin)
+      return Promise.reject(bad('仅可诊断当前服务地址。'));
+    if (this.running) return this.running;
+    if (this.shutdown.signal.aborted) return Promise.resolve(this.getResult());
+    this.result = { ...this.idle(), status:'running', startedAt:now() };
     this.running = this.check().finally(() => { this.running = undefined; });
     return this.running;
   }
 
-  private async probe(path: 'direct' | 'proxy'): Promise<StartupNetworkProbeOutcome> {
-    const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(this.options.timeoutMs ?? 8000)]);
-    const outcome: StartupNetworkProbeOutcome = { ok: false, configured: true, statusCode: null, latencyMs: null, error: null, testedAt: now() };
-    let start = performance.now();
+  private async check() {
+    const result = this.result;
+    const timeout = this.options.timeoutMs ?? 10_000;
+    const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(timeout + 2500)]);
+    const {probeDirect, probeProxy} = this.options;
     try {
-      const url = new URL(this.result.targetUrl);
-      const injected = path === 'direct' ? this.options.probeDirect : this.options.probeProxy;
-      if (injected) return await injected(url, signal);
-      let response: Response;
-      if (path === 'proxy') {
-        const proxy = await detectConfiguredProxy(url);
-        if (!proxy) return { ...outcome, configured: false, proxyUrl: null, error: '未检测到系统代理或环境变量代理' };
-        outcome.proxyUrl = redactProxyUrl(proxy);
-        start = performance.now();
-        response = await probeViaExplicitProxy(url, proxy, signal);
+      if (probeDirect && probeProxy) {
+        // 测试桩必须全程离线，禁止附带访问真实网络。
+        [result.direct,result.proxy,result.dns] = await Promise.all([
+          probeDirect(this.target,signal), probeProxy(this.target,signal), inspectDns(this.target,signal,this.options.lookup,true),
+        ]);
       } else {
-        const config = this.db.state('directBypass');
-        outcome.mode = config.enabled ? config.mode : 'skip-proxy';
-        if (outcome.mode === 'physical-nic') {
-          const policy = await this.directBypass.resolvePolicy(url, signal);
-          if (policy?.kind !== 'bridge') throw new ApiError(502, 'DIRECT_BYPASS_UNAVAILABLE', '物理网卡直连桥不可用，请检查网卡和 DNS 设置。');
-          outcome.route = (await this.directBypass.getStatus()).selected;
-          response = await adaptiveFetch(url, { method: 'GET', redirect: 'manual', signal }, fetch, async () => policy);
-        } else response = await probeDirectSkipProxy(url, signal);
+        await withDeadline(this.probe(result,timeout,signal),signal);
       }
-      outcome.statusCode = response.status;
-      outcome.ok = response.status < 500;
-      if (!outcome.ok) outcome.error = `HTTP ${response.status}`;
-      await response.body?.cancel().catch(() => {});
-    } catch (error) { outcome.error = probeError(error, signal); }
-    outcome.latencyMs = elapsed(start);
-    return outcome;
-  }
-  private probeBoth() { return Promise.all([this.probe('direct'), this.probe('proxy')]); }
-  private async check(): Promise<StartupNetworkCheckResult> {
-    const result = this.result, signal = this.shutdown.signal;
-    try {
-      [result.direct, result.proxy] = await this.probeBoth();
-      signal.throwIfAborted();
-      if (!result.direct.ok && (!result.proxy.configured || !result.proxy.ok)) {
-        result.initialDirect = result.direct;
-        result.initialProxy = result.proxy;
-        try { result.dnsFlush = await (this.options.flushDns ?? flushDnsCache)(this.options.platform ?? process.platform, signal); }
-        catch { result.dnsFlush = failedFlush(null); }
-        signal.throwIfAborted();
-        [result.direct, result.proxy] = await this.probeBoth();
-        signal.throwIfAborted();
-        result.recheckedAfterFlush = true;
-      }
-      result.recommendation = recommend(result, this.db.state('directBypass').enabled);
+      this.shutdown.signal.throwIfAborted();
+      if (!result.direct || !result.proxy) throw conflict('诊断尚未完成。');
+      this.router.record(result.direct,result.proxy);
+      result.routing = this.router.state();
+      result.recommendation = recommendNetwork(result, this.db.state('directBypass').enabled);
     } catch {
-      if (!signal.aborted) result.recommendation = { kind: 'all_failed', title: '未能完成网络检测',
-        summary: '请检查网络直连与系统代理设置，然后重新检测。', suggestedDirectBypassEnabled: null, needsAttention: true };
+      if (!this.shutdown.signal.aborted) result.recommendation = {kind:'all_failed',title:'未能完成网络检测',
+        summary:'检测超时或网络环境不可用，请稍后重试。未修改系统设置。',suggestedDirectBypassEnabled:null,needsAttention:true};
     }
-    result.status = 'completed'; result.finishedAt = now();
+    result.status = 'completed';
+    result.finishedAt = now();
     return this.getResult();
+  }
+
+  private async probe(result: StartupNetworkCheckResult, timeout: number, deadline: AbortSignal) {
+    const exit = await this.router.refresh();
+    deadline.throwIfAborted();
+    const directAllowed = this.router.directAllowed;
+    const signal = AbortSignal.any([deadline,AbortSignal.timeout(timeout)]);
+    const direct = async (): Promise<StartupNetworkProbeOutcome> => {
+      const label = this.router.directLabel;
+      if (!directAllowed) return skipped(label,'遵守强制代理策略，未尝试直连。');
+      try {
+        const policy = await this.router.directPolicy(signal);
+        const physical = policy.kind === 'bridge' && (await this.directBypass.getStatus()).selected?.systemRoute === false;
+        const probe = await checkPath(this.target,policy,signal);
+        return {...probe, mode:physical ? 'physical-nic' : 'skip-proxy', label:physical ? '已绑定物理网卡的直连桥' : '系统路由直连（可能经过 TUN）'};
+      } catch {
+        return skipped(label, signal.aborted ? '直连准备超时。' : '当前物理网卡桥不可用，未尝试其他直连方式。', true);
+      }
+    };
+    const proxy = async (): Promise<StartupNetworkProbeOutcome> => {
+      const label = exit.label ?? '已有代理';
+      if (!exit.proxy || !this.router.proxyApproved) return skipped(label,exit.unavailable ?? '代理地址变更，需重新确认。',!!exit.proxy);
+      const probe = await checkPath(this.target, {kind:'configured-proxy',proxyUrl:exit.proxy}, signal);
+      return {...probe, label};
+    };
+    await Promise.all([
+      inspectDns(this.target,AbortSignal.any([signal,AbortSignal.timeout(3000)]),this.options.lookup,!directAllowed).then(dns => {result.dns = dns;}),
+      direct().then(out => {result.direct = out;}),
+      proxy().then(out => {result.proxy = out;}),
+    ]);
   }
 }

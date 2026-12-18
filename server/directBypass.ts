@@ -10,7 +10,7 @@ import { ApiError, elapsed, now } from './common.js';
 import type { SwitchDb } from './db.js';
 import { bundledDirectFile, childEnv, routeInfo } from './directFiles.js';
 import { detectPython } from './pythonEnv.js';
-import { adaptiveFetch, connectAuthority, isLoopbackUrl, setDirectBypassResolver, type DirectPolicy } from './upstreamTransport.js';
+import { adaptiveFetch, connectAuthority, isLoopbackUrl, setDirectBypassResolver, type DirectPolicy, type PolicyResolver } from './upstreamTransport.js';
 
 export interface DirectBypassOptions { /** Exercise the real bridge without requiring Windows hardware in tests. */ systemRoute?: boolean }
 const timeout = 8000, outputLimit = 256 * 1024, run = promisify(execFile);
@@ -66,6 +66,8 @@ export class DirectBypassManager {
   private readonly shutdown = new AbortController();
   private pendingApply?: Promise<{ status: DirectBypassStatus; bridge?: Bridge }>;
   private unregister: () => void;
+  private servicePolicy?: PolicyResolver;
+  setServicePolicy(policy?: PolicyResolver) { this.servicePolicy = policy; }
   constructor(private readonly db: SwitchDb, private readonly options: DirectBypassOptions = {}) {
     this.unregister = setDirectBypassResolver((url, signal) => this.resolvePolicy(url, signal));
   }
@@ -146,6 +148,9 @@ export class DirectBypassManager {
     return job;
   }
   async resolvePolicy(url: URL, signal?: AbortSignal): Promise<DirectPolicy | undefined> {
+    return this.servicePolicy ? this.servicePolicy(url, signal) : this.originalPolicy(url, signal);
+  }
+  async originalPolicy(url: URL, signal?: AbortSignal): Promise<DirectPolicy | undefined> {
     const deadline = signal ? AbortSignal.any([signal, this.shutdown.signal]) : this.shutdown.signal;
     deadline.throwIfAborted();
     if (isLoopbackUrl(url)) return;
@@ -163,7 +168,7 @@ export class DirectBypassManager {
     try {
       const res = await adaptiveFetch(url, { redirect: 'manual', signal }, fetch, async (target, deadline) => {
         const policy = await this.resolvePolicy(target, deadline);
-        result.bypassUsed = !!policy;
+        result.bypassUsed = !!policy && policy.kind !== 'configured-proxy';
         if (policy?.kind === 'bridge') { result.mode = 'physical-nic'; result.route = this.bridge?.route ?? null; }
         if (policy?.kind === 'skip-proxy') result.mode = 'skip-proxy';
         return policy;

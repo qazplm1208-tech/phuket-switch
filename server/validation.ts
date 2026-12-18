@@ -1,6 +1,7 @@
+import path from 'node:path';
 import { z } from 'zod';
 import { isIP } from 'node:net';
-import { assistantRescueActions, assistantSourceModes, assistantWireApis, directBypassModes, directDownloadModes, directDownloadTargets, paymentStatuses } from '../shared/types.js';
+import { serviceRouteModes, assistantRescueActions, assistantSourceModes, assistantWireApis, directBypassModes, directDownloadModes, directDownloadTargets, paymentStatuses } from '../shared/types.js';
 import { apps, canonicalApp } from './db.js';
 import { MODEL_SLUG } from '../shared/constants.js';
 import { httpBase, normalizeLoginEmail, normalizeLoginPassword, normalizeLoginToken } from './common.js';
@@ -61,6 +62,12 @@ export const directBypassProbe = z.strictObject({ url: z.string().max(4096).refi
   const url = URL.parse(s);
   return !!url && /^https?:\/\/[^/@?#]+(?:[/?#]|$)/i.test(s) && !/[\s\\\x00-\x1f\x7f]/.test(s) && !url.username && !url.password;
 }, '测试地址必须是无用户名和密码的 HTTP 或 HTTPS 网址。').optional() });
+export const networkRouting = z.strictObject({
+  mode: z.enum(serviceRouteModes), allowDirect: z.boolean(), allowProxy: z.boolean(),
+  proxyId: z.string().regex(/^[a-f0-9]{24}$/).nullable(),
+}).refine(v => v.mode !== 'auto' || (v.allowDirect && v.allowProxy), '自动择优需要明确允许两个出口。')
+  .refine(v => v.mode !== 'proxy' || v.allowProxy, '请先确认已有代理。')
+  .refine(v => v.mode !== 'direct' || v.allowDirect, '请先确认直连路径。');
 export const startupNetworkCheck = z.strictObject({ url: z.string().max(2048).refine(value =>
   /^https?:\/\/[^/@?#]+(?:[/?#]|$)/i.test(value) && httpBase(value) && !isLoopbackUrl(new URL(value)),
 '测试地址必须是无用户名和密码的非本地回环 HTTP 或 HTTPS 网址。').optional() });
@@ -124,7 +131,11 @@ export const updateModelRoutes = z.strictObject({ rules: z.array(z.strictObject(
   targetProviderId: text, targetModel: model, note: z.string().max(8192).optional(),
 })) });
 export const autoPopulateRoutes = z.strictObject({ sourceClient: z.enum(['all', 'claude', 'codex']).optional(), syncCodexCatalog: z.boolean().optional() });
-export const proxySettings = z.strictObject({ host: z.literal('127.0.0.1'), port: z.int().min(1).max(65535), failoverEnabled: z.boolean(), autoRetryCount: z.int().min(0).max(5).default(2), requestTimeoutMs: z.int().min(1).max(1800000), logRequests: z.boolean(), openaiWebSocket: z.boolean().default(true), mediaBridgeEnabled: z.boolean().default(true), videoBridgeMode: z.enum(['client', 'server']).default('client') });
+export const proxySettings = z.strictObject({ host: z.literal('127.0.0.1'), port: z.int().min(1).max(65535), failoverEnabled: z.boolean(), autoRetryCount: z.int().min(0).max(5).default(2), requestTimeoutMs: z.int().min(1).max(1800000), logRequests: z.boolean(), openaiWebSocket: z.boolean().default(true), mediaBridgeEnabled: z.boolean().default(true),
+  mediaAllowedRoots: z.array(z.string().trim().min(1).max(4096).refine(root =>
+    !/[\r\n\0]/.test(root) && !/^(?:\\\\|\/\/)/.test(root) && path.isAbsolute(root) &&
+    path.resolve(root) !== path.parse(path.resolve(root)).root, '请选择本地子目录，不允许整盘或网络路径。')).max(32).default([]),
+  videoBridgeMode: z.enum(['client', 'server']).default('client') });
 export const takeover = z.strictObject({ appType, enable: z.boolean() });
 export const logs = z.strictObject({ cursor: text.optional(), limit: z.coerce.number().int().min(1).max(1000).optional() });
 export const probe = z.strictObject({ providerId: text, model: model.optional() });
@@ -167,6 +178,7 @@ export const assistantChat = z.strictObject({
   mode: z.enum(['auto', 'configure', 'rescue']).optional(),
   autoBindKey: z.boolean().optional(),
 });
+export const assistantDecision = z.strictObject({ id: z.uuid(), approved: z.boolean() });
 export const assistantRescue = z.strictObject({
   action: z.enum(assistantRescueActions),
   appType: appType.optional(),

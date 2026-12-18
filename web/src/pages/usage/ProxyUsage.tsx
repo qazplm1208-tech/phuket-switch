@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { ArrowRight, RefreshCw } from 'lucide-react';
 import type { ProxyRequestLog } from '@shared/types';
 import { api } from '../../api/client';
@@ -7,7 +8,7 @@ import { useResource } from '../../lib/resource';
 import { useStudio } from '../../lib/studio';
 
 const limit = 1000;
-const successful = (l: ProxyRequestLog) => l.statusCode >= 200 && l.statusCode < 300;
+const successful = (l: ProxyRequestLog) => l.statusCode >= 200 && l.statusCode < 300 && (!l.outcome || l.outcome === 'completed');
 const modelOf = (l: ProxyRequestLog) => l.effectiveModel || l.model || '—';
 const clientOf = (l: ProxyRequestLog) => appName[l.appType];
 const totalOf = (l: ProxyRequestLog) => l.totalTokens ?? (l.inputTokens != null && l.outputTokens != null ? l.inputTokens + l.outputTokens : null);
@@ -26,7 +27,17 @@ function summarize(rows: ProxyRequestLog[]) {
     output: sum(rows.map(l => l.outputTokens)), total: sum(rows.map(totalOf)),
   };
 }
-function ProxyReport({ rows }: { rows: ProxyRequestLog[] }) {
+function ProxyReport({ rows: history }: { rows: ProxyRequestLog[] }) {
+  const [tag, setTag] = useState(''), [provider, setProvider] = useState(''), [model, setModel] = useState(''), [wire, setWire] = useState('');
+  const rows = history.filter(l => (!tag || tag === l.conversationTag) && (!provider || l.providerId === provider)
+    && (!model || modelOf(l) === model) && (!wire || l.upstreamTransport === wire));
+  const chart = rows.filter(l => l.cacheHitRatePct != null && successful(l)).slice(0,20).reverse();
+  const last = chart.slice(-3);
+  const cold = tag && last.length === 3 && last.every(l => (l.inputTokens ?? 0) >= 50000 && l.cacheHitRatePct! < 10);
+  const providers = new Map(history.filter(l => l.providerId).map(l => [l.providerId!, l.providerName ?? '未命名供应商']));
+  const tags = new Map<string, string>();
+  for (const l of history) if (l.conversationTag && !tags.has(l.conversationTag)) tags.set(l.conversationTag, time(l.createdAt, true));
+
   const all = summarize(rows), ttft = mean(rows.map(l => l.ttftMs));
   // Cache reads are a subset of input. Only paired counters belong in either side of the ratio.
   let cacheInput = 0, cacheReads = 0, cacheReports = 0;
@@ -45,6 +56,35 @@ function ProxyReport({ rows }: { rows: ProxyRequestLog[] }) {
   const recent = rows.slice(0, 50);
   return (
     <>
+      <div className="cache-filters">
+        <select aria-label="按会话筛选" value={tag} onChange={e => setTag(e.target.value)}>
+          <option value="">全部会话</option>
+          {[...tags].map(([key, when]) => <option key={key} value={key}>{when} · {key.slice(0,8)}</option>)}
+        </select>
+        <select aria-label="按供应商筛选" value={provider} onChange={e => setProvider(e.target.value)}>
+          <option value="">全部供应商</option>
+          {[...providers].map(([id,name]) => <option key={id} value={id}>{name}</option>)}
+        </select>
+        <select aria-label="按模型筛选" value={model} onChange={e => setModel(e.target.value)}>
+          <option value="">全部模型</option>
+          {[...new Set(history.map(modelOf))].map(name => <option key={name} value={name}>{name}</option>)}
+        </select>
+        <select aria-label="按上游连接筛选" value={wire} onChange={e => setWire(e.target.value)}>
+          <option value="">全部上游连接</option><option value="websocket">WebSocket</option><option value="http">HTTP</option>
+        </select>
+      </div>
+      {chart.length > 0 && <section className="stack">
+        <Section title="缓存命中趋势" count={chart.length}/>
+        <div className="cache-trend">
+          {chart.map(l => <button type="button" key={l.id} disabled={!l.conversationTag}
+            title={`${time(l.createdAt, true)} · ${l.providerName ?? '未知'} · ${modelOf(l)} · ${l.upstreamTransport ?? '未记录'} · ${pct(l.cacheHitRatePct)}`}
+            onClick={() => setTag(l.conversationTag ?? '')}>
+            <span style={{height:`${Math.max(3, l.cacheHitRatePct!)}%`}}/>
+          </button>)}
+        </div>
+        <small>从左至右为最近 20 次有缓存数据的成功请求，最近一次 {pct(chart.at(-1)?.cacheHitRatePct)}。点击柱形筛选会话。匿名会话标记在重启后重置。</small>
+        {cold && <Notice>此会话最近 3 次输入均超过 5 万词元，缓存命中均低于 10%。建议检查切源、上下文压缩和前缀变化。</Notice>}
+      </section>}
       <div className="metrics strip proxy-kpis">
         <Metric label="记录请求数" value={num(rows.length)} />
         <Metric label="成功率" value={pct(rows.length ? 100 * all.successes / rows.length : null)} detail={`成功 ${num(all.successes)} 次`} />
@@ -79,9 +119,9 @@ function ProxyReport({ rows }: { rows: ProxyRequestLog[] }) {
         {recent.length ? (
           <Table heads={['时间', '客户端', '模型', '状态码', '输入 Token', '缓存 Token', '输出 Token', '总 Token', '耗时']}>
             {recent.map(l => <tr key={l.id}>
-              <td className="mono">{time(l.createdAt, true)}</td><td>{clientOf(l)}</td><td><code title={modelOf(l)}>{modelOf(l)}</code></td>
+              <td className="mono">{time(l.createdAt, true)}</td><td>{clientOf(l)}<small>{l.conversationTag?.slice(0,8)}</small></td><td><code title={modelOf(l)}>{modelOf(l)}</code><small>{l.providerName} · {l.upstreamTransport ?? '未知'}</small></td>
               <td><Badge tone={successful(l) ? 'good' : 'bad'}>{l.statusCode}</Badge></td>
-              <td>{num(l.inputTokens)}</td><td>{num(l.cachedTokens)}</td><td>{num(l.outputTokens)}</td><td>{num(totalOf(l))}</td><td>{ms(l.latencyMs)}</td>
+              <td>{num(l.inputTokens)}</td><td>{num(l.cachedTokens)}<small>{pct(l.cacheHitRatePct)}</small></td><td>{num(l.outputTokens)}</td><td>{num(totalOf(l))}</td><td>{ms(l.latencyMs)}</td>
             </tr>)}
           </Table>
         ) : <Empty title="暂无本地代理请求" />}

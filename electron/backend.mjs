@@ -45,7 +45,7 @@ export function mergeNoProxy(...values) {
 }
 export function backendEnvironment(env, systemProxy) {
   const bypass = mergeNoProxy(env.NO_PROXY, env.no_proxy, '127.0.0.1,localhost,::1');
-  const explicit = [env.HTTPS_PROXY, env.https_proxy, env.HTTP_PROXY, env.http_proxy].some(v => v?.trim());
+  const explicit = [env.HTTPS_PROXY, env.https_proxy, env.HTTP_PROXY, env.http_proxy, env.ALL_PROXY, env.all_proxy].some(v => v?.trim());
   const ffmpegDir = !env.PHUKET_FFMPEG_DIR?.trim() ? bundledFfmpegDir() : undefined;
   return { ...env, NODE_USE_ENV_PROXY: '1', NO_PROXY: bypass, no_proxy: bypass,
     ...(ffmpegDir ? { PHUKET_FFMPEG_DIR: ffmpegDir } : {}),

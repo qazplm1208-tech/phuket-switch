@@ -426,7 +426,7 @@ function looksLikeMpegTs(filePath: string): boolean {
   }
 }
 
-function normalizeLocalCandidate(raw: string): string | null {
+function normalizeLocalCandidate(raw: string, allowedRoots?: readonly string[]): string | null {
   let text = raw.trim();
   if (!text || text.includes('\0')) return null;
   if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'")) || (text.startsWith('`') && text.endsWith('`'))) {
@@ -452,6 +452,17 @@ function normalizeLocalCandidate(raw: string): string | null {
   if (process.platform === 'win32' ? !isWinAbs : (!isPosixAbs && !isWinAbs)) return null;
 
   const resolved = path.resolve(text);
+  if (allowedRoots && !allowedRoots.some(root => {
+    const base = path.resolve(root);
+    if (!path.isAbsolute(root) || /^(?:\\\\|\/\/)/.test(root) || base === path.parse(base).root) return false;
+    const inside = (dir: string, file: string) => {
+      const rel = path.relative(dir, file);
+      return !!rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+    };
+    if (!inside(base, resolved)) return false;
+    try { return inside(fs.realpathSync(base), fs.realpathSync(resolved)); }
+    catch { return false; }
+  })) return null;
   const ext = path.extname(resolved).toLowerCase();
   if (!ALL_MEDIA_EXTS.has(ext)) return null;
   if (hasWindowsReservedName(resolved)) return null;
@@ -471,7 +482,7 @@ function normalizeLocalCandidate(raw: string): string | null {
   return resolved;
 }
 
-export function extractLocalMediaPaths(text: string): string[] {
+export function extractLocalMediaPaths(text: string, allowedRoots?: readonly string[]): string[] {
   if (!text) return [];
   const rawCandidates: string[] = [];
 
@@ -518,7 +529,7 @@ export function extractLocalMediaPaths(text: string): string[] {
   const found: string[] = [];
   const seen = new Set<string>();
   for (const raw of rawCandidates) {
-    const valid = normalizeLocalCandidate(raw);
+    const valid = normalizeLocalCandidate(raw, allowedRoots);
     if (!valid) continue;
     const dedupeKey = process.platform === 'win32' ? valid.toLowerCase() : valid;
     if (seen.has(dedupeKey)) continue;
@@ -864,10 +875,8 @@ export async function prepareMediaBridge(options: PrepareMediaBridgeOptions): Pr
           result.hasAudio = true;
         } else if (part.type === 'input_video_reference') {
           alreadyHasNativeMedia = true;
-          if (part.execution === 'client' && typeof part.video_id === 'string' && videoRegistry.has(part.video_id)) {
-            result.hasClientVideo = true;
-            result.videoIds.push(part.video_id);
-          } else if (part.execution === 'server') {
+          // 客户端自带的 video_id 不代表该请求被授权读取本地文件。
+          if (part.execution === 'server') {
             result.hasServerVideo = true;
           }
         }
@@ -878,7 +887,13 @@ export async function prepareMediaBridge(options: PrepareMediaBridgeOptions): Pr
     const combinedText = collectTextFromContent(item.content);
     if (!combinedText || isCodexBoilerplateText(combinedText)) continue;
 
-    const mediaPaths = extractLocalMediaPaths(combinedText);
+    // 路径文本不代表授权。只在最后一条新用户消息中处理明确授权目录内的媒体。
+    if (i !== inputList.length - 1) continue;
+    const mediaPaths = extractLocalMediaPaths(combinedText, settings.mediaAllowedRoots ?? []);
+    if (!mediaPaths.length && /^# Files mentioned by the user:\s*$/im.test(combinedText) &&
+        new RegExp('^##\\s+[^\\r\\n:]+:\\s+[^\\r\\n]+\\.(?:' + MEDIA_EXT_PATTERN + ')\\s*$', 'im').test(combinedText.replace(/^##[^\n]+\.ts\s*$/gim, ''))) {
+      throw new ApiError(400, 'MEDIA_NOT_AUTHORIZED', '未读取媒体文件。请在「本地代理」授权文件所在目录，并确认附件仍可访问。');
+    }
     if (!mediaPaths.length) continue;
 
     const injectedParts: Wire[] = [];
@@ -1352,6 +1367,20 @@ async function executeSingleVideoReadCall(call: Wire, entry: VideoRegistryEntry,
   });
 }
 
+// 仅允许本次授权的附件，后续回调还要复查目录和文件状态。
+export function scopedVideoRegistry(ids: Iterable<string>, settings: () => ProxySettings): VideoRegistryLike {
+  const allowed = new Set(ids);
+  return { get(id) {
+    if (!allowed.has(id)) return undefined;
+    const entry = videoRegistry.get(id), prefs = settings();
+    if (!entry || prefs.mediaBridgeEnabled === false || !normalizeLocalCandidate(entry.filePath, prefs.mediaAllowedRoots ?? [])) return undefined;
+    try {
+      const current = fs.lstatSync(entry.filePath);
+      return current.size === entry.size && current.mtimeMs === entry.mtimeMs ? entry : undefined;
+    } catch { return undefined; }
+  } };
+}
+
 export async function executeClientVideoCalls(
   outputItems: unknown[],
   registry: VideoRegistryLike = videoRegistry,
@@ -1508,6 +1537,8 @@ export function rotateAudioRouteIdentity(body: Wire, headers: Record<string, str
   if (isRecord(body.client_metadata)) {
     body.client_metadata = { ...body.client_metadata, session_id: fresh, thread_id: fresh };
   }
+  // 轮换路由时不能同时携带旧下划线 ID 和新的连字符 ID。
+  for (const name of ['session_id','thread_id','thread-id','x-session-id','x-thread-id','conversation_id','x-codex-routing-hint']) delete headers[name];
   headers['session-id'] = fresh;
   delete headers['x-codex-turn-state'];
   return fresh;
