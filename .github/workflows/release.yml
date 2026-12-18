@@ -9,6 +9,19 @@ name: Release
         description: 'Existing release tag, for example v1.2.1'
         required: true
         type: string
+      mac_only:
+        description: '仅补发 macOS 产物，保留已发布的 Windows 文件和更新清单'
+        type: boolean
+        default: false
+      mac_runner:
+        description: 'macOS 构建节点（两个架构均打包和验签）'
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-15-intel
+          - macos-26
+          - macos-26-intel
 
 permissions:
   contents: read
@@ -25,6 +38,7 @@ env:
 
 jobs:
   build-windows:
+    if: github.event_name != 'workflow_dispatch' || !inputs.mac_only
     runs-on: windows-latest
     defaults:
       run:
@@ -91,7 +105,7 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    runs-on: macos-15
+    runs-on: ${{ contains(fromJSON('["macos-15","macos-15-intel","macos-26","macos-26-intel"]'), inputs.mac_runner) && inputs.mac_runner || 'macos-15' }}
     defaults:
       run:
         shell: bash
