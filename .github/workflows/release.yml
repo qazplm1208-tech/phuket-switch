@@ -9,6 +9,11 @@ name: Release
         description: 'Existing release tag, for example v1.2.1'
         required: true
         type: string
+      verify_windows_run:
+        description: '仅复核 Windows 已发布文件，填写原始构建运行编号，不执行打包或发布'
+        type: string
+        required: false
+        default: ''
       mac_only:
         description: '仅补发 macOS 产物，保留已发布的 Windows 文件和更新清单'
         type: boolean
@@ -37,8 +42,65 @@ env:
   npm_config_update_notifier: 'false'
 
 jobs:
+  verify-windows-release:
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_windows_run != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    env:
+      VERIFY_RUN: ${{ inputs.verify_windows_run }}
+    steps:
+      - name: 核对构建来源和发布标签
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$VERIFY_RUN" =~ ^[0-9]+$ ]]
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$VERIFY_RUN" |
+            jq -e --arg sha "$sha" '.head_sha == $sha and .path == ".github/workflows/release.yml"'
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > published.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: original
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ inputs.verify_windows_run }}
+      - name: 校验官方文件的 SHA-256 与自动更新清单中的 SHA-512
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, json, os, pathlib, re
+          release = json.loads(pathlib.Path('published.json').read_text())
+          tag = os.environ['RELEASE_TAG']
+          if release['draft'] or release['prerelease'] or release['tag_name'] != tag:
+              raise SystemExit('正式发布信息异常')
+          files = {x['name']: x for x in release['assets']}
+          version = tag[1:]
+          setup = f'Phuket.Switch.Setup.{version}.exe'
+          root = pathlib.Path('original')
+          for name in (setup, setup + '.blockmap', f'Phuket.Switch.{version}.exe', 'latest.yml'):
+              asset = files[name]
+              path = root / name
+              with path.open('rb') as f:
+                  digest = hashlib.file_digest(f, 'sha256').hexdigest()
+              if (asset['state'] != 'uploaded' or asset['size'] != path.stat().st_size
+                      or asset['digest'] != 'sha256:' + digest):
+                  raise SystemExit('线上文件与原构建不一致：' + name)
+              print('SHA-256 一致', name, digest)
+          doc = (root / 'latest.yml').read_text(encoding='utf-8')
+          with (root / setup).open('rb') as f:
+              sha = base64.b64encode(hashlib.file_digest(f, 'sha512').digest()).decode()
+          fields = {'version': version, 'path': setup, 'sha512': sha, '  - url': setup,
+                    '    sha512': sha, '    size': str(files[setup]['size'])}
+          for key, value in fields.items():
+              if re.findall('^' + re.escape(key) + ': (.+)$', doc, re.M) != [value]:
+                  raise SystemExit('自动更新清单不匹配：' + key)
+          print('自动更新版本、安装包路径、大小与 SHA-512 一致', tag)
+          PY
+
   build-windows:
-    if: github.event_name != 'workflow_dispatch' || !inputs.mac_only
+    if: github.event_name != 'workflow_dispatch' || (!inputs.mac_only && !inputs.verify_windows_run)
     runs-on: windows-latest
     defaults:
       run:
@@ -105,6 +167,7 @@ jobs:
           if-no-files-found: error
 
   build-macos:
+    if: github.event_name != 'workflow_dispatch' || !inputs.verify_windows_run
     runs-on: ${{ contains(fromJSON('["macos-15","macos-15-intel","macos-26","macos-26-intel"]'), inputs.mac_runner) && inputs.mac_runner || 'macos-15' }}
     defaults:
       run:
