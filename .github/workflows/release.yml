@@ -142,7 +142,9 @@ jobs:
       - run: python3 -m unittest discover -s direct -p "test_*.py" -v
       - name: Fetch bundled ffmpeg and ffprobe
         run: node scripts/fetch-ffmpeg.mjs --platform mac
-      - run: npm test
+      # 避免 128 MiB 请求体测试和大帧 WebSocket 测试在同一台托管机同时争用内存。
+      - name: Run all Node tests serially on macOS
+        run: node --import tsx --test --test-concurrency=1 "server/**/*.test.ts"
       - name: Build macOS disk images and archives
         run: npm run dist:mac
         env:
