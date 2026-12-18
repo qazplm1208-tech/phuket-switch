@@ -63,6 +63,7 @@ import {
   syncCodexCatalog,
 } from './configSync.js';
 import { apps, canonicalApp, maskApiKey, type SwitchDb } from './db.js';
+import { isCodexOfficial } from './codexOfficialRoute.js';
 import type { DirectBypassManager } from './directBypass.js';
 import { fastTier } from './fastMode.js';
 import { applyImagePrompt, getImagePromptStatus } from './imagePrompt.js';
@@ -1313,7 +1314,7 @@ async function executeTool(
       });
       const validated = v.fast.parse(candidate);
       const current = db.current('codex');
-      const applyNow = args.applyToCodex !== false && Boolean(current);
+      const applyNow = args.applyToCodex !== false && Boolean(current) && !isCodexOfficial();
       const proxyRoot = proxy.configRoot('codex');
       const system = current && applyNow ? applyProvider(db, current, { fast: validated, proxyRoot }) : null;
       db.transaction(() => {

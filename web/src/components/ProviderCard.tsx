@@ -11,14 +11,15 @@ import DiffPreviewModal from './DiffPreviewModal';
 import ProviderFormModal from './ProviderFormModal';
 import { Badge, Btn, IconBtn, Modal, Toggle } from './ui';
 
-export default function ProviderCard({ p, syncHint }: { p: ProviderView; syncHint: string }) {
+export default function ProviderCard({ p, syncHint, official }: { p: ProviderView; syncHint: string; official?: boolean }) {
   const s = useStudio(), { notify, confirm } = useFeedback(), { pending, run } = useAction();
   const [dialog, setDialog] = useState<'edit' | 'diff' | 'activate' | null>(null);
   const writable = hasCliConfig(p.appType), [write, setWrite] = useState(writable);
   const activate = (apply: boolean) => void run('switch', async () => {
     const r = await api.activateProvider(p.id, { applyToSystem: apply });
     s.refreshProviders(); setDialog(null);
-    notify(r.system.applied ? '已同步写入客户端' : '已启用供应商', apply ? [systemNote(r.system), syncHint].filter(Boolean).join(' · ') : p.name);
+    if (official && apply) s.proxyResource.reload();
+    notify(r.system.applied ? '已同步写入客户端' : '已启用供应商', apply ? [systemNote(r.system), syncHint, official && '请完全退出并重启 Codex'].filter(Boolean).join(' · ') : p.name);
   });
   const split = !p.isCurrent && writable;
   const options = () => { setWrite(writable); setDialog('activate'); };
@@ -35,9 +36,9 @@ export default function ProviderCard({ p, syncHint }: { p: ProviderView; syncHin
     const t = await api.testProvider(p.id); s.refreshProviders();
     notify(t.ok ? '测速完成' : '测速失败', t.error || `${p.name} · ${ms(t.latencyMs)}`, !t.ok);
   });
-  return <article className={`provider card${p.isCurrent ? ' current' : ''}`} aria-label={p.name}>
+  return <article className={`provider card${p.isCurrent && !official ? ' current' : ''}`} aria-label={p.name}>
     <div className="provider-body">
-      <div className="provider-heading"><h3>{p.name}</h3>{p.isCurrent && <Badge tone="blue"><Check size={11} />当前</Badge>}
+      <div className="provider-heading"><h3>{p.name}</h3>{p.isCurrent && (official ? <Badge>已保留</Badge> : <Badge tone="blue"><Check size={11} />当前</Badge>)}
         <span className="provider-latency" title={time(p.lastTestedAt, true)}><Badge tone={p.lastTestOk === false ? 'bad' : p.lastTestOk ? 'good' : 'muted'}>
           <Clock3 size={11} />{p.lastTestOk === false ? '测速异常' : p.lastLatencyMs == null ? '未测速' : ms(p.lastLatencyMs)}</Badge></span></div>
       <code className="provider-url">{p.baseUrl}</code>
@@ -59,7 +60,7 @@ export default function ProviderCard({ p, syncHint }: { p: ProviderView; syncHin
         <Btn kind={p.isCurrent ? 'secondary' : 'primary'} icon={ArrowLeftRight} busy={pending === 'switch'} disabled={!!pending}
           title={writable ? '切换并写入本地客户端配置' : '启用此供应商'}
           onClick={() => writable && !s.prefs.data?.backupBeforeSwitch ? options() : activate(writable)}>
-          {p.isCurrent ? '同步写入' : '切换启用'}</Btn>
+          {official ? '切到供应商' : p.isCurrent ? '同步写入' : '切换启用'}</Btn>
         {split && <Btn kind="primary" icon={ChevronDown} className="switch-options" aria-label="切换选项" title="切换选项" aria-haspopup="dialog" disabled={!!pending} onClick={options} />}
       </div>}
       <div className="provider-tools"><Btn kind="ghost" icon={Gauge} busy={pending === 'test'} disabled={!!pending} onClick={test}>测速</Btn>

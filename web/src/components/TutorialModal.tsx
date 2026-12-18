@@ -1,5 +1,5 @@
 import { useId, useRef, useState } from 'react';
-import { ArrowLeftRight, ArrowRight, BookOpen, Bot, Check, ChevronDown, Download, Gauge, KeyRound, Sparkles } from 'lucide-react';
+import { ArrowLeftRight, ArrowRight, BookOpen, Bot, Check, ChevronDown, Download, Gauge, KeyRound, Sparkles, UsersRound } from 'lucide-react';
 import type { PagePath } from '../lib/display';
 import { messageOf } from '../lib/resource';
 import { useStudio } from '../lib/studio';
@@ -13,6 +13,8 @@ const chapters = [
     body: '登录 PhuketAI 账户即可同步分组与密钥。在分组广场选择一个分组，创建或导入密钥。不使用 PhuketAI？在「供应商」选择「添加配置」，手动填写自己的端点与密钥。' },
   { name: '客户端一键切源', icon: ArrowLeftRight, path: '/', tab: '', destination: '供应商',
     body: '选择 Claude Code、Codex、GPT Native、Gemini CLI、Antigravity CLI 或 DeepSeek Harness，点击目标供应商的「切换启用」。默认在写入客户端前自动备份；需要回滚时，到「扩展与设置 → 配置备份」恢复。' },
+  { name: 'Codex 官方账号与额度', icon: UsersRound, path: '/usage', tab: 'codex', destination: '用量 / Codex 官方',
+    body: '桌面端自动识别本机 Codex 登录。点「添加账号」在浏览器登录备用账号。刷新额度可查看剩余比例和重置时间。确认切换后，等当前任务结束，再完全退出并重启 Codex。要恢复原线路，在「供应商」选择 Codex 并点「切到供应商」。' },
   { name: '本地代理与极速加速', icon: Gauge, path: '/proxy', tab: '', destination: '本地代理',
     body: '在「网络优化」可一键诊断，确认允许的出口后即可自动择优。在本地代理设置中授权媒体目录后，才能从本机路径读取音视频。请求日志区分客户端和上游协议、请求和返回档位。在「极速模式」配置 Fast 或绑定 UltraFast 专属通道，在「跨协议路由」按模型选择上游。右键托盘图标也能快速切换代理与速度。' },
   { name: '直链下载、用量与监控', icon: Download, path: '/extensions', tab: 'direct-download', destination: '扩展与设置 / AI 直连下载',
@@ -40,7 +42,7 @@ export default function TutorialModal({ mode, version, close }: { mode: Tutorial
   return <Modal className="tutorial-modal" focusDialog eyebrow={`工作台指南  /  v${version}`} title={title} close={() => void finish()} busy={saving}
     footer={<Btn kind="primary" icon={Check} busy={saving} onClick={() => void finish()}>{mode === 'welcome' ? '开始使用' : '我知道了'}</Btn>}>
     {mode === 'update' && <div className="guide-highlight"><Sparkles size={19} /><div><b>v{version} 新版亮点</b>
-      <p>新增网络优化，可对比首页与 API 耗时，手动选择或授权自动择优。AI 助手写入前会请你确认。旧生图提示词改用本地代理，请轮换曾写入提示词的密钥。需要读取本地音视频时，请在「本地代理」授权专用目录。</p></div></div>}
+      <p>打开「用量 → Codex 官方」即可查看套餐、剩余额度和重置时间。你可以在浏览器里添加备用账号，分别刷新额度。确认切换后，请完全退出并重启 Codex。</p></div></div>}
     <ol className="guide-chapters">{chapters.map((c, i) => <li key={c.path + c.tab}>
       <button type="button" className="chapter-button" aria-expanded={i === chapter} aria-controls={`${id}-${i}`} disabled={saving} onClick={() => setChapter(i)}>
         <span className="chapter-number">0{i + 1}</span><c.icon size={17} /><b>{c.name}</b><ChevronDown size={15} />

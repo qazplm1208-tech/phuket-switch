@@ -114,7 +114,7 @@ export function migrateImagePrompts(db: SwitchDb) {
   if (plan.size) commitFiles(db, plan.has(f.codexPrompt) ? 'codex' : 'claude', '更新生图提示词，移除明文凭据', plan);
 }
 
-export function commitFiles(db: SwitchDb, app: AppType, reason: string, plan: Plan, { forceSnapshot = false, createBackup = true } = {}): SystemApplyResult {
+export function commitFiles(db: SwitchDb, app: AppType, reason: string, plan: Plan, { forceSnapshot = false, createBackup = true, skipAuthBackup = false } = {}): SystemApplyResult {
   const agy = app === 'antigravity' ? plan.antigravity : undefined;
   const previous = agy ? { bindings: db.state('antigravityModelBindings'), env: readAgyEnv() } : undefined;
   const envChanged = !!(previous?.env && agy?.env && (previous.env.GEMINI_API_KEY !== agy.env.GEMINI_API_KEY || previous.env.GOOGLE_GEMINI_BASE_URL !== agy.env.GOOGLE_GEMINI_BASE_URL));
@@ -130,7 +130,10 @@ export function commitFiles(db: SwitchDb, app: AppType, reason: string, plan: Pl
   const previousDownload = plan.directDownload ? { config: db.state('directDownload') } : undefined;
   const downloadChanged = plan.directDownload && JSON.stringify(previousDownload?.config) !== JSON.stringify(plan.directDownload.config);
   if (!originals.length && !downloadChanged && !envChanged) return { ...notApplied(), ...note };
-  const backupId = forceSnapshot || createBackup ? snapshot(db, app, reason, originals.map(({ file, content }) => ({ file, content: safePromptBytes(db, file, content) })), previous, previousDownload) : null;
+  // 账号切换时旧登录已进入系统加密存储，只在内存里保留本次写入的回滚副本。
+  const saved = skipAuthBackup ? originals.filter(f => f.file !== cliPaths().auth) : originals;
+  const backupId = (forceSnapshot || createBackup) && (saved.length || downloadChanged || envChanged)
+    ? snapshot(db, app, reason, saved.map(({ file, content }) => ({ file, content: safePromptBytes(db, file, content) })), previous, previousDownload) : null;
   const written = new Set<string>();
   let writingEnv = false;
   try {

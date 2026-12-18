@@ -1,3 +1,5 @@
+import type { CodexAccountsView } from '@shared/types';
+
 export interface DesktopUpdateState {
   mode: 'nsis' | 'portable' | 'dmg' | 'dev';
   status: 'idle' | 'checking' | 'not-available' | 'available' | 'downloading' | 'downloaded' | 'error';
@@ -37,6 +39,14 @@ declare global {
       onTrayChange?(cb: (topic: 'fast-mode' | 'proxy' | 'updates') => void): () => void;
       setTheme(theme: 'light' | 'dark'): Promise<void>;
       webLogin?(): Promise<{ token?: string; refreshToken?: string; cancelled?: boolean }>;
+      codexAccounts?: {
+        list(): Promise<CodexAccountsView>;
+        add(): Promise<CodexAccountsView>;
+        cancel(): Promise<CodexAccountsView>;
+        refresh(id: string): Promise<CodexAccountsView>;
+        activate(id: string, expected: string | null): Promise<CodexAccountsView>;
+        remove(id: string): Promise<CodexAccountsView>;
+      };
       openExternal(url: string): Promise<void>;
       quit(): Promise<void>;
     };

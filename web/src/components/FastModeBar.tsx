@@ -43,13 +43,14 @@ export default function FastModeBar() {
   const autoMatch = current && isUltraFastGroup(current) ? current : candidates.find(isUltraFastGroup);
   const unbound = mode === 'ultrafast' && !bound;
   const showOptions = expanded || (s.fastReady && unbound);
-  const codexTakeoverOn = !!s.proxy?.takeover.codex;
+  const official = s.overview.data?.liveCliStates.some(live => live.codexOfficial);
+  const codexTakeoverOn = !official && !!s.proxy?.takeover.codex;
   const menuEnabled = codexTakeoverOn && cfg.catalogSpeedVariants !== false;
   const menuConfigured = menuEnabled && !!bound;
   const proxyRunning = !!s.proxy?.running;
   const menuReady = menuConfigured && proxyRunning;
   const directUltra = mode === 'ultrafast' && !codexTakeoverOn;
-  const syncHint = !current ? '先启用一个 Codex 供应商'
+  const syncHint = official ? '当前使用官方订阅。请先切到 Codex 供应商。' : !current ? '先启用一个 Codex 供应商'
     : directUltra && !bound && !autoMatch ? '先绑定或配置 UltraFast 通道' : undefined;
   const caption = !s.fastReady ? '未读取'
     : mode === 'standard' ? '普通分组'

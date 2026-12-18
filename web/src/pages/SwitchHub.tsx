@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { FolderInput, Layers2, Plus, Route, ShieldCheck } from 'lucide-react';
+import { FolderInput, Layers2, Plus, Route, ShieldCheck, UsersRound } from 'lucide-react';
 import type { AppType, LiveCliState } from '@shared/types';
 import { appName, isMacPlatform, num, protocolName } from '../lib/display';
 import { api } from '../api/client';
@@ -47,23 +47,23 @@ export default function SwitchHub() {
       <ClientOverview />
     </section>
     <section className="active-summary" aria-label="当前供应商">
-      <div><small>{appName[a]} · 当前供应商</small><strong>{current?.name || (count != null ? '尚未启用' : '正在读取…')}</strong></div>
-      <div><small>默认模型</small><code>{providerModel(current) || '—'}</code></div>
+      <div><small>{appName[a]} · 当前供应商</small><strong>{live?.codexOfficial ? 'ChatGPT 官方订阅' : current?.name || (count != null ? '尚未启用' : '正在读取…')}</strong></div>
+      <div><small>默认模型</small><code>{live?.codexOfficial ? live.model || '官方默认' : providerModel(current) || '—'}</code></div>
       <div title={[...(live?.configPaths ?? []), ...(live?.warnings ?? [])].join('\n')}><small>本地状态</small>
         <span className="inline"><i className={`dot ${status.tone}`} />{status.text}</span></div>
-      {current && <Badge>{protocolName(current.protocol)}</Badge>}
+      {a === 'codex' ? <Btn icon={UsersRound} onClick={() => s.navigate('/usage', 'codex')}>官方账号与额度</Btn> : current && <Badge>{protocolName(current.protocol)}</Badge>}
     </section>
     {live?.warnings.map((w, i) => <Notice key={i}>{w}</Notice>)}
     {s.overview.error && <Notice retry={s.overview.reload}>{s.overview.error}</Notice>}
-    {a === 'codex' && <CodexContextBar compact />}
+    {a === 'codex' && !live?.codexOfficial && <CodexContextBar compact />}
     <section className="hub-section">
       <Section title={`${appName[a]} 供应商`} count={count} actions={<>
         <Btn icon={FolderInput} onClick={() => s.navigate('/groups')}>从分组添加</Btn>
         <Btn kind="primary" icon={Plus} onClick={() => setAdd(true)}>添加配置</Btn></>} />
       {s.providers.error && <Notice retry={s.providers.reload}>{s.providers.error}</Notice>}
       {s.providers.loading && !s.providers.data ? <Skeleton /> : items.length ? <div className="provider-grid">
-        {items.map(p => <ProviderCard key={p.id} p={p} syncHint={hint} />)}
-      </div> : !s.providers.error && <Empty icon={Layers2} title={`还没有 ${appName[a]} 供应商`}
+        {items.map(p => <ProviderCard key={p.id} p={p} syncHint={hint} official={live?.codexOfficial} />)}
+      </div> : !s.providers.error && <Empty icon={Layers2} title={live?.codexOfficial ? '可以在这里添加备用供应商' : `还没有 ${appName[a]} 供应商`}
         action={canImport && <Btn kind="ghost" icon={FolderInput} onClick={() => s.navigate('/extensions', 'import')}>从 CC-Switch 导入</Btn>} />}
       <div className="hub-footnote"><ShieldCheck size={14} /><span>{s.prefs.data?.backupBeforeSwitch ? '切换前自动备份' : s.prefs.data ? '自动备份已关闭' : '正在读取备份设置'}{hint && ` · ${hint}`}</span>
         <small>{num(count)} 项配置</small></div>

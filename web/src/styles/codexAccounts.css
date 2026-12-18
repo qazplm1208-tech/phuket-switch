@@ -1,0 +1,33 @@
+.cq-panel { display: grid; gap: 14px; min-width: 0; container-type: inline-size; }
+.cq-panel .section-head { flex-wrap: wrap; }
+.cq-account { display: grid; gap: 14px; padding: 17px 18px; }
+.cq-account.active { border-color: var(--strong-border); }
+.cq-head, .cq-name, .cq-note { display: flex; align-items: center; gap: 10px; }
+.cq-name, .cq-head { flex-wrap: wrap; }
+.cq-name { gap: 6px; margin-bottom: 3px; }
+.cq-name h3 { min-width: 0; }
+.cq-avatar { display: grid; place-items: center; width: 36px; height: 36px; background: var(--soft); border: 1px solid var(--divider); color: var(--secondary); border-radius: 10px; }
+.cq-account.active .cq-avatar { color: var(--bg-card); background: var(--text); border-color: var(--text); }
+.cq-meters { display: grid; gap: 14px 22px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 208px), 1fr)); }
+.cq-meters:empty { display: none; }
+.cq-window, .cq-balance { min-width: 0; display: grid; align-content: center; padding-block: 2px; gap: 7px; }
+.cq-window .spread { flex-wrap: wrap; line-height: 1.4; overflow-wrap: anywhere; color: var(--secondary); font-size: 12px; }
+.cq-window strong { font-size: 13px; color: var(--text); }
+.cq-window progress { height: 6px; border: none; background: var(--divider); appearance: none; }
+.cq-window progress::-webkit-progress-bar { background: var(--divider); }
+.cq-window progress::-webkit-progress-value { background: var(--text); border-radius: 99px; }
+.cq-window.low progress::-webkit-progress-value { background: var(--amber); }
+.cq-window.low strong { color: var(--amber); }
+.cq-balance { padding: 10px 16px; background: var(--soft); border-radius: var(--radius-sm); gap: 3px; }
+.cq-balance b { font-size: 17px; line-height: 1.3; overflow-wrap: anywhere; }
+.cq-empty, .cq-note, .cq-wait p { color: var(--secondary); font-size: 12px; }
+.cq-empty, .cq-meters { padding-top: 13px; border-top: 1px solid var(--divider); }
+.cq-note { align-items: flex-start; line-height: 1.65; gap: 7px; }
+.cq-note svg { margin-top: 3px; }
+.cq-wait { padding: 12px 16px; }
+.cq-link { justify-self: start; }
+@container (max-width: 620px) {
+  .cq-head .actions { width: 100%; justify-content: flex-end; }
+  .cq-account { padding: 12px; }
+  .cq-meters { grid-template-columns: minmax(0, 1fr); }
+}

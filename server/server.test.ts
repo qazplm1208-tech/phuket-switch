@@ -1,4 +1,5 @@
 import { migrateImagePrompts } from './configFiles.js';
+import { useOfficialAccount } from './codexOfficialRoute.js';
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -2113,6 +2114,58 @@ test('Codex uses the custom bearer without touching interactive auth, and still 
   await api(`backups/${later.system.backupId}/restore`, 'POST', undefined, 409);
   await api('proxy/takeover', 'POST', { appType: 'codex', enable: false }); assert.equal(read(f.auth), refreshed);
   assert.equal((TOML.parse(read(f.codex)).model_providers as any).custom.experimental_bearer_token, rawKey);
+});
+
+test('官方订阅恢复原有模型与上下文，代理设置不会抢回路由，切回另一个供应商可恢复接管', async () => {
+  const f = cliPaths(), auth = JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: 'official-access', refresh_token: 'official-refresh' } });
+  file(f.auth, auth);
+  file(f.codex, '# 保留注释\nmodel = "official-default"\nmodel_context_window = 200000\n[projects.special]\ntrust_level = "trusted"\n');
+  const first = await create('codex'), second = await create('codex', { name: '备用中转', model: 'gpt-6.2-sol' });
+  await activate(first.id, true);
+  const port = await proxyPort();
+  await api('proxy/takeover', 'POST', { appType: 'codex', enable: true });
+  const db = new SwitchDb();
+  try {
+    db.transaction(() => useOfficialAccount(db, auth, auth, read(f.codex)));
+  } finally { db.close(); }
+  const onDisk = read(f.codex), doc = TOML.parse(onDisk);
+  assert.equal(doc.model_provider, undefined); assert.equal(doc.model_catalog_json, undefined);
+  assert.equal(doc.model, 'official-default'); assert.equal(doc.model_context_window, 200000);
+  assert.ok(onDisk.includes('# 保留注释') && onDisk.includes('[projects.special]'));
+  assert.equal(read(f.auth), auth); assert.equal((await api('proxy/status')).takeover.codex, false);
+  assert.ok((await api('proxy/status')).running);
+  assert.equal(runtime.db.state('codexResumeProxy'), true);
+  assert.equal(runtime.db.current('codex')?.id, first.id);
+  assert.ok(runtime.db.backups().every(b => !b.files.includes(f.auth)));
+  await api('proxy/settings', 'PUT', { ...DEFAULT_PROXY_SETTINGS, port, openaiWebSocket: false });
+  await api('fast-mode', 'PUT', { config: DEFAULT_GPT_FAST_CONFIG, applyToCodex: true });
+  assert.equal(read(f.codex), onDisk);
+  await activate(second.id, false);
+  assert.equal(read(f.codex), onDisk);
+  await activate(first.id, false);
+  await activate(second.id, true);
+  const back = TOML.parse(read(f.codex)) as any;
+  assert.equal(back.model_provider, 'custom');
+  assert.equal(back.model_providers.custom.base_url, 'http://127.0.0.1:' + port + '/v1');
+  assert.equal(back.model_providers.custom.name, '备用中转');
+  assert.equal(back.model_providers.custom.requires_openai_auth, false);
+  assert.ok((await api('proxy/status')).takeover.codex);
+  assert.equal(runtime.db.state('codexResumeProxy'), false);
+  assert.equal(read(f.auth), auth);
+});
+
+test('从直连供应商回到官方不会启动代理或在备份中写入登录文件', async () => {
+  const f = cliPaths(), p = await create('codex');
+  await activate(p.id, true);
+  const auth = JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: 'official-access' } });
+  const r = runtime.db.transaction(() => useOfficialAccount(runtime.db, read(f.auth), auth, read(f.codex)));
+  assert.ok(r.applied); assert.equal(read(f.auth), auth);
+  assert.ok(runtime.db.backups(r.backupId!)[0].files.every(file => file !== f.auth));
+  assert.equal(TOML.parse(read(f.codex)).model_provider, undefined);
+  await activate(p.id, true);
+  assert.equal(read(f.auth), auth);
+  assert.equal((TOML.parse(read(f.codex)) as any).model_providers.custom.base_url, 'https://example.invalid/v1');
+  assert.equal((await api('proxy/status')).running, false);
 });
 
 test('direct mode switches the effective Codex endpoint, bearer, and tier without changing the current provider', async () => {

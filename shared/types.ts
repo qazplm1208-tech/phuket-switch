@@ -1117,6 +1117,8 @@ export interface AppSettings {
 /** Observed on disk, independent of the desired/current provider in the database. */
 export interface LiveCliState {
   appType: AppType;
+  /** 磁盘上的默认路由使用 ChatGPT 登录，与保留的第三方供应商分开。 */
+  codexOfficial?: boolean;
   detected: boolean;
   configPaths: string[];
   providerId: string | null;
@@ -1124,6 +1126,35 @@ export interface LiveCliState {
   model: string | null;
   checkedAt: string;
   warnings: string[];
+}
+
+/** 仅供桌面 IPC 使用。登录文件、令牌和真实工作区标识不会发到前端。 */
+export interface CodexQuotaWindow {
+  usedPercent: number;
+  minutes: number | null;
+  resetsAt: number | null;
+}
+export interface CodexQuota {
+  checkedAt: number;
+  allowed: boolean | null;
+  buckets: { name: string; windows: CodexQuotaWindow[] }[];
+  credits: string | null;
+  plan: string | null;
+}
+export interface CodexAccountView {
+  id: string;
+  label: string;
+  plan: string | null;
+  current: boolean;
+  quota?: CodexQuota;
+  error?: string;
+}
+export interface CodexAccountsView {
+  accounts: CodexAccountView[];
+  official: boolean;
+  unavailable?: string;
+  storageWarning?: string;
+  signingIn: boolean;
 }
 
 /** One initial render without revealing provider credentials. */

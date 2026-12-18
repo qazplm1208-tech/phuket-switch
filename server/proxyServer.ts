@@ -11,6 +11,7 @@ import type { AppType, GptFastConfig, ProxyRequestLog, ProxySettings, ProxyStatu
 import type { SwitchDb } from './db.js';
 import { ApiError, conflict, createIdleTimeout, elapsed, isRecord, loopbackRequest, notApplied, now, redactRecognizable } from './common.js';
 import { applyProvider, restoreBackup } from './configSync.js';
+import { isCodexOfficial } from './codexOfficialRoute.js';
 import { forwardImage, IMAGE_ROUTES } from './imageProxy.js';
 import { FILES_COLLECTION_ROUTES, FILES_CONTENT_ROUTES, FILES_ITEM_ROUTES, FILES_POST_ROUTES, forwardFiles } from './filesProxy.js';
 import { readJson } from './httpClient.js';
@@ -137,7 +138,7 @@ export class ProxyServer {
       const wsChanged = (old.settings.openaiWebSocket !== false) !== (settings.openaiWebSocket !== false);
       try {
         if (rebind && old.running) await this.listen();
-        const codex = wsChanged && this.db.current('codex');
+        const codex = wsChanged && !isCodexOfficial() && this.db.current('codex');
         if (codex) applyProvider(this.db, codex, { proxyRoot: this.configRoot('codex') });
         if (rebind) migrateImagePrompts(this.db);
       } catch (e) {
@@ -150,7 +151,7 @@ export class ProxyServer {
       return this.getStatus();
     });
   }
-  takeover(appType: AppType, enable: boolean, fast?: GptFastConfig): Promise<ProxyTakeoverResult> {
+  takeover(appType: AppType, enable: boolean, fast?: GptFastConfig, resumeProviderId?: string): Promise<ProxyTakeoverResult> {
     return this.exclusive(async () => {
       const status = this.getStatus();
       let undo: { providerId: string; backupId: string | null } | undefined;
@@ -164,7 +165,8 @@ export class ProxyServer {
         return { proxy: this.getStatus(), system };
       }
       if (enable) {
-        const p = this.db.current(appType); if (!p) throw conflict('Select a current provider before enabling takeover.');
+        const p = resumeProviderId ? this.db.provider(resumeProviderId) : this.db.current(appType);
+        if (!p || p.appType !== appType) throw conflict('请先选择对应客户端的供应商。');
         await this.listen();
         system = applyProvider(this.db, p, { fast, proxyRoot: this.getStatus().baseUrl!, takeover: 'enable' });
         undo = { providerId: p.id, backupId: system.backupId };

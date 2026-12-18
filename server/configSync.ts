@@ -10,6 +10,7 @@ import { conflict, isRecord, normalizeV1Base, notApplied, now, own, redactRecogn
 import { CLAUDE_DESKTOP_PROFILE_ID, CLAUDE_DESKTOP_PROFILE_NAME, cliPaths, commitFiles, desktopConfigText, jsonText, managedText, parseJson, readBackupPlan, textFile, type Plan } from './configFiles.js';
 import { astraDedicatedModels, codexConfigTier, effectiveSpeedMode, fallbackCodexModels as fallbackModels, fastModel, missingUltraFastMessage, parseVirtualSpeedModel, resolveAstraOnlyProvider, resolveUltraFastProvider, speedMenuModels } from './fastMode.js';
 import { parseToml, redactToml, replaceTomlSubtree, updateTomlFields } from './surgicalToml.js';
+import { officialConfig, previousOfficialDefaults } from './codexOfficialRoute.js';
 
 export const CODEX_IMAGE_ACTOR_HEADER = 'x-openai-actor-authorization';
 export const CODEX_IMAGE_ACTOR_TOKEN = 'phuket-switch-image';
@@ -363,12 +364,17 @@ function planForProvider(db: SwitchDb, p: Provider, fast: GptFastConfig, proxyRo
 }
 export function applyProvider(db: SwitchDb, p: Provider, options: { fast?: GptFastConfig; proxyRoot?: string; takeover?: 'enable' | 'disable' } = {}): SystemApplyResult {
   const plan = planForProvider(db, p, options.fast ?? p.codexFastConfig ?? db.state('fastMode'), options.proxyRoot);
+  const previous = p.appType === 'codex' ? previousOfficialDefaults() : null;
   if (!plan.size) return { ...notApplied(), warnings: [virtualWarning] };
   const reason = options.takeover === 'enable' ? 'Enable proxy takeover' : options.takeover === 'disable' ? 'Disable proxy takeover' : 'Apply provider configuration';
   const result = commitFiles(db, p.appType, reason, plan, {
     forceSnapshot: options.takeover !== undefined, createBackup: db.state('settings').backupBeforeSwitch,
   });
-  if (p.appType === 'codex') db.setState('codexCatalogRouteSlugs', options.proxyRoot && db.state('codexIncludeRoutedModels') ? routeSlugs(db.state('modelRoutes')) : []);
+  if (p.appType === 'codex') {
+    if (previous) db.setState('codexOfficialDefaults', previous);
+    db.setState('codexResumeProxy', false);
+    db.setState('codexCatalogRouteSlugs', options.proxyRoot && db.state('codexIncludeRoutedModels') ? routeSlugs(db.state('modelRoutes')) : []);
+  }
   return result;
 }
 function redactJson(value: unknown): unknown {
@@ -491,9 +497,15 @@ export function getLiveCliStates(providers: Provider[], proxy?: ProxyStatus, app
         s.detected ||= fs.existsSync(path.dirname(f.dshCredentials));
         const state = readDshState(f); s.baseUrl = state.base; s.model = state.model; key = state.key; api = state.api;
       } else {
-        const t = parseToml(textFile(f.codex) ?? ''), custom = own(own(t.model_providers)[String(t.model_provider || 'custom')]);
-        s.baseUrl = custom.base_url ?? null; s.model = typeof t.model === 'string' ? t.model : null;
-        key = custom.experimental_bearer_token || parseJson(textFile(f.auth)).OPENAI_API_KEY;
+        const t = parseToml(textFile(f.codex) ?? ''), custom = own(own(t.model_providers)[String(t.model_provider || 'openai')]);
+        const auth = parseJson(textFile(f.auth));
+        s.model = typeof t.model === 'string' ? t.model : null;
+        if (officialConfig(t) && auth.auth_mode === 'chatgpt' && auth.tokens?.access_token) {
+          s.codexOfficial = true;
+          return s;
+        }
+        s.baseUrl = custom.base_url ?? null;
+        key = custom.experimental_bearer_token || auth.OPENAI_API_KEY;
         if (current?.codexFastConfig && t.service_tier !== codexConfigTier(current.codexFastConfig)) s.warnings.push('The live service tier differs from the provider preference.');
       }
       if (typeof s.baseUrl !== 'string') s.baseUrl = null;

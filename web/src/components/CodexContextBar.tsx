@@ -42,7 +42,8 @@ export default function CodexContextBar({ compact = false }: { compact?: boolean
   const cfg = s.fast;
   const savedCtx = cfg.codexContextWindow ?? null;
   const savedCompact = cfg.codexAutoCompactTokenLimit ?? null;
-  const currentCodex = (s.providers.data ?? []).find((p) => p.appType === 'codex' && p.isCurrent);
+  const official = s.overview.data?.liveCliStates.some(live => live.codexOfficial);
+  const currentCodex = !official && (s.providers.data ?? []).find((p) => p.appType === 'codex' && p.isCurrent);
 
   const [ctxDraft, setCtxDraft] = useState(savedCtx != null ? String(savedCtx) : '');
   const [compactDraft, setCompactDraft] = useState(savedCompact != null ? String(savedCompact) : '');
@@ -202,7 +203,7 @@ export default function CodexContextBar({ compact = false }: { compact?: boolean
           </Btn>
         )}
         <span className="codex-menu-note">
-          同步写入 ~/.codex/config.toml（model_context_window / model_auto_compact_token_limit）与模型目录，重启 Codex 生效。
+          {official ? '当前使用官方订阅。这里只保存供应商的上下文设置。' : '同步写入 ~/.codex/config.toml（model_context_window / model_auto_compact_token_limit）与模型目录，重启 Codex 生效。'}
         </span>
       </div>
       {error && (

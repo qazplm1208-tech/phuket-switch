@@ -8,6 +8,12 @@ function subscribe(channel, callback) {
   return () => { ipcRenderer.removeListener(channel, handler); };
 }
 
+async function codexAccounts(action, id, expected) {
+  const result = await ipcRenderer.invoke('codex:accounts', action, id, expected);
+  if (result.error) throw new Error(result.error);
+  return result.data;
+}
+
 contextBridge.exposeInMainWorld('phuketDesktop', {
   isElectron: true,
   platform: process.platform,
@@ -28,6 +34,14 @@ contextBridge.exposeInMainWorld('phuketDesktop', {
   onMaximizeChange: (cb) => subscribe('window:maximized', cb),
   setTheme: (theme) => ipcRenderer.invoke('window:setTheme', theme),
   webLogin: () => ipcRenderer.invoke('auth:webLogin'),
+  codexAccounts: {
+    list: () => codexAccounts('list'),
+    add: () => codexAccounts('add'),
+    cancel: () => codexAccounts('cancel'),
+    refresh: id => codexAccounts('refresh', id),
+    activate: (id, expected) => codexAccounts('activate', id, expected),
+    remove: id => codexAccounts('remove', id),
+  },
   openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
   onTrayChange: (cb) => subscribe('tray:changed', cb),
   quit: () => ipcRenderer.invoke('app:quit'),

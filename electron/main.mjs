@@ -1,9 +1,11 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, session, shell, Tray } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, safeStorage, session, shell, Tray } from 'electron';
 import path from 'node:path';
 import { ensureBackend, parseResolvedProxy, request, selectUiURL, stopOwnedBackend, webURL } from './backend.mjs';
 import { createTray } from './tray.mjs';
 import { createUpdater } from './updater.mjs';
 import { createWebLogin } from './web-login.mjs';
+import { CodexAccounts } from '../dist/server/codexAccounts.js';
+import { accountMessage } from '../dist/server/codexRpc.js';
 
 const isMac = process.platform === 'darwin';
 const isWin = process.platform === 'win32';
@@ -11,14 +13,14 @@ const __dirname = import.meta.dirname;
 const iconPath = path.join(__dirname, 'icon.png');
 const webLogin = createWebLogin(BrowserWindow, iconPath);
 let mainWindow = null, tray = null, uiOrigin, windowReady = false, isQuitting = false;
-let updater, cleanup, cleanupComplete = false, quitAfterCleanup;
+let updater, cleanup, cleanupComplete = false, quitAfterCleanup, codexAccounts;
 
 function prepareQuit() {
   if (!cleanup) {
     isQuitting = true;
     updater?.cancelStartupCheck();
     tray?.destroy(); tray = null;
-    cleanup = Promise.allSettled([webLogin.cancel(), stopOwnedBackend()]).then(() => { cleanupComplete = true; });
+    cleanup = Promise.allSettled([webLogin.cancel(), codexAccounts?.close(), stopOwnedBackend()]).then(() => { cleanupComplete = true; });
   }
   return cleanup;
 }
@@ -59,6 +61,23 @@ function registerIPC() {
     return shell.openExternal(url.href);
   });
   handle('auth:webLogin', win => isQuitting ? { cancelled: true } : webLogin.open(win));
+  // 官方登录仅限受信任的桌面主窗口，不向本地 HTTP 管理端口提供凭据操作。
+  codexAccounts = new CodexAccounts({ encryption: safeStorage, open: url => shell.openExternal(url) });
+  handle('codex:accounts', async (_win, action, id, expected) => {
+    if (isQuitting) return { error: '应用正在退出。' };
+    try {
+      if (action === 'list') return { data: await codexAccounts.list() };
+      if (action === 'add') return { data: await codexAccounts.add() };
+      if (action === 'cancel') { await codexAccounts.cancel(); return { data: await codexAccounts.list() }; }
+      const valid = value => typeof value === 'string' && /^[a-f0-9]{24}$/.test(value);
+      if (valid(id)) {
+        if (action === 'refresh') return { data: await codexAccounts.refresh(id) };
+        if (action === 'remove') return { data: await codexAccounts.remove(id) };
+        if (action === 'activate' && (expected === null || valid(expected))) return { data: await codexAccounts.activate(id, expected) };
+      }
+      return { error: '无效的账号操作，请刷新后重试。' };
+    } catch (error) { return { error: accountMessage(error) }; }
+  });
   handle('app:getVersion', () => app.getVersion());
   handle('updater:getState', () => updater.getState());
   handle('updater:check', () => updater.check());

@@ -6,6 +6,7 @@ import { ZodError } from 'zod';
 import { canCreateGroupKey, allowedGroupModels, isOnlyAstraGroup, isUltraFastGroup, MODEL_SLUG, providerModelNames, buildSuggestedClaudeMap, classifyPhuketGroup, defaultBaseUrlForApp, protocolForApp, pickRecommendedModel, PHUKET_BASE_URL, PHUKET_GPT_BASE_URL } from '../shared/constants.js';
 import type { ApiContract, ApiErrorResponse, AppType, GptFastConfig, PhuketAuthStatus, PhuketGroup, Provider, SetupUltraFastRequest, UpdateProviderRequest } from '../shared/types.js';
 import { effectiveSpeedMode, fastTier } from './fastMode.js';
+import { isCodexOfficial } from './codexOfficialRoute.js';
 import { ApiError, bad, conflict, loopbackRequest, notApplied, now } from './common.js';
 import { apps, SwitchDb, toProviderView } from './db.js';
 import { applyProvider, clearCodexCatalogRoutes, getLiveCliStates, previewProviderDiff, refreshCodexCatalogIfAffected, restoreBackup, syncCodexCatalog } from './configSync.js';
@@ -186,8 +187,12 @@ export function createManagementApp(webRoot = defaultWebRoot, runtime = createRu
       }
     });
   });
-  route('POST /api/providers/:id/activate', 200, v.activate, (req, { id }) => {
-    const p = db.provider(id), system = req.applyToSystem !== false ? applyProvider(db, p, { proxyRoot: proxy.configRoot(p.appType) }) : notApplied();
+  route('POST /api/providers/:id/activate', 200, v.activate, async (req, { id }) => {
+    const p = db.provider(id);
+    const resume = p.appType === 'codex' && db.state('codexResumeProxy') && !db.state('proxyTakeover').codex;
+    const system = req.applyToSystem === false ? notApplied() : resume
+      ? (await proxy.takeover('codex', true, undefined, p.id)).system
+      : applyProvider(db, p, { proxyRoot: proxy.configRoot(p.appType) });
     return { provider: toProviderView(db.setCurrentProvider(p.appType, id)), system };
   });
   route('GET /api/providers/:id/preview-diff', 200, null, (_, { id }) => { const p = db.provider(id); return previewProviderDiff(db, p, proxy.configRoot(p.appType)); });
@@ -198,7 +203,7 @@ export function createManagementApp(webRoot = defaultWebRoot, runtime = createRu
     const config = normalizedFastConfig(req.config), current = db.current('codex');
     if (req.applyToCodex && !current) throw conflict('请先选择一个当前 Codex 供应商，再应用速度设置。');
     const proxyRoot = proxy.configRoot('codex');
-    const system = current && req.applyToCodex ? applyProvider(db, current, { fast: config, proxyRoot }) : notApplied();
+    const system = current && req.applyToCodex && !isCodexOfficial() ? applyProvider(db, current, { fast: config, proxyRoot }) : notApplied();
     db.transaction(() => {
       syncMenuPreference(current, config, !!(req.applyToCodex && proxyRoot));
       saveFastConfig(config);
@@ -259,7 +264,7 @@ export function createManagementApp(webRoot = defaultWebRoot, runtime = createRu
       const provider = upsertDedicatedProvider(prepared);
       const fastMode = normalizedFastConfig({ ...db.state('fastMode'), ultraFastProviderId: provider.id, ...(req.enableCodexMenu ? { catalogSpeedVariants: true } : {}) });
       const current = db.current('codex');
-      const system = current && req.applyToCodex && !req.enableCodexMenu ? applyProvider(db, current, { fast: fastMode, proxyRoot: proxy.configRoot('codex') }) : notApplied();
+      const system = current && req.applyToCodex && !req.enableCodexMenu && !isCodexOfficial() ? applyProvider(db, current, { fast: fastMode, proxyRoot: proxy.configRoot('codex') }) : notApplied();
       if (req.enableCodexMenu) syncMenuPreference(current, fastMode);
       saveFastConfig(fastMode);
       return { provider: toProviderView(provider), fastMode, system };
