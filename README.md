@@ -1,8 +1,16 @@
 # Phuket Switch
 
-**v1.5.5 · Windows x64 / macOS arm64（Apple Silicon）与 x64（Intel）**　[下载正式版](https://github.com/qazplm1208-tech/phuket-switch/releases/latest) · [更新日志](CHANGELOG.md) · [本地 API](shared/api-contract.md)
+**v1.5.6 · Windows x64 / macOS arm64（Apple Silicon）与 x64（Intel）**　[下载正式版](https://github.com/qazplm1208-tech/phuket-switch/releases/latest) · [更新日志](CHANGELOG.md) · [本地 API](shared/api-contract.md)
 
 Phuket Switch 是面向 [PhuketAI](https://ai.pukitcore.com) 的 Windows 和 macOS 桌面工作台。在本机管理供应商、切换客户端、接管代理、检查分组额度与渠道状态；也可为不同工具配置自己的兼容端点。
+
+## 1.5.6 WebSocket 断线恢复与 502 排查
+
+当上游 WebSocket 在回复完成前异常断开，Switch 会让同一供应商、凭据、网络出口和模型的后续新请求在 5 分钟内暂用 HTTP。断线时 Switch 不会自行重放已经发出的推理请求。Codex 仍可能主动重试，涉及执行命令或修改文件时请先确认上一次任务的结果。
+
+1. 在「本地代理 → 请求日志」检查失败记录。若 WS → WS 连续报 502，而同一供应商和模型的 HTTP 请求成功，可在「AI 配置助手 → 一键全面体检」按提示改用 HTTP。
+2. 也可等其他任务结束后，在「本地代理 → 代理与接管」取消勾选「OpenAI WebSocket」并保存。完全退出并重开 Codex，保留原对话。
+3. 发一条短消息验证。临时回退时可见 WS → HTTP，手动切换后应见 HTTP → HTTP。确认最新记录为 200、完成，且客户端收到回复。若 HTTP 也失败，到「测速实验 → 连接检测」核对在线和本地结果，检测可能计费。
 
 ## 1.5.5 连接与后台缓存优化
 
@@ -59,10 +67,10 @@ OpenAI Responses 新配置默认使用 HTTP 流式连接。在「本地代理 �
 
 | 发行包 | 首次使用 | 之后怎样更新 |
 | --- | --- | --- |
-| `Phuket.Switch.Setup.1.5.5.exe`（NSIS 安装版） | 运行安装向导，选择目录，使用开始菜单或桌面快捷方式启动 | 默认在后台下载并校验更新，正常退出应用时静默安装。也可在「偏好设置 → 软件更新」确认立即重启安装，或关闭「后台静默更新」改为手动下载和安装。 |
-| `Phuket.Switch.1.5.5.exe`（便携版） | 将单文件放到可写目录，直接运行，无需安装 | 同一面板会显示新版说明和下载入口。下载后退出旧程序，再手动替换；不会自动覆盖运行中的文件。 |
-| `Phuket.Switch.1.5.5-arm64.dmg` / `Phuket.Switch.1.5.5-x64.dmg`（macOS） | Apple Silicon 选 `arm64`，Intel 选 `x64`。打开磁盘映像，将 Phuket Switch 拖到「应用程序」。 | 「软件更新」会在浏览器中打开对应架构的新版下载；退出旧版后手动替换应用。 |
-| `Phuket.Switch.1.5.5-arm64.zip` / `Phuket.Switch.1.5.5-x64.zip`（macOS） | 选择同架构的 ZIP，解压后把 `.app` 移到「应用程序」。 | 与 DMG 相同，不会在后台安装。 |
+| `Phuket.Switch.Setup.1.5.6.exe`（NSIS 安装版） | 运行安装向导，选择目录，使用开始菜单或桌面快捷方式启动 | 默认在后台下载并校验更新，正常退出应用时静默安装。也可在「偏好设置 → 软件更新」确认立即重启安装，或关闭「后台静默更新」改为手动下载和安装。 |
+| `Phuket.Switch.1.5.6.exe`（便携版） | 将单文件放到可写目录，直接运行，无需安装 | 同一面板会显示新版说明和下载入口。下载后退出旧程序，再手动替换；不会自动覆盖运行中的文件。 |
+| `Phuket.Switch.1.5.6-arm64.dmg` / `Phuket.Switch.1.5.6-x64.dmg`（macOS） | Apple Silicon 选 `arm64`，Intel 选 `x64`。打开磁盘映像，将 Phuket Switch 拖到「应用程序」。 | 「软件更新」会在浏览器中打开对应架构的新版下载；退出旧版后手动替换应用。 |
+| `Phuket.Switch.1.5.6-arm64.zip` / `Phuket.Switch.1.5.6-x64.zip`（macOS） | 选择同架构的 ZIP，解压后把 `.app` 移到「应用程序」。 | 与 DMG 相同，不会在后台安装。 |
 
 macOS 应用包包含完整的 ad-hoc 签名，但未做 Developer ID 签名或公证。若从浏览器下载后因隔离标记无法打开，先核实应用来自上述官方 Release，再运行 `xattr -cr "/Applications/Phuket Switch.app"` 并重新打开即可。无需自行重签名或关闭系统 Gatekeeper。
 
@@ -140,4 +148,4 @@ npm.cmd run build
 
 本地打包请在对应系统上运行 `npm run dist:win` 或 `npm run dist:mac`（均为 `--publish never`，无需 `GH_TOKEN`）。Windows 的 `release/` 下应有两个 `.exe`、安装包的 `.blockmap` 和 `latest.yml`；macOS 会生成 `arm64` 和 `x64` 各一份 DMG 与 ZIP。`win-unpacked/resources/app-update.yml` 是内嵌更新源配置，不单独上传。完成测试并退出应用后，可删除临时测试目录；上述 macOS 终端退出时会自动清理。
 
-维护者发版时同步 `package.json`、锁文件、`shared/constants.ts` 中的版本与变更记录，验证后推送对应的稳定标签（如 `v1.5.5`）。[发布工作流](.github/workflows/release.yml) 在 Windows 和 macOS 分别检查标签、运行测试并打包；Windows 和 macOS 独立上传产物到同一个 GitHub Release。也可对已有标签手动运行。不要把发布令牌写入应用或配置文件。
+维护者发版时同步 `package.json`、锁文件、`shared/constants.ts` 中的版本与变更记录，验证后推送对应的稳定标签（如 `v1.5.6`）。[发布工作流](.github/workflows/release.yml) 在 Windows 和 macOS 分别检查标签、运行测试并打包；Windows 和 macOS 独立上传产物到同一个 GitHub Release。也可对已有标签手动运行。不要把发布令牌写入应用或配置文件。

@@ -25,9 +25,16 @@ import { adaptiveFetch, isPreDeliveryNetworkError, readBodyBytes, requestPolicy,
 import { connectWebSocket, MAX_WS_MESSAGE, type WebSocketConnection } from './wsCodec.js';
 
 type Attempt = ReturnType<ReturnType<typeof planInference>['prepare']>;
-const terminal = new Set(['response.completed', 'response.incomplete', 'response.failed', 'error']);
+const terminal = new Set(['response.completed', 'response.incomplete', 'response.failed', 'response.cancelled', 'error']);
 const beta = 'responses_websockets=2026-02-06';
 const MAX_UPSTREAM_ERROR = 16 * 1024;
+const wsRecoveryMs = 5 * 60_000;
+class WsInterrupted extends ApiError {
+  constructor(reason: string, code?: number) {
+    super(502, 'WS_UPSTREAM_INTERRUPTED', reason + (code ? '（关闭码 ' + code + '）' : '') +
+      '。本次请求未重放，同线路同模型后续新请求将在 5 分钟内暂用 HTTP。');
+  }
+}
 class CacheOptionRejected extends Error {}
 class UpstreamStatus extends ApiError {
   cacheParam?: string;
@@ -86,14 +93,20 @@ async function* socketEvents(ws: WebSocketConnection, body: Wire): AsyncGenerato
   // 写出后即使零事件断线也可能已经计费，不得自动重发。
   const noAccount = () => new UpstreamStatus(503, 'WS_NO_ACCOUNT', '上游 WebSocket 暂无可用账号。');
   if (ws.noAvailableAccount) throw noAccount();
-  try { await ws.sendText(JSON.stringify({ ...create, type: 'response.create' })); }
-  catch (e) { if (ws.noAvailableAccount) throw noAccount(); throw e; }
+  const payload = JSON.stringify({ ...create, type: 'response.create' });
+  try { await ws.sendText(payload); }
+  catch (e) {
+    if (ws.noAvailableAccount) throw noAccount();
+    if (e instanceof RangeError) throw new ApiError(413, 'REQUEST_TOO_LARGE', '请求超出 WebSocket 单帧大小限制。');
+    throw new WsInterrupted('发送请求时上游 WebSocket 断开', ws.peerCloseCode);
+  }
   let received = false;
   for (;;) {
     const text = await ws.readMessage();
     if (text === null && !received && ws.noAvailableAccount) throw noAccount();
+    if (text === null) throw new WsInterrupted(received ? '上游 WebSocket 在响应完成前断开' : '上游 WebSocket 未返回响应事件就断开', ws.peerCloseCode);
+    if (typeof text !== 'string') throw new WsInterrupted('上游 WebSocket 返回了不支持的二进制帧');
     received = true;
-    if (typeof text !== 'string') throw upstreamError();
     let event: Wire = {};
     try { const parsed: unknown = JSON.parse(text); if (isRecord(parsed)) event = parsed; } catch { /* opaque upstream text still counts as delivery */ }
     yield { event, text }; // do not re-encode upstream WS frames
@@ -219,8 +232,10 @@ class ResponsesSession {
     if (this.owners.size > 128) this.owners.delete(this.owners.keys().next().value!);
   }
   private active?: AbortController;
+  private cancellationRequested = false;
   constructor(private readonly db: SwitchDb, req: IncomingMessage, private readonly path: string, private readonly originalUrl: string,
-    private readonly client: WebSocketConnection, private readonly onTurn: () => void) {
+    private readonly client: WebSocketConnection, private readonly onTurn: () => void,
+    private readonly fallbackUntil: Map<string, number>) {
     this.headers = safeClientHeaders(req);
     this.sessionIdentity = extractSessionHeader(k => this.headers[k]);
     this.turnState = this.headers['x-codex-turn-state'];
@@ -234,7 +249,14 @@ class ResponsesSession {
     const url = new URL(a.url);
     const policy = await requestPolicy(url, signal);
     const network = transportKey(url, policy);
-    if (this.upstream?.ws.isOpen && this.upstream.network === network) return this.upstream.ws;
+    // 连接重建后仍识别同一故障。只关联供应商、凭据摘要、出口和实际模型，不保留请求内容。
+    const key = JSON.stringify([p.id, providerScope(p), network, a.body.model]);
+    if ((this.fallbackUntil.get(key) ?? 0) > Date.now()) {
+      if (this.upstream) await this.retire();
+      return 'ws_interrupted' as const;
+    }
+    this.fallbackUntil.delete(key);
+    if (this.upstream?.ws.isOpen && this.upstream.network === network) return { ws: this.upstream.ws, key };
     if (this.upstream) await this.retire();
     // The deadline covers the upgrade, not the lifetime of the successfully warmed socket.
     const dialing = new AbortController(), abort = () => dialing.abort();
@@ -245,7 +267,7 @@ class ResponsesSession {
         (endpoint, deadline) => dialUpstreamSocket(endpoint, deadline, async () => policy));
       const upstreamTurnState = ws.responseHeaders['x-codex-turn-state'];
       if (typeof upstreamTurnState === 'string' && upstreamTurnState.trim()) this.turnState = upstreamTurnState.trim();
-      this.upstream = { provider: p, url: a.url, network, ws }; return ws;
+      this.upstream = { provider: p, url: a.url, network, ws }; return { ws, key };
     } catch {
       signal.throwIfAborted();
       // No application frame was sent. Includes non-101 handshakes and unreachable WS endpoints.
@@ -292,6 +314,7 @@ class ResponsesSession {
     const monitor = new CacheMonitor(this.db, log, cacheSession, settings.logRequests);
     const metrics = new StreamMetrics(start), idle = prewarm ? undefined : createIdleTimeout(settings.requestTimeoutMs);
     this.active = new AbortController();
+    this.cancellationRequested = false;
     const upgradeMs = Math.max(1, Math.min(8000, Math.floor(settings.requestTimeoutMs / 2)));
     const signals = [this.active.signal, this.lifetime.signal];
     if (idle) signals.push(idle.signal);
@@ -369,14 +392,18 @@ class ResponsesSession {
           signal.throwIfAborted(); a.updateModelLog();
           const redact = (text: string) => plan.all.reduce((s, item) => item.apiKey ? s.replaceAll(item.apiKey, '[REDACTED]') : s, redactRecognizable(text));
           let activeWs: WebSocketConnection | undefined;
+          let activeWsKey: string | undefined;
           let firstRound = true;
           let receivedEvent = false;
           const received = idle.touch;
           const intercept = (status: number) => firstRound && !delivered && (canHybrid(status) || (retryable(status) && retries.available));
           const deliveries = async (outgoing: Wire, expandedForHttp?: unknown[]) => {
-            activeWs = eligible && !this.fallback.has(scope) ? await this.connection(p, a, signal, upgradeMs, turnHeaders) : undefined;
+            const connection = eligible && !this.fallback.has(scope) ? await this.connection(p, a, signal, upgradeMs, turnHeaders) : undefined;
+            const temporary = connection === 'ws_interrupted';
+            activeWs = temporary ? undefined : connection?.ws;
+            activeWsKey = temporary ? undefined : connection?.key;
             log.upstreamTransport = activeWs ? 'websocket' : 'http';
-            log.fallbackReason = activeWs ? undefined : this.fallback.get(scope) ?? 'protocol';
+            log.fallbackReason = activeWs ? undefined : temporary ? 'ws_interrupted' : this.fallback.get(scope) ?? 'protocol';
             if (!activeWs && expandedForHttp && !a.toClaude) {
               outgoing = { ...outgoing, input: expandedForHttp };
               delete outgoing.previous_response_id;
@@ -554,6 +581,15 @@ class ResponsesSession {
             return;
           } catch (e) {
             signal.throwIfAborted();
+            if (e instanceof WsInterrupted && this.cancellationRequested) {
+              await this.retire();
+              throw new ApiError(499, 'CANCELLED', '客户端已取消请求。');
+            }
+            if (activeWsKey && e instanceof WsInterrupted) {
+              // 不能判断上游是否已经接单，绝不在这里重放。本次失败只影响后续新请求。
+              if (this.fallbackUntil.size >= 256) this.fallbackUntil.delete(this.fallbackUntil.keys().next().value!);
+              this.fallbackUntil.set(activeWsKey, Date.now() + wsRecoveryMs);
+            }
             if (activeWs) await this.retire(); // no outstanding frames may bleed into the next attempt/turn
             if (delivered || !firstRound) throw e;
             if (e instanceof CacheOptionRejected || (e instanceof UpstreamStatus && !receivedEvent && !e.hasOutput && [400, 422].includes(e.status)
@@ -634,6 +670,7 @@ class ResponsesSession {
         try { raw = JSON.parse(text); } catch { /* invalid request below */ }
         if (!isRecord(raw)) { await this.error(bad('Expected a JSON event.')); continue; }
         if (raw.type === 'response.cancel' || raw.type === 'response.interrupt') {
+          if (this.active) this.cancellationRequested = true;
           if (this.upstream?.ws.isOpen && this.active) await this.upstream.ws.sendText(text);
           else this.active?.abort();
           continue;
@@ -650,6 +687,6 @@ class ResponsesSession {
     }
   }
 }
-export function handleResponsesWebSocket(db: SwitchDb, req: IncomingMessage, path: string, originalUrl: string, client: WebSocketConnection, onTurn: () => void) {
-  return new ResponsesSession(db, req, path, originalUrl, client, onTurn).run();
+export function handleResponsesWebSocket(db: SwitchDb, req: IncomingMessage, path: string, originalUrl: string, client: WebSocketConnection, onTurn: () => void, fallbackUntil: Map<string, number>) {
+  return new ResponsesSession(db, req, path, originalUrl, client, onTurn, fallbackUntil).run();
 }

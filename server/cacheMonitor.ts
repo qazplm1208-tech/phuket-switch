@@ -341,7 +341,7 @@ export class CacheMonitor {
     trace.result = metrics.diagnostic;
     trace.writeTokens = metrics.writeTokens;
     if (this.log.failoverCount > 0) add(trace, 'failover');
-    if (this.log.fallbackReason === 'ws_no_account' || this.log.fallbackReason === 'ws_unavailable') add(trace, 'ws_fallback');
+    if (this.log.fallbackReason?.startsWith('ws_')) add(trace, 'ws_fallback');
     const actual = metrics.actualServiceTier, requested = this.log.serviceTier;
     if (requested && actual && requested !== actual && !(requested === 'priority' && actual === 'fast')) add(trace, 'tier_mismatch');
     if (metrics.failed || this.log.statusCode < 200 || this.log.statusCode >= 300 || (metrics.terminal && metrics.terminal !== 'completed') ||

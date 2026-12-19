@@ -94,6 +94,7 @@ const QUICK_PROMPTS: ReadonlyArray<{ label: string; prompt: string; mode: 'auto'
 const RESCUE_ACTION_LABEL: Record<AssistantRescueAction, string> = {
   diagnose_all: '一键全面体检',
   run_network_check: '双路测网与 DNS 检查',
+  switch_to_http: '改用 HTTP 流式连接',
   enable_direct_bypass: '开启网络直连',
   disable_direct_bypass: '改走系统代理',
   restart_proxy: '重启本地代理',
@@ -564,7 +565,10 @@ export default function AssistantView() {
 
   function triggerRescue(action: AssistantRescueAction, appType?: AppType) {
     void run(`rescue:${action}`, async () => {
-      if (action !== 'diagnose_all' && !await confirm('确认救急操作', RESCUE_ACTION_LABEL[action] + (appType ? ' · ' + appType : ''), '确认执行')) return;
+      const detail = action === 'switch_to_http'
+        ? '将关闭本地代理的 OpenAI WebSocket 并同步 Codex 配置。现有 WS 连接会断开，请先等其他任务完成。分组、密钥和速度档位保持不变。'
+        : RESCUE_ACTION_LABEL[action] + (appType ? ' · ' + appType : '');
+      if (action !== 'diagnose_all' && !await confirm('确认救急操作', detail, '确认执行')) return;
       const res = await api.assistantRescue({ action, ...(appType ? { appType } : {}) });
       setRescueResult(res);
       setRescueHighlight(false);
@@ -772,7 +776,7 @@ export default function AssistantView() {
             <Badge tone="muted">无需 AI</Badge>
           </div>
           <p className="muted assistant-rescue-desc">
-            即使 DeepSeek 或所有模型都连不上、代理卡死或余额归零，下面的本地救急工具也能直接一键修复。
+            体检会检查代理、最近的请求和网络入口。修复后发一条短消息，确认模型能正常回复。
           </p>
 
           <div className="assistant-pulse">

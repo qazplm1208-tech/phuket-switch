@@ -178,6 +178,7 @@ function Logs() {
                   {l.translatedFrom && <span title={l.translatedFrom === 'anthropic-messages' ? 'Anthropic → Responses' : 'Responses → Anthropic'}><Badge>跨协议</Badge></span>}
                   {l.fallbackReason === 'ws_no_account' && <Badge tone="amber">WS 暂无可用账号</Badge>}
                   {l.fallbackReason === 'ws_unavailable' && <Badge>WS 握手未成功</Badge>}
+                  {l.fallbackReason === 'ws_interrupted' && <Badge tone="amber">WS 中断后暂用 HTTP</Badge>}
                   {l.fastFallback && <Badge>已回退</Badge>}
                   {l.failoverCount > 0 && <Badge>故障转移 ×{l.failoverCount}</Badge>}
                   {!!l.retryCount && <Badge tone="amber">重试 ×{l.retryCount}</Badge>}

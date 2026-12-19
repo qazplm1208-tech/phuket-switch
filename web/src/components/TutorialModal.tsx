@@ -42,7 +42,7 @@ export default function TutorialModal({ mode, version, close }: { mode: Tutorial
   return <Modal className="tutorial-modal" focusDialog eyebrow={`工作台指南  /  v${version}`} title={title} close={() => void finish()} busy={saving}
     footer={<Btn kind="primary" icon={Check} busy={saving} onClick={() => void finish()}>{mode === 'welcome' ? '开始使用' : '我知道了'}</Btn>}>
     {mode === 'update' && <div className="guide-highlight"><Sparkles size={19} /><div><b>v{version} 新版亮点</b>
-      <p>新配置默认使用 HTTP 流式连接。需要 WebSocket 时，可在「本地代理 → 代理与接管」手动开启。升级会保留已有的连接设置。</p></div></div>}
+      <p>上游 WebSocket 异常断开后，同线路、同模型的新请求会在 5 分钟内暂用 HTTP。若 Codex 反复报 502，打开「AI 配置助手 → 一键全面体检」，按提示切换连接并发一条短消息验证。</p></div></div>}
     <ol className="guide-chapters">{chapters.map((c, i) => <li key={c.path + c.tab}>
       <button type="button" className="chapter-button" aria-expanded={i === chapter} aria-controls={`${id}-${i}`} disabled={saving} onClick={() => setChapter(i)}>
         <span className="chapter-number">0{i + 1}</span><c.icon size={17} /><b>{c.name}</b><ChevronDown size={15} />

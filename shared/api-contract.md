@@ -44,6 +44,12 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 
 `GET /api/network/direct-bypass?refreshAdapters=false` reads the current config, bridge state and last known adapters without starting or waiting for adapter discovery. Omit the parameter (or pass `true`) to refresh the physical adapter inventory.
 
+### WebSocket 断线恢复
+
+上游 WebSocket 异常断开时，客户端可收到 502 和 `WS_UPSTREAM_INTERRUPTED`。代理不重放这次请求。后续新请求在相同供应商、凭据、出口和实际模型下暂用 HTTP，日志标记为 `fallbackReason: ws_interrupted`。回退状态保存在内存中，5 分钟后到期。客户端主动取消不触发回退。
+
+`POST /api/assistant/rescue` 的 `diagnose_all` 使用最近 25 条记录区分客户端取消、近期异常和历史失败。检测到 Codex 接管场景下的 WS 502 时，可建议 `switch_to_http`。仅在用户确认后执行此操作，它会关闭 WebSocket 并同步配置，已有 WS 连接会断开。入口检测本身不发送推理请求。
+
 ### 网络优化
 
 - `GET /api/network/startup-check` 仅读取结果，`POST /api/network/startup-check` 以空对象复测。服务源取自应用配置，不允许通过接口指定其他目标。旧字段 `dnsFlush` 和 `recheckedAfterFlush` 分别保持空值和假。

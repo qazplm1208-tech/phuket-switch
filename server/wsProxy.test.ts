@@ -330,6 +330,103 @@ test('上游收到推理请求后静默断开，不盲目重发或改走 HTTP', 
   assert.equal(db.logs().items[0].retryCount, undefined);
 });
 
+test('WS 断开后仅在新请求暂用 HTTP，断开重连不丢失选择，原请求不重放，5 分钟后恢复', async t => {
+  const realNow = Date.now;
+  let offset = 0;
+  t.mock.method(Date, 'now', () => realNow() + offset);
+  const u = await upstream({ frame: async (ws, _, n) => {
+    if (n === 1) return ws.close(1011, 'private close reason');
+    await ws.sendText(encode(end('restored')));
+  } });
+  const p = add(u.baseUrl);
+  const ws = await connect();
+  const failed = await turn(ws);
+  assert.equal(failed[0].status,502);
+  assert.equal(failed[0].error.code,'WS_UPSTREAM_INTERRUPTED');
+  assert.match(failed[0].error.message,/1011/);
+  assert.doesNotMatch(encode([failed,db.logs()]),/private close reason/);
+  assert.equal(u.posts.length,0);
+  assert.equal(u.frames.length,1);
+  await ws.close();
+
+  for (const i of [1,2,3,4,5]) {
+    const next = await connect();
+    const req = { input: 'new-' + i, service_tier:'priority', prompt_cache_key:'fixed-key' };
+    assert.deepEqual(await turn(next,req),events('resp_http_'+i));
+    await next.close();
+    const post = u.posts.at(-1)!;
+    assert.equal(post.body.model,model);
+    assert.equal(post.body.service_tier,'priority');
+    assert.equal(post.body.prompt_cache_key,'fixed-key');
+    assert.equal(post.body.input,req.input);
+    assert.equal(post.headers.authorization,auth(p.apiKey));
+    const log = db.logs().items[0];
+    assert.equal(log.retryCount,undefined);
+    assert.equal(log.fallbackReason,'ws_interrupted');
+    assert.equal(log.upstreamTransport,'http');
+    assert.ok(log.nativeCache?.signals.includes('ws_fallback'));
+  }
+  assert.equal(u.upgrades.length,1); assert.equal(u.posts.length,5);
+  assert.equal(db.state('proxySettings').openaiWebSocket,true);
+  offset=301_000;
+  assert.deepEqual(await turn(await connect()),[end('restored')]);
+  assert.equal(u.upgrades.length,2);
+});
+
+test('WS 断线回退隔离不同模型和凭据，且不影响其他供应商', async () => {
+  const u = await upstream({frame: async (ws,_,n) => {
+    if (n===1) return ws.terminate();
+    await ws.sendText(encode(end()));
+  }});
+  const p = add(u.baseUrl);
+  const ws = await connect();
+  assert.equal((await turn(ws))[0].status,502);
+  assert.deepEqual(await turn(ws,{model:'gpt-6.3-astra'}),[end()]);
+  assert.deepEqual(await turn(ws),events('resp_http_1'));
+  db.updateProvider(p.id,{apiKey:cred()});
+  assert.deepEqual(await turn(ws),[end()]);
+  const v = await upstream();
+  add(v.baseUrl);
+  assert.deepEqual(await turn(ws),events('resp_ws_1'));
+  assert.equal(v.posts.length,0);
+  assert.equal(u.posts.length,1);
+});
+
+test('用户取消后对端关闭归为 499，不触发后续 HTTP 回退', async () => {
+  const u = await upstream({frame:async (w,f,n)=>{
+    if (f.type === 'response.cancel') return w.close(1000);
+    if (n === 1) return w.sendText(encode({type:'response.created', response:{id:'partial'}}));
+    await w.sendText(encode(end()));
+  }});
+  add(u.baseUrl);
+  const ws=await connect();
+  await ws.sendText(encode(create()));
+  assert.equal((await next(ws)).type,'response.created');
+  await ws.sendText(encode({type:'response.cancel'}));
+  assert.equal((await next(ws)).status,499);
+  assert.equal(db.logs().items[0].outcome,'cancelled');
+  assert.deepEqual(await turn(ws),[end()]);
+  assert.equal(u.posts.length,0);
+});
+
+test('已返回部分内容的 WS 断线不重放，下一次 HTTP 续接只展开上次完整历史', async () => {
+  const u=await upstream({frame:async (ws,_,n)=>{
+    if(n===1) return ws.sendText(encode(end('previous')));
+    await ws.sendText(encode({type:'response.output_text.delta',delta:'半段内容'}));
+    ws.terminate();
+  }});
+  add(u.baseUrl);
+  const ws=await connect();
+  await turn(ws,{ store:false });
+  const failed=await turn(ws,{ store:false, previous_response_id:'previous', input:'无法完成的任务' });
+  assert.deepEqual(failed.map(v=>v.type),['response.output_text.delta','error']);
+  assert.equal(u.posts.length,0);
+  assert.deepEqual(await turn(ws,{store:false,previous_response_id:'previous',input:'另一项任务'}),events('resp_http_1'));
+  assert.equal(u.posts[0].body.previous_response_id,undefined);
+  assert.deepEqual(u.posts[0].body.input,[...input,{role:'user',content:'另一项任务'}]);
+  assert.equal(u.frames.length,2);
+});
+
 test('上游 1013 无可用账号且未回事件时允许同供应商退至 HTTP', async () => {
   const u = await upstream({frame: async ws => ws.close(1013, 'no available account')});
   add(u.baseUrl);

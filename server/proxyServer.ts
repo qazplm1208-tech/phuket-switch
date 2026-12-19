@@ -58,6 +58,7 @@ export class ProxyServer {
   private lastError?: string;
   private queue: Promise<unknown> = Promise.resolve();
   private readonly sessions = new Set<WebSocketConnection>();
+  private readonly wsFallbackUntil = new Map<string, number>();
   private pending = new Set<Promise<void>>();
   constructor(private readonly db: SwitchDb) {}
   getStatus(): ProxyStatus {
@@ -114,7 +115,7 @@ export class ProxyServer {
       let ws: WebSocketConnection;
       try { ws = acceptWebSocket(req, socket, head); } catch { return; } // handshake already rejected
       this.sessions.add(ws);
-      track(handleResponsesWebSocket(this.db, req, path, path + (query !== undefined ? `?${query}` : ''), ws, () => this.count++)
+      track(handleResponsesWebSocket(this.db, req, path, path + (query !== undefined ? `?${query}` : ''), ws, () => this.count++, this.wsFallbackUntil)
         .finally(() => this.sessions.delete(ws)));
     });
     try { await new Promise<void>((resolve, reject) => { s.once('error', reject); s.listen(cfg.port, cfg.host, () => { s.off('error', reject); resolve(); }); }); }
@@ -149,6 +150,7 @@ export class ProxyServer {
         if (rebind && old.running) await this.listen();
         throw e;
       }
+      if (wsChanged) this.wsFallbackUntil.clear();
       if (wsChanged && settings.openaiWebSocket !== true) for (const ws of this.sessions) void ws.close(1001, '已关闭 WebSocket');
       return this.getStatus();
     });

@@ -910,6 +910,7 @@ export interface AssistantChatResponse {
 export const assistantRescueActions = [
   'diagnose_all',
   'run_network_check',
+  'switch_to_http',
   'enable_direct_bypass',
   'disable_direct_bypass',
   'restart_proxy',
@@ -960,7 +961,7 @@ export interface ProxyRequestLog {
   transport?: 'http' | 'websocket';
   upstreamTransport?: 'http' | 'websocket';
   conversationTag?: string;
-  fallbackReason?: 'ws_unavailable' | 'ws_no_account' | 'protocol' | 'disabled';
+  fallbackReason?: 'ws_unavailable' | 'ws_no_account' | 'ws_interrupted' | 'protocol' | 'disabled';
   actualServiceTier?: ServiceTier;
   outcome?: 'completed' | 'incomplete' | 'failed' | 'truncated' | 'cancelled';
   id: string;

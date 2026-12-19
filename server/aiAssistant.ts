@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { proxyHealth } from './proxyHealth.js';
 import {
   allowedGroupModels,
   buildSuggestedClaudeMap,
@@ -2455,32 +2456,8 @@ export async function runAssistantRescue(
     }
 
     const { items: logs } = db.logs(undefined, 25);
-    const failedLogs = logs.filter(l => l.statusCode >= 400 || Boolean(l.error));
-    if (failedLogs.length) {
-      const latest = failedLogs[0];
-      const statusCounts = new Map<number, number>();
-      for (const l of failedLogs) statusCounts.set(l.statusCode, (statusCounts.get(l.statusCode) ?? 0) + 1);
-      const breakdown = [...statusCounts.entries()].map(([code, n]) => `HTTP ${code}×${n}`).join('、');
-      const hasBalance = failedLogs.some(l => l.statusCode === 402 || /balance|insufficient|余额/i.test(l.error ?? ''));
-      const hasGateway = failedLogs.some(l => [502, 503, 504, 408].includes(l.statusCode));
-      findings.push({
-        id: 'recent-proxy-errors',
-        severity: failedLogs.length >= 3 ? 'error' : 'warn',
-        title: `近 ${logs.length} 条代理请求中有 ${failedLogs.length} 条报错（${breakdown}）`,
-        detail: scrubAssistantText(
-          `最近一次失败：${latest.appType} / ${latest.effectiveModel || latest.model} · HTTP ${latest.statusCode}${latest.error ? `（${latest.error.slice(0, 140)}）` : ''}${hasBalance ? '。检测到余额不足提示，请先充值或切换分组。' : hasGateway ? '。检测到网关超时或链路波动，建议做双路测网并切换直连/代理。' : ''}`,
-          secrets,
-        ),
-        ...(hasGateway ? { recommendedAction: 'run_network_check' as const } : {}),
-      });
-    } else if (logs.length) {
-      findings.push({
-        id: 'recent-proxy-ok',
-        severity: 'ok',
-        title: `近 ${logs.length} 条代理请求全部成功`,
-        detail: '本地代理转发记录未发现异常报错。',
-      });
-    }
+    const transfer = proxyHealth(logs, proxyStatus);
+    if (transfer) findings.push({ ...transfer, detail: scrubAssistantText(transfer.detail, secrets) });
 
     let net = startupNetworkCheck.getResult();
     if (forceNetworkProbe || net.status !== 'completed') {
@@ -2506,7 +2483,7 @@ export async function runAssistantRescue(
         id: 'network-check',
         severity,
         title: rec.title,
-        detail: rec.summary,
+        detail: rec.summary + ' 只检测首页和模型列表入口，不验证具体模型是否能生成回复。',
         ...(recommendedAction ? { recommendedAction } : {}),
       });
     }
@@ -2549,12 +2526,9 @@ export async function runAssistantRescue(
       await buildDiagnosisFindings(true);
       const errCount = findings.filter(f => f.severity === 'error').length;
       const warnCount = findings.filter(f => f.severity === 'warn').length;
-      const summary =
-        errCount > 0
-          ? `全面体检完成：发现 ${errCount} 项故障、${warnCount} 项提醒，可直接点击下方建议按钮一键修复。`
-          : warnCount > 0
-            ? `全面体检完成：无严重中断，发现 ${warnCount} 项可优化提醒。`
-            : '全面体检完成：本地代理、网络链路与客户端配置均正常。';
+      const summary = errCount || warnCount
+        ? `体检完成，发现 ${errCount} 项异常、${warnCount} 项提醒。请按对应提示处理并用新请求验证。`
+        : '体检完成，未发现新的异常。体检没有发送模型请求。';
       pushStep('diagnose_all', '一键全面体检', summary, true, false, start);
       return { action: req.action, ok: true, summary, changed, findings, steps, refreshTopics: [...refreshSet] };
     }
@@ -2564,7 +2538,7 @@ export async function runAssistantRescue(
       const result = await startupNetworkCheck.run({});
       refreshSet.add('startupNetwork');
       const rec = result.recommendation;
-      const summary = rec ? `${rec.title}：${rec.summary}` : '已完成直连与系统代理双路检测。';
+      const summary = (rec ? `${rec.title}：${rec.summary}` : '已完成网络入口检测。') + ' 这项检查不验证模型回复。';
       pushStep('run_network_check', '双路测网与 DNS 检查', rec?.title || '检测完成', rec?.kind !== 'all_failed', false, start);
       if (rec) {
         const bypassOn = db.state('directBypass').enabled;
@@ -2606,6 +2580,23 @@ export async function runAssistantRescue(
         detail: `${detail}${net.recommendation ? ` ${net.recommendation.summary}` : ''}`,
       });
       return { action: req.action, ok: !bypass.error, summary: detail, changed: true, findings, steps, refreshTopics: [...refreshSet] };
+    }
+
+    case 'switch_to_http': {
+      const start = performance.now();
+      const current = proxy.getStatus();
+      const enabled = current.settings.openaiWebSocket === true;
+      if (enabled) {
+        if (!current.takeover.codex) throw conflict('Codex 当前未接管，请先重新体检。');
+        await proxy.updateSettings({ ...current.settings, openaiWebSocket: false });
+        refreshSet.add('proxy');
+        refreshSet.add('overview');
+      }
+      const summary = (enabled ? '已关闭 WebSocket，改用 HTTP 流式连接。' : '当前已使用 HTTP 流式连接。') +
+        '请完全退出并重开 Codex，在原对话发一条短消息，确认最新记录为 HTTP → HTTP 且状态为 200。';
+      pushStep('switch_to_http', '改用 HTTP 流式连接', summary, true, enabled, start);
+      findings.push({ id: 'verify-http', severity: 'warn', title: '等待新请求验证', detail: '打开「本地代理 → 请求日志」查看结果。若 HTTP 仍报错，请到「测速实验 → 连接检测」核对分组和模型。' });
+      return { action: req.action, ok: true, summary, changed, findings, steps, refreshTopics: [...refreshSet] };
     }
 
     case 'restart_proxy': {
