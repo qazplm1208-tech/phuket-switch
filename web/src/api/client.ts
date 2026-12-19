@@ -36,6 +36,8 @@ async function send<R extends Route>(
         ? 300_000
         : path === '/api/assistant/rescue'
           ? 90_000
+          : path === '/api/proxy/native-cache/check'
+            ? 210_000
           : path === '/api/network/startup-check'
             ? 60_000
             : path === '/api/fast-mode/setup-ultrafast' || path === '/api/fast-mode/setup-astra-only' ||
@@ -155,6 +157,10 @@ export const api = {
   assistantRescue: (body: Input<'POST /api/assistant/rescue'>) => send('POST /api/assistant/rescue', body),
   proxy: (s?: AbortSignal) => send('GET /api/proxy/status', undefined, {}, s),
   proxySettings: (body: Input<'PUT /api/proxy/settings'>) => send('PUT /api/proxy/settings', body),
+  // 兼容已有本地管理接口。页面不展示开关，也不主动调用这些接口。
+  nativeCache: (s?: AbortSignal) => send('GET /api/proxy/native-cache', undefined, {}, s),
+  checkNativeCache: (body: Input<'POST /api/proxy/native-cache/check'>) => send('POST /api/proxy/native-cache/check', body),
+  setNativeCache: (body: Input<'PUT /api/proxy/native-cache'>) => send('PUT /api/proxy/native-cache', body),
   startProxy: () => send('POST /api/proxy/start', undefined),
   stopProxy: () => send('POST /api/proxy/stop', undefined),
   takeover: (body: Input<'POST /api/proxy/takeover'>) => send('POST /api/proxy/takeover', body),

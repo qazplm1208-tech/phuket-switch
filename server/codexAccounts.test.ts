@@ -6,7 +6,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { CodexAccounts, readQuota } from './codexAccounts.js';
-import { AccountError, officialLoginUrl, type CodexRunner } from './codexRpc.js';
+import { AccountError, CodexLaunchError, officialLoginUrl, runCodex, type CodexRunner } from './codexRpc.js';
 import { cliPaths, managedText } from './configFiles.js';
 import { getLiveCliStates } from './configSync.js';
 import { SwitchDb } from './db.js';
@@ -52,6 +52,66 @@ afterEach(async () => {
   if (original.home === undefined) delete process.env.PHUKET_SWITCH_USER_HOME; else process.env.PHUKET_SWITCH_USER_HOME = original.home;
   if (original.data === undefined) delete process.env.PHUKET_SWITCH_HOME; else process.env.PHUKET_SWITCH_HOME = original.data;
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+});
+
+test('常驻期间 Codex 目录更换，刷新额度和添加账号都能重新找到新程序', async () => {
+  const binaries = ['v1', 'v2', 'v3'].map(version => path.join(root, version, 'codex.exe'));
+  for (const file of binaries) {
+    fs.mkdirSync(path.dirname(file)); fs.writeFileSync(file, '测试占位文件', { mode: 0o700 });
+  }
+  const used: string[] = [];
+  let searches = 0;
+  manager = new CodexAccounts({ encryption, open: async () => {},
+    locate: () => { searches++; return binaries.find(file => fs.existsSync(file)); },
+    run: async (binary, ...args) => { used.push(binary); return action(binary, ...args); },
+  });
+  const [one] = (await manager.list()).accounts;
+  await manager.list(); assert.equal(searches, 1);
+  fs.unlinkSync(binaries[0]);
+  assert.ok((await manager.refresh(one.id)).accounts[0].quota);
+  fs.unlinkSync(binaries[1]);
+  assert.equal((await manager.add()).accounts.length, 2);
+  assert.deepEqual(used, binaries.slice(1)); assert.equal(searches, 3);
+  fs.unlinkSync(binaries[2]);
+  assert.match((await manager.list()).unavailable!, /未找到 Codex/);
+  fs.writeFileSync(binaries[2], '再次可用', { mode: 0o700 });
+  assert.equal((await manager.list()).unavailable, undefined);
+  assert.equal(managedText(files.auth), auth('one'));
+});
+
+test('在检查与创建进程之间更新，只重试尚未启动的进程且只使用新路径', async () => {
+  const stale = path.join(root, 'codex-old.exe');
+  const calls: string[] = [];
+  manager = new CodexAccounts({ encryption, open: async () => {},
+    locate: () => calls.length ? process.execPath : stale,
+    run: async (binary, dir, task, signal) => {
+      calls.push(binary);
+      if (binary === stale) return runCodex(binary, dir, task, signal);
+      return action(binary, dir, task, signal);
+    },
+  });
+  const result = await manager.add();
+  assert.deepEqual(calls, [stale, process.execPath]);
+  assert.equal(result.accounts.length, 2);
+  assert.equal(managedText(files.auth), auth('one')); assert.deepEqual(scratch(), []);
+});
+
+test('相同路径拒绝执行、已启动后的网络错误均不重复登录，错误不暴露本机路径', async () => {
+  let attempts = 0, searches = 0;
+  manager = new CodexAccounts({ encryption, open: async () => {},
+    locate: () => { searches++; return process.execPath; },
+    run: async () => {
+      if (++attempts === 1) throw new CodexLaunchError('EACCES');
+      throw new AccountError('官方请求过于频繁，请稍后刷新。');
+    },
+  });
+  await assert.rejects(manager.add(), /运行权限/);
+  assert.equal(attempts, 1); assert.equal(searches, 2);
+  await assert.rejects(manager.add(), /过于频繁/);
+  assert.equal(attempts, 2); assert.equal(searches, 2);
+  await assert.rejects(runCodex(path.join(root, 'missing-private-name'), root, { type: 'quota' }, new AbortController().signal), e =>
+    e instanceof CodexLaunchError && !e.message.includes('missing-private-name'));
+  assert.deepEqual(scratch(), []);
 });
 
 test('读取当前账号和额度时不保存凭据，忽略未选中的自定义供应商', async () => {

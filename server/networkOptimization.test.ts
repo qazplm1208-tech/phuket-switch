@@ -233,6 +233,7 @@ test('切线不打断 SSE，已送达的推理在无响应断线后不因出错�
 
 test('已有 WS 轮次按策略重连并保留 previous_response_id，不把上一轮请求发两遍', async t=>{
   const f=await setup(t);
+  await f.runtime.proxy.updateSettings({...f.runtime.proxy.getStatus().settings,openaiWebSocket:true});
   await f.api('POST',{});await f.select('direct');
   const ws=await connectWebSocket(new URL(f.base+'/v1/responses'),{},deadline());
   try {

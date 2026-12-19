@@ -1,4 +1,5 @@
-import type { ServiceTier } from '../shared/types.js';
+import type { CacheDiagnostic, CacheMissReason, NativeCacheOption, ServiceTier } from '../shared/types.js';
+import { cacheOutcomes, missReasons } from '../shared/nativeCache.js';
 import { asNumber, cacheHitRatePct, isRecord, own } from './common.js';
 
 export function streamErrorStatus(ev: Record<string, any>): number {
@@ -19,6 +20,48 @@ export function streamErrorStatus(ev: Record<string, any>): number {
 function tokens(value: unknown): number | null {
   const n = asNumber(value);
   return n !== null && Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+// 只识别明确点名缓存字段的参数错误，普通业务错误、超时和断流都不算。
+export function rejectedCacheField(value: unknown): NativeCacheOption | undefined {
+  if (!isRecord(value)) return;
+  const err = isRecord(value.error) ? value.error : value;
+  const detail = [err.type, err.code, err.message].filter(x => typeof x === 'string').join(' ');
+  if (!/invalid|unknown|unsupported|not support|not allowed|unrecognized|not permitted|不支持|无效/i.test(detail)) return;
+  const field = typeof err.param === 'string' && err.param.trim() ? err.param.trim() : detail;
+  if (/prompt_cache_breakpoint\b/i.test(field)) return 'breakpoints';
+  if (/\bprompt_cache_key\b/i.test(field)) return 'sessionKey';
+  // 模式、有效期等客户自带的子字段出错时，不应归因于自动对照。
+  if (/comparison_response_id\b/i.test(field) || /\bprompt_cache_options\b(?!\.[a-z_]|\[)/i.test(field)) return 'diagnostics';
+}
+
+// 某些兼容接口先回 HTTP 200，再把参数拒绝放到首个流式事件里。
+// 没有明确 HTTP 错误码时，只相信明确的参数错误类型，绝不把普通中断当成拒绝。
+export function streamCacheRejection(event: Record<string, any>) {
+  const error = own(event.error ?? event.response?.error ?? event);
+  const status = streamErrorStatus(event);
+  if (status) return [400, 422].includes(status) ? rejectedCacheField(error) : undefined;
+  if (![error.code, error.type].some(v => typeof v === 'string' &&
+      /^(?:invalid_parameter|invalid_request_error|unsupported_parameter|unknown_parameter|unrecognized_parameter|invalid_argument|invalid_value)$/i.test(v))) return;
+  return rejectedCacheField(error);
+}
+
+export function hasInferenceResult(value: unknown) {
+  return isRecord(value) && [value, value.error].some(v => isRecord(v) &&
+    (v.usage != null || v.output != null || v.response != null || v.output_text != null || v.delta != null));
+}
+
+// 只接收已知枚举和数字，不把上游自由文本、响应标识或请求体写入代理日志。
+export function parseCacheDiagnostic(value: unknown): CacheDiagnostic | undefined {
+  if (!isRecord(value) || typeof value.type !== 'string' || !Object.hasOwn(cacheOutcomes, value.type)) return;
+  const result: CacheDiagnostic = { type: value.type as CacheDiagnostic['type'] };
+  if (result.type === 'cache_miss') {
+    result.reason = typeof value.reason === 'string' && Object.hasOwn(missReasons, value.reason)
+      ? value.reason as CacheMissReason : 'other';
+    result.missedTokens = tokens(value.cache_missed_tokens) ?? undefined;
+    result.reusableTokens = tokens(value.comparison_reusable_tokens) ?? undefined;
+  }
+  return result;
 }
 
 // Bounded SSE event decoder. Oversized events are skipped for telemetry, never
@@ -42,6 +85,11 @@ export class StreamMetrics {
   get cacheHitRatePct() { return this.cachedTokens !== null && this.inputTokens !== null ? cacheHitRatePct(this.cachedTokens, this.inputTokens) : null; }
   text = ''; failed = false;
   actualServiceTier?: ServiceTier;
+  responseId?: string;
+  diagnostic?: CacheDiagnostic;
+  writeTokens?: number;
+  reportedModel?: string;
+  rejectedOption?: NativeCacheOption;
   terminal?: 'completed' | 'incomplete' | 'failed' | 'cancelled';
   failedStatus?: number;
   constructor(private readonly start: number, private readonly textLimit = 0) {}
@@ -60,6 +108,7 @@ export class StreamMetrics {
     this.cacheCreationInput = tokens(u.cache_creation_input_tokens) ?? this.cacheCreationInput;
     if (this.rawInput !== null) this.inputTokens = this.rawInput + this.cacheReadInput + this.cacheCreationInput;
     this.cachedTokens = read ?? tokens(u.cachedContentTokenCount ?? u.input_tokens_details?.cached_tokens ?? u.prompt_tokens_details?.cached_tokens) ?? this.cachedTokens;
+    this.writeTokens = tokens(u.input_tokens_details?.cache_write_tokens) ?? this.writeTokens;
     this.reasoningTokens = tokens(u.output_tokens_details?.reasoning_tokens) ?? this.reasoningTokens;
     const output = tokens(u.candidatesTokenCount ?? u.output_tokens ?? u.completion_tokens);
     if (output !== null) this.outputTokens = output + (tokens(u.thoughtsTokenCount) ?? 0);
@@ -67,6 +116,12 @@ export class StreamMetrics {
   }
   observe(value: unknown, event = '') {
     const v = own(value), type = v.type || event, response = own(v.response ?? v.message);
+    if (!type || type === 'response.completed' || v.status === 'completed') {
+      const data = isRecord(v.response) ? response : v;
+      this.diagnostic = parseCacheDiagnostic(data.prompt_cache_diagnostics) ?? this.diagnostic;
+      if (typeof data.model === 'string' && data.model.length <= 256) this.reportedModel = data.model;
+      if (typeof data.id === 'string' && /^[A-Za-z0-9._:-]{1,512}$/.test(data.id)) this.responseId = data.id;
+    }
     const tier = response.service_tier ?? v.service_tier;
     if ((!type || type === 'response.completed' || type === 'response.incomplete') &&
         ['default','priority','fast','auto','ultrafast','flex'].includes(tier)) this.actualServiceTier = tier;
@@ -89,6 +144,7 @@ export class StreamMetrics {
     if (type === 'response.failed' || type === 'error' || response.status === 'failed' || v.status === 'failed' || isRecord(v.error)) {
       this.failed = true; this.terminal = 'failed';
       this.failedStatus = streamErrorStatus(v) || 502;
+      this.rejectedOption = streamCacheRejection(v);
     }
     if (this.firstTokenMs === null) {
       const output = response.output ?? v.output;

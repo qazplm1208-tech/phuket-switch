@@ -601,6 +601,7 @@ export interface ProxySettings {
   autoRetryCount?: number;
   requestTimeoutMs: number;
   logRequests: boolean;
+  /** 只有明确启用时才尝试 WebSocket。缺省使用 HTTP，保留流式响应。 */
   openaiWebSocket?: boolean;
   mediaBridgeEnabled?: boolean;
   mediaAllowedRoots?: string[];
@@ -611,6 +612,52 @@ export type ProxyTakeoverState = Record<AppType, boolean>;
 export interface ProxyTakeoverRequest { appType: AppType; enable: boolean }
 export interface ProxyTakeoverResult { proxy: ProxyStatus; system: SystemApplyResult }
 export interface ProxyLogsPage { items: ProxyRequestLog[]; total: number }
+
+export type CacheDiagnosticType = 'cache_hit' | 'cache_miss' | 'comparison_response_not_found' | 'unavailable';
+export type CacheMissReason = 'model_changed' | 'prompt_cache_key_changed' | 'service_tier_changed' | 'tools_changed' |
+  'text_format_changed' | 'reasoning_effort_changed' | 'verbosity_changed' | 'context_compacted' | 'input_changed' | 'other';
+export interface CacheDiagnostic {
+  type: CacheDiagnosticType;
+  reason?: CacheMissReason;
+  missedTokens?: number;
+  reusableTokens?: number;
+}
+export type CacheSignal = 'provider' | 'model' | 'tier' | 'transport' | 'tools' | 'cache_key' | 'prefix' | 'compacted' |
+  'metering' | 'lost_read' | 'failover' | 'ws_fallback' | 'tier_mismatch' | 'branch';
+export interface NativeCacheTrace {
+  continuity: 'anonymous' | 'first' | 'same' | 'linked' | 'expired' | 'branch';
+  sessionKey?: 'added' | 'client' | 'rejected';
+  diagnostic: 'off' | 'baseline' | 'anonymous' | 'sent' | 'client' | 'rejected';
+  breakpoint: 'off' | 'waiting' | 'added' | 'client' | 'skipped' | 'rejected';
+  result?: CacheDiagnostic;
+  signals: CacheSignal[];
+  previousInput?: number;
+  previousCached?: number;
+  previousTier?: ServiceTier;
+  previousTransport?: 'http' | 'websocket';
+  writeTokens?: number;
+}
+export interface NativeCacheTarget { providerId: string; model: string }
+export type NativeCacheOption = 'diagnostics' | 'breakpoints' | 'sessionKey';
+export interface NativeCacheSettings extends NativeCacheTarget { diagnostics: boolean; breakpoints: boolean; sessionKey?: boolean }
+export interface CacheProbeResult {
+  status: number;
+  input?: number;
+  cached?: number;
+  written?: number;
+  output?: number;
+  tier?: ServiceTier;
+  diagnostic?: CacheDiagnostic;
+  problem?: 'rejected' | 'http' | 'timeout' | 'network' | 'incomplete' | 'no_id';
+}
+export interface NativeCacheProfile extends NativeCacheSettings {
+  checkedAt?: string;
+  baseline?: CacheProbeResult;
+  comparison?: CacheProbeResult;
+  marker?: CacheProbeResult;
+  paused?: NativeCacheOption[];
+  resumeAt?: Partial<Record<NativeCacheOption, number>>;
+}
 
 export const directBypassModes = ['physical-nic', 'skip-proxy'] as const;
 export type DirectBypassMode = typeof directBypassModes[number];
@@ -908,6 +955,7 @@ export interface ProxyStatus {
 
 /** Request metadata only. Never include headers, credentials or message content. */
 export interface ProxyRequestLog {
+  nativeCache?: NativeCacheTrace;
   /** 客户端与最终上游的传输方式分别记录，旧日志无上游信息。 */
   transport?: 'http' | 'websocket';
   upstreamTransport?: 'http' | 'websocket';
@@ -1270,6 +1318,9 @@ export interface ApiContract {
   'POST /api/routes/sync-codex-catalog': Route<NoBody, SystemApplyResult>;
   'POST /api/routes/clear-codex-catalog': Route<NoBody, SystemApplyResult>;
   'GET /api/proxy/status': Route<NoBody, ProxyStatus>;
+  'GET /api/proxy/native-cache': Route<NoBody, NativeCacheProfile[]>;
+  'POST /api/proxy/native-cache/check': Route<NativeCacheTarget, NativeCacheProfile>;
+  'PUT /api/proxy/native-cache': Route<NativeCacheSettings, NativeCacheProfile>;
   'PUT /api/proxy/settings': Route<ProxySettings, ProxyStatus>;
   'POST /api/proxy/start': Route<NoBody, ProxyStatus>;
   'POST /api/proxy/stop': Route<NoBody, ProxyStatus>;

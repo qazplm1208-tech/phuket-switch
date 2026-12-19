@@ -81,14 +81,14 @@ function SettingsForm({ proxy }: { proxy: ProxyStatus }) {
         />
         记录请求
       </label>
-      <label className="check" title="默认使用 OpenAI Responses WebSocket 长连接，不支持时自动回退 HTTP">
+      <label className="check" title="默认使用 HTTP 流式连接。确认上游支持 WebSocket 后再开启，速度档位不受影响。">
         <input
           type="checkbox"
           name="openaiWebSocket"
-          checked={v.openaiWebSocket !== false}
+          checked={v.openaiWebSocket === true}
           onChange={(e) => set({ ...v, openaiWebSocket: e.target.checked })}
         />
-        OpenAI WebSocket
+        OpenAI WebSocket（可选）
       </label>
       <details style={{width:'100%'}}>
         <summary>本地音视频授权 · {v.mediaAllowedRoots?.length ?? 0} 个目录</summary>
@@ -160,7 +160,7 @@ function Logs() {
       ) : items.length ? (
         <Table heads={['时间', '客户端', '请求模型 → 实际模型', '状态', '总耗时']}>
           {items.map((l) => (
-            <tr key={l.id}>
+            <tr key={l.id} className="proxy-log-entry">
               <td className="mono">{time(l.createdAt)}</td>
               <td>
                 {appName[l.appType]}

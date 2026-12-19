@@ -42,7 +42,7 @@ export default function TutorialModal({ mode, version, close }: { mode: Tutorial
   return <Modal className="tutorial-modal" focusDialog eyebrow={`工作台指南  /  v${version}`} title={title} close={() => void finish()} busy={saving}
     footer={<Btn kind="primary" icon={Check} busy={saving} onClick={() => void finish()}>{mode === 'welcome' ? '开始使用' : '我知道了'}</Btn>}>
     {mode === 'update' && <div className="guide-highlight"><Sparkles size={19} /><div><b>v{version} 新版亮点</b>
-      <p>打开「用量 → Codex 官方」即可查看套餐、剩余额度和重置时间。你可以在浏览器里添加备用账号，分别刷新额度。确认切换后，请完全退出并重启 Codex。</p></div></div>}
+      <p>新配置默认使用 HTTP 流式连接。需要 WebSocket 时，可在「本地代理 → 代理与接管」手动开启。升级会保留已有的连接设置。</p></div></div>}
     <ol className="guide-chapters">{chapters.map((c, i) => <li key={c.path + c.tab}>
       <button type="button" className="chapter-button" aria-expanded={i === chapter} aria-controls={`${id}-${i}`} disabled={saving} onClick={() => setChapter(i)}>
         <span className="chapter-number">0{i + 1}</span><c.icon size={17} /><b>{c.name}</b><ChevronDown size={15} />

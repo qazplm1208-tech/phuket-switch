@@ -7,7 +7,7 @@ import { cliPaths, checkUnlinkedPath, managedText, parseJson } from './configFil
 import { parseToml } from './surgicalToml.js';
 import { SwitchDb } from './db.js';
 import { officialConfig, officialConfigIssue, useOfficialAccount } from './codexOfficialRoute.js';
-import { AccountError, accountMessage, findCodex, missingCodex, runCodex, type CodexRunner } from './codexRpc.js';
+import { AccountError, accountMessage, CodexLaunchError, findCodex, isCodexExecutable, missingCodex, runCodex, type CodexRunner, type CodexTask } from './codexRpc.js';
 
 interface Encryption {
   isAsyncEncryptionAvailable(): Promise<boolean>;
@@ -89,7 +89,23 @@ export class CodexAccounts {
 
   constructor(private readonly options: Options) {}
   private executable() {
-    return this.binary ??= (this.options.locate ?? findCodex)();
+    // 商店更新会移除带版本号的旧目录。托盘常驻时也要检查已缓存的路径。
+    if (!this.binary || !isCodexExecutable(this.binary)) this.binary = (this.options.locate ?? findCodex)();
+    return this.binary;
+  }
+  private async run(home: string, task: CodexTask, signal: AbortSignal) {
+    const binary = this.executable();
+    if (!binary) throw new AccountError(missingCodex);
+    const invoke = this.options.run ?? runCodex;
+    try { return await invoke(binary, home, task, signal); }
+    catch (error) {
+      // 如果更新恰好发生在检查和启动之间，只允许用另一个路径补启动一次。
+      if (!(error instanceof CodexLaunchError) || signal.aborted || this.closing) throw error;
+      this.binary = undefined;
+      const replacement = this.executable();
+      if (!replacement || replacement === binary) throw error;
+      return invoke(replacement, home, task, signal);
+    }
   }
   private async storage() {
     const s = this.options.encryption;
@@ -170,10 +186,9 @@ export class CodexAccounts {
   async add() {
     await this.perform(true, async signal => {
       live();
-      const items = await this.saved(), binary = this.executable();
-      if (!binary) throw new AccountError(missingCodex);
+      const items = await this.saved();
       await this.isolated(async (home, file) => {
-        await (this.options.run ?? runCodex)(binary, home, { type: 'login', open: this.options.open }, signal);
+        await this.run(home, { type: 'login', open: this.options.open }, signal);
         if (signal.aborted) throw new AccountError('已取消登录。');
         const added = profile(fs.readFileSync(file, 'utf8'));
         if (added.id === live().current?.id) throw new AccountError('这个账号已经在 Codex 登录，请在浏览器中选择其他账号。');
@@ -194,9 +209,7 @@ export class CodexAccounts {
     return this.list();
   }
   private async check(p: Profile, inactive: Map<string, Profile> | null, signal: AbortSignal) {
-    const binary = this.executable();
-    if (!binary) throw new AccountError(missingCodex);
-    const query = async (home: string) => readQuota(await (this.options.run ?? runCodex)(binary, home, { type: 'quota' }, signal), p.workspace);
+    const query = async (home: string) => readQuota(await this.run(home, { type: 'quota' }, signal), p.workspace);
     try {
       let quota;
       if (inactive) {

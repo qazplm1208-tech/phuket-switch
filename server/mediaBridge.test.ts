@@ -621,7 +621,8 @@ test('HTTP and WS /v1/responses run end-to-end client video_read loop, server up
   assert.match(errJson.error.message, /Unsupported tool type: video_read/);
   assert.equal(httpBodies.filter(body => body.metadata?.test_case === 'unsupported_video_tool').length, 1);
 
-  // Test D: WS client video_read loop (stateful previous_response_id continuation across 3 rounds)
+  // 前面的 HTTP 用例使用默认设置。此处手动打开 WS，再验证三轮视频续接。
+  await proxy.updateSettings({ ...proxy.getStatus().settings, openaiWebSocket: true });
   const ws: WebSocketConnection = await connectWebSocket(new URL(base.replace('http:', 'ws:') + '/v1/responses'), {}, AbortSignal.timeout(10_000));
   await ws.sendText(JSON.stringify({ type: 'response.create', model: 'gpt-6.3-astra', input: [{ role: 'user', content: `Watch "${f.mp4}"` }] }));
   const wsOut: Wire[] = [];

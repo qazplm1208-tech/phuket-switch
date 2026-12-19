@@ -26,10 +26,11 @@ import {
   prepareMediaBridge,
 } from './mediaBridge.js';
 import { StreamMetrics } from './streamMetrics.js';
+import { CacheMonitor, clearCacheMonitor, sessionFingerprint } from './cacheMonitor.js';
 import { sseFrames, type Wire } from './translatedSse.js';
 import { responsesToAnthropicResponse, anthropicToResponsesResponse, streamResponsesToAnthropicSse, streamAnthropicToResponsesSse } from './protocolTranslator.js';
 
-import { dshPrefix, geminiRoute, isClaude, isDesktopPath, isDshPath, planInference, providerRetries, recordInferenceLog, rejectBackup, retryable } from './proxyRouting.js';
+import { dshPrefix, extractSessionHeader, geminiRoute, isClaude, isDesktopPath, isDshPath, planInference, providerRetries, recordInferenceLog, rejectBackup, retryable } from './proxyRouting.js';
 
 function mediaError(value: unknown): value is Wire {
   return isRecord(value) && (value.type === 'error' || value.type === 'response.failed' || value.status === 'failed' || isRecord(value.error));
@@ -68,7 +69,7 @@ export class ProxyServer {
   }
   private exclusive<T>(fn: () => Promise<T>): Promise<T> { const job = this.queue.then(fn, fn); this.queue = job.catch(() => {}); return job; }
   start() { return this.exclusive(async () => { await this.listen(); return this.getStatus(); }); }
-  stop() { return this.exclusive(async () => { await this.close(); return this.getStatus(); }); }
+  stop() { return this.exclusive(async () => { await this.close(); clearCacheMonitor(this.db); return this.getStatus(); }); }
   private async listen() {
     if (this.server?.listening) return;
     const cfg = this.db.state('proxySettings');
@@ -109,7 +110,7 @@ export class ProxyServer {
       if (!loopbackRequest(req)) return rejectUpgrade(socket, 403);
       const [rawPath, query] = (req.url ?? '').split(/\?(.*)/s), path = rawPath.replace(/\/+$/, '');
       if (path !== '/v1/responses' && path !== '/deepseek-harness/v1/responses') return rejectUpgrade(socket, 404);
-      if (this.db.state('proxySettings').openaiWebSocket === false) return rejectUpgrade(socket, 426);
+      if (this.db.state('proxySettings').openaiWebSocket !== true) return rejectUpgrade(socket, 426);
       let ws: WebSocketConnection;
       try { ws = acceptWebSocket(req, socket, head); } catch { return; } // handshake already rejected
       this.sessions.add(ws);
@@ -135,7 +136,8 @@ export class ProxyServer {
       if (rebind && Object.values(old.takeover).some(Boolean)) throw conflict('Disable takeover before changing the proxy port.');
       if (rebind && old.running) await this.close();
       this.db.setState('proxySettings', settings);
-      const wsChanged = (old.settings.openaiWebSocket !== false) !== (settings.openaiWebSocket !== false);
+      if (old.settings.logRequests !== settings.logRequests) clearCacheMonitor(this.db);
+      const wsChanged = (old.settings.openaiWebSocket === true) !== (settings.openaiWebSocket === true);
       try {
         if (rebind && old.running) await this.listen();
         const codex = wsChanged && !isCodexOfficial() && this.db.current('codex');
@@ -147,7 +149,7 @@ export class ProxyServer {
         if (rebind && old.running) await this.listen();
         throw e;
       }
-      if (wsChanged && settings.openaiWebSocket === false) for (const ws of this.sessions) void ws.close(1001, 'WebSocket disabled');
+      if (wsChanged && settings.openaiWebSocket !== true) for (const ws of this.sessions) void ws.close(1001, '已关闭 WebSocket');
       return this.getStatus();
     });
   }
@@ -309,6 +311,9 @@ export class ProxyServer {
     const start = performance.now(), settings = this.db.state('proxySettings');
     const { log, all, input, model, localNames, discovery, googleDiscovery, gemini, dsh, anthropic, responses, prepare, selectProviders } = planInference(this.db, req, settings);
     log.transport = 'http';
+    const session = responses ? sessionFingerprint(extractSessionHeader(k => req.get(k)),
+      req.get('thread_id') || req.get('thread-id') || req.get('x-thread-id') || req.get('conversation_id'), input.client_metadata) : undefined;
+    const monitor = responses && req.method === 'POST' ? new CacheMonitor(this.db, log, session, settings.logRequests) : undefined;
     this.count++;
     const disconnected = new AbortController(), idle = createIdleTimeout(settings.requestTimeoutMs);
     const signal = AbortSignal.any([disconnected.signal, idle.signal]);
@@ -330,6 +335,8 @@ export class ProxyServer {
           res.json({ input_tokens: Math.max(1, Math.ceil(Buffer.byteLength(prompt) / 4)) }); return;
         }
         const eligibleForMedia = responses && !translated && !toClaude && req.method === 'POST' && p.protocol === 'openai-responses';
+        const cache = eligibleForMedia ? monitor : undefined;
+        if (!cache) delete log.nativeCache;
         const bridge = eligibleForMedia
           ? await prepareMediaBridge({ body, provider: p, model: body.model || baseModel, settings, signal, translated })
           : emptyMediaBridge();
@@ -349,9 +356,10 @@ export class ProxyServer {
           updateModelLog();
           let upstream: Response;
           log.upstreamTransport = 'http';
+          const wire = cache?.prepare(p, body, i > 0, !bridge.hasClientVideo) ?? body;
           const attempt = retries.watchFirstByte(readOnly);
           try {
-            upstream = await adaptiveFetch(url, { method: req.method, headers: attemptHeaders, body: readOnly ? undefined : JSON.stringify(body), signal: attempt.signal, redirect: 'error' })
+            upstream = await adaptiveFetch(url, { method: req.method, headers: attemptHeaders, body: readOnly ? undefined : JSON.stringify(wire), signal: attempt.signal, redirect: 'error' })
               .finally(attempt.clear);
           } catch (err) {
             // An accepted POST that later drops the connection is not safe to replay.
@@ -363,6 +371,11 @@ export class ProxyServer {
             throw new ApiError(502, 'UPSTREAM_ERROR', 'Unable to reach the provider.');
           }
           idle.touch();
+          if (cache && wire !== body && !res.headersSent && await cache.rejectedResponse(upstream, idle.touch)) {
+            await upstream.body?.cancel();
+            log.retryCount = (log.retryCount ?? 0) + 1;
+            continue;
+          }
           if (i > 0 && !res.headersSent && rejectBackup(this.db, p, model, upstream.status)) {
             await upstream.body?.cancel();
             if (hasFailover) break;
@@ -534,6 +547,7 @@ export class ProxyServer {
           /text\/event-stream/i.test(String(res.getHeader('content-type'))) && !metrics.terminal) {
         log.statusCode = 502; log.outcome = 'truncated'; log.error = '上游响应流提前结束，未收到完成事件。';
       }
+      monitor?.finish(metrics);
       if (settings.logRequests) recordInferenceLog(this.db, log, all, metrics, start);
     }
   }

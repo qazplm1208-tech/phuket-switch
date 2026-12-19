@@ -99,19 +99,23 @@ test('legacy proxy timeout migrates once; an explicit 60 seconds survives reopen
   try { assert.deepEqual(reopened.state('proxySettings'), legacy); } finally { reopened.close(); }
 });
 
-test('Responses WebSocket settings normalize legacy rows/requests and immediately sync the selected Codex custom provider', async () => {
+test('Responses 默认使用 HTTP，缺少开关的旧配置和请求保持 HTTP，手动开启 WS 后同步 Codex 并保留选择', async () => {
   const port = await proxyPort();
   const { openaiWebSocket, ...legacy } = { ...DEFAULT_PROXY_SETTINGS, port };
-  assert.equal(openaiWebSocket, true);
+  assert.equal(openaiWebSocket, false);
+  assert.equal(runtime.db.state('proxySettings').openaiWebSocket, false);
   runtime.db.setState('proxySettings', legacy);
   const reopened = new SwitchDb();
-  try { assert.equal(reopened.state('proxySettings').openaiWebSocket, true); } finally { reopened.close(); }
-  assert.equal((await api('proxy/settings', 'PUT', legacy)).settings.openaiWebSocket, true);
+  try { assert.equal(reopened.state('proxySettings').openaiWebSocket, false); } finally { reopened.close(); }
+  assert.equal((await api('proxy/settings', 'PUT', legacy)).settings.openaiWebSocket, false);
   await api('proxy/settings', 'PUT', { ...legacy, openaiWebSocket: 'true' }, 400);
   const normal = await create('codex'); await activate(normal.id, true);
   const config = () => (TOML.parse(read(cliPaths().codex)) as any).model_providers.custom;
   const toggle = (enabled: boolean) => api('proxy/settings', 'PUT', { ...legacy, openaiWebSocket: enabled });
-  assert.equal(config().supports_websockets, true);
+  assert.ok(!Object.hasOwn(config(), 'supports_websockets'));
+  await toggle(true); assert.equal(config().supports_websockets, true);
+  const optedIn = new SwitchDb();
+  try { assert.equal(optedIn.state('proxySettings').openaiWebSocket, true); } finally { optedIn.close(); }
   await toggle(false); assert.ok(!Object.hasOwn(config(), 'supports_websockets'));
   await toggle(true); assert.equal(config().supports_websockets, true);
   const domestic = await create('codex', { model: 'gpt-alias', phuketGroupName: 'DeepSeek-1017' });
@@ -679,7 +683,7 @@ test('Codex surgical edits preserve unrelated bytes, inline comments and multili
   const { system } = await activate(p.id, true); assert.equal(system.changedPaths.length, 3); assert.ok(system.backupId);
   const out = read(f.codex), table = TOML.parse(out); assert.equal(table.model, 'gpt-6-astra-fast'); assert.equal(table.service_tier, 'fast'); assert.equal(table.model_reasoning_effort, 'medium'); assert.ok(out.includes(reasoningLine)); assert.equal(table.model_provider, 'custom'); assert.ok(!Object.hasOwn(table, 'disable_response_storage')); assert.equal(table.model_catalog_json, path.basename(f.catalog));
   assert.ok(out.includes(retained)); assert.ok(out.includes('model = "gpt-6-astra-fast" # inline')); assert.ok(out.includes('model = fake'));
-  assert.deepEqual((table.model_providers as any).custom, { supports_websockets: true, name: p.name, base_url: 'https://example.invalid/v1', wire_api: 'responses', requires_openai_auth: false, experimental_bearer_token: rawKey });
+  assert.deepEqual((table.model_providers as any).custom, { name: p.name, base_url: 'https://example.invalid/v1', wire_api: 'responses', requires_openai_auth: false, experimental_bearer_token: rawKey });
   assert.equal(JSON.parse(read(f.auth)).OPENAI_API_KEY, rawKey);
   const catalog = JSON.parse(read(f.catalog)); assert.equal(catalog.version, 4); assert.equal(catalog.models[0].slug, 'gpt-6-astra'); assert.equal('extension' in catalog.models[0], false); assert.ok(!JSON.stringify(catalog.models).includes('custom')); assertCodexCatalogEntry(catalog.models[0]); assert.equal(read(template), JSON.stringify(rich));
   const restore = await api(`backups/${system.backupId}/restore`, 'POST'); assert.notEqual(restore.backupId, system.backupId); assert.equal(read(f.codex), before); assert.ok(!fs.existsSync(f.catalog)); assert.ok(!fs.existsSync(f.auth));
@@ -2137,6 +2141,8 @@ test('官方订阅恢复原有模型与上下文，代理设置不会抢回路�
   assert.equal(runtime.db.state('codexResumeProxy'), true);
   assert.equal(runtime.db.current('codex')?.id, first.id);
   assert.ok(runtime.db.backups().every(b => !b.files.includes(f.auth)));
+  await api('proxy/settings', 'PUT', { ...DEFAULT_PROXY_SETTINGS, port, openaiWebSocket: true });
+  assert.equal(read(f.codex), onDisk);
   await api('proxy/settings', 'PUT', { ...DEFAULT_PROXY_SETTINGS, port, openaiWebSocket: false });
   await api('fast-mode', 'PUT', { config: DEFAULT_GPT_FAST_CONFIG, applyToCodex: true });
   assert.equal(read(f.codex), onDisk);

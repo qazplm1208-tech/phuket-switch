@@ -27,6 +27,7 @@ interface State {
   directBypass: DirectBypassConfig;
   directDownload: DirectDownloadConfig;
   proxySettings: ProxySettings;
+  nativeCacheProfiles: (import('../shared/types.js').NativeCacheProfile & { scope: string })[];
   proxyTakeover: ProxyTakeoverState;
   phuketSession: PhuketSession | null;
   proxyOriginalConfigs: Partial<Record<AppType, { providerId: string; backupId: string | null }>>;
@@ -47,6 +48,7 @@ const defaults: State = {
   directDownload: { enabled: false, mode: 'physical-nic', interfaceName: '', dnsServers: [], connections: 4, retries: 5, maxRate: '', resume: true, enableTorrent: true,
     targets: Object.fromEntries(directDownloadTargets.map(id => [id, false])) as DirectDownloadConfig['targets'] },
   proxySettings: DEFAULT_PROXY_SETTINGS,
+  nativeCacheProfiles: [],
   proxyTakeover: { claude: false, codex: false, 'gpt-native': false, 'claude-desktop': false, gemini: false, antigravity: false, 'deepseek-harness': false },
   phuketSession: null, proxyOriginalConfigs: {}, antigravityModelBindings: {}, codexIncludeRoutedModels: false, codexCatalogRouteSlugs: [],
   codexResumeProxy: false, codexOfficialDefaults: null,
@@ -202,6 +204,7 @@ export class SwitchDb {
     this.transaction(() => {
       if (this.provider(id).isCurrent) throw conflict('Activate another provider before deleting the current provider.');
       this.sql.prepare('DELETE FROM providers WHERE id=?').run(id);
+      this.setState('nativeCacheProfiles', this.state('nativeCacheProfiles').filter(p => p.providerId !== id));
       this.setState('modelRoutes', this.state('modelRoutes').filter(r => r.targetProviderId !== id));
     });
   }

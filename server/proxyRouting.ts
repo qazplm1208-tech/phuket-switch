@@ -2,7 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isAstraModel, isOnlyAstraGroup, isUltraFastGroup, providerModelNames } from '../shared/constants.js';
 import type { Provider, ProxyRequestLog, ProxySettings, ServiceTier } from '../shared/types.js';
-import { ApiError, bad, conflict, elapsed, isRecord, now, redactRecognizable, stripV1, stripV1Beta, withPhuketResponsesIdentity } from './common.js';
+import { ApiError, bad, conflict, elapsed, isPhuketApiHost, isRecord, now, redactRecognizable, stripV1, stripV1Beta, withPhuketResponsesIdentity } from './common.js';
 import { desktopModelNames } from './configSync.js';
 import type { SwitchDb } from './db.js';
 import { astraDedicatedModels, fallbackCodexModels, hybridBase, missingAstraOnlyMessage, missingUltraFastMessage, parseVirtualSpeedModel, resolveAstraOnlyProvider, resolveRequestSpeedMode, resolveUltraFastProvider, rewriteResponses, speedMenuModels } from './fastMode.js';
@@ -295,6 +295,9 @@ export function planInference(db: SwitchDb, req: InferenceRequest, settings: Pro
     const stableIdentity = (typeof outgoing.prompt_cache_key === 'string' && outgoing.prompt_cache_key.trim())
       || headerIdentity
       || (typeof outgoing.client_metadata?.session_id === 'string' ? outgoing.client_metadata.session_id.trim() : '')
+      || (i === 0 && responses && !translated && isOnlyAstraGroup(p) && isAstraModel(baseModel) && isPhuketApiHost(url) &&
+        typeof outgoing.client_metadata?.thread_id === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(outgoing.client_metadata.thread_id)
+        ? outgoing.client_metadata.thread_id : '')
       || (req.method === 'POST' && !toClaude && (responses || translated)
         ? deriveConversationCacheKey(typeof outgoing.instructions === 'string' ? outgoing.instructions : '', outgoing.input)
         : undefined);

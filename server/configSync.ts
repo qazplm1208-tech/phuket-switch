@@ -302,7 +302,7 @@ export function restoreBackup(db: SwitchDb, id: string): SystemApplyResult {
   return result;
 }
 export function codexSupportsWebSockets(provider: Provider, proxyRoot: string | undefined, proxySettings: ProxySettings): boolean {
-  if (proxySettings.openaiWebSocket === false) return false;
+  if (proxySettings.openaiWebSocket !== true) return false;
   if (proxyRoot) return true;
   return provider.protocol === 'openai-responses' && !/deepseek|kimi|glm|zhipu|moonshot|qwen|minimax|grok/i.test(
     [provider.phuketPlatform, provider.phuketGroupName, provider.model].join(' '));

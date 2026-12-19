@@ -6,10 +6,20 @@ import { APP_VERSION } from '../shared/constants.js';
 import { getUserHome, isRecord } from './common.js';
 
 export class AccountError extends Error {}
+// 只有操作系统未能创建进程时才会抛出此错误，已发出的登录与额度请求不得自动重放。
+export class CodexLaunchError extends AccountError {
+  constructor(code?: string) {
+    super(code === 'EACCES' || code === 'EPERM'
+      ? '系统拒绝启动 Codex，请检查应用的运行权限。'
+      : code === 'ENOENT' || code === 'ENOTDIR'
+        ? 'Codex 启动路径已失效，请等更新完成后重试。'
+        : '无法启动 Codex，请检查安装。');
+  }
+}
 export const accountMessage = (err: unknown) => err instanceof AccountError ? err.message : 'Codex 账号操作失败，请检查登录状态和本地文件权限。';
 export const missingCodex = '未找到 Codex，请先安装 Codex 桌面端或官方命令行，再重新打开此页。';
 
-function executable(file: string) {
+export function isCodexExecutable(file: string) {
   if (!path.isAbsolute(file)) return false;
   try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; }
 }
@@ -19,12 +29,12 @@ export function findCodex(): string | undefined {
   const win = process.platform === 'win32', home = getUserHome(), dirs = (process.env.PATH ?? '').split(path.delimiter).filter(dir => path.isAbsolute(dir) && path.resolve(dir) !== process.cwd());
   if (!win) return ['/Applications/Codex.app/Contents/Resources/codex', path.join(home, 'Applications/Codex.app/Contents/Resources/codex'),
     '/Applications/ChatGPT.app/Contents/Resources/codex', '/opt/homebrew/bin/codex', '/usr/local/bin/codex',
-    ...dirs.map(dir => path.join(dir, 'codex'))].find(executable);
+    ...dirs.map(dir => path.join(dir, 'codex'))].find(isCodexExecutable);
   const apps = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'WindowsApps');
   const fromApp = (root: string) => path.join(root, 'app', 'resources', 'codex.exe');
   try {
     const desktop = fs.readdirSync(apps).filter(n => /^OpenAI\.Codex_[\d.]+_(x64|arm64)__2p2nqsd0c76g0$/i.test(n))
-      .sort((a, b) => b.localeCompare(a, 'en', { numeric: true })).map(n => fromApp(path.join(apps, n))).find(executable);
+      .sort((a, b) => b.localeCompare(a, 'en', { numeric: true })).map(n => fromApp(path.join(apps, n))).find(isCodexExecutable);
     if (desktop) return desktop;
   } catch { /* 普通用户可能无权枚举 WindowsApps。 */ }
   const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
@@ -33,14 +43,14 @@ export function findCodex(): string | undefined {
     const root = path.join(dir, 'node_modules', '@openai', 'codex');
     const pkg = path.join(root, 'node_modules', '@openai', 'codex-win32-' + process.arch);
     const file = [path.join(dir, 'codex.exe'), ...[pkg, root].flatMap(folder => ['bin', 'codex'].map(sub =>
-      path.join(folder, 'vendor', arch + '-pc-windows-msvc', sub, 'codex.exe')))].find(executable);
+      path.join(folder, 'vendor', arch + '-pc-windows-msvc', sub, 'codex.exe')))].find(isCodexExecutable);
     if (file) return file;
   }
   try {
     const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const root = execFileSync(ps, ['-NoProfile', '-NonInteractive', '-Command', '(Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1).InstallLocation'],
       { encoding: 'utf8', timeout: 4000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-    if (path.isAbsolute(root) && executable(fromApp(root))) return fromApp(root);
+    if (path.isAbsolute(root) && isCodexExecutable(fromApp(root))) return fromApp(root);
   } catch { /* 没有安装商店版本。 */ }
 }
 
@@ -74,9 +84,12 @@ export const runCodex: CodexRunner = async (binary, home, task, signal) => {
     if (/^(path|systemroot|windir|userprofile|home|appdata|localappdata|temp|tmp|tmpdir|lang|lc_all|programfiles|programfiles\(x86\)|programdata|user|username|https?_proxy|all_proxy|no_proxy|ssl_cert_file|ssl_cert_dir)$/i.test(key)) env[key] = value;
   }
   env.CODEX_HOME = home;
-  const child = spawn(binary, ['app-server', '-c', 'model_provider="openai"', '-c', 'analytics.enabled=false'], {
-    cwd: home, env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
-  });
+  let child;
+  try {
+    child = spawn(binary, ['app-server', '-c', 'model_provider="openai"', '-c', 'analytics.enabled=false'], {
+      cwd: home, env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
+    });
+  } catch (e) { throw new CodexLaunchError((e as NodeJS.ErrnoException).code); }
   const lines = createInterface({ input: child.stdout });
   const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
   let loginId: string | undefined, done = false;
@@ -92,7 +105,8 @@ export const runCodex: CodexRunner = async (binary, home, task, signal) => {
       stop = () => fail(new AccountError('已取消登录或额度查询。'));
       signal.addEventListener('abort', stop, { once: true });
       timer = setTimeout(() => fail(new AccountError(task.type === 'login' ? '登录超时，请重新添加账号。' : '读取官方额度超时，请稍后刷新。')), task.type === 'login' ? 300_000 : 25_000);
-      child.once('error', () => fail(new AccountError('无法启动 Codex，请检查安装。')));
+      child.once('error', (e: NodeJS.ErrnoException) => fail(child.pid === undefined
+        ? new CodexLaunchError(e.code) : new AccountError('Codex 通信中断，请重试。')));
       child.stdin.on('error', () => fail(new AccountError('Codex 通信中断，请重试。')));
       child.once('close', () => fail(new AccountError('Codex 提前退出，请检查客户端版本与配置。')));
       lines.on('line', line => {
@@ -121,7 +135,9 @@ export const runCodex: CodexRunner = async (binary, home, task, signal) => {
           catch { fail(new AccountError('Codex 授权地址异常，已停止登录。')); }
         }
       });
-      send(1, 'initialize', { clientInfo: { name: 'phuket_switch', title: 'Phuket Switch', version: APP_VERSION }, capabilities: {} });
+      child.once('spawn', () => {
+        if (!done) send(1, 'initialize', { clientInfo: { name: 'phuket_switch', title: 'Phuket Switch', version: APP_VERSION }, capabilities: {} });
+      });
     });
   } finally {
     clearTimeout(timer);

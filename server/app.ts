@@ -14,6 +14,8 @@ import { PhuketClient } from './phuketClient.js';
 import { DirectBypassManager, type DirectBypassOptions } from './directBypass.js';
 import { StartupNetworkChecker, type StartupNetworkCheckOptions } from './startupNetworkCheck.js';
 import { ProxyServer } from './proxyServer.js';
+import { cacheProfiles, checkCacheProfile, setCacheProfile } from './nativeCache.js';
+import { clearCacheMonitor } from './cacheMonitor.js';
 import { runChatTest, runLocalProbe, runSpeedCompare } from './speedLab.js';
 import { applyPrompt, deleteMcp, listMcp, listSkills, upsertMcp } from './extensions.js';
 import { applyDirectDownload, getDirectDownloadStatus, previewDirectDownload, removeDirectDownload, testDirectDownload } from './directDownloadManager.js';
@@ -365,12 +367,19 @@ export function createManagementApp(webRoot = defaultWebRoot, runtime = createRu
   route('POST /api/routes/sync-codex-catalog', 200, null, () => syncCodexCatalog(db));
   route('POST /api/routes/clear-codex-catalog', 200, null, () => clearCodexCatalogRoutes(db));
   route('GET /api/proxy/status', 200, null, () => proxy.getStatus());
+  route('GET /api/proxy/native-cache', 200, null, () => cacheProfiles(db));
+  route('POST /api/proxy/native-cache/check', 200, v.nativeCacheTarget, req => checkCacheProfile(db, req, runtime.fetch));
+  route('PUT /api/proxy/native-cache', 200, v.nativeCacheSettings, req => {
+    const profile = setCacheProfile(db, req);
+    clearCacheMonitor(db);
+    return profile;
+  });
   route('PUT /api/proxy/settings', 200, v.proxySettings, req => proxy.updateSettings(req));
   route('POST /api/proxy/start', 200, null, () => proxy.start());
   route('POST /api/proxy/stop', 200, null, () => proxy.stop());
   route('POST /api/proxy/takeover', 200, v.takeover, req => proxy.takeover(req.appType, req.enable));
   route('GET /api/proxy/logs', 200, v.logs, q => db.logs(q.cursor, q.limit));
-  route('DELETE /api/proxy/logs', 204, null, () => db.clearLogs());
+  route('DELETE /api/proxy/logs', 204, null, () => { db.clearLogs(); clearCacheMonitor(db); });
   route('GET /api/diagnostics/workbench-models', 200, v.workbenchModels, async ({ keyId }) => {
     const t = token(), { media } = await diagnosticKey(phuket, t, keyId);
     return (await phuket.getWorkbenchModels(t, keyId)).filter(m => !media.has(m.id));

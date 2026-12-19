@@ -18,7 +18,8 @@ import {
 import { responseShell } from './protocolJson.js';
 import { anthropicEventTranslator, anthropicToResponsesResponse } from './protocolTranslator.js';
 import { extractSessionHeader, planInference, providerRetries, providerScope, recordInferenceLog, rejectBackup, retryable, SAFE_OPENAI_CLIENT_HEADERS } from './proxyRouting.js';
-import { StreamMetrics, streamErrorStatus } from './streamMetrics.js';
+import { StreamMetrics, hasInferenceResult, streamErrorStatus } from './streamMetrics.js';
+import { CacheMonitor, sessionFingerprint } from './cacheMonitor.js';
 import { sseFrames, type Wire } from './translatedSse.js';
 import { adaptiveFetch, isPreDeliveryNetworkError, readBodyBytes, requestPolicy, dialUpstreamSocket, transportKey } from './upstreamTransport.js';
 import { connectWebSocket, MAX_WS_MESSAGE, type WebSocketConnection } from './wsCodec.js';
@@ -27,20 +28,26 @@ type Attempt = ReturnType<ReturnType<typeof planInference>['prepare']>;
 const terminal = new Set(['response.completed', 'response.incomplete', 'response.failed', 'error']);
 const beta = 'responses_websockets=2026-02-06';
 const MAX_UPSTREAM_ERROR = 16 * 1024;
+class CacheOptionRejected extends Error {}
 class UpstreamStatus extends ApiError {
+  cacheParam?: string;
+  hasOutput = false;
   constructor(status: number, code = 'UPSTREAM_ERROR', message = `Provider returned status ${status}.`, readonly retryAfter?: string | null) {
     super(status, code, message);
   }
 }
 async function readUpstreamStatus(response: Response, redact: (text: string) => string, touch: () => void): Promise<UpstreamStatus> {
   let code = 'UPSTREAM_ERROR';
+  let param: string | undefined, hasOutput = false;
   let message = `Provider returned status ${response.status}.`;
   try {
     const raw = (await readBodyBytes(response, MAX_UPSTREAM_ERROR, true, touch)).toString('utf8').trim();
     if (raw) {
       const parsed: unknown = JSON.parse(raw);
       const err = isRecord(parsed) ? (isRecord(parsed.error) ? parsed.error : parsed) : null;
+      hasOutput = hasInferenceResult(parsed);
       if (err) {
+        if (typeof err.param === 'string') param = err.param;
         const rawCode = typeof err.code === 'string' && err.code.trim() ? err.code.trim()
           : typeof err.type === 'string' && err.type.trim() ? err.type.trim() : '';
         const rawMsg = typeof err.message === 'string' && err.message.trim() ? err.message.trim() : '';
@@ -49,7 +56,10 @@ async function readUpstreamStatus(response: Response, redact: (text: string) => 
       }
     }
   } catch { /* non-JSON or unreadable error body keeps generic status message */ }
-  return new UpstreamStatus(response.status, code, message, response.headers.get('retry-after'));
+  const result = new UpstreamStatus(response.status, code, message, response.headers.get('retry-after'));
+  result.cacheParam = param;
+  result.hasOutput = hasOutput;
+  return result;
 }
 function missingContinuation(status: number, code: string, message: string) {
   return (status === 400 || status === 404 || status === 0) && (
@@ -70,7 +80,7 @@ function safeClientHeaders(req: IncomingMessage) {
   }
   return headers;
 }
-interface Delivery { event: Wire; text?: string }
+interface Delivery { event: Wire; text?: string; syntheticId?: boolean }
 async function* socketEvents(ws: WebSocketConnection, body: Wire): AsyncGenerator<Delivery> {
   const { stream: _stream, ...create } = body;
   // 写出后即使零事件断线也可能已经计费，不得自动重发。
@@ -108,9 +118,8 @@ function* snapshotEvents(value: Wire, model: string): Generator<Wire> {
   const status = value.status === 'incomplete' || value.status === 'failed' ? value.status : 'completed';
   yield { type: `response.${status}`, sequence_number, response: { ...shell, ...value, output, status } };
 }
-async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, model: string, signal: AbortSignal, redact: (text: string) => string, touch: () => void, intercept: (status: number) => boolean, expandedInput?: unknown[], onTurnState?: (value: string) => void): AsyncGenerator<Delivery> {
+async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, model: string, signal: AbortSignal, redact: (text: string) => string, touch: () => void, intercept: (status: number) => boolean, onTurnState?: (value: string) => void): AsyncGenerator<Delivery> {
   const { generate: _generate, ...body } = a.body;
-  if (expandedInput && !a.toClaude) { body.input = expandedInput; delete body.previous_response_id; }
   const response = await adaptiveFetch(a.url, { method: 'POST', signal, redirect: 'error', body: JSON.stringify({ ...body, stream: true }),
     headers: { ...a.headers, ...(a.toClaude ? {} : safeHeaders), 'content-type': 'application/json', accept: 'text/event-stream' } });
   touch();
@@ -135,11 +144,12 @@ async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, mode
   }
   const json = await readJson(response, a.toClaude ? 16 * 1024 * 1024 : MAX_WS_MESSAGE, touch);
   if (!isRecord(json)) throw upstreamError();
-  for (const event of snapshotEvents(a.toClaude ? anthropicToResponsesResponse(json, model) : json, model)) yield { event };
+  const syntheticId = typeof (json.response?.id ?? json.id) !== 'string';
+  for (const event of snapshotEvents(a.toClaude ? anthropicToResponsesResponse(json, model) : json, model)) yield { event, syntheticId };
 }
 
 const historyLimit = 32 * 1024 * 1024;
-interface LastResponse { id: string; provider: string; items: unknown[]; bytes: number }
+interface LastResponse { id: string; provider: string; items: unknown[]; bytes: number; cacheSession?: string }
 interface Prewarm {
   items: unknown[];
   bytes: number;
@@ -147,6 +157,7 @@ interface Prewarm {
   tools: unknown;
   prompt_cache_key: unknown;
   prompt_cache_retention: unknown;
+  prompt_cache_options: unknown;
   reasoning: unknown;
   text: unknown;
   parallel_tool_calls: unknown;
@@ -254,7 +265,7 @@ class ResponsesSession {
     const id = raw.previous_response_id, prewarmed = this.prewarms.get(id);
     if (prewarmed) {
       body.input = prewarmed.items.concat(inputItems(raw.input));
-      for (const field of ['instructions', 'tools', 'prompt_cache_key', 'prompt_cache_retention', 'reasoning', 'text', 'parallel_tool_calls', 'tool_choice', 'include', 'service_tier'] as const) {
+      for (const field of ['instructions', 'tools', 'prompt_cache_key', 'prompt_cache_retention', 'prompt_cache_options', 'reasoning', 'text', 'parallel_tool_calls', 'tool_choice', 'include', 'service_tier'] as const) {
         if (body[field] === undefined && prewarmed[field] !== undefined) body[field] = prewarmed[field];
       }
     }
@@ -275,6 +286,10 @@ class ResponsesSession {
     const plan = planInference(this.db, { method: 'POST', path: this.path, originalUrl: this.originalUrl,
       body: { ...body, stream: true }, get: k => baseTurnHeaders[k.toLowerCase()] }, settings);
     const { log } = plan; log.transport = 'websocket';
+    const cacheSession = sessionFingerprint(extractSessionHeader(k => this.headers[k]),
+      this.headers.thread_id || this.headers['thread-id'] || this.headers['x-thread-id'] || this.headers.conversation_id, meta)
+      ?? (id && this.last?.id === id ? this.last?.cacheSession : undefined);
+    const monitor = new CacheMonitor(this.db, log, cacheSession, settings.logRequests);
     const metrics = new StreamMetrics(start), idle = prewarm ? undefined : createIdleTimeout(settings.requestTimeoutMs);
     this.active = new AbortController();
     const upgradeMs = Math.max(1, Math.min(8000, Math.floor(settings.requestTimeoutMs / 2)));
@@ -304,6 +319,8 @@ class ResponsesSession {
         const history = stale && prior ? portableHistory(prior.items) : prior?.items;
         const translatedInput = history && p.protocol === 'anthropic-messages' ? history.concat(inputItems(body.input)) : undefined;
         const a = plan.prepare(p, i, translatedInput), old = this.upstream;
+        const cache = !a.translated && !a.toClaude && p.protocol === 'openai-responses' ? monitor : undefined;
+        if (!cache) delete log.nativeCache;
         const eligible = codexSupportsWebSockets(p, undefined, settings);
         if (old && (!eligible || this.fallback.has(scope) || old.provider.id !== p.id || old.url !== a.url || old.provider.apiKey !== p.apiKey)) await this.retire();
         // Never send a different provider's ID, or a synthetic prewarm ID, upstream.
@@ -312,7 +329,9 @@ class ResponsesSession {
         if (!idle) {
           if (eligible && !this.fallback.has(scope)) await this.connection(p, a, signal, upgradeMs, baseTurnHeaders);
           const response = responseShell(a.body.model || plan.model); this.remember(response.id, null);
+          const { prewarm: _prewarm, ...options } = own(raw.prompt_cache_options);
           this.prewarms.set(response.id, {
+            prompt_cache_options: Object.keys(options).length ? options : undefined,
             items: inputItems(raw.input), bytes: requestBytes, instructions: raw.instructions, tools: raw.tools,
             prompt_cache_key: raw.prompt_cache_key, prompt_cache_retention: raw.prompt_cache_retention,
             reasoning: raw.reasoning, text: raw.text, parallel_tool_calls: raw.parallel_tool_calls,
@@ -351,19 +370,25 @@ class ResponsesSession {
           const redact = (text: string) => plan.all.reduce((s, item) => item.apiKey ? s.replaceAll(item.apiKey, '[REDACTED]') : s, redactRecognizable(text));
           let activeWs: WebSocketConnection | undefined;
           let firstRound = true;
+          let receivedEvent = false;
           const received = idle.touch;
           const intercept = (status: number) => firstRound && !delivered && (canHybrid(status) || (retryable(status) && retries.available));
           const deliveries = async (outgoing: Wire, expandedForHttp?: unknown[]) => {
             activeWs = eligible && !this.fallback.has(scope) ? await this.connection(p, a, signal, upgradeMs, turnHeaders) : undefined;
             log.upstreamTransport = activeWs ? 'websocket' : 'http';
             log.fallbackReason = activeWs ? undefined : this.fallback.get(scope) ?? 'protocol';
+            if (!activeWs && expandedForHttp && !a.toClaude) {
+              outgoing = { ...outgoing, input: expandedForHttp };
+              delete outgoing.previous_response_id;
+            }
+            if (cache && firstRound) outgoing = cache.prepare(p, outgoing, stale || i > 0, !bridge.hasClientVideo);
             if (activeWs) {
               idle.touch();
               return socketEvents(activeWs, outgoing);
             }
             if (this.turnState) turnHeaders['x-codex-turn-state'] = this.turnState;
             else delete turnHeaders['x-codex-turn-state'];
-            return httpEvents({ ...a, body: outgoing }, turnHeaders, plan.model, signal, redact, received, intercept, expandedForHttp, ts => {
+            return httpEvents({ ...a, body: outgoing }, turnHeaders, plan.model, signal, redact, received, intercept, ts => {
               this.turnState = ts;
               turnHeaders['x-codex-turn-state'] = ts;
             });
@@ -371,6 +396,10 @@ class ResponsesSession {
           const checkEvent = (event: Wire) => {
             signal.throwIfAborted(); received();
             const status = errorStatus(event);
+            if (!receivedEvent && !delivered && firstRound && event.type === 'error') {
+              if (cache?.rejectFirstEvent(event)) throw new CacheOptionRejected();
+            }
+            receivedEvent = true;
             if (delivered || !firstRound || (event.type !== 'error' && event.type !== 'response.failed')) return status;
             const message = extractEventErrorDetail(event);
             const code = event.error?.code ?? event.response?.error?.code ?? event.code ?? event.error?.type ?? event.response?.error?.type;
@@ -463,10 +492,11 @@ class ResponsesSession {
               if (!bridge.usedVideoFallback && finalEvents.at(-1)?.event.type === 'response.completed') {
                 for (const videoId of bridge.videoIds) this.sessionVideoIds.add(videoId);
               }
-              for (const { event, text } of finalEvents) {
+              for (const { event, text, syntheticId } of finalEvents) {
                 signal.throwIfAborted();
                 const status = errorStatus(event);
                 metrics.observe(event);
+                if (syntheticId) metrics.responseId = undefined;
                 if (metrics.failed) log.error = 'Provider stream failed.';
                 log.statusCode = status || (metrics.failed ? 502 : finalStatus);
                 this.remember(event.response?.id, scope);
@@ -477,7 +507,7 @@ class ResponsesSession {
               if (finalEvents.at(-1)?.event.type === 'response.completed' && typeof finalCompletedResponse?.id === 'string' && (!id || prior || prewarmed)) {
                 const finalBytes = cacheBytes + Buffer.byteLength(JSON.stringify(finalOutputItems));
                 this.last = finalBytes <= historyLimit
-                  ? { id: finalCompletedResponse.id, provider: scope, items: accumulatedInput.concat(finalOutputItems), bytes: finalBytes }
+                  ? { id: finalCompletedResponse.id, provider: scope, items: accumulatedInput.concat(finalOutputItems), bytes: finalBytes, cacheSession }
                   : undefined;
               }
               return;
@@ -488,9 +518,10 @@ class ResponsesSession {
             const cacheBytes = (prior?.bytes ?? 0) + enrichedRequestBytes;
             let outputItemsBytes = 0, textBytes = 0, pendingTool = false;
             const textParts: string[] = [];
-            for await (const { event, text } of checkedEvents(events, checkEvent, mediaRetry.pending)) {
+            for await (const { event, text, syntheticId } of checkedEvents(events, checkEvent, mediaRetry.pending)) {
               const status = errorStatus(event);
               metrics.firstByteMs ??= elapsed(start); metrics.observe(event);
+              if (syntheticId) metrics.responseId = undefined;
               if (metrics.failed) log.error = 'Provider stream failed.';
               log.statusCode = status || (metrics.failed ? 502 : 200);
               this.remember(event.response?.id, scope);
@@ -517,7 +548,7 @@ class ResponsesSession {
                 const lostTool = !hasOutput && pendingTool && !outputItems.some(item => item.type === 'function_call');
                 const finalBytes = cacheBytes + (hasOutput ? Buffer.byteLength(payload) : outputItemsBytes);
                 this.last = !lostText && !lostTool && typeof r?.id === 'string' && (!id || prior || prewarmed) && finalBytes <= historyLimit
-                  ? { id: r.id, provider: scope, items: fullInput().concat(hasOutput ? r.output : outputItems), bytes: finalBytes } : undefined;
+                  ? { id: r.id, provider: scope, items: fullInput().concat(hasOutput ? r.output : outputItems), bytes: finalBytes, cacheSession } : undefined;
               }
             }
             return;
@@ -525,6 +556,11 @@ class ResponsesSession {
             signal.throwIfAborted();
             if (activeWs) await this.retire(); // no outstanding frames may bleed into the next attempt/turn
             if (delivered || !firstRound) throw e;
+            if (e instanceof CacheOptionRejected || (e instanceof UpstreamStatus && !receivedEvent && !e.hasOutput && [400, 422].includes(e.status)
+                && cache?.reject({ code: e.code, message: e.message, param: e.cacheParam }))) {
+              log.retryCount = (log.retryCount ?? 0) + 1;
+              continue;
+            }
             if (e instanceof UpstreamStatus) {
               if (activeWs && e.code === 'WS_NO_ACCOUNT' && !this.fallback.has(scope)) {
                 // 明确未接单。仅回退同一供应商，未知断线仍不重放。
@@ -583,6 +619,7 @@ class ResponsesSession {
     } finally {
       idle?.clear();
       signal.removeEventListener('abort', abort); this.active = undefined;
+      if (!prewarm) monitor.finish(metrics);
       if (!prewarm && settings.logRequests) recordInferenceLog(this.db, log, plan.all, metrics, start);
     }
   }

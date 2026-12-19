@@ -4,7 +4,9 @@
 
 The loopback management listener serves the UI and the `/api` endpoints below. The separate inference listener honors enabled model routes (exact client/model match before `*`) and otherwise uses the current provider. `/v1/messages` and `/v1/responses` support JSON and SSE. Cross-protocol token counting is a local estimate. Logs contain request metadata, not message contents.
 
-The inference listener also accepts an RFC 6455 upgrade (`GET /v1/responses` or `GET /deepseek-harness/v1/responses`). `ProxySettings.openaiWebSocket` defaults to `true`, including for existing databases and legacy settings requests. Disabling it rejects upgrades with 426; HTTP POST is unchanged. Codex sync advertises `supports_websockets` on the custom provider for local takeover and eligible direct providers. A client socket can carry multiple sequential `response.create` turns. Empty prewarms complete locally; real turns use the selected provider's persistent WebSocket or transparently bridge HTTP SSE/JSON, including Anthropic routes. Once a turn has delivered an event it is never replayed. Logs may identify the **client** transport (`http` or `websocket`); empty prewarms are not logged.
+OpenAI Responses 默认通过 HTTP POST 发送，流式请求使用 SSE。新配置和缺少 `openaiWebSocket` 的旧配置默认关闭 WebSocket，已保存的布尔值继续生效。关闭时，`GET /v1/responses` 和 `GET /deepseek-harness/v1/responses` 的 WebSocket 升级均返回 426。HTTP POST 和速度档位的处理保持不变。
+
+仅在 `ProxySettings.openaiWebSocket` 为 `true` 时接受 RFC 6455 升级，并在同步本地接管或兼容的直连供应商时向 Codex 声明 `supports_websockets`。单条连接可按顺序提交多次 `response.create`。空预热在本地完成，不写入日志。真实请求可使用上游 WebSocket，也可回退到 HTTP SSE 或 JSON，包括 Anthropic 路由。开始交付响应后不会重放。日志分别记录客户端连接与上游连接方式。
 
 `POST /api/image-prompt/apply` accepts `codexNative: true` without prompt targets, or `targets` (`claude` and/or legacy `codex`). Native setup requires an active Codex chat provider, enables Codex proxy takeover, and removes the managed `AGENTS.md` image block unless explicitly retained (`cleanupLegacyCodexPrompt: false` or a `codex` prompt target). `removeCodexNative: true` on `/api/image-prompt/remove` removes native integration without disabling chat takeover; `targets` removes just the selected prompt blocks. Status reports native enablement, live config, takeover, listener, key presence and combined readiness. Management responses and prompt previews never return the raw image key.
 
@@ -47,6 +49,16 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 - `GET /api/network/startup-check` 仅读取结果，`POST /api/network/startup-check` 以空对象复测。服务源取自应用配置，不允许通过接口指定其他目标。旧字段 `dnsFlush` 和 `recheckedAfterFlush` 分别保持空值和假。
 - `PUT /api/network/routing` 使用 `mode`、`allowDirect`、`allowProxy`、`proxyId`。后两种代理相关模式须从诊断结果取得已检测出口标识，不能传代理 URL。自动模式需要两项明确授权。恢复 `inherit` 不重写原有直连配置。
 - `routing` 列出策略、当前出口及原因。`dns` 仅含解析类型、数量和耗时。`direct` 与 `proxy` 各记录首页、API 初次及再次请求的分段时间。`report` 是可复制的中文脱敏文本。
+
+### 后台缓存优化
+
+原生缓存诊断和稳定文本断点默认开启。仅适用于支持的原生 Responses 请求，不提供前端设置页面。以下本地管理接口保留给集成调用方。启动、同步和正常转发都不会调用付费检测接口。
+
+- `GET /api/proxy/native-cache` 返回匹配当前供应商和凭据的覆盖配置、暂停状态与可选检测结果。没有记录表示使用后台默认值。未执行检测时没有 `checkedAt` 和 `baseline`。不返回凭据摘要、响应编号、正文或上游错误原文。
+- `PUT /api/proxy/native-cache` 接收 `providerId`、`model` 和布尔值 `diagnostics`、`breakpoints`，可选布尔值 `sessionKey` 控制仅 Astra 的缺键补齐。省略 `sessionKey` 且其他两项都关闭时也会关闭补键。该接口直接覆盖对应组合的策略并重置暂停状态，无需提前检测。切换设置不调用模型。
+- `POST /api/proxy/native-cache/check` 只在明确发起检测时使用，接收 `providerId`、`model`。最多 3 次合成测试，可能收费。每次最多等待 60 秒，不使用真实聊天记录，不切换供应商。同一实例只能同时运行一项检测。
+- 上游明确拒绝了自动附加字段时，`paused` 和 `resumeAt` 标识暂停的参数与恢复时间（毫秒时间戳）。暂停 24 小时，之后随下一次正常请求恢复，不发送定时探测请求。
+- 请求日志中的可选 `nativeCache` 只含诊断枚举、数值和本地变化信号。未返回的词元数不按零计算。预热、增量续接和超大输入不参与完整输入计数对比。
 
 <!-- Generated route tables -->
 
@@ -115,6 +127,9 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 | `POST /api/routes/sync-codex-catalog` | `NoBody` | 200 | `SystemApplyResult` |
 | `POST /api/routes/clear-codex-catalog` | `NoBody` | 200 | `SystemApplyResult` |
 | `GET /api/proxy/status` | `NoBody` | 200 | `ProxyStatus` |
+| `GET /api/proxy/native-cache` | `NoBody` | 200 | `NativeCacheProfile[]` |
+| `POST /api/proxy/native-cache/check` | `NativeCacheTarget` | 200 | `NativeCacheProfile` |
+| `PUT /api/proxy/native-cache` | `NativeCacheSettings` | 200 | `NativeCacheProfile` |
 | `PUT /api/proxy/settings` | `ProxySettings` | 200 | `ProxyStatus` |
 | `POST /api/proxy/start` | `NoBody` | 200 | `ProxyStatus` |
 | `POST /api/proxy/stop` | `NoBody` | 200 | `ProxyStatus` |

@@ -13,6 +13,7 @@ import { DEFAULT_PROXY_SETTINGS } from '../shared/constants.js';
 import type { CreateProviderRequest } from '../shared/types.js';
 import { isRecord } from './common.js';
 import { SwitchDb } from './db.js';
+import { cacheScope } from './nativeCache.js';
 import { clearMediaBridgeCaches, findMediaBinary } from './mediaBridge.js';
 import { ProxyServer } from './proxyServer.js';
 import type { Wire } from './translatedSse.js';
@@ -37,7 +38,7 @@ beforeEach(async () => {
   process.env.PHUKET_SWITCH_HOME = path.join(root, 'db'); process.env.PHUKET_SWITCH_USER_HOME = path.join(root, 'home');
   db = new SwitchDb(); proxy = new ProxyServer(db);
   const probe = http.createServer(); await start(probe); const port = (probe.address() as AddressInfo).port; await stop(probe);
-  await proxy.updateSettings({ ...DEFAULT_PROXY_SETTINGS, mediaAllowedRoots: [root], port, requestTimeoutMs: 3000 }); base = (await proxy.start()).baseUrl!;
+  await proxy.updateSettings({ ...DEFAULT_PROXY_SETTINGS, openaiWebSocket: true, mediaAllowedRoots: [root], port, requestTimeoutMs: 3000 }); base = (await proxy.start()).baseUrl!;
 });
 afterEach(async () => {
   try { await proxy.stop(); await Promise.all(servers.map(stop)); db.close(); assert.deepEqual(failures, []); }
@@ -88,6 +89,94 @@ async function result(ws: WebSocketConnection) {
   return out;
 }
 async function turn(ws: WebSocketConnection, more?: Wire): Promise<Wire[]> { await ws.sendText(encode(create(more))); return result(ws); }
+
+function enableComparison(baseUrl: string) {
+  const p = add(baseUrl);
+  db.setState('nativeCacheProfiles', [{ scope: cacheScope(p), providerId: p.id, model, diagnostics: true,
+    breakpoints: false, checkedAt: new Date().toISOString(), baseline: { status: 200 },
+    comparison: { status: 200, diagnostic: { type: 'cache_hit' } } }]);
+}
+
+for (const fallback of [false, true]) test('原生诊断沿用真实响应，不比较预热或匿名会话 · ' + (fallback ? 'HTTP 回退' : 'WebSocket'), async () => {
+  const u = await upstream({ reject: fallback ? 426 : undefined });
+  enableComparison(u.baseUrl);
+  const ws = await connect('/v1/responses', { 'session-id': 'private-cache-session' });
+  const warm = await turn(ws, { generate: false, input: [], prompt_cache_options: { prewarm: true, ttl: '30m' } });
+  assert.equal(u.frames.length + u.posts.length, 0);
+  const first = await turn(ws, { previous_response_id: warm.at(-1)!.response.id, store: false });
+  const id = first.at(-1)!.response.id;
+  assert.equal(id, fallback ? 'resp_http_1' : 'resp_ws_1');
+  const second = await turn(ws, { previous_response_id: id, store: false });
+  assert.deepEqual(second, events(fallback ? 'resp_http_2' : 'resp_ws_2'));
+  const trace = db.logs().items[0].nativeCache!;
+  assert.equal(trace.diagnostic, 'sent');
+  assert.equal(trace.continuity, fallback ? 'same' : 'linked');
+  assert.equal(trace.signals.includes('ws_fallback'), fallback);
+  const anon = await connect();
+  await turn(anon, { prompt_cache_key: 'shared' }); await turn(anon, { prompt_cache_key: 'shared' });
+  const requests = fallback ? u.posts.map(r => r.body) : u.frames;
+  assert.equal(requests.length, 4);
+  assert.deepEqual(requests[0].prompt_cache_options, { ttl: '30m' });
+  assert.deepEqual(requests[1].prompt_cache_options, { comparison_response_id: id });
+  assert.equal(requests[1].previous_response_id, fallback ? undefined : id);
+  assert.equal(requests[3].prompt_cache_options, undefined);
+  assert.doesNotMatch(encode(db.logs()), /private-cache-session|resp_ws_|resp_http_/);
+});
+
+for (const fallback of [false, true]) test('工具清单换号后保留上游原文，压缩和定义变更仍分开记录 · ' + (fallback ? 'HTTP 回退' : 'WebSocket'), async () => {
+  const u = await upstream({ reject: fallback ? 426 : undefined });
+  add(u.baseUrl);
+  const ws = await connect('/v1/responses', { session_id: 'tool-list-test' });
+  const tools = (id: string, description = '查询项目') => ({
+    type: 'additional_tools', role: 'developer', id, tools: [{ type: 'function', name: 'lookup', description }],
+  });
+  const send = (items: Wire[]) => turn(ws, { input: items, prompt_cache_key: 'client-key', store: false });
+  await send([tools('at_before'), ...input]);
+  const compressed = [tools('at_after'), { type: 'compaction', id: 'cmp_new', encrypted_content: '模拟摘要' }];
+  await send(compressed);
+  const signals = db.logs().items[0].nativeCache!.signals;
+  assert.ok(!signals.includes('tools'));
+  assert.ok(signals.includes('compacted') && signals.includes('prefix'));
+  await send([tools('at_after', '查询另一个项目'), compressed[1]]);
+  assert.ok(db.logs().items[0].nativeCache!.signals.includes('tools'));
+  const requests = fallback ? u.posts.map(r => r.body) : u.frames;
+  assert.equal(requests.length, 3);
+  assert.deepEqual(requests[1].input, compressed);
+  assert.ok(requests.every(r => r.prompt_cache_key === 'client-key'));
+});
+
+test('WS 遇明确参数错误仅降级一次，已开始发送时禁止重放', async () => {
+  const failure = { type: 'error', status: 400, error: { code: 'invalid_parameter', param: 'prompt_cache_options.comparison_response_id' } };
+  const u = await upstream({ frame: async (ws, _, n) => {
+    if (n === 5) await ws.sendText(encode({ type: 'response.output_text.delta', delta: '部分回复' }));
+    await ws.sendText(encode(n === 2 || n === 5 ? failure : end('resp_' + n)));
+  } });
+  enableComparison(u.baseUrl);
+  const ws = await connect('/v1/responses', { session_id: 'test-ws' });
+  await turn(ws);
+  assert.deepEqual(await turn(ws), [end('resp_3')]);
+  assert.equal(u.frames[1].prompt_cache_options.comparison_response_id, 'resp_1');
+  assert.equal(u.frames[2].prompt_cache_options, undefined);
+  assert.equal(db.state('nativeCacheProfiles')[0].diagnostics, false);
+  db.setState('nativeCacheProfiles', [{ ...db.state('nativeCacheProfiles')[0], diagnostics: true, paused: [] }]);
+  await turn(ws);
+  const delivered = await turn(ws);
+  assert.equal(delivered.length, 2); assert.deepEqual(delivered[1], failure);
+  assert.equal(u.frames.length, 5); assert.equal(u.posts.length, 0);
+  assert.equal(db.state('nativeCacheProfiles')[0].diagnostics, false);
+});
+
+test('WS 回退不将本地生成的响应标识当成可比较的上游响应', async () => {
+  const u = await upstream({ reject: 426, post: (_, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' }).end(encode({ status: 'completed', output: [], usage }));
+  } });
+  enableComparison(u.baseUrl);
+  const ws = await connect('/v1/responses', { session_id: 'test-ws' });
+  assert.ok((await turn(ws)).at(-1)?.response?.id);
+  await turn(ws);
+  assert.equal(u.posts.length, 2);
+  assert.equal(u.posts[1].body.prompt_cache_options, undefined);
+});
 
 for (const fallback of [false, true]) test(`WS idle timeout renews on streamed ${fallback ? 'HTTP fallback' : 'WebSocket'} events`, async () => {
   const expected = [
@@ -454,6 +543,30 @@ test('queued creates stay serial while interrupt/cancel reaches the in-flight up
   await ws.sendText(encode({ type: 'response.interrupt' })); assert.equal((await next(ws)).type, 'response.completed'); assert.equal((await next(ws)).type, 'response.created');
   await ws.sendText(encode({ type: 'response.cancel' })); assert.equal((await next(ws)).type, 'response.completed');
   assert.deepEqual(u.frames.map(f => f.type), ['response.create','response.interrupt','response.create','response.cancel']);
+});
+
+test('恢复默认连接时关闭原 WS，两个入口拒绝升级，HTTP 保留流式事件和 Fast 档位', async () => {
+  const u = await upstream();
+  add(u.baseUrl);
+  const ws = await connect();
+  const before = proxy.getStatus();
+  const { openaiWebSocket, ...legacy } = before.settings;
+  assert.equal(openaiWebSocket, true);
+  await proxy.updateSettings(legacy);
+  await ws.closed;
+  assert.equal(proxy.getStatus().startedAt, before.startedAt);
+  assert.equal(proxy.getStatus().settings.openaiWebSocket, false);
+  for (const route of ['/v1/responses', '/deepseek-harness/v1/responses']) {
+    await assert.rejects(connect(route), (e: unknown) => e instanceof WsHandshakeError && e.status === 426);
+  }
+  const reply = await fetch(base + '/v1/responses', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: encode({ model, input, stream: true, service_tier: 'priority' }) });
+  assert.equal(reply.status, 200);
+  assert.equal(await reply.text(), events('resp_http_1').map(sse).join('') + 'data: [DONE]\n\n');
+  assert.equal(u.upgrades.length, 0);
+  assert.equal(u.posts.length, 1);
+  assert.equal(u.posts[0].body.service_tier, 'priority');
+  assert.equal(db.logs().items[0].upstreamTransport, 'http');
 });
 
 test('upgrade guards, local loop prevention, shutdown during a turn, and disabled WS leaves HTTP POST operational', async () => {
