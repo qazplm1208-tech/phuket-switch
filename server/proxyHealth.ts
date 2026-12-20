@@ -2,11 +2,12 @@ import type { AssistantRescueFinding, ProxyRequestLog, ProxyStatus } from '../sh
 
 const time = (r: ProxyRequestLog) => Date.parse(r.createdAt) || 0;
 const cancelled = (r: ProxyRequestLog) => r.statusCode === 499 || r.outcome === 'cancelled';
-const failed = (r: ProxyRequestLog) => !cancelled(r) && (r.statusCode >= 400 || !!r.error || r.outcome === 'failed' || r.outcome === 'truncated');
+const failed = (r: ProxyRequestLog) => r.outcome !== 'duplicate' && !cancelled(r) && (r.statusCode >= 400 || !!r.error || r.outcome === 'failed' || r.outcome === 'truncated');
 const completed = (r: ProxyRequestLog) => r.statusCode >= 200 && r.statusCode < 300 && !r.error &&
   (r.outcome === 'completed' || (!r.outcome && r.outputTokens != null));
 const model = (r: ProxyRequestLog) => r.effectiveModel || r.model;
 const sameRoute = (a: ProxyRequestLog, b: ProxyRequestLog) => !!a.providerId && a.providerId === b.providerId &&
+  (a.phuketGroupId == null || b.phuketGroupId == null || a.phuketGroupId === b.phuketGroupId) &&
   a.appType === b.appType && a.protocol === b.protocol && !!model(a) && model(a) === model(b);
 const wsFailure = (r: ProxyRequestLog) => r.statusCode === 502 && r.transport === 'websocket' && r.upstreamTransport === 'websocket';
 const routeLabel = (r: ProxyRequestLog) => r.appType + ' / ' + (model(r) || '未记录模型');
@@ -14,17 +15,33 @@ const routeLabel = (r: ProxyRequestLog) => r.appType + ' / ' + (model(r) || '未
 // 日志按写入顺序保存。耗时较长的旧请求可能最后写入，判断恢复情况必须比较请求开始时间。
 export function proxyHealth(logs: ProxyRequestLog[], status: ProxyStatus, now = Date.now()): AssistantRescueFinding | undefined {
   if (!logs.length) return;
-  const errors = logs.filter(failed).sort((a,b) => time(b) - time(a));
+  const useful = logs.filter(r => r.outcome !== 'duplicate');
+  if (!useful.length) return;
+  const errors = useful.filter(failed).sort((a,b) => time(b) - time(a));
   const cancelledCount = logs.filter(cancelled).length;
   const note = cancelledCount ? `另有 ${cancelledCount} 次客户端取消或断开，未计为上游故障。` : '';
-  const successes = logs.filter(completed);
+  const successes = logs.filter(r => r.inference !== false && completed(r));
+  const pending = errors.filter(r => now - time(r) <= 30 * 60_000 &&
+    !successes.some(s => sameRoute(s,r) && time(s) > time(r)));
+  // 临时走 HTTP 只能证明 HTTP 可用。只有后续真正的 WS 成功才能确认该通道已经恢复。
+  if (status.settings.openaiWebSocket && !pending.length) {
+    const evidence = [...errors.filter(wsFailure), ...successes.filter(s => s.transport === 'websocket' &&
+      s.upstreamTransport === 'http' && s.fallbackReason?.startsWith('ws_'))]
+      .filter(r => now - time(r) <= 30 * 60_000).sort((a,b) => time(b)-time(a));
+    const fallback = evidence.find(r => !successes.some(s => sameRoute(s,r) &&
+      s.upstreamTransport === 'websocket' && time(s) > time(r)));
+    if (fallback) return {
+      id:'recent-proxy-fallback', severity:'warn', title:'HTTP 已回复，WS 恢复情况待确认',
+      detail:routeLabel(fallback) + ' 已通过 HTTP 完成请求。尚未看到该通道后续的 WS → WS 成功记录。可继续使用 HTTP 或等下一次正常请求验证。' + note,
+      ...(status.running && status.takeover.codex && fallback.appType === 'codex' && {recommendedAction:'switch_to_http' as const}),
+    };
+  }
   if (!errors.length) return {
-    id:'recent-proxy-ok', severity:'ok', title:`近 ${logs.length} 条记录未发现转发错误`,
+    id:'recent-proxy-ok', severity:'ok', title:`近 ${useful.length} 条记录未发现转发错误`,
     detail: note || '未发现异常报错。',
   };
   // 同一客户端、供应商和实际模型才可互相佐证。不能用其他模型成功或仅入口连通推断恢复。
   const recent = errors.filter(r => now - time(r) <= 30 * 60_000);
-  const pending = recent.filter(r => !successes.some(s => sameRoute(s,r) && time(s) > time(r)));
   if (!pending.length) return {
     id: 'recent-proxy-history', severity: 'ok', title: `有 ${errors.length} 条历史错误`,
     detail: (recent.length ? '近期失败的同一供应商和模型之后已有成功请求。' : '这些失败已超过 30 分钟，不能代表当前状态。') + note,

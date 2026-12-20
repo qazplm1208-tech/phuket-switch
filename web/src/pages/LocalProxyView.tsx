@@ -2,10 +2,12 @@ import { useState } from 'react';
 import { ArrowRight, Cable, Copy, Play, RefreshCw, Square, Trash2 } from 'lucide-react';
 import type { ProxySettings, ProxyStatus } from '@shared/types';
 import { api } from '../api/client';
+import { blockedLabel, outcomeName, retryLabel, tierTrace } from '@shared/proxyInsights';
 import { appIcon, appName, ms, num, systemNote, time } from '../lib/display';
 import { copyText, useAction, useFeedback } from '../lib/feedback';
 import { usePoll, useResource } from '../lib/resource';
 import { useStudio } from '../lib/studio';
+import DiagnosticExport from '../components/DiagnosticExport';
 import { DirectBypassBadge } from '../components/DirectBypassPanel';
 import FastModeBar from '../components/FastModeBar';
 import RouteManager from '../components/RouteManager';
@@ -54,7 +56,7 @@ function SettingsForm({ proxy }: { proxy: ProxyStatus }) {
           onChange={(e) => set({ ...v, requestTimeoutMs: Number(e.target.value) })}
         />
       </label>
-      <label className="inline" title="仅在尚未向客户端返回数据时，对明确的临时错误或未送达的请求自动重试。已发送的推理请求不会因等待首字而重发。设为 0 可关闭。">
+      <label className="inline" title="同一供应商的临时故障重试和 Fast 后缀回退共用此上限，设为 0 可关闭这两项。已有输出、用量或提交结果不明时不自动重发。">
         报错自动重试
         <input
           type="number"
@@ -106,12 +108,6 @@ function SettingsForm({ proxy }: { proxy: ProxyStatus }) {
     </form>
   );
 }
-const outcomeName = {completed:'完成',incomplete:'未完成',failed:'失败',cancelled:'已取消',truncated:'流中断'};
-function tierLabel(tier?: string) {
-  if (tier === 'default') return '标准';
-  if (tier === 'priority' || tier === 'fast') return 'Fast';
-  return tier === 'ultrafast' ? 'UltraFast' : tier || '未知';
-}
 function Logs() {
   const r = useResource('logs', (sig) => api.logs({ limit: 100 }, sig)),
     [auto, setAuto] = useState(true),
@@ -136,6 +132,7 @@ function Logs() {
               <input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} />
               自动刷新
             </label>
+            <DiagnosticExport />
             <IconBtn label="刷新记录" icon={RefreshCw} onClick={r.reload} />
             <IconBtn
               label="清空记录"
@@ -171,7 +168,7 @@ function Logs() {
                   <code>{l.model || '—'}</code>
                   <ArrowRight size={12} />
                   <code>{l.effectiveModel || '—'}</code>
-                  {l.serviceTier && <Badge>请求 {tierLabel(l.serviceTier)} · 上游 {tierLabel(l.actualServiceTier)}</Badge>}
+                  {(l.serviceTier || l.clientServiceTier || l.actualServiceTier) && <Badge>{tierTrace(l)}</Badge>}
                   {l.transport && <Badge>{l.transport === 'websocket' ? 'WS' : 'HTTP'} → {l.upstreamTransport === 'websocket' ? 'WS' : l.upstreamTransport === 'http' ? 'HTTP' : '未知'}</Badge>}
                   {l.outcome && <Badge tone={l.outcome === 'completed' ? 'good' : 'amber'}>{outcomeName[l.outcome]}</Badge>}
                   {l.cacheHitRatePct != null && <Badge>缓存 {l.cacheHitRatePct}%</Badge>}
@@ -183,6 +180,8 @@ function Logs() {
                   {l.failoverCount > 0 && <Badge>故障转移 ×{l.failoverCount}</Badge>}
                   {!!l.retryCount && <Badge tone="amber">重试 ×{l.retryCount}</Badge>}
                 </div>
+                {l.retryEvents?.length ? <small>{l.retryEvents.map(e => (e.status ? e.status + ' ' : '') + retryLabel[e.reason]).join(' → ')}</small> : null}
+                {l.retryBlocked && <small>{blockedLabel[l.retryBlocked]}</small>}
                 {l.error && <small className="bad">{l.error}</small>}
               </td>
               <td>
@@ -190,7 +189,8 @@ function Logs() {
               </td>
               <td className="mono">
                 {ms(l.latencyMs)}
-                {l.ttftMs != null && <small>首字 {ms(l.ttftMs)}</small>}
+                {l.ttftMs != null && <small>{l.firstTokenMs != null ? '首字' : '首个响应'} {ms(l.ttftMs)}</small>}
+                {l.attempts != null && <small>发送 {l.attempts} 次</small>}
               </td>
             </tr>
           ))}

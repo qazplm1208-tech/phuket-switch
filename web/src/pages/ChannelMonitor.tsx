@@ -3,6 +3,7 @@ import { Activity, Cable, Radar, RefreshCw, Wifi } from 'lucide-react';
 import type { ChannelMonitorItem, LocalProbeResult } from '@shared/types';
 import { api } from '../api/client';
 import LoginGate from '../components/LoginGate';
+import GroupHealth from '../components/GroupHealth';
 import { Timeline } from '../components/Timeline';
 import {
   Badge,
@@ -287,6 +288,7 @@ export default function ChannelMonitor() {
       ) : (
         <LoginGate title="登录 PhuketAI 查看实时渠道状态与 60 节点时间轴" />
       )}
+      <GroupHealth />
       <LocalProbes />
     </div>
   );

@@ -12,7 +12,10 @@
 @media (min-width: 601px) and (max-width: 1100px) {
   .usage-view .strip { grid-auto-flow: row; grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 12px; }
   .usage-view .strip .metric:nth-child(3n + 1) { border-left: none; }
-  /* Three over two: both rows use the full strip. */
+  .usage-view .billing-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .usage-view .billing-summary .metric:nth-child(odd) { border-left: none; }
+  .usage-view .billing-summary .metric:nth-child(even) { border-left: 1px solid var(--border); }
+  /* 上三下二，充分利用两行可用空间。 */
   .usage-view .proxy-kpis { grid-template-columns: repeat(6, minmax(0, 1fr)); }
   .proxy-kpis .metric { grid-column: span 2; }
   .proxy-kpis .metric:nth-last-child(-n + 2) { grid-column: span 3; }

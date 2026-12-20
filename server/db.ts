@@ -208,15 +208,26 @@ export class SwitchDb {
       this.setState('modelRoutes', this.state('modelRoutes').filter(r => r.targetProviderId !== id));
     });
   }
-  addLog(log: ProxyRequestLog) {
+  addLog(log: ProxyRequestLog, owner?: number) {
     this.transaction(() => {
-      this.sql.prepare('INSERT INTO proxy_logs(id,metadata) VALUES(?,?)').run(log.id, JSON.stringify(log));
+      this.sql.prepare('INSERT INTO proxy_logs(id,metadata) VALUES(?,?)').run(log.id, JSON.stringify(owner == null ? log : {...log, _billingOwner: owner}));
       this.sql.exec('DELETE FROM proxy_logs WHERE rowid < (SELECT rowid FROM proxy_logs ORDER BY rowid DESC LIMIT 1 OFFSET 999)');
     });
   }
   logs(cursor?: string, limit = 100) {
     const rows = this.sql.prepare(`SELECT metadata FROM proxy_logs ${cursor ? 'WHERE rowid < (SELECT rowid FROM proxy_logs WHERE id=?)' : ''} ORDER BY rowid DESC LIMIT ?`).all(...(cursor ? [cursor, limit] : [limit]));
-    return { items: rows.map(r => JSON.parse(String(r.metadata)) as ProxyRequestLog), total: Number(this.sql.prepare('SELECT count(*) n FROM proxy_logs').get()!.n) };
+    return { items: rows.map(r => {
+      const { _billingOwner, ...log } = JSON.parse(String(r.metadata));
+      return log as ProxyRequestLog;
+    }), total: Number(this.sql.prepare('SELECT count(*) n FROM proxy_logs').get()!.n) };
+  }
+  // 账单归属仅在本地核对，不随普通请求记录或故障报告返回。
+  billingLogs(accountId: number): ProxyRequestLog[] {
+    const rows = this.sql.prepare('SELECT metadata FROM proxy_logs ORDER BY rowid DESC LIMIT 1000').all();
+    return rows.flatMap(row => {
+      const { _billingOwner, ...log } = JSON.parse(String(row.metadata));
+      return _billingOwner == null || _billingOwner === accountId ? [log as ProxyRequestLog] : [];
+    });
   }
   clearLogs() { this.sql.exec('DELETE FROM proxy_logs'); }
   addBackup(b: ConfigBackupItem) { this.sql.prepare('INSERT INTO backups VALUES(?,?,?,?,?)').run(b.id, b.appType, b.createdAt, b.reason, JSON.stringify(b.files)); }

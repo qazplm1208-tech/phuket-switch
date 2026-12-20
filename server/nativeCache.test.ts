@@ -235,13 +235,16 @@ test('流式对照保持事件内容，提前结束不保存，交付后参数�
   assert.equal(await request({ stream: true }), content + completed(1));
   assert.equal(await request({ stream: true }), content);
   assert.equal(db.logs().items[0].outcome, 'truncated');
-  assert.equal(await request({ stream: true }), content + completed(3));
+  await request({stream:true}, 'private-session', 409);
+  assert.equal(db.logs().items[0].outcome, 'duplicate');
+  // 新一轮保留会话内缓存对照，同时不能重放已经交付部分内容的上一轮。
+  assert.equal(await request({ stream: true, max_output_tokens: 128 }), content + completed(3));
   assert.equal(received[2].prompt_cache_options.comparison_response_id, 'resp_sensitive_1');
   assert.equal(db.logs().items[0].nativeCache?.result?.type, 'cache_hit');
-  assert.equal(await request({ stream: true }), content + failed);
+  assert.equal(await request({ stream: true, max_output_tokens: 256 }), content + failed);
   assert.equal(received.length, 4); assert.equal((await api())[0].diagnostics, false);
   assert.equal(db.logs().items[0].nativeCache?.diagnostic, 'rejected');
-  await request({ stream: true }); assert.equal(received[4].prompt_cache_options, undefined);
+  await request({ stream: true, max_output_tokens: 512 }); assert.equal(received[4].prompt_cache_options, undefined);
 });
 
 test('仅追加新消息不算前缀变化，编辑历史、对话分支、超大请求和关闭日志各自独立处理', async t => {
@@ -360,7 +363,7 @@ test('已经开始生成、未知的流式错误和大帧不触发缓存重放�
   set((_, __, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end(content); });
   for (const [index, variant] of variants.entries()) {
     content = variant;
-    assert.equal(await request({stream:true}), variant);
+    assert.equal(await request({stream:true, max_output_tokens: 128 + index}), variant);
     assert.equal(received.length, index + 2);
   }
 });

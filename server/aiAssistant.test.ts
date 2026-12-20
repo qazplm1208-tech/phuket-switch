@@ -111,6 +111,12 @@ test('Codex 反复 WS 502 但同组 HTTP 能用，救急只在确认后切换 HT
         {...other,outcome:'incomplete' as const},entry(6,200,false),entry(10,499)]) {
         assert.equal(proxyHealth([record,error],initial)?.id,'recent-proxy-errors');
       }
+      const fallback = {...other,transport:'websocket' as const,fallbackReason:'ws_interrupted' as const};
+      assert.equal(proxyHealth([fallback,error],initial)?.id,'recent-proxy-fallback');
+      assert.equal(proxyHealth([fallback],initial)?.severity,'warn');
+      assert.equal(proxyHealth([other,error],initial)?.id,'recent-proxy-fallback');
+      assert.equal(proxyHealth([entry(10,200),fallback,error],initial)?.severity,'ok');
+      assert.equal(proxyHealth([{...error,outcome:'duplicate',statusCode:409}],initial),undefined);
       assert.equal(proxyHealth([entry(11,502,false),error],initial)?.recommendedAction,undefined);
       assert.equal(proxyHealth([entry(10,499)],initial)?.severity,'ok');
       assert.equal(proxyHealth([error],initial,start+35*60_000)?.id,'recent-proxy-history');

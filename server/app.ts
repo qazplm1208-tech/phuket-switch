@@ -15,6 +15,7 @@ import { DirectBypassManager, type DirectBypassOptions } from './directBypass.js
 import { StartupNetworkChecker, type StartupNetworkCheckOptions } from './startupNetworkCheck.js';
 import { ProxyServer } from './proxyServer.js';
 import { cacheProfiles, checkCacheProfile, setCacheProfile } from './nativeCache.js';
+import { loadProxyBilling } from './proxyBilling.js';
 import { clearCacheMonitor } from './cacheMonitor.js';
 import { runChatTest, runLocalProbe, runSpeedCompare } from './speedLab.js';
 import { applyPrompt, deleteMcp, listMcp, listSkills, upsertMcp } from './extensions.js';
@@ -378,6 +379,7 @@ export function createManagementApp(webRoot = defaultWebRoot, runtime = createRu
   route('POST /api/proxy/start', 200, null, () => proxy.start());
   route('POST /api/proxy/stop', 200, null, () => proxy.stop());
   route('POST /api/proxy/takeover', 200, v.takeover, req => proxy.takeover(req.appType, req.enable));
+  route('GET /api/proxy/billing', 200, null, () => loadProxyBilling(db, phuket));
   route('GET /api/proxy/logs', 200, v.logs, q => db.logs(q.cursor, q.limit));
   route('DELETE /api/proxy/logs', 204, null, () => { db.clearLogs(); clearCacheMonitor(db); });
   route('GET /api/diagnostics/workbench-models', 200, v.workbenchModels, async ({ keyId }) => {

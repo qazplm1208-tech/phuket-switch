@@ -613,6 +613,22 @@ export interface ProxyTakeoverRequest { appType: AppType; enable: boolean }
 export interface ProxyTakeoverResult { proxy: ProxyStatus; system: SystemApplyResult }
 export interface ProxyLogsPage { items: ProxyRequestLog[]; total: number }
 
+/** 网站账单只向界面提供与本地请求唯一对应的金额，不返回原始账单或密钥资料。 */
+export interface ProxyCharge {
+  logId: string;
+  actualCost: number;
+  cacheReadCost?: number;
+  cacheWriteCost?: number;
+  billedTier?: ServiceTier | 'standard';
+}
+export interface ProxyBilling {
+  items: ProxyCharge[];
+  eligible: string[];
+  ambiguous: string[];
+  partial: boolean;
+  checkedAt: string;
+}
+
 export type CacheDiagnosticType = 'cache_hit' | 'cache_miss' | 'comparison_response_not_found' | 'unavailable';
 export type CacheMissReason = 'model_changed' | 'prompt_cache_key_changed' | 'service_tier_changed' | 'tools_changed' |
   'text_format_changed' | 'reasoning_effort_changed' | 'verbosity_changed' | 'context_compacted' | 'input_changed' | 'other';
@@ -963,7 +979,19 @@ export interface ProxyRequestLog {
   conversationTag?: string;
   fallbackReason?: 'ws_unavailable' | 'ws_no_account' | 'ws_interrupted' | 'protocol' | 'disabled';
   actualServiceTier?: ServiceTier;
-  outcome?: 'completed' | 'incomplete' | 'failed' | 'truncated' | 'cancelled';
+  outcome?: 'completed' | 'incomplete' | 'failed' | 'truncated' | 'cancelled' | 'duplicate';
+  /** 客户端原始档位和改写后实际发送的 serviceTier 分开记录。 */
+  clientServiceTier?: ServiceTier | 'standard' | 'unspecified' | 'other';
+  phuketGroupId?: number;
+  phuketGroupName?: string;
+  attempts?: number;
+  /** 模型发现、计数等辅助请求不参与推理健康度和费用统计。 */
+  inference?: boolean;
+  streaming?: boolean;
+  streamInterrupted?: boolean;
+  firstTokenMs?: number | null;
+  retryBlocked?: 'result' | 'uncertain' | 'duplicate';
+  retryEvents?: { status: number; reason: 'fast' | 'failover' | 'retry' | 'cache' | 'media' | 'continuation' | 'ws' }[];
   id: string;
   createdAt: string;
   appType: AppType;
@@ -1327,6 +1355,7 @@ export interface ApiContract {
   'POST /api/proxy/stop': Route<NoBody, ProxyStatus>;
   'POST /api/proxy/takeover': Route<ProxyTakeoverRequest, ProxyTakeoverResult>;
   'GET /api/proxy/logs': Route<ProxyLogsQuery, ProxyLogsPage>;
+  'GET /api/proxy/billing': Route<NoBody, ProxyBilling>;
   'DELETE /api/proxy/logs': Route<NoBody, NoBody, 204>;
   'POST /api/lab/speed-compare': Route<SpeedCompareRequest, SpeedCompareResult>;
   'GET /api/diagnostics/workbench-models': Route<WorkbenchModelsQuery, WorkbenchModelOption[]>;

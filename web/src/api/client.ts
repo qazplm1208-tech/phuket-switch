@@ -166,6 +166,7 @@ export const api = {
   takeover: (body: Input<'POST /api/proxy/takeover'>) => send('POST /api/proxy/takeover', body),
   logs: (query: Input<'GET /api/proxy/logs'> = {}, s?: AbortSignal) =>
     send('GET /api/proxy/logs', query, {}, s),
+  billing: (s?: AbortSignal) => send('GET /api/proxy/billing', undefined, {}, s),
   clearLogs: () => send('DELETE /api/proxy/logs', undefined),
   workbenchModels: (keyId: number, s?: AbortSignal) => send('GET /api/diagnostics/workbench-models', { keyId }, {}, s),
   connectionCheck: (body: Input<'POST /api/diagnostics/connection'>) => send('POST /api/diagnostics/connection', body),

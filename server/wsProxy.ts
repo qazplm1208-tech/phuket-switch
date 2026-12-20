@@ -21,13 +21,13 @@ import { extractSessionHeader, planInference, providerRetries, providerScope, re
 import { StreamMetrics, hasInferenceResult, streamErrorStatus } from './streamMetrics.js';
 import { CacheMonitor, sessionFingerprint } from './cacheMonitor.js';
 import { sseFrames, type Wire } from './translatedSse.js';
-import { adaptiveFetch, isPreDeliveryNetworkError, readBodyBytes, requestPolicy, dialUpstreamSocket, transportKey } from './upstreamTransport.js';
+import { adaptiveFetch, isPreDeliveryNetworkError, requestPolicy, dialUpstreamSocket, transportKey } from './upstreamTransport.js';
+import { acquireRequest, hasResult, inspectRejection, recordRetry, type Rejection } from './inferenceGuard.js';
 import { connectWebSocket, MAX_WS_MESSAGE, type WebSocketConnection } from './wsCodec.js';
 
 type Attempt = ReturnType<ReturnType<typeof planInference>['prepare']>;
 const terminal = new Set(['response.completed', 'response.incomplete', 'response.failed', 'response.cancelled', 'error']);
 const beta = 'responses_websockets=2026-02-06';
-const MAX_UPSTREAM_ERROR = 16 * 1024;
 const wsRecoveryMs = 5 * 60_000;
 class WsInterrupted extends ApiError {
   constructor(reason: string, code?: number) {
@@ -39,6 +39,7 @@ class CacheOptionRejected extends Error {}
 class UpstreamStatus extends ApiError {
   cacheParam?: string;
   hasOutput = false;
+  evidence?: Rejection;
   constructor(status: number, code = 'UPSTREAM_ERROR', message = `Provider returned status ${status}.`, readonly retryAfter?: string | null) {
     super(status, code, message);
   }
@@ -47,23 +48,21 @@ async function readUpstreamStatus(response: Response, redact: (text: string) => 
   let code = 'UPSTREAM_ERROR';
   let param: string | undefined, hasOutput = false;
   let message = `Provider returned status ${response.status}.`;
-  try {
-    const raw = (await readBodyBytes(response, MAX_UPSTREAM_ERROR, true, touch)).toString('utf8').trim();
-    if (raw) {
-      const parsed: unknown = JSON.parse(raw);
-      const err = isRecord(parsed) ? (isRecord(parsed.error) ? parsed.error : parsed) : null;
-      hasOutput = hasInferenceResult(parsed);
-      if (err) {
-        if (typeof err.param === 'string') param = err.param;
-        const rawCode = typeof err.code === 'string' && err.code.trim() ? err.code.trim()
-          : typeof err.type === 'string' && err.type.trim() ? err.type.trim() : '';
-        const rawMsg = typeof err.message === 'string' && err.message.trim() ? err.message.trim() : '';
-        if (rawCode) code = redact(rawCode).slice(0, 128);
-        if (rawMsg) message = redact(rawMsg).slice(0, 2000);
-      }
-    }
-  } catch { /* non-JSON or unreadable error body keeps generic status message */ }
+  const evidence = await inspectRejection(response,touch);
+  void response.body?.cancel().catch(()=>{});
+  const parsed = evidence.parsed;
+  if (parsed) {
+    const err = isRecord(parsed.error) ? parsed.error : isRecord(parsed.response?.error) ? parsed.response.error : parsed;
+    hasOutput = hasInferenceResult(parsed);
+    if (typeof err.param === 'string') param = err.param;
+    const rawCode = typeof err.code === 'string' && err.code.trim() ? err.code.trim()
+      : typeof err.type === 'string' && err.type.trim() ? err.type.trim() : '';
+    const rawMsg = typeof err.message === 'string' && err.message.trim() ? err.message.trim() : '';
+    if (rawCode) code = redact(rawCode).slice(0, 128);
+    if (rawMsg) message = redact(rawMsg).slice(0, 2000);
+  }
   const result = new UpstreamStatus(response.status, code, message, response.headers.get('retry-after'));
+  result.evidence = evidence;
   result.cacheParam = param;
   result.hasOutput = hasOutput;
   return result;
@@ -131,24 +130,19 @@ function* snapshotEvents(value: Wire, model: string): Generator<Wire> {
   const status = value.status === 'incomplete' || value.status === 'failed' ? value.status : 'completed';
   yield { type: `response.${status}`, sequence_number, response: { ...shell, ...value, output, status } };
 }
-async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, model: string, signal: AbortSignal, redact: (text: string) => string, touch: () => void, intercept: (status: number) => boolean, onTurnState?: (value: string) => void): AsyncGenerator<Delivery> {
+async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, model: string, signal: AbortSignal, redact: (text: string) => string, touch: () => void, onTurnState?: (value: string) => void): AsyncGenerator<Delivery> {
   const { generate: _generate, ...body } = a.body;
   const response = await adaptiveFetch(a.url, { method: 'POST', signal, redirect: 'error', body: JSON.stringify({ ...body, stream: true }),
     headers: { ...a.headers, ...(a.toClaude ? {} : safeHeaders), 'content-type': 'application/json', accept: 'text/event-stream' } });
   touch();
   const nextTurnState = response.headers.get('x-codex-turn-state')?.trim();
   if (nextTurnState) onTurnState?.(nextTurnState);
-  if (intercept(response.status)) {
-    // A failed gateway may leave its body open. Only wait for details on the final rejection.
-    await response.body?.cancel();
-    throw new UpstreamStatus(response.status, undefined, undefined, response.headers.get('retry-after'));
-  }
   if (!response.ok) throw await readUpstreamStatus(response, redact, touch);
   if (/text\/event-stream/i.test(response.headers.get('content-type') ?? '')) {
     if (!response.body) throw upstreamError();
     const translator = a.toClaude ? anthropicEventTranslator(model) : undefined;
     for await (const v of sseFrames(response.body, a.toClaude ? 16 * 1024 * 1024 : MAX_WS_MESSAGE, touch)) {
-      if (translator && retryable(errorStatus(v))) throw new UpstreamStatus(errorStatus(v));
+      if (translator && retryable(errorStatus(v)) && !hasResult(v)) throw new UpstreamStatus(errorStatus(v));
       for (const event of translator ? translator.convert(v) : [v]) {
         yield { event }; if (terminal.has(event.type)) return;
       }
@@ -233,10 +227,15 @@ class ResponsesSession {
   }
   private active?: AbortController;
   private cancellationRequested = false;
+  private readonly guardHeaders: Record<string,string> = {};
   constructor(private readonly db: SwitchDb, req: IncomingMessage, private readonly path: string, private readonly originalUrl: string,
     private readonly client: WebSocketConnection, private readonly onTurn: () => void,
     private readonly fallbackUntil: Map<string, number>) {
     this.headers = safeClientHeaders(req);
+    for (const name of ['idempotency-key','x-idempotency-key']) {
+      const value = req.headers[name];
+      if (typeof value === 'string') this.guardHeaders[name] = value;
+    }
     this.sessionIdentity = extractSessionHeader(k => this.headers[k]);
     this.turnState = this.headers['x-codex-turn-state'];
     delete this.headers['x-codex-turn-state'];
@@ -307,12 +306,13 @@ class ResponsesSession {
     };
     const plan = planInference(this.db, { method: 'POST', path: this.path, originalUrl: this.originalUrl,
       body: { ...body, stream: true }, get: k => baseTurnHeaders[k.toLowerCase()] }, settings);
-    const { log } = plan; log.transport = 'websocket';
+    const { log } = plan; log.transport = 'websocket'; log.streaming = true;
     const cacheSession = sessionFingerprint(extractSessionHeader(k => this.headers[k]),
       this.headers.thread_id || this.headers['thread-id'] || this.headers['x-thread-id'] || this.headers.conversation_id, meta)
       ?? (id && this.last?.id === id ? this.last?.cacheSession : undefined);
     const monitor = new CacheMonitor(this.db, log, cacheSession, settings.logRequests);
     const metrics = new StreamMetrics(start), idle = prewarm ? undefined : createIdleTimeout(settings.requestTimeoutMs);
+    let release: ReturnType<typeof acquireRequest>;
     this.active = new AbortController();
     this.cancellationRequested = false;
     const upgradeMs = Math.max(1, Math.min(8000, Math.floor(settings.requestTimeoutMs / 2)));
@@ -342,6 +342,9 @@ class ResponsesSession {
         const history = stale && prior ? portableHistory(prior.items) : prior?.items;
         const translatedInput = history && p.protocol === 'anthropic-messages' ? history.concat(inputItems(body.input)) : undefined;
         const a = plan.prepare(p, i, translatedInput), old = this.upstream;
+        if (!prewarm && i === 0) {
+          release = acquireRequest(this.db, p, log, this.originalUrl, body, k => this.guardHeaders[k] ?? this.headers[k], cacheSession);
+        }
         const cache = !a.translated && !a.toClaude && p.protocol === 'openai-responses' ? monitor : undefined;
         if (!cache) delete log.nativeCache;
         const eligible = codexSupportsWebSockets(p, undefined, settings);
@@ -385,7 +388,7 @@ class ResponsesSession {
         const turnHeaders = { ...baseTurnHeaders };
         const mediaRetry = mediaRetryHandler({ body: a.body, headers: turnHeaders, provider: p, model: plan.model, bridge, signal });
         const hasFailover = i + 1 < list.length, retries = providerRetries(settings, hasFailover, log, signal, idle.touch);
-        const canHybrid = (status: number) => !!a.retryModel && a.body.model !== a.retryModel && [502, 503].includes(status);
+        const canHybrid = (status: number) => retries.canRetryHere && !!a.retryModel && a.body.model !== a.retryModel && [502, 503].includes(status);
         let forceExpanded = stale;
 
         for (;;) {
@@ -409,13 +412,14 @@ class ResponsesSession {
               delete outgoing.previous_response_id;
             }
             if (cache && firstRound) outgoing = cache.prepare(p, outgoing, stale || i > 0, !bridge.hasClientVideo);
+            log.attempts = (log.attempts ?? 0) + 1;
             if (activeWs) {
               idle.touch();
               return socketEvents(activeWs, outgoing);
             }
             if (this.turnState) turnHeaders['x-codex-turn-state'] = this.turnState;
             else delete turnHeaders['x-codex-turn-state'];
-            return httpEvents({ ...a, body: outgoing }, turnHeaders, plan.model, signal, redact, received, intercept, ts => {
+            return httpEvents({ ...a, body: outgoing }, turnHeaders, plan.model, signal, redact, received, ts => {
               this.turnState = ts;
               turnHeaders['x-codex-turn-state'] = ts;
             });
@@ -423,6 +427,10 @@ class ResponsesSession {
           const checkEvent = (event: Wire) => {
             signal.throwIfAborted(); received();
             const status = errorStatus(event);
+            if ((event.type === 'error' || event.type === 'response.failed') && hasResult(event)) {
+              log.retryBlocked = 'result';
+              return status;
+            }
             if (!receivedEvent && !delivered && firstRound && event.type === 'error') {
               if (cache?.rejectFirstEvent(event)) throw new CacheOptionRejected();
             }
@@ -586,14 +594,22 @@ class ResponsesSession {
               throw new ApiError(499, 'CANCELLED', '客户端已取消请求。');
             }
             if (activeWsKey && e instanceof WsInterrupted) {
+              log.streamInterrupted = true;
+              log.retryBlocked = metrics.hasOutput ? 'result' : 'uncertain';
               // 不能判断上游是否已经接单，绝不在这里重放。本次失败只影响后续新请求。
               if (this.fallbackUntil.size >= 256) this.fallbackUntil.delete(this.fallbackUntil.keys().next().value!);
               this.fallbackUntil.set(activeWsKey, Date.now() + wsRecoveryMs);
             }
             if (activeWs) await this.retire(); // no outstanding frames may bleed into the next attempt/turn
+            if (e instanceof UpstreamStatus && e.evidence?.block) {
+              log.retryBlocked = e.evidence.block;
+              if (e.evidence.parsed) metrics.observe(e.evidence.parsed);
+              throw e;
+            }
             if (delivered || !firstRound) throw e;
             if (e instanceof CacheOptionRejected || (e instanceof UpstreamStatus && !receivedEvent && !e.hasOutput && [400, 422].includes(e.status)
                 && cache?.reject({ code: e.code, message: e.message, param: e.cacheParam }))) {
+              recordRetry(log,'cache',e instanceof UpstreamStatus ? e.status : 0);
               log.retryCount = (log.retryCount ?? 0) + 1;
               continue;
             }
@@ -601,6 +617,7 @@ class ResponsesSession {
               if (activeWs && e.code === 'WS_NO_ACCOUNT' && !this.fallback.has(scope)) {
                 // 明确未接单。仅回退同一供应商，未知断线仍不重放。
                 this.fallback.set(scope, 'ws_no_account');
+                recordRetry(log,'ws',e.status);
                 this.turnState = undefined;
                 delete turnHeaders['x-codex-turn-state'];
                 delete turnHeaders['x-codex-routing-hint'];
@@ -608,6 +625,7 @@ class ResponsesSession {
                 continue;
               }
               if (await mediaRetry.retry(e.status, e.message, e.code)) {
+                recordRetry(log,'media',e.status);
                 idle.touch();
                 if (bridge.usedVideoFallback) this.sessionVideoIds.clear();
                 if (turnHeaders['session-id'] && turnHeaders['session-id'] !== baseTurnHeaders['session-id']) {
@@ -625,6 +643,7 @@ class ResponsesSession {
               if (id && missingContinuation(e.status, e.code, e.message)) {
                 if (!prior || forceExpanded) throw resendHistory();
                 forceExpanded = true;
+                recordRetry(log,'continuation',e.status);
                 a.body.input = fullInput();
                 delete a.body.previous_response_id;
                 this.turnState = undefined;
@@ -634,14 +653,14 @@ class ResponsesSession {
                 continue;
               }
               if (i > 0 && rejectBackup(this.db, p, plan.model, e.status)) {
-                if (hasFailover) break;
+                if (hasFailover) { recordRetry(log,'failover',e.status); break; }
                 throw new ApiError(503, 'NO_HEALTHY_PROVIDER', '主供应商暂不可用，备用供应商拒绝了请求。请检查备用分组和密钥。');
               }
             }
-            if (e instanceof UpstreamStatus && canHybrid(e.status)) { a.body.model = a.retryModel; log.fastFallback = true; continue; }
+            if (e instanceof UpstreamStatus && canHybrid(e.status) && retries.fast(e.status)) { a.body.model = a.retryModel; log.fastFallback = true; continue; }
             if (retries.available && ((e instanceof UpstreamStatus && retryable(e.status)) || (!activeWs && isPreDeliveryNetworkError(e)))) {
-              if (hasFailover) break;
-              await retries.wait(e instanceof UpstreamStatus ? e.retryAfter : undefined);
+              if (hasFailover) { recordRetry(log,'failover',e instanceof UpstreamStatus ? e.status : 0); break; }
+              await retries.wait(e instanceof UpstreamStatus ? e.retryAfter : undefined,e instanceof UpstreamStatus ? e.status : 0);
               continue;
             }
             throw e;
@@ -651,10 +670,18 @@ class ResponsesSession {
     } catch (e) {
       const err = this.lifetime.signal.aborted ? new ApiError(499, 'CLIENT_CLOSED', 'Client disconnected.') : idle?.timedOut ? new ApiError(504, 'TIMEOUT', 'Provider request timed out.')
         : this.active.signal.aborted ? new ApiError(499, 'CANCELLED', 'Response cancelled.') : e instanceof ApiError ? e : upstreamError();
-      log.statusCode = err.status; log.error = err.message; await this.error(err);
+      log.statusCode = err.status;
+      // 上游错误原文可能回显用户输入。仅向本轮调用方返回处理过的详情，不落入本地历史。
+      log.error = err instanceof UpstreamStatus ? '上游拒绝了请求（HTTP ' + err.status + '）。' : err.message;
+      await this.error(err);
     } finally {
       idle?.clear();
       signal.removeEventListener('abort', abort); this.active = undefined;
+      if (log.attempts && idle?.timedOut) {
+        log.retryBlocked ??= metrics.hasOutput || metrics.inputTokens != null ? 'result' : 'uncertain';
+        if (metrics.firstByteMs != null) log.streamInterrupted = true;
+      }
+      release?.(metrics);
       if (!prewarm) monitor.finish(metrics);
       if (!prewarm && settings.logRequests) recordInferenceLog(this.db, log, plan.all, metrics, start);
     }

@@ -10,10 +10,12 @@ import { isLoopbackUrl } from './upstreamTransport.js';
 import { anthropicToResponsesRequest, responsesToAnthropicRequest } from './protocolTranslator.js';
 import { deriveConversationCacheKey } from './protocolJson.js';
 import type { StreamMetrics } from './streamMetrics.js';
+import { recordRetry } from './inferenceGuard.js';
 
 // 仅为本次代理进程生成不可逆的短标签。不把会话原文、提示词哈希或密钥写入日志。
 const logSalt = randomBytes(32);
 
+const billingOwners = new WeakMap<ProxyRequestLog, number>();
 function conversationTag(identity: unknown) {
   if (typeof identity !== 'string' || !identity.trim()) return undefined;
   return createHmac('sha256', logSalt).update(identity.trim()).digest('hex').slice(0, 12);
@@ -106,8 +108,19 @@ export function firstByteRetryMs(timeoutMs: number): number | null {
 export function providerRetries(settings: ProxySettings, hasFailover: boolean, log: ProxyRequestLog, signal: AbortSignal, touch: () => void) {
   const maxSameRetries = sameProviderRetries(settings), firstByteMs = firstByteRetryMs(settings.requestTimeoutMs);
   let sameRetries = 0;
+  function spend(reason: 'fast' | 'retry', status: number) {
+    sameRetries++;
+    log.retryCount = (log.retryCount ?? 0) + 1;
+    recordRetry(log,reason,status);
+  }
   return {
     get available() { return hasFailover || sameRetries < maxSameRetries; },
+    get canRetryHere() { return sameRetries < maxSameRetries; },
+    fast(status: number) {
+      if (sameRetries >= maxSameRetries) return false;
+      spend('fast',status);
+      return true;
+    },
     watchFirstByte(readOnly: boolean) {
       // The last attempt still gets the full idle timeout. Never abort the parent request to retry.
       const timeout = new AbortController();
@@ -120,9 +133,9 @@ export function providerRetries(settings: ProxySettings, hasFailover: boolean, l
         clear: () => clearTimeout(timer),
       };
     },
-    async wait(retryAfter?: string | null) {
+    async wait(retryAfter?: string | null, status = 0) {
       signal.throwIfAborted();
-      sameRetries++; log.retryCount = (log.retryCount ?? 0) + 1;
+      spend('retry',status);
       touch();
       await delay(retryDelayMs(sameRetries, retryAfter, settings.requestTimeoutMs), undefined, { signal });
       touch();
@@ -232,7 +245,15 @@ export function planInference(db: SwitchDb, req: InferenceRequest, settings: Pro
     }
   }
   const log: ProxyRequestLog = { id: randomUUID(), createdAt: now(), protocol: sourceProtocol, appType: client, model, effectiveModel: model, providerId: null, statusCode: 503, latencyMs: 0, failoverCount: 0, fastFallback: false };
-  log.conversationTag = conversationTag(headerIdentity || input.client_metadata?.session_id || input.prompt_cache_key);
+  log.inference = !readOnly && route !== '/v1/messages/count_tokens';
+  const owner = settings.logRequests && log.inference ? db.state('phuketSession')?.account.id : undefined;
+  if (owner != null) billingOwners.set(log, owner);
+  log.conversationTag = conversationTag(headerIdentity || input.client_metadata?.session_id || input.client_metadata?.thread_id || input.prompt_cache_key);
+  if (gptRequest) {
+    const tier = virtual.forcedMode ?? raw.service_tier;
+    log.clientServiceTier = tier == null ? 'unspecified'
+      : ['default','standard','fast','priority','auto','flex','ultrafast'].includes(tier) ? tier : 'other';
+  }
   function selectProviders() {
     if (dsh) {
       const first = target ?? (currentDsh?.protocol === sourceProtocol ? currentDsh : undefined);
@@ -282,6 +303,8 @@ export function planInference(db: SwitchDb, req: InferenceRequest, settings: Pro
     const modelOnPath = gemini ? rule?.targetModel ?? model : undefined;
     const baseModel = modelOnPath ?? (target ? rule!.targetModel : model || p.model || '');
     Object.assign(log, { providerId: p.id, providerName: p.name, appType: dsh || anthropic || target || native?.[1] ? client : p.appType, protocol: p.protocol, translatedFrom: translated ? sourceProtocol : undefined, failoverCount: i });
+    log.phuketGroupId = isPhuketApiHost(p.baseUrl) ? p.phuketGroupId : undefined;
+    log.phuketGroupName = log.phuketGroupId ? p.phuketGroupName : undefined;
     const countTokens = translated && route === '/v1/messages/count_tokens';
     const routedModel = target && !i ? baseModel : claudeModel(baseModel, p);
     const outgoing: Record<string, any> = countTokens ? input : translated ? (toClaude ? responsesToAnthropicRequest(translatedInput ? { ...input, input: translatedInput } : input, routedModel, headerIdentity) : anthropicToResponsesRequest(input, baseModel, p, cfg, headerIdentity))
@@ -340,12 +363,17 @@ export function planInference(db: SwitchDb, req: InferenceRequest, settings: Pro
 export function recordInferenceLog(db: SwitchDb, log: ProxyRequestLog, all: Provider[], metrics: StreamMetrics, start: number) {
   const safe = (v: string) => all.reduce((text, p) => p.apiKey ? text.replaceAll(p.apiKey, '[REDACTED]') : text, redactRecognizable(v));
   log.model = safe(log.model); log.effectiveModel = safe(log.effectiveModel); if (log.providerName) log.providerName = safe(log.providerName);
+  if (log.phuketGroupName) log.phuketGroupName = safe(log.phuketGroupName);
   if (log.error) log.error = safe(log.error);
   if (metrics.failed) {
     if (log.statusCode < 400) log.statusCode = metrics.failedStatus ?? 502;
     log.error ??= '上游返回了失败事件。';
   }
   log.outcome = log.statusCode === 499 ? 'cancelled' : log.outcome ?? (log.statusCode >= 400 ? 'failed' : metrics.terminal);
-  db.addLog({ ...log, actualServiceTier: metrics.actualServiceTier, latencyMs: elapsed(start), ttftMs: metrics.firstTokenMs ?? metrics.firstByteMs,
-    inputTokens: metrics.inputTokens, cachedTokens: metrics.cachedTokens, outputTokens: metrics.outputTokens, totalTokens: metrics.totalTokens, cacheHitRatePct: metrics.cacheHitRatePct });
+  if (log.statusCode >= 400 && log.statusCode !== 499 && log.outcome !== 'duplicate' &&
+      (metrics.inputTokens != null || metrics.outputTokens != null || metrics.hasOutput)) log.retryBlocked = 'result';
+  if (log.streaming && log.outcome !== 'cancelled' && log.outcome !== 'duplicate' &&
+      (log.outcome === 'truncated' || (log.statusCode >= 400 && !metrics.terminal && metrics.hasOutput))) log.streamInterrupted = true;
+  db.addLog({ ...log, firstTokenMs:metrics.firstTokenMs, actualServiceTier: metrics.actualServiceTier, latencyMs: elapsed(start), ttftMs: metrics.firstTokenMs ?? metrics.firstByteMs,
+    inputTokens: metrics.inputTokens, cachedTokens: metrics.cachedTokens, outputTokens: metrics.outputTokens, totalTokens: metrics.totalTokens, cacheHitRatePct: metrics.cacheHitRatePct }, log.phuketGroupId ? billingOwners.get(log) : undefined);
 }

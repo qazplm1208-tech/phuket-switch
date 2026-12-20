@@ -596,7 +596,7 @@ test('WS intercepts retryable error and response.failed frames on the only provi
 
 test('WS HTTP fallback spends exactly the configured budget and relays only the final failure', async () => {
   const u = await upstream({ reject: 404, post: (_call, res) => {
-    if (u.posts.length === 1) { res.writeHead(503, { 'retry-after': '0' }).flushHeaders(); return; }
+    if (u.posts.length === 1) { res.writeHead(503, { 'retry-after': '0' }).end(); return; }
     res.writeHead(429, { 'retry-after': '0' }).end(encode({ error: { code: 'busy', message: `try ${u.posts.length}` } }));
   } });
   add(u.baseUrl);
@@ -909,5 +909,153 @@ test('WS HTTP fallback preserves sanitized upstream 400 error details (video_rea
   assert.equal(e2[0].status, 400);
   assert.equal(e2[0].error.code, 'invalid_value');
   assert.match(e2[0].error.message, /Audio input is not supported by this model\./);
+  assert.doesNotMatch(encode(db.logs()),/Unsupported tool type|Audio input is not supported|SUQz/);
+  assert.ok(!encode(db.logs()).includes(secretKey));
   await ws.close();
+});
+
+const postResponse = async (body: Wire, headers: Record<string,string> = {}) => {
+  const res = await fetch(base + '/v1/responses', {
+    method:'POST', headers:{'content-type':'application/json',...headers},
+    body:encode({model,input,...body}), signal:AbortSignal.timeout(8000),
+  });
+  return {status:res.status,raw:await res.text()};
+};
+
+for (const route of ['HTTP','WS','WS 转 HTTP']) {
+  test(route + ' 的 502 携带用量和部分输出时禁止重试、Fast 回退和切换供应商', async () => {
+    const failure = { type:'response.failed',status:502, response:{status:'failed',error:{code:'server_error'},usage,
+      output:[{type:'message',content:[{type:'output_text',text:'部分结果'}]}]} };
+    const u = await upstream({
+      reject:route === 'WS 转 HTTP' ? 426 : undefined,
+      frame:async ws=>ws.sendText(encode(failure)),
+      post:(_,res)=>res.writeHead(502,{'content-type':'application/json'}).end(encode(failure)),
+    });
+    const backup = await upstream();
+    add(u.baseUrl); add(backup.baseUrl,{inFailoverQueue:true},false);
+    db.setState('fastMode',{...db.state('fastMode'),strategy:'hybrid',fastModelMap:{[model]:model+'-fast'}});
+    const headers = {session_id:'same', 'x-client-request-id':'key-test'};
+    if (route === 'HTTP') {
+      const result = await postResponse({service_tier:'priority'},headers);
+      assert.equal(result.status,502);
+      assert.equal(result.raw,encode(failure));
+    } else {
+      const result = await turn(await connect('/v1/responses',headers), {service_tier:'priority'});
+      assert.match(result.at(-1)!.type,/error|response.failed/);
+    }
+    const log = db.logs().items[0];
+    assert.equal(log.inputTokens,10); assert.equal(log.outputTokens,3);
+    assert.equal(log.retryBlocked,'result'); assert.equal(log.attempts,1);
+    assert.equal(log.retryCount ?? 0,0);
+    assert.equal((await postResponse({service_tier:'priority'},headers)).status,409);
+    assert.equal(db.logs().items[0].outcome,'duplicate');
+    const changedId = await postResponse({service_tier:'priority',input:[{content:'private user message',role:'user'}]},
+      {...headers,'x-client-request-id':'different-on-reconnect'});
+    assert.equal(changedId.status,409);
+    assert.equal(u.posts.length + u.frames.length,1);
+    assert.equal(backup.posts.length + backup.frames.length,0);
+  });
+
+  test(route + ' 的 Fast 后缀回退与自动重试共用同一个限额',async()=>{
+    const failure = {type:'error',status:503,error:{message:'模拟服务忙'}};
+    const u = await upstream({
+      reject:route === 'WS 转 HTTP' ? 404 : undefined,
+      frame:async ws=>ws.sendText(encode(failure)),
+      post:(_,res)=>res.writeHead(503,{'retry-after':'0','content-type':'application/json'}).end(encode(failure)),
+    });
+    add(u.baseUrl);
+    db.setState('fastMode',{...db.state('fastMode'),strategy:'hybrid',fastModelMap:{[model]:model+'-fast'}});
+    for (const n of [0,1,2]) {
+      await proxy.updateSettings({...proxy.getStatus().settings,autoRetryCount:n});
+      const start = u.posts.length + u.frames.length;
+      if (route === 'HTTP') assert.equal((await postResponse({service_tier:'priority'})).status,503);
+      else await turn(await connect(), {service_tier:'priority'});
+      const log = db.logs().items[0];
+      assert.equal(u.posts.length+u.frames.length-start,n+1);
+      assert.equal(log.retryCount ?? 0,n);
+      assert.equal(log.fastFallback,n>0);
+      assert.equal(log.attempts,n+1);
+      assert.deepEqual(log.retryEvents?.map(e=>e.reason) ?? [],['fast','retry'].slice(0,n));
+    }
+  });
+}
+
+test('重复请求按会话和正文隔离。跨连接并发、有效期内的同一请求编号只发送一次',async()=>{
+  let ready!:()=>void, release!:()=>void;
+  const first = new Promise<void>(resolve=>{ ready=resolve; });
+  const go = new Promise<void>(resolve=>{ release=resolve; });
+  const u = await upstream({post:(_,res)=>{
+    ready();
+    void go.then(()=>res.writeHead(200,{'content-type':'application/json'}).end(encode(end().response)));
+  }});
+  add(u.baseUrl);
+  const headers = {session_id:'session-private','idempotency-key':'request-private'};
+  const pending = postResponse({stream:false},headers);
+  await first;
+  try {
+    const duplicate = (await turn(await connect('/v1/responses',headers)))[0];
+    assert.equal(duplicate.status,409); assert.equal(duplicate.error.code,'DUPLICATE_REQUEST');
+    assert.equal(u.frames.length,0);
+  } finally { release(); }
+  assert.equal((await pending).status,200);
+  assert.equal((await postResponse({},headers)).status,409);
+  assert.equal((await postResponse({input:'不同消息'},headers)).status,200);
+  assert.equal((await postResponse({},{...headers,session_id:'other'})).status,200);
+  for (let i=0;i<2;i++) assert.equal((await postResponse({},{session_id:'session-private'})).status,200);
+  assert.equal(u.posts.length,5);
+  assert.doesNotMatch(encode(db.logs()),/request-private|session-private|private user message|不同消息/);
+});
+
+test('拒绝体未结束或过大时禁止重发，不阻塞正常客户端',async()=>{
+  const u = await upstream({reject:404,post:(_,res)=>{
+    res.writeHead(503,{'content-type':'application/json','retry-after':'0'});
+    if (u.posts.length===1) { res.flushHeaders(); return; }
+    res.end(encode({error:{message:'x'.repeat(270000)}}));
+  }});
+  add(u.baseUrl);
+  for (let n=1;n<=2;n++) {
+    const ev = (await turn(await connect(),{input:'模拟消息'+n}))[0];
+    assert.equal(ev.status,503);
+    assert.equal(u.posts.length,n);
+    assert.equal(db.logs().items[0].retryBlocked,'uncertain');
+  }
+});
+
+test('仅有结束标记不能冒充成功。有效文本与工具输出仍兼容旧流式接口，并区分客户端、发出和上游档位',async()=>{
+  const done = 'data: [DONE]\n\n';
+  const entries = [done,sse({type:'response.created',response:{id:'r'}})+done,
+    sse({type:'response.output_text.delta',delta:'文本'})+done,
+    sse({type:'response.output_item.done',item:{type:'function_call'}})+done,
+    sse({type:'response.completed',response:{...end().response,service_tier:'default'}})+done];
+  const u = await upstream({post:(_,res)=>{
+    if (u.posts.length>entries.length) res.writeHead(200,{'content-type':'text/html'}).end('<html>异常</html>');
+    else res.writeHead(200,{'content-type':'text/event-stream'}).end(entries[u.posts.length-1]);
+  }});
+  add(u.baseUrl);
+  for (const [i,entry] of entries.entries()) {
+    const result = await postResponse({stream:true,service_tier:'default'});
+    assert.equal(result.raw,entry);
+    const log = db.logs().items[0];
+    assert.equal(log.outcome,i<2?'truncated':'completed');
+    assert.equal(log.statusCode,i<2?502:200);
+    assert.equal(!!log.streamInterrupted,i<2);
+    assert.equal(log.clientServiceTier,'default');
+    assert.equal(log.serviceTier,'priority');
+    assert.equal(u.posts[i].body.service_tier,'priority');
+    if (i===entries.length-1) assert.equal(log.actualServiceTier,'default');
+  }
+  assert.equal((await postResponse({})).status,502);
+  assert.equal(u.posts.length,entries.length+1);
+});
+
+for (const via of ['HTTP','WS','WS 转 HTTP']) test(via+' 首字前超时，换编号重连也不会重放同一次推理',async()=>{
+  const u = await upstream({reject:via === 'WS 转 HTTP'?426:undefined,frame:async()=>{},post:()=>{}});
+  add(u.baseUrl);
+  await proxy.updateSettings({...proxy.getStatus().settings,requestTimeoutMs:280});
+  const headers = {session_id:'timeout-test','x-client-request-id':'before-timeout'};
+  const status = via === 'HTTP' ? (await postResponse({},headers)).status :
+    (await turn(await connect('/v1/responses',headers)))[0].status;
+  assert.equal(status,504); assert.equal(db.logs().items[0].retryBlocked,'uncertain');
+  const repeat = await postResponse({},{...headers,'x-client-request-id':'after-timeout'});
+  assert.equal(repeat.status,409); assert.equal(u.posts.length+u.frames.length,1);
 });

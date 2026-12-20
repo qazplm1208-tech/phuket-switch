@@ -37,6 +37,7 @@ import type {
   ProtocolType,
 } from '@shared/types';
 import { api } from '../api/client';
+import DiagnosticExport from '../components/DiagnosticExport';
 import { appName, ms, protocolName, supportedGroup } from '../lib/display';
 import { useAction, useFeedback } from '../lib/feedback';
 import { messageOf, useResource } from '../lib/resource';
@@ -791,6 +792,7 @@ export default function AssistantView() {
           </div>
 
           <div className="assistant-rescue-actions">
+            <DiagnosticExport />
             <Btn
               kind="primary"
               icon={LifeBuoy}

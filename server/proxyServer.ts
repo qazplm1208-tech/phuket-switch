@@ -3,6 +3,7 @@ import http from 'node:http';
 import { Socket } from 'node:net';
 import { acceptWebSocket, MAX_WS_MESSAGE, rejectUpgrade, type WebSocketConnection } from './wsCodec.js';
 import { handleResponsesWebSocket } from './wsProxy.js';
+import { acquireRequest, clearRequestGuard, hasResult, inspectRejection, recordRetry } from './inferenceGuard.js';
 import { adaptiveFetch, isPreDeliveryNetworkError, readBodyBytes } from './upstreamTransport.js';
 import { once } from 'node:events';
 import express from 'express';
@@ -70,7 +71,7 @@ export class ProxyServer {
   }
   private exclusive<T>(fn: () => Promise<T>): Promise<T> { const job = this.queue.then(fn, fn); this.queue = job.catch(() => {}); return job; }
   start() { return this.exclusive(async () => { await this.listen(); return this.getStatus(); }); }
-  stop() { return this.exclusive(async () => { await this.close(); clearCacheMonitor(this.db); return this.getStatus(); }); }
+  stop() { return this.exclusive(async () => { await this.close(); clearCacheMonitor(this.db); clearRequestGuard(this.db); return this.getStatus(); }); }
   private async listen() {
     if (this.server?.listening) return;
     const cfg = this.db.state('proxySettings');
@@ -213,6 +214,7 @@ export class ProxyServer {
       // Round zero uses the normal forward loop's retry policy. Don't replay a completed tool call.
       let upstream = firstResponse;
       if (round > 0) {
+        log.attempts = (log.attempts ?? 0) + 1;
         upstream = await adaptiveFetch(url, { method: 'POST', headers, body: JSON.stringify(roundBody), signal, redirect: 'error' });
         touch();
       }
@@ -313,6 +315,7 @@ export class ProxyServer {
     const start = performance.now(), settings = this.db.state('proxySettings');
     const { log, all, input, model, localNames, discovery, googleDiscovery, gemini, dsh, anthropic, responses, prepare, selectProviders } = planInference(this.db, req, settings);
     log.transport = 'http';
+    log.streaming = !!input.stream || /:streamGenerateContent/.test(req.path);
     const session = responses ? sessionFingerprint(extractSessionHeader(k => req.get(k)),
       req.get('thread_id') || req.get('thread-id') || req.get('x-thread-id') || req.get('conversation_id'), input.client_metadata) : undefined;
     const monitor = responses && req.method === 'POST' ? new CacheMonitor(this.db, log, session, settings.logRequests) : undefined;
@@ -323,6 +326,7 @@ export class ProxyServer {
     const abort = () => { if (!res.writableEnded) disconnected.abort(); };
     res.on('close', abort);
     const metrics = new StreamMetrics(start);
+    let release: ReturnType<typeof acquireRequest>;
     try {
       const list = selectProviders();
       if (!list.length && discovery) { log.statusCode = 200; res.json(modelList(localNames)); return; }
@@ -337,6 +341,9 @@ export class ProxyServer {
           res.json({ input_tokens: Math.max(1, Math.ceil(Buffer.byteLength(prompt) / 4)) }); return;
         }
         const eligibleForMedia = responses && !translated && !toClaude && req.method === 'POST' && p.protocol === 'openai-responses';
+        if (i === 0 && req.method === 'POST') {
+          release = acquireRequest(this.db, p, log, req.originalUrl, req.body, k => req.get(k), session ?? extractSessionHeader(k => req.get(k)));
+        }
         const cache = eligibleForMedia ? monitor : undefined;
         if (!cache) delete log.nativeCache;
         const bridge = eligibleForMedia
@@ -347,7 +354,9 @@ export class ProxyServer {
         const readOnly = req.method === 'GET' || req.method === 'HEAD';
         const mediaRetry = mediaRetryHandler({ body, headers: attemptHeaders, provider: p, model: baseModel, bridge, signal });
         const retryMedia = async (status: number, error: string | Wire) => {
+          if (log.retryBlocked || hasResult(error)) return false;
           if (!await mediaRetry.retry(status, error)) return false;
+          recordRetry(log,'media',status);
           idle.touch();
           log.retryCount = (log.retryCount ?? 0) + 1;
           return true;
@@ -360,36 +369,51 @@ export class ProxyServer {
           log.upstreamTransport = 'http';
           const wire = cache?.prepare(p, body, i > 0, !bridge.hasClientVideo) ?? body;
           const attempt = retries.watchFirstByte(readOnly);
+          log.attempts = (log.attempts ?? 0) + 1;
           try {
             upstream = await adaptiveFetch(url, { method: req.method, headers: attemptHeaders, body: readOnly ? undefined : JSON.stringify(wire), signal: attempt.signal, redirect: 'error' })
               .finally(attempt.clear);
           } catch (err) {
             // An accepted POST that later drops the connection is not safe to replay.
             if (!signal.aborted && !res.headersSent && retries.available && (readOnly || isPreDeliveryNetworkError(err))) {
-              if (hasFailover) break;
+              if (hasFailover) { recordRetry(log,'failover'); break; }
               await retries.wait(); continue;
             }
             if (discovery && localNames.length && !disconnected.signal.aborted) { log.statusCode = 200; res.json(modelList(localNames)); return; }
-            throw new ApiError(502, 'UPSTREAM_ERROR', 'Unable to reach the provider.');
+            if (!readOnly && !isPreDeliveryNetworkError(err)) log.retryBlocked = 'uncertain';
+            throw new ApiError(502, 'UPSTREAM_ERROR', '无法连接上游供应商。');
           }
           idle.touch();
-          if (cache && wire !== body && !res.headersSent && await cache.rejectedResponse(upstream, idle.touch)) {
+          if (!readOnly && !upstream.ok) {
+            const evidence = await inspectRejection(upstream, idle.touch);
+            if (evidence.block) {
+              log.retryBlocked = evidence.block;
+              if (evidence.parsed) metrics.observe(evidence.parsed);
+            }
+          }
+          if (!log.retryBlocked && cache && wire !== body && !res.headersSent && await cache.rejectedResponse(upstream, idle.touch)) {
             await upstream.body?.cancel();
+            recordRetry(log,'cache',upstream.status);
             log.retryCount = (log.retryCount ?? 0) + 1;
             continue;
           }
-          if (i > 0 && !res.headersSent && rejectBackup(this.db, p, model, upstream.status)) {
+          if (!log.retryBlocked && i > 0 && !res.headersSent && rejectBackup(this.db, p, model, upstream.status)) {
             await upstream.body?.cancel();
-            if (hasFailover) break;
+            if (hasFailover) { recordRetry(log,'failover',upstream.status); break; }
             throw new ApiError(503, 'NO_HEALTHY_PROVIDER', '主供应商暂不可用，备用供应商拒绝了请求。请检查备用分组和密钥。');
           }
-          if (!res.headersSent && retryModel && body.model !== retryModel && [502, 503].includes(upstream.status)) {
+          if (!log.retryBlocked && !res.headersSent && retryModel && body.model !== retryModel && [502, 503].includes(upstream.status) && retries.fast(upstream.status)) {
             await upstream.body?.cancel(); body.model = retryModel; log.fastFallback = true; continue;
           }
-          if (!res.headersSent && retryable(upstream.status) && retries.available) {
+          if (!log.retryBlocked && !res.headersSent && retryable(upstream.status) && retries.available) {
             await upstream.body?.cancel();
-            if (hasFailover) break;
-            await retries.wait(upstream.headers.get('retry-after')); continue;
+            if (hasFailover) { recordRetry(log,'failover',upstream.status); break; }
+            await retries.wait(upstream.headers.get('retry-after'),upstream.status); continue;
+          }
+          if (!readOnly && upstream.ok && (upstream.status === 204 || /text\/html/i.test(upstream.headers.get('content-type') ?? ''))) {
+            log.retryBlocked = 'uncertain';
+            await upstream.body?.cancel();
+            throw new ApiError(502,'INVALID_RESPONSE','上游返回了空响应或网页，未收到有效的模型回复。');
           }
           if (bridge.hasClientVideo) {
             const outcome = await this.forwardClientVideoHttp({
@@ -507,7 +531,10 @@ export class ProxyServer {
             return;
           }
           if (contentType) res.setHeader('Content-Type', contentType);
-          if (isSse) res.setHeader('X-Accel-Buffering', 'no');
+          if (isSse) {
+            log.streaming = true;
+            res.setHeader('X-Accel-Buffering', 'no');
+          }
           res.flushHeaders();
           const reader = upstream.body?.getReader(); const json: Uint8Array[] = []; let size = 0;
           if (reader) try {
@@ -522,6 +549,9 @@ export class ProxyServer {
             }
           } finally { reader.releaseLock(); }
           if (isSse) metrics.finish(); else if (size && size <= 256 * 1024) try { metrics.observe(JSON.parse(Buffer.concat(json).toString('utf8'))); } catch { /* opaque upstream payload */ }
+          if (!readOnly && upstream.ok && !isSse && !size) {
+            log.statusCode = 502; log.outcome = 'failed'; log.error = '上游未返回任何数据。'; log.retryBlocked = 'uncertain';
+          }
           if (!upstream.ok) {
             let code = '';
             try {
@@ -545,10 +575,16 @@ export class ProxyServer {
     } finally {
       idle.clear();
       res.off('close', abort);
-      if (responses && !log.translatedFrom && log.statusCode >= 200 && log.statusCode < 300 &&
+      if ((responses || metrics.doneMarker) && !log.translatedFrom && log.statusCode >= 200 && log.statusCode < 300 &&
           /text\/event-stream/i.test(String(res.getHeader('content-type'))) && !metrics.terminal) {
-        log.statusCode = 502; log.outcome = 'truncated'; log.error = '上游响应流提前结束，未收到完成事件。';
+        log.statusCode = 502; log.outcome = 'truncated';
+        log.error = metrics.doneMarker && !metrics.hasOutput ? '上游只返回了结束标记，没有返回有效内容。' : '上游响应流提前结束，未收到完成事件。';
       }
+      if (log.outcome === 'truncated' || (log.attempts && log.inference &&
+          (idle.timedOut || (res.headersSent && log.statusCode === 502 && log.streaming && !metrics.terminal && !res.writableEnded)))) {
+        log.retryBlocked ??= metrics.hasOutput || metrics.inputTokens != null ? 'result' : 'uncertain';
+      }
+      release?.(metrics);
       monitor?.finish(metrics);
       if (settings.logRequests) recordInferenceLog(this.db, log, all, metrics, start);
     }

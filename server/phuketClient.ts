@@ -329,6 +329,13 @@ export class PhuketClient {
   }
   async updateKey(token: string, id: number, body: UpdatePhuketKeyRequest) { return view.keyView(await this.call(`keys/${id}`, token, 'PUT', body)); }
   async deleteKey(token: string, id: number) { await this.call(`keys/${id}`, token, 'DELETE'); }
+  async billingPage(token: string, from: string, to: string, page: number, signal: AbortSignal) {
+    // 自动对账只读，遇到需要用户确认的协议时也不代替用户操作。
+    const query = { start_date:from, end_date:to, page:String(page), page_size:'100' };
+    const value = unwrap(await this.request('usage',token,'GET',undefined,query,true,false,true,signal));
+    if (!Array.isArray(value) && !['logs','items','list','data'].some(k => Array.isArray(own(value)[k]))) throw upstreamError();
+    return { rows:view.rows(value,'logs'), total:asNumber(own(value).total) };
+  }
   async getUsage(token: string | null, provider: Provider | null, from?: string, to?: string): Promise<PhuketUsageResponse> {
     if (token) {
       const query = { ...(from ? { start_date: from } : {}), ...(to ? { end_date: to } : {}) };

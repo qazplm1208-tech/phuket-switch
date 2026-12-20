@@ -1,5 +1,6 @@
 import type { CacheDiagnostic, CacheMissReason, NativeCacheOption, ServiceTier } from '../shared/types.js';
 import { cacheOutcomes, missReasons } from '../shared/nativeCache.js';
+import { hasResult } from './inferenceGuard.js';
 import { asNumber, cacheHitRatePct, isRecord, own } from './common.js';
 
 export function streamErrorStatus(ev: Record<string, any>): number {
@@ -47,8 +48,7 @@ export function streamCacheRejection(event: Record<string, any>) {
 }
 
 export function hasInferenceResult(value: unknown) {
-  return isRecord(value) && [value, value.error].some(v => isRecord(v) &&
-    (v.usage != null || v.output != null || v.response != null || v.output_text != null || v.delta != null));
+  return hasResult(value) || (isRecord(value) && (value.response != null || value.error?.response != null));
 }
 
 // 只接收已知枚举和数字，不把上游自由文本、响应标识或请求体写入代理日志。
@@ -84,6 +84,8 @@ export class StreamMetrics {
   private cacheReadInput = 0; private cacheCreationInput = 0;
   get cacheHitRatePct() { return this.cachedTokens !== null && this.inputTokens !== null ? cacheHitRatePct(this.cachedTokens, this.inputTokens) : null; }
   text = ''; failed = false;
+  hasOutput = false;
+  doneMarker = false;
   actualServiceTier?: ServiceTier;
   responseId?: string;
   diagnostic?: CacheDiagnostic;
@@ -96,6 +98,7 @@ export class StreamMetrics {
   private time() { return Math.round(performance.now() - this.start); }
   private token(value: unknown) {
     if (typeof value !== 'string' || !value) return;
+    this.hasOutput = true;
     this.firstTokenMs ??= this.time();
     if (this.text.length < this.textLimit) this.text += value.slice(0, this.textLimit - this.text.length);
   }
@@ -116,6 +119,9 @@ export class StreamMetrics {
   }
   observe(value: unknown, event = '') {
     const v = own(value), type = v.type || event, response = own(v.response ?? v.message);
+    const items = response.output ?? v.output;
+    if ((Array.isArray(items) && items.length) || type === 'response.output_item.done' ||
+      v.choices?.[0]?.delta?.tool_calls?.length || v.choices?.[0]?.message?.tool_calls?.length) this.hasOutput = true;
     if (!type || type === 'response.completed' || v.status === 'completed') {
       const data = isRecord(v.response) ? response : v;
       this.diagnostic = parseCacheDiagnostic(data.prompt_cache_diagnostics) ?? this.diagnostic;
@@ -159,7 +165,11 @@ export class StreamMetrics {
     if (!this.line) {
       if (this.data.length && !this.discard) {
         const data = this.data.join('\n');
-        if (data.trim() === '[DONE]') this.terminal ??= 'completed';
+        if (data.trim() === '[DONE]') {
+          // 空流和只有 response.created 的流无法证明生成成功。兼容有真实文本或工具调用的旧式流。
+          this.doneMarker = true;
+          if (this.hasOutput) this.terminal ??= 'completed';
+        }
         else try { const obj: unknown = JSON.parse(data); if (isRecord(obj)) this.observe(obj, this.event); } catch { /* heartbeat / [DONE] */ }
       }
       if (this.discard) {

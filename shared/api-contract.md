@@ -141,6 +141,7 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 | `POST /api/proxy/stop` | `NoBody` | 200 | `ProxyStatus` |
 | `POST /api/proxy/takeover` | `ProxyTakeoverRequest` | 200 | `ProxyTakeoverResult` |
 | `GET /api/proxy/logs` | `ProxyLogsQuery` | 200 | `ProxyLogsPage` |
+| `GET /api/proxy/billing` | `NoBody` | 200 | `ProxyBilling` |
 | `DELETE /api/proxy/logs` | `NoBody` | 204 | `NoBody` |
 | `POST /api/lab/speed-compare` | `SpeedCompareRequest` | 200 | `SpeedCompareResult` |
 | `GET /api/diagnostics/workbench-models` | `WorkbenchModelsQuery` | 200 | `WorkbenchModelOption[]` |

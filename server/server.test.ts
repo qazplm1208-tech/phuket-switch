@@ -1962,7 +1962,7 @@ test('proxy attaches PhuketAI identity to native and translated Responses withou
   await api('routes', 'PUT', { rules: [routed('claude', 'alias', phuket.id, model)] });
   await proxyPort(); const { baseUrl } = await api('proxy/start', 'POST');
   let failFirst = false;
-  const calls = captureInferencePosts(t, url => json({ output_text: 'OK' }, failFirst && url.hostname === 'ai.pukitcore.com' ? 503 : 200));
+  const calls = captureInferencePosts(t, url => failFirst && url.hostname === 'ai.pukitcore.com' ? json({ error: { code:'unavailable' } },503) : json({ output_text:'OK' }));
   const post = async (path: string, body: object, headers: Record<string, string>) => {
     const res = await fetch(baseUrl + path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
     assert.equal(res.status, 200); await res.text(); return calls.at(-1)!;
@@ -3292,3 +3292,58 @@ test('POST /api/providers/refresh-models handles offline errors gracefully and r
   assert.ok(!serialized.includes(sessionTok));
 });
 
+test('对账接口仅查当前用户账单，分页匹配、不返回私有字段，切号后立即隔离',async()=>{
+  const log = {id:'local-request',createdAt:'2026-12-19T08:00:00.000Z',protocol:'openai-responses' as const,appType:'codex' as const,
+    providerId:'test',phuketGroupId:37,model:'gpt-test',effectiveModel:'gpt-test',statusCode:200,
+    latencyMs:1200,failoverCount:0,inputTokens:1000,cachedTokens:900,outputTokens:55};
+  runtime.db.addLog(log,38);
+  let n=0;
+  upstream = (url,init)=>{
+    n++;
+    assert.equal(url.pathname,'/api/v1/usage'); assert.equal(init.method,'GET');
+    assert.equal(url.searchParams.get('page'),String(n));assert.equal(url.searchParams.get('page_size'),'100');
+    assert.ok(url.searchParams.get('start_date'));assert.ok(url.searchParams.get('end_date'));
+    return json({code:0,data:{total:2,items:[{id:n,group_id:37,model:n===2?'gpt-test':'other',
+      created_at:log.createdAt,cache_read_tokens:900,input_tokens:100,output_tokens:55,actual_cost:0.0045,service_tier:'default',
+      api_key_id:123456789,api_key:{key:rawKey},secret:'不要返回'}]}});
+  };
+  await api('proxy/billing','GET',undefined,401);assert.equal(n,0);
+  runtime.db.setState('phuketSession',{token:'fake-test-only',account:sessionAccount()});
+  const result = await api('proxy/billing');
+  assert.equal(n,2);
+  assert.deepEqual(result.items,[{logId:log.id,actualCost:0.0045,billedTier:'default'}]);
+  assert.doesNotMatch(JSON.stringify(result),/api_key|不要返回|private-provider|123456789|fake-test/);
+  assert.doesNotMatch(JSON.stringify(await api('proxy/logs')),/_billingOwner/);
+  runtime.db.setState('phuketSession',{token:'another-test',account:{...sessionAccount(),id:99}});
+  assert.deepEqual((await api('proxy/billing')).items,[]);
+  assert.equal(n,2);
+});
+
+test('账单在读取中途切换账户时废弃旧结果。接口不可用时本地日志不受影响',async()=>{
+  const log = {id:'inflight',createdAt:'2026-12-19T16:00:01.000Z',protocol:'openai-responses' as const,appType:'codex' as const,
+    providerId:'provider',phuketGroupId:12,model:'test',effectiveModel:'test',statusCode:200,
+    latencyMs:100,failoverCount:0,inputTokens:1,outputTokens:1};
+  runtime.db.addLog(log,38);
+  const user = {token:'fixture-user',account:sessionAccount()};
+  runtime.db.setState('phuketSession',user);
+  let called = 0;
+  upstream = (url,init)=>{
+    called++;
+    assert.equal(init.method,'GET');assert.equal(url.pathname,'/api/v1/usage');
+    assert.equal(url.searchParams.get('start_date'),'2026-12-19');
+    assert.equal(url.searchParams.get('end_date'),'2026-12-20');
+    runtime.db.setState('phuketSession',{...user,token:'changed',account:{...user.account,id:888}});
+    return json({code:0,data:{items:[{id:1,group_id:12,model:'test',input_tokens:1,output_tokens:1,actual_cost:12,created_at:log.createdAt}]}});
+  };
+  const res = await api('proxy/billing','GET',undefined,409);
+  assert.equal(res.error.code,'ACCOUNT_CHANGED');
+  runtime.db.setState('phuketSession',user);
+  upstream = (url,init)=>{
+    called++;
+    assert.equal(url.pathname,'/api/v1/usage'); assert.equal(init.method,'GET');
+    return json({message:'private-raw-content'},423);
+  };
+  const failure = await api('proxy/billing','GET',undefined,502);
+  assert.doesNotMatch(JSON.stringify(failure),/private-raw-content/);assert.equal(called,2);
+  assert.equal((await api('proxy/logs')).items[0].id,log.id);
+});
