@@ -1,8 +1,12 @@
 # Phuket Switch
 
-**v1.5.7 · Windows x64 / macOS arm64（Apple Silicon）与 x64（Intel）**　[下载正式版](https://github.com/qazplm1208-tech/phuket-switch/releases/latest) · [更新日志](CHANGELOG.md) · [本地 API](shared/api-contract.md)
+**v1.5.8 · Windows x64 / macOS arm64（Apple Silicon）与 x64（Intel）**　[下载正式版](https://github.com/qazplm1208-tech/phuket-switch/releases/latest) · [更新日志](CHANGELOG.md) · [本地 API](shared/api-contract.md)
 
 Phuket Switch 是面向 [PhuketAI](https://ai.pukitcore.com) 的 Windows 和 macOS 桌面工作台。在本机管理供应商、切换客户端、接管代理、检查分组额度与渠道状态；也可为不同工具配置自己的兼容端点。
+
+## 1.5.8 DNS 预选与连接预热
+
+启动时会为直连和已有代理分别比较入口，提前建立可复用的连接。在「本地代理 → 代理与接管 → 网络优化」展开「DNS 对比」即可查看选中原因。功能默认开启，可随时关闭。[查看适用范围和缓存规则](#dns-预选与连接预热)
 
 ## 1.5.7 重复请求保护、会话对账与通道健康度
 
@@ -52,9 +56,9 @@ OpenAI Responses 新配置默认使用 HTTP 流式连接。在「本地代理 �
 
 需要本机安装支持 [App Server 登录与额度查询](https://learn.chatgpt.com/docs/app-server) 的 Codex 桌面端或 CLI。切换功能面向默认目录下的[文件凭据](https://learn.chatgpt.com/docs/auth)。独立 `CODEX_HOME`、系统钥匙串、原生多账号存储或自定义官方服务地址不会被覆盖。
 
-## 1.5.3 网络优化
+## 网络优化
 
-打开「本地代理 → 代理与接管」或「扩展与设置 → 偏好设置」，在「网络优化」点击「一键诊断」。报告可直接复制。启动自动诊断不发送用户密钥、对话内容或推理请求，只访问当前服务的模型列表和首页。系统代理自身要求的认证只会发给已配置代理。
+打开「本地代理 → 代理与接管」或「扩展与设置 → 偏好设置」，在「网络优化」点击「一键诊断」。报告可直接复制。启动时会检查当前服务的模型列表和首页，不发送模型密钥、对话内容或推理请求。系统代理自身要求的认证只会发给已配置代理。
 
 | 策略 | 说明 |
 | --- | --- |
@@ -65,7 +69,14 @@ OpenAI Responses 新配置默认使用 HTTP 流式连接。在「本地代理 �
 
 - 仅影响本程序发往当前 PhuketAI 服务源的请求。第三方供应商、更新下载器、系统代理、DNS 与 Hosts 不变。显式环境代理优先，命中强制代理策略时不检测直连。
 - API 返回 401 表示登录前已到达鉴权入口，不能证明模型可用。首页用 HEAD 检查，不测试登录、静态资源、生成速度或账单。代理隧道耗时可能包含代理侧的 DNS 和目标建连，无法单独拆出。
-- DNS 只调用系统解析器，不向公共 DNS 额外查询。CDN 多地址、虚拟网卡和 Fake-IP 均为观察信息。对比异常时先查看哪个阶段耗时高，再决定是否改变本客户端策略。
+### DNS 预选与连接预热
+
+默认开启，可在「网络优化」关闭。启动时后台比较入口，预选未完成时，业务请求走原线路。关闭后清除优选缓存，保留原有出口设置和基础诊断。
+
+- **直连**会比较原有解析、[阿里 DNS](https://alidns.com/)、[腾讯 DNSPod](https://cloud.tencent.com/document/product/302/110744)、[Cloudflare](https://developers.cloudflare.com/1.1.1.1/ip-addresses/) 和 [Google](https://developers.google.com/speed/public-dns/docs/using)。额外查询仅限 `ai.pukitcore.com`。发现 Fake-IP、内网地址或隧道迹象时，跳过系统直连预选。物理网卡直连使用所选网卡解析和建连。
+- **已有代理**会比较原有隧道与经同一代理访问的 [Cloudflare 加密 DNS](https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/make-api-requests/dns-json/) 和 [Google 加密 DNS](https://developers.google.com/speed/public-dns/docs/doh/json)。强制代理只预热原有隧道，保留代理的解析规则，不尝试直连。
+- 展开「DNS 对比」查看解析、API 首次响应与合计耗时。相同地址合并测量，优先选合计耗时较低且复测通过的入口。跳数只供参考，`≤` 表示上限，目标未回复或无法观察代理内部路径时显示“未知”。
+- 优选结果仅存在本机内存，最多保留 120 秒，并遵循更短的已知 DNS 有效期。直连和代理各自缓存。网络环境改变、出口切换或建连失败会使对应结果失效。新连接保留原域名和 TLS 校验，已有流式请求不会为换入口重发。
 
 ## 1.5.2 升级说明
 
@@ -80,10 +91,10 @@ OpenAI Responses 新配置默认使用 HTTP 流式连接。在「本地代理 �
 
 | 发行包 | 首次使用 | 之后怎样更新 |
 | --- | --- | --- |
-| `Phuket.Switch.Setup.1.5.7.exe`（NSIS 安装版） | 运行安装向导，选择目录，使用开始菜单或桌面快捷方式启动 | 默认在后台下载并校验更新，正常退出应用时静默安装。也可在「偏好设置 → 软件更新」确认立即重启安装，或关闭「后台静默更新」改为手动下载和安装。 |
-| `Phuket.Switch.1.5.7.exe`（便携版） | 将单文件放到可写目录，直接运行，无需安装 | 同一面板会显示新版说明和下载入口。下载后退出旧程序，再手动替换；不会自动覆盖运行中的文件。 |
-| `Phuket.Switch.1.5.7-arm64.dmg` / `Phuket.Switch.1.5.7-x64.dmg`（macOS） | Apple Silicon 选 `arm64`，Intel 选 `x64`。打开磁盘映像，将 Phuket Switch 拖到「应用程序」。 | 「软件更新」会在浏览器中打开对应架构的新版下载；退出旧版后手动替换应用。 |
-| `Phuket.Switch.1.5.7-arm64.zip` / `Phuket.Switch.1.5.7-x64.zip`（macOS） | 选择同架构的 ZIP，解压后把 `.app` 移到「应用程序」。 | 与 DMG 相同，不会在后台安装。 |
+| `Phuket.Switch.Setup.1.5.8.exe`（NSIS 安装版） | 运行安装向导，选择目录，使用开始菜单或桌面快捷方式启动 | 默认在后台下载并校验更新，正常退出应用时静默安装。也可在「偏好设置 → 软件更新」确认立即重启安装，或关闭「后台静默更新」改为手动下载和安装。 |
+| `Phuket.Switch.1.5.8.exe`（便携版） | 将单文件放到可写目录，直接运行，无需安装 | 同一面板会显示新版说明和下载入口。下载后退出旧程序，再手动替换；不会自动覆盖运行中的文件。 |
+| `Phuket.Switch.1.5.8-arm64.dmg` / `Phuket.Switch.1.5.8-x64.dmg`（macOS） | Apple Silicon 选 `arm64`，Intel 选 `x64`。打开磁盘映像，将 Phuket Switch 拖到「应用程序」。 | 「软件更新」会在浏览器中打开对应架构的新版下载；退出旧版后手动替换应用。 |
+| `Phuket.Switch.1.5.8-arm64.zip` / `Phuket.Switch.1.5.8-x64.zip`（macOS） | 选择同架构的 ZIP，解压后把 `.app` 移到「应用程序」。 | 与 DMG 相同，不会在后台安装。 |
 
 macOS 应用包包含完整的 ad-hoc 签名，但未做 Developer ID 签名或公证。若从浏览器下载后因隔离标记无法打开，先核实应用来自上述官方 Release，再运行 `xattr -cr "/Applications/Phuket Switch.app"` 并重新打开即可。无需自行重签名或关闭系统 Gatekeeper。
 
@@ -161,4 +172,4 @@ npm.cmd run build
 
 本地打包请在对应系统上运行 `npm run dist:win` 或 `npm run dist:mac`（均为 `--publish never`，无需 `GH_TOKEN`）。Windows 的 `release/` 下应有两个 `.exe`、安装包的 `.blockmap` 和 `latest.yml`；macOS 会生成 `arm64` 和 `x64` 各一份 DMG 与 ZIP。`win-unpacked/resources/app-update.yml` 是内嵌更新源配置，不单独上传。完成测试并退出应用后，可删除临时测试目录；上述 macOS 终端退出时会自动清理。
 
-维护者发版时同步 `package.json`、锁文件、`shared/constants.ts` 中的版本与变更记录，验证后推送对应的稳定标签（如 `v1.5.7`）。[发布工作流](.github/workflows/release.yml) 在 Windows 和 macOS 分别检查标签、运行测试并打包；Windows 和 macOS 独立上传产物到同一个 GitHub Release。也可对已有标签手动运行。不要把发布令牌写入应用或配置文件。
+维护者发版时同步 `package.json`、锁文件、`shared/constants.ts` 中的版本与变更记录，验证后推送对应的稳定标签（如 `v1.5.8`）。[发布工作流](.github/workflows/release.yml) 在 Windows 和 macOS 分别检查标签、运行测试并打包；Windows 和 macOS 独立上传产物到同一个 GitHub Release。也可对已有标签手动运行。不要把发布令牌写入应用或配置文件。

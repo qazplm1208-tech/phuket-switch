@@ -113,7 +113,7 @@ function useStudioState() {
     void api.startupNetworkCheck().then(result => {
       if (startupRequest.current === id) setStartupNetwork(result);
     }).catch(() => {});
-  }, 15_000, !startupNetworkRunning && (path === '/proxy' || (path === '/extensions' && tab === 'preferences')));
+  }, startupNetwork?.routing.directPath?.measuringHops ? 2000 : 15_000, !startupNetworkRunning && (path === '/proxy' || (path === '/extensions' && tab === 'preferences')));
   const sessionBase = auth.data ?? overview.data?.phuket ?? null;
   const identity = `${epoch}:${sessionBase?.authenticated ? (sessionBase.account?.id ?? 'account') : 'guest'}`;
   const account = useResource(sessionBase?.authenticated ? 'account:' + identity : null, api.account);

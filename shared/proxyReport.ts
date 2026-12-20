@@ -1,4 +1,5 @@
 import type { ProxyRequestLog, ProxyStatus, StartupNetworkCheckResult, StartupNetworkProbeOutcome } from './types.js';
+import { preferenceReport } from './directDns.js';
 import { blockedLabel, cancelled, outcomeName, retryLabel, success, tierTrace } from './proxyInsights.js';
 
 const clients = {codex:'Codex',claude:'Claude Code','claude-desktop':'Claude 桌面端',
@@ -61,6 +62,7 @@ export function diagnosticReport(logs: ProxyRequestLog[], network?: StartupNetwo
       (route?.proxyRequired ? '，强制代理' : '') + '。应用直连可能仍经过系统隧道。');
     lines.push('', '完成时间 ' + stamp(network.finishedAt) + '，DNS ' + text(dnsKinds,network.dns?.kind,'未测') +
       (network.dns?.tunnelHint ? '，存在隧道迹象' : ''),'',...probe('应用直连',network.direct),...probe('已有代理',network.proxy));
+    lines.push(...[...preferenceReport(route?.directPath),...preferenceReport(route?.proxyPath)].map(line=>'- '+line));
   } else lines.push('尚未取得网络检测结果。');
   lines.push('','入口可达不代表模型推理成功。导出期间没有执行新测试。','','## 请求记录','',
     '| 时间 | 客户端与通道 | 会话 / 模型 | 连接 | 档位 | 结果 | 发送次数 | 重试与回退 | 总耗时 / 首字（ms） |',

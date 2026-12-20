@@ -16,7 +16,7 @@ const chapters = [
   { name: 'Codex 官方账号与额度', icon: UsersRound, path: '/usage', tab: 'codex', destination: '用量 / Codex 官方',
     body: '桌面端自动识别本机 Codex 登录。点「添加账号」在浏览器登录备用账号。刷新额度可查看剩余比例和重置时间。确认切换后，等当前任务结束，再完全退出并重启 Codex。要恢复原线路，在「供应商」选择 Codex 并点「切到供应商」。' },
   { name: '本地代理与极速加速', icon: Gauge, path: '/proxy', tab: '', destination: '本地代理',
-    body: '在「网络优化」可一键诊断，确认允许的出口后即可自动择优。在本地代理设置中授权媒体目录后，才能从本机路径读取音视频。「请求日志」分别显示客户端、实际发送和上游返回的档位，可导出脱敏故障报告。在「极速模式」配置 Fast 或绑定 UltraFast 专属通道，在「跨协议路由」按模型选择上游。右键托盘图标也能快速切换代理与速度。' },
+    body: '启动时会为官方服务后台预选 DNS 并预热连接，在「网络优化」展开「DNS 对比」查看结果。确认允许的出口后即可自动择优。在本地代理设置中授权媒体目录后，才能从本机路径读取音视频。「请求日志」分别显示客户端、实际发送和上游返回的档位，可导出脱敏故障报告。在「极速模式」配置 Fast 或绑定 UltraFast 专属通道，在「跨协议路由」按模型选择上游。右键托盘图标也能快速切换代理与速度。' },
   { name: '直链下载、用量与监控', icon: Download, path: '/extensions', tab: 'direct-download', destination: '扩展与设置 / AI 直连下载',
     body: '在「AI 直连下载」选择物理网卡，为客户端配置多线程 HTTP(S) 下载与 BT 种子 / 磁力直链下载。登录后在「用量 → 本地代理」按会话查看实扣、缓存费用与计费档位。无法唯一核对的账单不计入合计。「通道监控」按分组统计成功率、首字延迟、断流率和缓存读取率。自动更新可在偏好设置中管理。' },
 ] as const satisfies ReadonlyArray<{ name: string; icon: typeof BookOpen; path: PagePath; tab: string; destination: string; body: string }>;
@@ -42,7 +42,7 @@ export default function TutorialModal({ mode, version, close }: { mode: Tutorial
   return <Modal className="tutorial-modal" focusDialog eyebrow={`工作台指南  /  v${version}`} title={title} close={() => void finish()} busy={saving}
     footer={<Btn kind="primary" icon={Check} busy={saving} onClick={() => void finish()}>{mode === 'welcome' ? '开始使用' : '我知道了'}</Btn>}>
     {mode === 'update' && <div className="guide-highlight"><Sparkles size={19} /><div><b>v{version} 新版亮点</b>
-      <p>请求出现输出或用量后，代理会停止自动重发。遇到 409 重复请求提示时，请先查看「用量 → 本地代理」核对实扣。临时改走 HTTP 后，体检会单独提示 WS 是否已恢复。遇到问题可在「本地代理 → 请求日志」导出脱敏报告。</p></div></div>}
+      <p>新增「DNS 预选与连接预热」，默认开启。启动时会为直连和已有代理分别比较入口，预选期间照常发送请求。额外查询仅涉及官方服务域名，不修改系统 DNS。在「本地代理 → 网络优化」展开「DNS 对比」查看结果，也可以关闭预选。</p></div></div>}
     <ol className="guide-chapters">{chapters.map((c, i) => <li key={c.path + c.tab}>
       <button type="button" className="chapter-button" aria-expanded={i === chapter} aria-controls={`${id}-${i}`} disabled={saving} onClick={() => setChapter(i)}>
         <span className="chapter-number">0{i + 1}</span><c.icon size={17} /><b>{c.name}</b><ChevronDown size={15} />

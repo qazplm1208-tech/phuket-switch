@@ -726,12 +726,44 @@ export type ServiceRouteMode = typeof serviceRouteModes[number];
 export type ServiceRoute = 'direct' | 'proxy';
 export interface NetworkRouteConfig {
   mode: ServiceRouteMode;
+  /** 仅对官方服务预选 DNS 并复用验证连接，旧配置默认开启。 */
+  preselect?: boolean;
   /** 用户明确允许的候选，仅绑定已发现的代理，不接收自定义地址。 */
   allowDirect: boolean;
   allowProxy: boolean;
   proxyId: string | null;
 }
+/** 只返回匿名编号、阶段和耗时，不暴露解析器、入口地址或网卡资料。 */
+export interface DirectDnsComparison {
+  resolver: number;
+  dnsMs: number | null;
+  result: 'ok' | 'unavailable' | 'unsafe' | 'timeout';
+  entries: number[];
+}
+export interface DirectEndpointTiming {
+  id: number;
+  family: 4 | 6 | null;
+  latencyMs: number | null;
+  hops: number | null;
+  upperBound?: number;
+  cutoff?: boolean;
+  ok: boolean;
+}
+export interface DirectPathStatus {
+  state: 'checking' | 'ready' | 'expired' | 'skipped' | 'failed';
+  route: 'system' | 'physical' | 'proxy';
+  reason?: 'policy' | 'tunnel' | 'dns' | 'no_candidate' | 'changed' | 'failure' | 'unsupported';
+  winner?: number;
+  selectedResolver?: number;
+  expiresAt?: string;
+  reused?: boolean;
+  measuringHops?: boolean;
+  resolvers: DirectDnsComparison[];
+  endpoints: DirectEndpointTiming[];
+}
 export interface NetworkRouteState {
+  directPath?: DirectPathStatus;
+  proxyPath?: DirectPathStatus;
   config: NetworkRouteConfig;
   active: ServiceRoute | 'inherit' | 'blocked';
   reason: string;

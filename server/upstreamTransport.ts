@@ -82,11 +82,22 @@ export function isLoopbackUrl(url: URL) {
   return host === 'localhost' || host.endsWith('.localhost') || (isIP(host) === 4 && host.startsWith('127.')) || host === '::1' || /^::ffff:7f[\da-f]{2}:/.test(host);
 }
 export const connectAuthority = (url: URL) => `${url.hostname}:${portOf(url)}`;
+// 只在指定服务同源且出口类型一致时使用。物理网卡桥返回的是短期选择标记。
+export type DirectEndpoint = { kind:'skip-proxy'; address:string } | { kind:'bridge'; handle:string }
+  | { kind:'configured-proxy'; address?:string };
+export interface DirectPreference {
+  origin:string;
+  endpoint:DirectEndpoint;
+  pool:RoutePool;
+  probing:boolean;
+  valid:()=>boolean;
+  discard:()=>void;
+}
 export type DirectPolicy = (
   | { kind: 'skip-proxy' }
   | { kind: 'bridge'; proxyUrl: URL; authorityGrant?: string }
   | { kind: 'configured-proxy'; proxyUrl: URL; authorityGrant?: never }
-) & { onUnavailable?: () => void };
+) & { onUnavailable?: () => void; preference?:DirectPreference; inherited?:boolean };
 export type PolicyResolver = (url: URL, signal?: AbortSignal) => Promise<DirectPolicy | undefined>;
 const resolvers = new Set<PolicyResolver>();
 const fallbackPool = new RoutePool();
@@ -161,11 +172,57 @@ export function isPreDeliveryNetworkError(error: unknown): boolean {
   }
   return confirmed(error);
 }
-function tunnel(target: URL, proxy: URL, signal: AbortSignal, authorityGrant?: string, publicOnlyBridge = false, clock?: ProbeClock) {
+function localBridge(proxy:URL,grant?:string) {
+  return !!grant && proxy.protocol==='http:' && proxy.hostname==='127.0.0.1' && proxy.username==='bridge';
+}
+
+// 只有本机的已授权直连桥能处理预选。额外的控制头只发给该桥，绝不发给配置代理或服务站点。
+async function bridgeControl(target:URL, policy:DirectPolicy, request:{resolver:number}|{handle:string}, signal:AbortSignal) {
+  if (policy.kind!=='bridge' || !localBridge(policy.proxyUrl,policy.authorityGrant)) throw new Error('物理直连桥不可用。');
+  const proxy=policy.proxyUrl;
+  const body=await new Promise<Buffer>((resolve,reject)=>{
+    const req=http.request({hostname:proxy.hostname,port:proxy.port,path:'/',method:'OPTIONS',signal,agent:false,
+      headers:{host:connectAuthority(target),'x-phuket-direct-target':policy.authorityGrant!,
+        ...('resolver' in request ? {'x-phuket-dns-option':String(request.resolver)} : {'x-phuket-direct-choice':request.handle}),
+        'proxy-authorization':'Basic '+Buffer.from('bridge:'+decodeURIComponent(proxy.password)).toString('base64')}},
+      res=>{
+        const pieces:Buffer[]=[];
+        let size=0;
+        res.on('error',reject);
+        res.on('data',(chunk:Buffer)=>{
+          if ((size+=chunk.length)>8192) { res.destroy(new Error('直连桥结果过大。')); return; }
+          pieces.push(chunk);
+        });
+        res.once('end',()=>res.statusCode===200 ? resolve(Buffer.concat(pieces)) : reject(new Error('直连桥未提供候选入口。')));
+      });
+    req.on('error',reject);req.end();
+  });
+  const data:unknown=JSON.parse(body.toString('utf8'));
+  if (!isRecord(data)) throw new Error('直连桥结果无效。');
+  return data;
+}
+export async function bridgeHops(target:URL,policy:DirectPolicy,handle:string,signal:AbortSignal):Promise<{hops:number|null;upperBound?:number}> {
+  const result=await bridgeControl(target,policy,{handle},AbortSignal.any([signal,AbortSignal.timeout(13_000)]));
+  const valid=(n:unknown):n is number=>typeof n==='number' && Number.isInteger(n) && n>0 && n<=30;
+  if (valid(result.hops)) return {hops:result.hops};
+  return valid(result.upperBound)?{hops:null,upperBound:result.upperBound}:{hops:null};
+}
+export async function bridgeCandidates(target:URL, policy:DirectPolicy, resolver:number, signal:AbortSignal) {
+  const data=await bridgeControl(target,policy,{resolver},signal);
+  if (!Array.isArray(data.entries)) throw new Error('直连桥结果无效。');
+  return {unsafe:data.unsafe===true, entries:data.entries.slice(0,12).flatMap(row=>{
+    if (!isRecord(row) || typeof row.handle!=='string' || !/^[0-9a-f]{64}$/.test(row.handle) ||
+        ![4,6].includes(row.family) || !Number.isFinite(row.ttl) || row.ttl<=0) return [];
+    return [{endpoint:{kind:'bridge' as const,handle:row.handle}, family:row.family as 4|6, ttl:row.ttl as number}];
+  })};
+}
+
+function tunnel(target: URL, proxy: URL, signal: AbortSignal, authorityGrant?: string, publicOnlyBridge = false, clock?: ProbeClock, handle?:string) {
   return new Promise<Socket>((resolve, reject) => {
     const authority = connectAuthority(target);
     const headers: Record<string, string> = { host: authority };
     if (publicOnlyBridge) headers['x-phuket-public-only'] = '1';
+    if (handle && localBridge(proxy,authorityGrant)) headers['x-phuket-direct-choice'] = handle;
     if (authorityGrant) headers['x-phuket-direct-target'] = authorityGrant;
     if (proxy.username || proxy.password) headers['proxy-authorization'] = 'Basic ' + Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString('base64');
     const connect = (proxy.protocol === 'https:' ? https : http).request({ hostname: unbracket(proxy.hostname), port: portOf(proxy), method: 'CONNECT', path: authority, headers, signal, agent: false });
@@ -223,6 +280,17 @@ export function requestPolicy(url: URL, signal: AbortSignal, resolver = [...reso
   signal.throwIfAborted();
   return !isLoopbackUrl(url) ? resolver?.(url, signal) : undefined;
 }
+function preference(url:URL, policy?:DirectPolicy) {
+  const pick=policy?.preference;
+  if (!pick || pick.origin!==url.origin || policy?.kind!==pick.endpoint.kind || !pick.valid()) return;
+  if (policy.kind==='bridge' && !localBridge(policy.proxyUrl,policy.authorityGrant)) return;
+  if (policy.inherited && (policy.kind==='configured-proxy'
+    ? !inheritsProxy(url,policy.proxyUrl) : !noProxy(url) && nativeEnvProxy(url))) return;
+  return pick;
+}
+export function inheritsProxy(url:URL,proxy:URL) {
+  return !noProxy(url) && nativeEnvProxy(url)?.href===proxy.href;
+}
 function validateHttpUrl(url: URL) {
   if (!/^https?:$/.test(url.protocol) || url.username || url.password) throw new ApiError(502, 'UPSTREAM_URL', '上游服务地址无效。');
 }
@@ -235,9 +303,11 @@ export async function dialUpstreamSocket(input: URL, signal: AbortSignal, policy
   if (url.protocol === 'wss:') url.protocol = 'https:';
   validateHttpUrl(url);
   const secure = url.protocol === 'https:';
-  const policy = await requestPolicy(url, signal, policyForRequest);
+  let policy = await requestPolicy(url, signal, policyForRequest);
+  const preferred=preference(url,policy);
+  if (policy?.inherited && !preferred) policy=undefined;
   async function dial(proxy?: URL | null, grant?: string) {
-    return { socket: await openOriginSocket(url, url, signal, proxy, grant), secure };
+    return { socket: await openSelectedSocket(url, url, signal, proxy, grant, false, undefined, preferred), secure };
   }
   // Explicit physical/skip-proxy policies are fail-closed, just as for adaptiveFetch.
   if (policy) {
@@ -268,15 +338,40 @@ function observeConnect(socket: Socket, host: string, clock: ProbeClock) {
   socket.once('lookup', err => { if (!err) clock.next('connect'); });
 }
 
-async function openOriginSocket(url: URL, target: URL, signal: AbortSignal, proxy?: URL | null, grant?: string, publicOnly = false, clock?: ProbeClock) {
+async function openSelectedSocket(url:URL,target:URL,signal:AbortSignal,proxy?:URL|null,grant?:string,
+  publicOnly=false,clock?:ProbeClock,selected?:DirectPreference) {
+  if (!selected || !selected.valid()) return openOriginSocket(url,target,signal,proxy,grant,publicOnly,clock);
+  const started=performance.now();
+  const originalTunnel=selected.endpoint.kind==='configured-proxy' && !selected.endpoint.address;
+  try {
+    return await openOriginSocket(url,target,signal,proxy,grant,publicOnly,clock,selected.endpoint,
+      selected.probing || originalTunnel ? 12_000 : 4000);
+  } catch (e) {
+    // 只有尚未写出任何业务数据的建连失败才回到原域名，仍遵守同一出口和原来的总建连时限。
+    if (selected.probing || signal.aborted) throw e;
+    selected.discard();
+    if (originalTunnel) throw e;
+    const remaining=Math.floor(12_000-(performance.now()-started));
+    if (remaining<=0) throw e;
+    return openOriginSocket(url,target,signal,proxy,grant,publicOnly,clock,undefined,remaining);
+  }
+}
+
+async function openOriginSocket(url: URL, target: URL, signal: AbortSignal, proxy?: URL | null, grant?: string, publicOnly = false, clock?: ProbeClock, endpoint?:DirectEndpoint, timeout=12_000) {
   // 拨号与 TLS 单独限时，握手后解除计时，流式读取仍按代理的空闲超时处理。
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
   deadline.throwIfAborted();
   let socket: Socket | undefined;
   try {
-    if (proxy) socket = await tunnel(target, proxy, deadline, grant, publicOnly, clock);
-    else {
-      const host = unbracket(target.hostname);
+    if (proxy) {
+      let via=target;
+      if (endpoint?.kind==='configured-proxy' && endpoint.address) {
+        via=new URL(target);
+        via.hostname=isIP(endpoint.address)===6?'['+endpoint.address+']':endpoint.address;
+      }
+      socket=await tunnel(via,proxy,deadline,grant,publicOnly,clock,endpoint?.kind==='bridge'?endpoint.handle:undefined);
+    } else {
+      const host = endpoint?.kind==='skip-proxy' ? endpoint.address : unbracket(target.hostname);
       socket = createConnection({ host, port: Number(portOf(target)) });
       if (clock) observeConnect(socket, host, clock);
       await once(socket, 'connect', { signal: deadline });
@@ -297,7 +392,7 @@ async function openOriginSocket(url: URL, target: URL, signal: AbortSignal, prox
   }
 }
 
-async function nodeRequest(url: URL, init: RequestInit, signal: AbortSignal, proxy?: URL | null, authorityGrant?: string, dial?: DialRoute, pool = currentPool(), clock?: ProbeClock): Promise<Response> {
+async function nodeRequest(url: URL, init: RequestInit, signal: AbortSignal, proxy?: URL | null, authorityGrant?: string, dial?: DialRoute, pool = currentPool(), clock?: ProbeClock, selected?:DirectPreference): Promise<Response> {
   signal.throwIfAborted();
   const secure = url.protocol === 'https:', headers = new Headers(init.headers);
   headers.delete('proxy-authorization'); headers.set('accept-encoding', 'identity');
@@ -312,11 +407,13 @@ async function nodeRequest(url: URL, init: RequestInit, signal: AbortSignal, pro
   const target = dial?.target ?? url;
   if (target !== url) headers.set('host', url.host);
   signal.throwIfAborted();
+  if (selected && (dial || !selected.valid())) selected=undefined;
+  if (selected) pool=selected.pool;
   const key = routeKey(url, proxy, authorityGrant, dial?.target, !!dial?.publicOnlyBridge);
   const options: RouteRequest = {
     method: init.method, headers: Object.fromEntries(headers), signal,
     agent: pool.get(key, secure),
-    [openRoute]: () => openOriginSocket(url, target, signal, proxy, authorityGrant, dial?.publicOnlyBridge, clock),
+    [openRoute]: () => openSelectedSocket(url, target, signal, proxy, authorityGrant, dial?.publicOnlyBridge, clock,selected),
   };
   return new Promise<Response>((resolve, reject) => {
     const req = (secure ? https : http).request(url, options, res => {
@@ -338,9 +435,29 @@ async function nodeRequest(url: URL, init: RequestInit, signal: AbortSignal, pro
         clock.phase = 'response';
       }
     });
-    req.once('error', reject);
+    req.once('error', err=>{
+      if (!signal.aborted && selected && !selected.probing) selected.discard();
+      reject(err);
+    });
     req.end(body ?? undefined);
   });
+}
+
+// 仅允许通过已经确认的代理访问内置 DoH，不使用系统解析或代理失败后的直连回退。
+export async function readDnsViaProxy(url:URL, policy:DirectPolicy, signal:AbortSignal) {
+  if (policy.kind!=='configured-proxy' || url.protocol!=='https:' || noProxy(url) ||
+      !['https://dns.google','https://cloudflare-dns.com'].includes(url.origin))
+    throw new Error('未授权的加密解析出口。');
+  const pool=new RoutePool();
+  try {
+    const response=await nodeRequest(url,{method:'GET',headers:{accept:'application/dns-json'}},signal,
+      policy.proxyUrl,undefined,undefined,pool);
+    if (!response.ok || !/json/i.test(response.headers.get('content-type')??'')) {
+      void response.body?.cancel().catch(()=>{});
+      throw new Error('代理未能取得 DNS 结果。');
+    }
+    return JSON.parse((await readBodyBytes(response,32768,false)).toString('utf8')) as unknown;
+  } finally { pool.close(); }
 }
 
 // 探测和业务共用拨号逻辑，但不携带业务头、请求体、重试或自动重定向。
@@ -348,7 +465,7 @@ export function probeOnRoute(url: URL, method: 'HEAD' | 'GET', policy: DirectPol
   validateHttpUrl(url);
   const proxy = policy.kind === 'skip-proxy' ? null : policy.proxyUrl;
   const grant = policy.kind === 'bridge' ? policy.authorityGrant : undefined;
-  return nodeRequest(url, { method, redirect: 'manual' }, signal, proxy, grant, undefined, pool, clock);
+  return nodeRequest(url, { method, redirect: 'manual' }, signal, proxy, grant, undefined, pool, clock,preference(url,policy));
 }
 
 // Shared bounded reader: a login retry must not buffer an arbitrary proxy/HTML response.
@@ -403,13 +520,16 @@ export async function adaptiveFetch(input: string | URL, init: RequestInit & { s
   validateHttpUrl(url);
   for (let redirects = 0; ; redirects++) {
     let response: Response;
-    const local = isLoopbackUrl(url), policy = await requestPolicy(url, signal, policyForRequest);
+    const local = isLoopbackUrl(url);
+    let policy = await requestPolicy(url, signal, policyForRequest);
+    const preferred = init.publicOnly ? undefined : preference(url,policy);
+    if (policy?.inherited && (!preferred || send!==fetch)) policy=undefined;
     signal.throwIfAborted();
     if (!policy && send !== fetch && !init.publicOnly) return send(url, init);
     // Pin public asset connections, including CONNECT tunnels, to the checked address. The
     // physical bridge validates its own DNS result so lookups never escape the selected NIC.
     const dial = init.publicOnly ? { target: policy?.kind === 'bridge' ? url : await publicConnectTarget(url), publicOnlyBridge: policy?.kind === 'bridge' } : undefined;
-    const viaNode = (proxy?: URL | null, grant?: string) => nodeRequest(url, init, signal, proxy, grant, dial);
+    const viaNode = (proxy?: URL | null, grant?: string) => nodeRequest(url, init, signal, proxy, grant, dial,undefined,undefined,policy ? preferred : undefined);
     const bypass = noProxy(url);
     const loginProxy = !policy && !bypass && !retried && !redirects && init.method?.toUpperCase() === 'POST' && url.pathname === '/api/v1/auth/login' && typeof init.body === 'string' ? nativeEnvProxy(url) : undefined;
     if (policy) {

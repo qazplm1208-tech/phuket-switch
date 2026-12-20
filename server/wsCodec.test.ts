@@ -7,6 +7,14 @@ import tls from 'node:tls';
 import net, { type AddressInfo, type Socket } from 'node:net';
 import { test, type TestContext } from 'node:test';
 import { acceptWebSocket, connectWebSocket, WsHandshakeError } from './wsCodec.js';
+import { PHUKET_BASE_URL } from '../shared/constants.js';
+import { createRuntime } from './app.js';
+import { PreferredPaths } from './directPaths.js';
+import { directSummary } from '../shared/directDns.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { adaptiveFetch, dialUpstreamSocket } from './upstreamTransport.js';
 
 async function listen(t: TestContext, s: net.Server = http.createServer()) {
@@ -212,4 +220,214 @@ test('socket dialer maps WS to HTTP policy, honors bridge grant and rejects URL 
   target.username = 'forbidden'; await assert.rejects(dialUpstreamSocket(target, deadline()), { code: 'UPSTREAM_URL' });
   await assert.rejects(connectWebSocket(target, {}, deadline()), /Invalid WebSocket URL/);
   await assert.rejects(dialUpstreamSocket(new URL('ftp://host.invalid'), deadline()), { code: 'UPSTREAM_URL' });
+});
+
+// 仅在当前测试隔离进程内把固定官方域名和候选地址映射到本机 TLS 站点。其他拨号全部拒绝。
+async function pathFixture(t:TestContext) {
+  const {cert,key}=localTlsIdentity();
+  const site=new URL(PHUKET_BASE_URL), original=tls.getCACertificates('default');
+  tls.setDefaultCACertificates([cert]); t.after(()=>tls.setDefaultCACertificates(original));
+  const hits:{name:string;path:string;port?:number;auth:boolean}[]=[];
+  const calls:string[]=[];
+  const state={block:false,network:'wifi',tunnel:false,now:1_800_000_000_000};
+  const serve=async(name:string,latency:number)=>{
+    const server=https.createServer({cert,key},(req,res)=>{
+      assert.equal(req.headers.host,site.hostname);
+      assert.equal(req.headers['proxy-authorization'],undefined);
+      assert.equal(req.headers['x-phuket-direct-choice'],undefined);
+      hits.push({name,path:req.url!,port:req.socket.remotePort,auth:!!req.headers.authorization});
+      if (req.method==='POST') {
+        req.resume();
+        if (req.url==='/hold') {res.write('开头');setTimeout(()=>res.end('结尾'),130);return;}
+        res.end('ok');return;
+      }
+      setTimeout(()=>{
+        if (req.method==='HEAD') res.end();
+        else if (name==='html') res.writeHead(200,{'content-type':'text/html'}).end('<html>登录</html>');
+        else res.writeHead(401,{'content-type':'application/json'}).end('{"error":"未登录"}');
+      },latency);
+    });
+    return Number((await listen(t,server)).port);
+  };
+  const ports=[await serve('default',110),await serve('fast',4),await serve('html',1)];
+  const mapped=['9.0.0.1','9.0.0.2','9.0.0.3'];
+  const connect=net.Socket.prototype.connect;
+  t.mock.method(net.Socket.prototype,'connect',function(this:Socket,...args:unknown[]){
+    const opts=(Array.isArray(args[0])?args[0][0]:args[0]) as {port:number;host:string};
+    if (Number(opts?.port)===443) {
+      const index=opts.host===site.hostname ? 0 : mapped.indexOf(opts.host);
+      if (index<0) throw new Error('测试禁止外连。');
+      calls.push(opts.host);
+      return Reflect.apply(connect,this,[{host:'127.0.0.1',port:state.block && index===1 ? 0 : ports[index]}]);
+    }
+    if (opts?.host!=='127.0.0.1') throw new Error('仅允许本机测试。');
+    return Reflect.apply(connect,this,args);
+  });
+  const toTls=tls.connect;
+  t.mock.method(tls,'connect',(opts:tls.ConnectionOptions)=>{
+    assert.equal(opts.host,site.hostname);assert.equal(opts.servername,site.hostname);
+    assert.equal(opts.rejectUnauthorized,true);
+    return toTls({...opts,host:'relay.fixture.invalid',servername:'relay.fixture.invalid'});
+  });
+  const home=mkdtempSync(join(tmpdir(),'phuket-paths-'));
+  const old=[process.env.PHUKET_SWITCH_USER_HOME,process.env.PHUKET_SWITCH_HOME];
+  process.env.PHUKET_SWITCH_HOME=home;process.env.PHUKET_SWITCH_USER_HOME=join(home,'user');
+  let runtime:ReturnType<typeof createRuntime> | undefined;
+  const own=(rt:ReturnType<typeof createRuntime>)=>{runtime=rt;return rt;};
+  t.after(async()=>{
+    await runtime?.close();
+    ['PHUKET_SWITCH_USER_HOME','PHUKET_SWITCH_HOME'].forEach((key,index)=>{
+      if (old[index]==null) delete process.env[key];else process.env[key]=old[index];
+    });
+    rmSync(home,{recursive:true,force:true,maxRetries:3});
+  });
+  return {site,state,hits,calls,ports,mapped,own};
+}
+
+test('启动即比较 DNS，复用最快入口的 TLS 连接，冷启动不阻塞。流式中途过期也不重放',async t=>{
+  const {site,state,hits,calls,mapped,own}=await pathFixture(t);
+  const queries:number[]=[], traced:string[]=[];
+  let resume!:()=>void;
+  const paused=new Promise<void>(r=>{resume=r;});
+  const rt=own(createRuntime({startupNetworkCheck:{
+    time:()=>state.now,
+    discover:async()=>({proxy:null,source:'none',excluded:true,required:false}),
+    lookup:async()=>[{address:mapped[0],family:4}],
+    directPaths:{
+      environment:()=>({identity:state.network,tunnel:state.tunnel}),
+      hops:async ip=>{traced.push(ip);return ip===mapped[0]?2:10;},
+      query:async (_url,_policy,index)=>{
+        queries.push(index); await paused;
+        if (index===4) return {unsafe:true,entries:[]};
+        if (index===3) await delay(40);
+        return {unsafe:false,entries:[{family:4,ttl:60,endpoint:{kind:'skip-proxy',address:mapped[index===2 ? 2 : 1]}}]};
+      },
+    },
+  }}));
+  await rt.directBypass.updateConfig({enabled:true,mode:'skip-proxy'});
+  const post=(path='/v1/responses')=>adaptiveFetch(new URL(path,site),
+    {method:'POST',body:'{}',headers:{authorization:'Bearer synthetic'},signal:deadline(),redirect:'error'});
+  const start=rt.startupNetworkCheck.runOnStartup();
+  assert.equal(await (await post()).text(),'ok');
+  assert.equal(hits.find(r=>r.auth)?.name,'default');
+  resume();
+  const result=await start;
+  const pick=result.routing.directPath!;
+  assert.equal(pick.state,'ready');assert.equal(pick.selectedResolver,1);assert.equal(pick.reused,true);
+  assert.equal(pick.endpoints.length,3);
+  assert.deepEqual(queries.sort(),[1,2,3,4]);
+  assert.equal(pick.resolvers[4].result,'unsafe');
+  assert.deepEqual(pick.resolvers[1].entries,pick.resolvers[3].entries);
+  assert.equal(pick.endpoints.find(e=>e.id===pick.resolvers[2].entries[0])?.ok,false);
+  assert.equal(traced.length,2);assert.ok(!traced.includes(mapped[2]));
+  assert.match(directSummary(pick),/阿里/);
+  for (const ip of mapped) assert.ok(!JSON.stringify(result).includes(ip));
+  const fast=hits.filter(r=>r.name==='fast' && !r.auth);
+  assert.equal(fast.length,2);assert.equal(fast[0].port,fast[1].port);
+  assert.equal(await (await post()).text(),'ok');
+  assert.equal(hits.at(-1)?.name,'fast');assert.equal(hits.at(-1)?.port,fast[0].port);
+  assert.equal(hits.filter(r=>r.auth).length,2);
+  const socket=await dialUpstreamSocket(new URL('wss://'+site.hostname+'/v1/responses'),deadline());
+  assert.equal(calls.at(-1),mapped[1]);socket.socket.destroy();
+  const other=await rt.directBypass.resolvePolicy(new URL('https://other.invalid'));
+  assert.equal(other?.preference,undefined);
+  const stream=await post('/hold');
+  state.now+=61_000;
+  assert.equal(rt.startupNetworkCheck.getResult().routing.directPath?.state,'expired');
+  assert.equal(await stream.text(),'开头结尾');
+  assert.equal(hits.filter(r=>r.path==='/hold').length,1);
+  assert.ok(!hits.filter(r=>r.path==='/v1/models').some(r=>r.auth));
+  const before=queries.length;
+  const disabled=await rt.startupNetworkCheck.update({...result.routing.config,preselect:false});
+  assert.equal(disabled.routing.config.preselect,false);
+  assert.equal(disabled.routing.directPath,undefined);
+  assert.equal(queries.length,before);
+  assert.equal((await rt.directBypass.resolvePolicy(site))?.preference,undefined);
+  assert.equal(rt.db.state('directBypass').enabled,true);
+  const back=await rt.startupNetworkCheck.update({...disabled.routing.config,preselect:true});
+  assert.equal(back.routing.directPath?.state,'ready');
+  assert.equal(queries.length,before+4);
+});
+
+test('确认代理后只在同一代理内预选，代理强制策略禁用额外 DNS，未探测直连，连接失败也不绕行',async t=>{
+  const {site,state,hits,calls,ports,mapped,own}=await pathFixture(t);
+  const proxy=http.createServer(), listenAt=await listen(t,proxy);
+  const address=new URL('http://fixture:testing@127.0.0.1:'+listenAt.port);
+  const connects:string[]=[],dns:number[]=[];
+  let required=false, reject=false;
+  proxy.on('connect',(req,socket)=>{
+    assert.ok(req.headers['proxy-authorization']);assert.equal(req.headers['x-phuket-direct-choice'],undefined);
+    connects.push(req.url!);
+    if (reject) {socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');return;}
+    const dest=net.connect(req.url===mapped[1]+':443'?ports[1]:ports[0],'127.0.0.1',()=>{
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');socket.pipe(dest).pipe(socket);
+    });
+    socket.on('error',()=>dest.destroy());socket.on('close',()=>dest.destroy());dest.on('error',()=>socket.destroy());
+  });
+  let local=0;
+  const rt=own(createRuntime({startupNetworkCheck:{
+    time:()=>state.now,
+    discover:async()=>({source:'system',required,excluded:false,proxy:address}),
+    lookup:async()=>{local++;return [];},
+    directPaths:{environment:()=>({identity:state.network,tunnel:true}),
+      query:async(_url,policy,index)=>{
+        dns.push(index);
+        assert.equal(policy.kind,'configured-proxy');
+        return {unsafe:false,entries:[{family:4,ttl:30,endpoint:{kind:'configured-proxy',address:mapped[1]}}]};
+      },hops:async()=>{assert.fail('不得在本机探测代理后面的跳数');}},
+  }}));
+  const info=await rt.startupNetworkCheck.runOnStartup();
+  assert.ok(info.routing.proxyId);
+  connects.length=hits.length=calls.length=local=0;
+  const settings={mode:'proxy' as const,allowDirect:false,allowProxy:true,proxyId:info.routing.proxyId};
+  const result=await rt.startupNetworkCheck.update(settings);
+  assert.equal(result.routing.proxyPath?.state,'ready');
+  assert.deepEqual(dns,[3,4]);assert.equal(local,0);assert.equal(calls.length,0);
+  assert.match(result.report,/代理已缓存/);assert.doesNotMatch(result.report,/testing|9\.0\.0\.2/);
+  const post=()=>adaptiveFetch(new URL('/v1/responses',site),{method:'POST',headers:{authorization:'Bearer synthetic'},body:'{}',signal:deadline()});
+  const total=connects.length;
+  assert.equal(await (await post()).text(),'ok');
+  assert.equal(connects.length,total);assert.equal(hits.at(-1)?.name,'fast');
+  const warm=hits.filter(r=>r.name==='fast');
+  assert.equal(warm[0].port,warm.at(-1)?.port);
+  assert.equal(hits.filter(r=>r.auth).length,1);
+  const socket=await dialUpstreamSocket(new URL('wss://'+site.hostname+'/v1/responses'),deadline());
+  assert.equal(connects.at(-1),mapped[1]+':443');socket.socket.destroy();
+  required=true;
+  connects.length=0;
+  const forced=await rt.startupNetworkCheck.run();
+  assert.equal(forced.routing.proxyPath?.selectedResolver,0);
+  assert.equal(forced.routing.proxyPath?.resolvers.length,1);
+  assert.ok(connects.every(v=>v===site.hostname+':443'));assert.deepEqual(dns,[3,4]);
+  assert.equal(await (await post()).text(),'ok');assert.equal(hits.at(-1)?.name,'default');
+  reject=true;
+  await assert.rejects(dialUpstreamSocket(new URL('wss://'+site.hostname+'/v1/responses'),deadline()));
+  assert.equal(calls.length,0);assert.equal(local,0);
+  address.password='changed-local-fixture';
+  assert.equal((await rt.directBypass.resolvePolicy(site))?.preference,undefined);
+});
+
+test('直连选中的地址建连失败只回到原域名，网络变化使缓存失效',async t=>{
+  const {site,state,hits,calls,mapped}=await pathFixture(t);
+  const chooser=new PreferredPaths(site,{environment:()=>({identity:state.network,tunnel:state.tunnel}),
+    query:async()=>({unsafe:false,entries:[{family:4,ttl:90,endpoint:{kind:'skip-proxy',address:mapped[1]}}]}),
+    hops:async()=>null},()=>state.now);
+  t.after(()=>chooser.close());
+  const raw={kind:'skip-proxy' as const};
+  let reloads=0;
+  const resolve=()=>chooser.apply(raw,()=>{reloads++;});
+  await chooser.preselect(raw,undefined,deadline());
+  assert.ok(resolve().preference);
+  state.network='ethernet';state.now+=1200;
+  assert.equal(resolve().preference,undefined);assert.equal(reloads,1);
+  state.tunnel=true;
+  await chooser.preselect(raw,undefined,deadline());
+  assert.equal(chooser.view()?.reason,'tunnel');assert.equal(resolve().preference,undefined);
+  state.tunnel=false;
+  await chooser.preselect(raw,undefined,deadline());
+  state.block=true;calls.length=0;
+  const dialed=await dialUpstreamSocket(new URL('wss://'+site.hostname+'/v1/responses'),deadline(),async()=>resolve());
+  assert.deepEqual(calls,[mapped[1],site.hostname]);dialed.socket.destroy();
+  assert.equal(chooser.view()?.state,'expired');
+  assert.equal(hits.filter(r=>r.auth).length,0);
 });

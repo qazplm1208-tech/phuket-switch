@@ -4,6 +4,7 @@ import { dirname } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { promisify } from 'node:util';
 import { z } from 'zod';
+import { directResolvers } from '../shared/directDns.js';
 import { PHUKET_BASE_URL } from '../shared/constants.js';
 import type { DirectBypassConfig, DirectBypassProbeRequest, DirectBypassProbeResult, DirectBypassRouteInfo, DirectBypassStatus, UpdateDirectBypassRequest } from '../shared/types.js';
 import { ApiError, elapsed, now } from './common.js';
@@ -67,7 +68,8 @@ export class DirectBypassManager {
   private pendingApply?: Promise<{ status: DirectBypassStatus; bridge?: Bridge }>;
   private unregister: () => void;
   private servicePolicy?: PolicyResolver;
-  setServicePolicy(policy?: PolicyResolver) { this.servicePolicy = policy; }
+  private onChange?:()=>void;
+  setServicePolicy(policy?: PolicyResolver, onChange?:()=>void) { this.servicePolicy = policy; this.onChange=onChange; }
   constructor(private readonly db: SwitchDb, private readonly options: DirectBypassOptions = {}) {
     this.unregister = setDirectBypassResolver((url, signal) => this.resolvePolicy(url, signal));
   }
@@ -116,7 +118,8 @@ export class DirectBypassManager {
     try {
       const cmd = this.command(), token = randomBytes(32).toString('hex'), scopeKey = randomBytes(32).toString('hex');
       const child = spawn(cmd.exe, [...cmd.args, '--serve', ...(this.options.systemRoute ? ['--system-route'] : []), ...args],
-        { cwd: cmd.cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], env: { ...childEnv(), DIRECT_BRIDGE_TOKEN: token, DIRECT_BRIDGE_SCOPE_KEY: scopeKey } });
+        { cwd: cmd.cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], env: { ...childEnv(), DIRECT_BRIDGE_TOKEN: token, DIRECT_BRIDGE_SCOPE_KEY: scopeKey,
+            DIRECT_BRIDGE_PREFLIGHT: JSON.stringify({authority:connectAuthority(new URL(PHUKET_BASE_URL)),servers:directResolvers.map(d=>d.address)}) } });
       child.stdin.on('error', () => {}); // An EOF racing process exit is expected.
       const closed = new Promise<void>(resolve => child.once('close', () => {
         if (this.bridge?.child === child) { this.bridge = undefined; this.error = 'Direct bridge exited.'; }
@@ -131,7 +134,9 @@ export class DirectBypassManager {
     } catch (err) { const safe = safeError(err); this.error = safe.message; throw safe; }
   }
   syncFromConfig() { return this.scheduleApply().then(({ status }) => { if (status.error) throw unavailable(status.error); return status; }); }
-  updateConfig(patch: UpdateDirectBypassRequest) { return this.scheduleApply(patch).then(({ status }) => status); }
+  updateConfig(patch: UpdateDirectBypassRequest) {
+    return this.scheduleApply(patch).then(({ status }) => { this.onChange?.();return status; });
+  }
   private scheduleApply(patch?: UpdateDirectBypassRequest) {
     if (this.shutdown.signal.aborted) return Promise.reject(this.shutdown.signal.reason);
     // Readers share the latest queued config transition, including its startup failure.

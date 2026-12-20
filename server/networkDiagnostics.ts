@@ -1,4 +1,5 @@
 import dns from 'node:dns/promises';
+import { preferenceReport } from '../shared/directDns.js';
 import os from 'node:os';
 import { isIP, BlockList } from 'node:net';
 import type { NetworkDnsEvidence, NetworkMeasurement, NetworkStage, StartupNetworkProbeOutcome, StartupNetworkCheckResult } from '../shared/types.js';
@@ -21,7 +22,7 @@ export function withDeadline<T>(task: Promise<T>, signal: AbortSignal): Promise<
   });
 }
 
-function tunnelHint(): boolean {
+export function tunnelHint(): boolean {
   try {
     return Object.entries(os.networkInterfaces()).some(([name, addrs]) =>
       /^(?:utun|tun|tap|wg)\d*\b|clash|mihomo|wintun|wireguard|tailscale|sing-box/i.test(name)
@@ -30,7 +31,7 @@ function tunnelHint(): boolean {
 }
 
 // 只查询操作系统当前使用的解析器。保留计数和类型，不收集解析出的地址、网卡名或 DNS 服务器地址。
-export async function inspectDns(url: URL, signal: AbortSignal, lookup: Lookup = name => dns.lookup(name, {all:true}), skip = false): Promise<NetworkDnsEvidence> {
+export async function inspectDns(url: URL, signal: AbortSignal, lookup: Lookup = name => dns.lookup(name, {all:true}), skip = false, onPublic?: (addresses:string[])=>void): Promise<NetworkDnsEvidence> {
   const host = url.hostname.replace(/^\[|\]$/g, '');
   const evidence: NetworkDnsEvidence = { kind:'skipped', addressCount:0, ipv4:0, ipv6:0, durationMs:null,
     tunnelHint:tunnelHint(), detail:'未测，当前策略禁止本机直连解析。' };
@@ -52,6 +53,7 @@ export async function inspectDns(url: URL, signal: AbortSignal, lookup: Lookup =
     } else if (countVirtual) {
       evidence.kind = 'virtual'; evidence.detail = '命中常见 Fake-IP 地址段，可能由代理或 TUN 分配，不能据此判定污染。';
     } else if (countPublic === unique.length) {
+      onPublic?.(unique);
       evidence.kind = 'public'; evidence.detail = unique.length > 1
         ? '返回多个公网地址，CDN 分流常见此现象。' : '系统解析返回公网地址。';
     } else {
@@ -85,7 +87,7 @@ function describeError(err: unknown, signal: AbortSignal, phase: NetworkStage): 
   return prefix + '失败' + (code ? '（' + code + '）' : '');
 }
 
-async function measure(url: URL, method: 'HEAD'|'GET', policy: DirectPolicy, pool: RoutePool, signal: AbortSignal): Promise<NetworkMeasurement> {
+export async function measure(url: URL, method: 'HEAD'|'GET', policy: DirectPolicy, pool: RoutePool, signal: AbortSignal): Promise<NetworkMeasurement> {
   const clock = new ProbeClock(), item = clock.data;
   try {
     const response = await probeOnRoute(url, method, policy, signal, pool, clock);
@@ -94,7 +96,9 @@ async function measure(url: URL, method: 'HEAD'|'GET', policy: DirectPolicy, poo
     const api = method === 'GET';
     const html = /text\/html/i.test(response.headers.get('content-type') ?? '') ||
       !!body && /^\s*<(?:!doctype\s+html|html)\b/i.test(body.subarray(0,128).toString('utf8'));
-    item.ok = api ? !html && (response.status === 401 || response.ok) : response.ok;
+    const json = /json/i.test(response.headers.get('content-type') ?? '') ||
+      !!body && /^\s*[{[]/.test(body.subarray(0,128).toString('utf8'));
+    item.ok = api ? !html && (response.status === 401 || (response.ok && (!policy.preference || json))) : response.ok;
     if (!item.ok) {
       item.failedAt = 'response';
       item.error = api && html ? 'API 返回网页，未确认接口可用' :
@@ -109,16 +113,21 @@ async function measure(url: URL, method: 'HEAD'|'GET', policy: DirectPolicy, poo
   return item;
 }
 
-export async function checkPath(url: URL, policy: DirectPolicy, signal: AbortSignal): Promise<StartupNetworkProbeOutcome> {
+export async function checkPath(url: URL, policy: DirectPolicy, signal: AbortSignal,
+  preselect?: () => Promise<NetworkMeasurement[] | undefined>): Promise<StartupNetworkProbeOutcome> {
   // 网页使用独立连接并行探测，避免 API 卡住时连首页可用性也无法判断。
   // 两次 API 访问独占同一个池，确保复用的是第一次的连接。
   const pool = new RoutePool(), webPool = new RoutePool();
   try {
     const home = measure(new URL('/', url), 'HEAD', policy, webPool, signal);
     const apiUrl = new URL('/v1/models', url);
-    const first = await measure(apiUrl, 'GET', policy, pool, signal);
-    const api = [first];
-    if (first.ok && !signal.aborted) api.push(await measure(apiUrl, 'GET', policy, pool, signal));
+    // 直连预选的两次无凭据探测也用作诊断，避免向同一入口再次发送请求。
+    const api = await preselect?.() ?? [];
+    if (!api.length) {
+      api.push(await measure(apiUrl, 'GET', policy, pool, signal));
+      if (api[0].ok && !signal.aborted) api.push(await measure(apiUrl, 'GET', policy, pool, signal));
+    }
+    const first = api[0];
     const failed = api.find(m => !m.ok);
     return { api, website:await home, ok: !failed, configured: true, testedAt: now(),
       statusCode: (failed ?? first).statusCode, latencyMs: (failed ?? first).latencyMs, error: failed?.error ?? null };
@@ -150,6 +159,7 @@ export function formatNetworkReport(r: StartupNetworkCheckResult): string {
     lines.push('  API 初次：' + measurementText(result.api[0]), '  API 再次：' + measurementText(result.api[1]),
       '  首页 HEAD：' + measurementText(result.website));
   }
+  lines.push(...preferenceReport(route.directPath),...preferenceReport(route.proxyPath));
   const advice = r.recommendation?.summary ?? '等待检测完成。';
   lines.push('建议：' + (advice === route.reason ? '保持当前策略，出现异常时重新诊断。' : advice),
     '说明：401 表示已到达需要鉴权的 API 入口。复用时无需重新建连或 TLS。未测登录、付费推理、模型速度及网页静态资源。');

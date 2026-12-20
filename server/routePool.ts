@@ -80,6 +80,12 @@ export class RoutePool {
     this.agents.set(key, agent);
     return agent;
   }
+  // 线路过期时不销毁正在推理的连接。新请求使用新的连接池。
+  drain() {
+    this.closed = true;
+    for (const agent of this.agents.values()) retire(agent);
+    this.agents.clear();
+  }
   close() {
     this.closed = true;
     for (const agent of this.agents.values()) agent.destroy();

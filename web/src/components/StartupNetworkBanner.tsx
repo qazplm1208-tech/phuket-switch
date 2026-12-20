@@ -1,10 +1,11 @@
 import { useState } from 'react';
-import { Activity, Copy, Globe, RefreshCw, Route, Wifi } from 'lucide-react';
-import type { NetworkMeasurement, ServiceRouteMode, StartupNetworkProbeOutcome } from '@shared/types';
+import { Activity, ChevronDown, Copy, Globe, RefreshCw, Route, Wifi } from 'lucide-react';
+import { comparisonRows, directResolvers, directSummary, routeLabel } from '@shared/directDns';
+import type { DirectPathStatus, NetworkMeasurement, ServiceRouteMode, StartupNetworkProbeOutcome } from '@shared/types';
 import { ms, time } from '../lib/display';
 import { copyText, useAction, useFeedback } from '../lib/feedback';
 import { useStudio } from '../lib/studio';
-import { Badge, Btn } from './ui';
+import { Badge, Btn, Toggle } from './ui';
 
 const modes = { inherit:'沿用原设置', direct:'仅直连路径', proxy:'仅已有代理', auto:'自动择优' } as const;
 const paths = {inherit:'原设置', direct:'直连路径', proxy:'已有代理', blocked:'已阻止切线'};
@@ -35,6 +36,25 @@ function PathCard({ item, proxy }: {item?: StartupNetworkProbeOutcome | null; pr
       </div>
     </div>
   );
+}
+
+function DnsSelection({info}:{info:DirectPathStatus}) {
+  if (!info.resolvers.length) return <small>{directSummary(info)}</small>;
+  return <details className="net-report dns-selection">
+    <summary><span>{directSummary(info)}</span><span>DNS 对比 <ChevronDown size={14} aria-hidden="true"/></span></summary>
+    <div className="dns-scroll"><table aria-label={routeLabel(info)+' DNS 对比'}>
+      <thead><tr><th>解析器</th><th>解析耗时</th><th>最快可用入口</th><th>API 响应</th><th>合计</th><th>到入口跳数</th></tr></thead>
+      <tbody>{comparisonRows(info).map((row,i)=><tr key={row.label} className={row.selected?'dns-selected':''}>
+        <td title={directResolvers[info.resolvers[i].resolver]?.address}>{row.label} {row.selected && <Badge tone="good">已选</Badge>}</td>
+        <td>{row.dns}</td><td>{row.entry}</td><td>{row.latency}</td><td>{ms(row.total)}</td><td>{row.hops}</td>
+      </tr>)}</tbody>
+    </table></div>
+    <small>按解析与首次响应的合计耗时选择。相同入口共用测量结果。
+      {info.route==='system'?'跳数只作参考，目标未回复时显示未知。':info.route==='physical'?
+        '按所选网卡源地址检测。≤ 表示只能确认上限，目标未回复时显示未知。':'代理内部的跳数无法从本机确认。'}
+      {info.expiresAt && ' 缓存至 '+time(info.expiresAt)+'，切换网络或连接失败后重新选择。'}
+    </small>
+  </details>;
 }
 
 export default function StartupNetworkBanner() {
@@ -105,6 +125,20 @@ export default function StartupNetworkBanner() {
         </div>
         <small>{routing?.reason}{choice === 'auto' && ' 自动模式仅比较 API，至少相差 80 ms 且达到 20% 才切换，保持 5 分钟，故障除外。'}</small>
         <small>DNS · {result?.dns?.detail ?? '待检查'}{result?.dns?.tunnelHint && ' 发现隧道网卡迹象，无法据此确定实际路径。'}</small>
+        {cfg && <div className="net-row net-preflight">
+          <div className="grow">
+            <b>DNS 预选与连接预热</b>
+            <small>{cfg.preselect===false ? '已关闭额外 DNS 查询和预热，沿用原有解析。' :
+              '仅查询 Phuket 官方域名。分别缓存已允许出口的优选结果，不修改系统 DNS。'}</small>
+          </div>
+          <Toggle label="DNS 预选与连接预热" on={cfg.preselect!==false} disabled={busy}
+            change={()=>void run('preselect',async()=>{
+              await s.setNetworkRoute({...cfg,preselect:cfg.preselect===false});
+              notify(cfg.preselect===false?'已开启 DNS 预选与连接预热':'已关闭 DNS 预选并清除优选缓存');
+            })}/>
+        </div>}
+        {routing?.directPath && <DnsSelection info={routing.directPath}/>}
+        {routing?.proxyPath && <DnsSelection info={routing.proxyPath}/>}
         {busy && <small role="status">正在更新诊断结果…</small>}
         {ready && result.recommendation && result.recommendation.summary !== routing?.reason && <p className="net-advice">{routing?.reason && result.recommendation.summary.startsWith(routing.reason)
           ? result.recommendation.summary.slice(routing.reason.length) : result.recommendation.summary}</p>}

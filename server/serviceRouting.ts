@@ -4,7 +4,7 @@ import type { NetworkRouteConfig, NetworkRouteState, ServiceRoute, StartupNetwor
 import { ApiError, conflict } from './common.js';
 import type { SwitchDb } from './db.js';
 import type { DirectBypassManager } from './directBypass.js';
-import { isLoopbackUrl, discoverProxy, type DirectPolicy, type ProxyDiscovery } from './upstreamTransport.js';
+import { isLoopbackUrl, discoverProxy, inheritsProxy, type DirectPolicy, type ProxyDiscovery } from './upstreamTransport.js';
 
 export interface ExitInfo {
   proxy: URL | null;
@@ -59,6 +59,7 @@ export function chooseExit(direct: number | null, proxy: number | null, previous
 
 export class ServiceRouter {
   private exit: ExitInfo = { proxy:null, id:null, required:false, excluded:false, label:null, unavailable:'尚未检测代理。' };
+  private implicitDirect = false;
   private selected?: ServiceRoute;
   private healthy = {direct:false, proxy:false};
   private selectedAt?: number;
@@ -73,6 +74,7 @@ export class ServiceRouter {
     const found = await this.discover(this.target);
     const reserved = [DEFAULT_SERVER_PORT, Number(process.env.PHUKET_SWITCH_PORT), this.db.state('proxySettings').port];
     this.exit = validateExit(found, this.target, reserved);
+    this.implicitDirect = !found.required && (found.excluded || (!found.proxy && found.source === 'none'));
     return this.exit;
   }
   get directLabel() {
@@ -84,8 +86,30 @@ export class ServiceRouter {
     return !!this.exit.proxy && (cfg.mode === 'inherit' || cfg.mode === 'direct' || this.exit.id === cfg.proxyId);
   }
   get directAllowed() { return !this.exit.required && this.config.mode !== 'proxy'; }
+  get canCompareProxyDns() {
+    const config=this.config;
+    return !this.exit.required && this.proxyApproved &&
+      ((config.allowProxy && config.proxyId===this.exit.id) || !!this.inheritedProxy);
+  }
+  get inheritedProxy():DirectPolicy|undefined {
+    const proxy=this.exit.proxy;
+    if (this.config.mode==='inherit' && !this.db.state('directBypass').enabled && proxy &&
+        this.proxyApproved && inheritsProxy(this.target,proxy)) return {kind:'configured-proxy',proxyUrl:proxy,inherited:true};
+  }
+  get canOptimizeDirect() {
+    if (!this.directAllowed) return false;
+    // 未明确接管的出口只能在未发现应用代理或已命中例外时使用预选结果。
+    return this.config.mode !== 'inherit' || this.db.state('directBypass').enabled || this.implicitDirect;
+  }
 
   async update(input: NetworkRouteConfig) {
+    const previous=this.config;
+    if (input.preselect!==undefined && input.preselect!==(previous.preselect!==false) &&
+        input.mode===previous.mode && input.allowDirect===previous.allowDirect &&
+        input.allowProxy===previous.allowProxy && input.proxyId===previous.proxyId) {
+      this.db.setState('networkRouting',{...previous,preselect:input.preselect});
+      return;
+    }
     const wantsProxy = input.mode === 'proxy' || input.mode === 'auto';
     if (input.mode !== 'inherit') {
       const found = await this.refresh();
@@ -93,7 +117,7 @@ export class ServiceRouter {
       if (wantsProxy && (!found.id || found.id !== input.proxyId)) throw conflict('已配置的代理不存在或已变化，请重新诊断并确认。');
     }
     this.db.setState('networkRouting', {mode:input.mode, allowDirect: input.mode === 'auto' || input.mode === 'direct',
-      allowProxy:wantsProxy, proxyId:wantsProxy ? input.proxyId : null});
+      allowProxy:wantsProxy, proxyId:wantsProxy ? input.proxyId : null,preselect:input.preselect ?? previous.preselect ?? true});
     this.selected = undefined; this.selectedAt = undefined; this.lastCheck = undefined;
     this.healthy = {direct:false,proxy:false};
     this.reason = '待完成首次测量。';

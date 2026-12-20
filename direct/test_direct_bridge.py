@@ -1,5 +1,6 @@
 import base64
 import http.client
+import hmac
 import io
 import json
 import os
@@ -187,6 +188,99 @@ class LiveBridgeTests(unittest.TestCase):
             self.assertEqual(peer.recv(3), b'abc'); self.assertEqual(peer.recv(1), b'')
             peer.sendall(b'ack'); self.assertEqual(client.recv(3), b'ack')
             thread.join(3); self.assertFalse(thread.is_alive(), 'half-closed tunnel did not expire')
+
+    @unittest.skipUnless(sys.platform == 'win32', '仅在 Windows 上检测本机 ICMP 调用')
+    def test_direct_ipv4_loopback_only(self):
+        # 不依赖真实 Wi-Fi 或公网。允许关闭 ICMP 的主机返回未知，但运行期异常必须暴露。
+        self.assertIn(bridge._windows_ipv4_hops('127.0.0.1', '127.0.0.1'), (dict(hops=1), None))
+
+    def test_direct_hops_require_confirmed_arrival_and_expiry(self):
+        for length in (1, 6, 15, 23, 30):
+            probes = []
+            def echo(ttl):
+                probes.append(ttl)
+                return ttl >= length
+            self.assertEqual(bridge._confirmed_hops(echo), dict(hops=length))
+            self.assertLessEqual(len(probes), 8)
+        self.assertIsNone(bridge._confirmed_hops(lambda ttl: None))
+        self.assertEqual(bridge._confirmed_hops(lambda ttl: True if ttl >= 7 else None), dict(hops=None, upperBound=7))
+        self.assertIsNone(bridge._confirmed_hops(lambda ttl: False))
+        route = net.DirectRoute(index=4, name='en0', ipv4='192.0.2.4')
+        with patch.object(bridge.sys, 'platform', 'win32'), patch.object(bridge, '_windows_ipv4_hops', return_value=dict(hops=8)) as read:
+            self.assertIsNone(bridge._route_hops(route, '198.18.0.8'))
+            self.assertEqual(bridge._route_hops(route, '9.0.0.1'), dict(hops=8))
+            read.assert_called_once_with(route.ipv4, '9.0.0.1')
+        with patch.object(bridge.sys, 'platform', 'darwin'), patch.object(bridge.subprocess,'run') as run:
+            run.return_value.stdout = b' 1  *\n 2  9.0.0.1  10.5 ms\n'
+            self.assertEqual(bridge._route_hops(route,'9.0.0.1'), dict(hops=2))
+            self.assertIn('en0',run.call_args.args[0])
+            self.assertIn(route.ipv4,run.call_args.args[0])
+
+    def test_preference_uses_bound_dns_and_opaque_short_lived_choices(self):
+        # 所有 DNS 和外部拨号都由桩处理，唯一本机连接是测试用的直连桥。
+        service = 'relay.fixture.invalid:443'
+        scope = secrets.token_hex(32)
+        route = MagicMock(system_route=False)
+        lookup = MagicMock()
+        lookup.return_value = ('9.0.0.1',)
+        lookup.cache = {'relay.fixture.invalid': (time.monotonic() + 15, lookup.return_value)}
+        selected = MagicMock()
+        selected.return_value = ('9.0.0.2',)
+        selected.cache = {'relay.fixture.invalid': (time.monotonic() + 15, selected.return_value)}
+        env = {'DIRECT_BRIDGE_SCOPE_KEY': scope,
+               'DIRECT_BRIDGE_PREFLIGHT': json.dumps({'authority': service, 'servers': ['', '223.5.5.5']})}
+        headers = {'Host': service, 'Proxy-Authorization': self.auth(),
+                   'X-Phuket-Direct-Target': hmac.new(scope.encode(), service.encode(), 'sha256').hexdigest()}
+        with patch.dict(os.environ, env), patch.object(bridge, 'Resolver', return_value=selected) as alternate:
+            with bridge.bridge_server(route, lookup, self.token, set(), 3) as server:
+                thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .02}, daemon=True)
+                thread.start()
+                def request(method, target, **changes):
+                    conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+                    try:
+                        conn.request(method, target, headers={**headers, **changes})
+                        with conn.getresponse() as response:
+                            return response.status, response.read()
+                    finally:
+                        conn.close()
+                try:
+                    def choices(n, **args):
+                        return request('OPTIONS', '/', **{'X-Phuket-DNS-Option': str(n), **args})
+                    self.assertEqual(choices(0, **{'X-Phuket-Direct-Target':'bad'})[0], 403)
+                    self.assertEqual(choices(0, **{'Proxy-Authorization':'bad'})[0], 407)
+                    self.assertEqual(choices(1, Host='other.invalid:443')[0], 405)
+                    self.assertEqual(choices(9)[0], 400)
+                    lookup.assert_not_called()
+                    code, body = choices(0)
+                    self.assertEqual(code, 200)
+                    self.assertNotIn(b'9.0.0.', body)
+                    default = json.loads(body)['entries'][0]['handle']
+                    code, body = choices(1)
+                    self.assertEqual(code, 200)
+                    candidate = json.loads(body)['entries'][0]
+                    alternate.assert_called_with(route, servers=('223.5.5.5',), timeout=1.0)
+                    self.assertNotEqual(candidate['handle'], default)
+                    with patch.object(bridge,'_route_hops',return_value=dict(hops=8)) as read:
+                        self.assertEqual(request('OPTIONS','/',**{'X-Phuket-Direct-Choice':'bad'})[0],403)
+                        code, hops = request('OPTIONS','/',**{'X-Phuket-Direct-Choice':candidate['handle']})
+                        self.assertEqual(code,200)
+                        self.assertEqual(json.loads(hops),{'hops':8})
+                        read.assert_called_once_with(route,'9.0.0.2')
+                    self.assertLessEqual(candidate['ttl'], 15)
+                    self.assertNotIn(b'9.0.0.', body)
+                    selected.return_value = ('198.18.1.2',)
+                    self.assertTrue(json.loads(choices(1)[1])['unsafe'])
+                    def connect(choice):
+                        return request('CONNECT', service, **{'X-Phuket-Direct-Choice': choice})[0]
+                    self.assertEqual(connect('unknown'), 502)
+                    route.connect.assert_not_called()
+                    route.connect.side_effect = OSError('测试拨号失败')
+                    self.assertEqual(connect(candidate['handle']), 502)
+                    self.assertEqual(route.connect.call_args.args[:2], ('9.0.0.2', 443))
+                    route.connect.assert_called_once()
+                finally:
+                    server.shutdown()
+                    thread.join(3)
 
     def test_loopback_startup_does_not_use_reverse_dns(self):
         route = net.DirectRoute(name='System')

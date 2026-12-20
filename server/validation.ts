@@ -63,7 +63,7 @@ export const directBypassProbe = z.strictObject({ url: z.string().max(4096).refi
   return !!url && /^https?:\/\/[^/@?#]+(?:[/?#]|$)/i.test(s) && !/[\s\\\x00-\x1f\x7f]/.test(s) && !url.username && !url.password;
 }, '测试地址必须是无用户名和密码的 HTTP 或 HTTPS 网址。').optional() });
 export const networkRouting = z.strictObject({
-  mode: z.enum(serviceRouteModes), allowDirect: z.boolean(), allowProxy: z.boolean(),
+  mode: z.enum(serviceRouteModes), allowDirect: z.boolean(), allowProxy: z.boolean(), preselect:z.boolean().optional(),
   proxyId: z.string().regex(/^[a-f0-9]{24}$/).nullable(),
 }).refine(v => v.mode !== 'auto' || (v.allowDirect && v.allowProxy), '自动择优需要明确允许两个出口。')
   .refine(v => v.mode !== 'proxy' || v.allowProxy, '请先确认已有代理。')

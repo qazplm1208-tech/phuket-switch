@@ -515,3 +515,17 @@
   .net-head .grow { flex-basis: calc(100% - 32px); min-width: 0; }
   .net-detail .net-policy { margin-left: 0; flex: 1 1 150px; }
 }
+
+.net-preflight { border-top: 1px solid var(--border); margin-top: 5px; padding-top: 10px; }
+.net-preflight .grow { min-width: 150px; flex: 1; }
+.dns-scroll { overflow-x: auto; margin: 8px 0; }
+.dns-selection table { width: 100%; border-collapse: collapse; font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums; }
+.dns-selection :is(td,th) { text-align: left; white-space: nowrap; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+.dns-selection th { color: var(--muted); font-weight: 500; }
+.dns-selection .dns-selected { background: var(--soft); font-weight: 600; }
+.dns-selection > small { display: block; white-space: normal; line-height: 1.6; }
+
+.dns-selection { min-width: 0; }
+.dns-selection summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.dns-selection summary span:last-child { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; color: var(--text); }
+.dns-selection[open] summary svg { transform: rotate(180deg); }
