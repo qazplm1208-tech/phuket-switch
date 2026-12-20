@@ -22,6 +22,7 @@ import {
   scopedVideoRegistry,
   extractEventErrorDetail,
   hasClientVideoCalls,
+  isAudioUnsupportedRouteError,
   MAX_VIDEO_TOOL_ROUNDS,
   mediaRetryHandler,
   prepareMediaBridge,
@@ -553,13 +554,17 @@ export class ProxyServer {
             log.statusCode = 502; log.outcome = 'failed'; log.error = '上游未返回任何数据。'; log.retryBlocked = 'uncertain';
           }
           if (!upstream.ok) {
-            let code = '';
+            let code = '', mediaReason = '';
             try {
               const info = JSON.parse(Buffer.concat(json).toString('utf8'));
+              // 日志只写已知的能力错误，不记录上游可能回显的文件或正文。
+              if ((bridge.hasAudio || bridge.hasServerVideo) && isAudioUnsupportedRouteError(upstream.status, extractEventErrorDetail(info))) {
+                mediaReason = bridge.hasAudio ? ' · 上游模型不支持音频输入' : ' · 上游模型不支持视频中的音轨';
+              }
               const raw = info?.error?.code ?? info?.code;
               if (typeof raw === 'string' && /^[a-z][a-z0-9_]{1,63}$/i.test(raw)) code = ' · ' + raw;
             } catch { /* 非结构化错误不写入日志 */ }
-            log.error = `上游 HTTP ${upstream.status}${code}`;
+            log.error = `上游 HTTP ${upstream.status}${code}${mediaReason}`;
           }
           res.end(); return;
         }

@@ -181,6 +181,35 @@ test('extractLocalMediaPaths handles Codex headings, file:// URIs, spaces, TypeS
   }
 });
 
+test('默认允许任意本地目录的本轮附件，视频回调沿用相同范围，缺失文件不再提示授权', async () => {
+  const dir = path.join(root, '临时 素材');
+  fs.mkdirSync(dir);
+  const { mp4, wav, tsCode } = generateFixtures(dir);
+  const provider = makeProvider('http://127.0.0.1:9/v1');
+  const options = { model: 'gpt-6.3-astra', provider, settings: DEFAULT_PROXY_SETTINGS };
+  const attach = (file: string) => ({ input: `# Files mentioned by the user:\n\n## ${path.basename(file)}: ${file.replaceAll('\\', '/')}\n\n## My request:\n请检查附件` });
+  const body: Wire = attach(mp4);
+  const bridge = await prepareMediaBridge({ ...options, body });
+  assert.equal(bridge.hasClientVideo, true);
+  assert.equal(bridge.videoIds.length, 1);
+  const id = bridge.videoIds[0]!;
+  const registry = scopedVideoRegistry(bridge.videoIds, () => DEFAULT_PROXY_SETTINGS);
+  assert.equal(registry.get(id)?.filePath, mp4);
+  assert.equal(scopedVideoRegistry([], () => DEFAULT_PROXY_SETTINGS).get(id), undefined);
+  assert.equal(scopedVideoRegistry([id], () => ({...DEFAULT_PROXY_SETTINGS, mediaBridgeEnabled: false})).get(id), undefined);
+  assert.equal(scopedVideoRegistry([id], () => ({...DEFAULT_PROXY_SETTINGS, mediaAllowedRoots: [path.join(root, 'home')]})).get(id), undefined);
+  assert.equal((await prepareMediaBridge({ ...options, body: {input: `请听 "${wav}"`} })).hasAudio, true);
+  assert.equal((await prepareMediaBridge({ ...options, body: attach(tsCode) })).modified, false);
+  assert.equal((await prepareMediaBridge({ ...options, settings: {...DEFAULT_PROXY_SETTINGS, mediaBridgeEnabled: false}, body: attach(wav) })).modified, false);
+  for (const role of ['assistant', 'developer', 'tool', 'system']) {
+    const ignored = await prepareMediaBridge({ ...options, body: {input: [{role,content:attach(wav).input}]} });
+    assert.equal(ignored.modified, false);
+  }
+  fs.unlinkSync(mp4);
+  assert.equal(registry.get(id), undefined);
+  await assert.rejects(prepareMediaBridge({...options,body:attach(mp4)}), (e: any) => e.code === 'MEDIA_UNAVAILABLE' && !e.message.includes('授权'));
+});
+
 test('isMediaBridgeEligible activates only for OpenAI GPT/Astra/Codex models on openai-responses', () => {
   const settings: ProxySettings = { ...DEFAULT_PROXY_SETTINGS, mediaAllowedRoots: [root], mediaBridgeEnabled: true };
   const p = makeProvider('http://127.0.0.1:9/v1');
@@ -223,14 +252,17 @@ test('prepareMediaBridge handles native audio fast-path, PCM format, FLAC transc
     }],
   };
   const blocked = structuredClone(audioBody);
-  const denied = await prepareMediaBridge({body: blocked, provider: p, model: 'gpt-6.3-astra', settings: DEFAULT_PROXY_SETTINGS});
+  const restricted = { ...DEFAULT_PROXY_SETTINGS, mediaAllowedRoots: [path.join(root, 'home')] };
+  const denied = await prepareMediaBridge({body: blocked, provider: p, model: 'gpt-6.3-astra', settings: restricted});
   assert.equal(denied.modified, false);
   assert.deepEqual(blocked, audioBody);
   const history = { input: [...audioBody.input, {role:'assistant',content:'ok'}, {role:'user',content:'new'}] };
   assert.equal((await prepareMediaBridge({body: history, provider:p, model:'gpt-6.3-astra',settings})).modified, false);
   const attachment = {input: '# Files mentioned by the user:\n## sample.wav: ' + f.wav};
-  await assert.rejects(prepareMediaBridge({body:attachment,provider:p,model:'gpt-6.3-astra',settings: DEFAULT_PROXY_SETTINGS}),
+  await assert.rejects(prepareMediaBridge({body:attachment,provider:p,model:'gpt-6.3-astra',settings: restricted}),
     (e: any) => e.code === 'MEDIA_NOT_AUTHORIZED');
+  const attached = await prepareMediaBridge({body:attachment,provider:p,model:'gpt-6.3-astra',settings: DEFAULT_PROXY_SETTINGS});
+  assert.equal(attached.hasAudio, true);
   const audioRes = await prepareMediaBridge({ body: audioBody, provider: p, model: 'gpt-6.3-astra', settings });
   assert.equal(audioRes.modified, true);
   assert.equal(audioRes.hasAudio, true);
@@ -370,6 +402,90 @@ test('server video upload 404 downgrades to client video_read and still allows i
   assert.ok(!body.input[0].content.some((part: Wire) => part.type === 'input_video_reference'));
 });
 
+test('仅 Astra 用 Files 上传带声原片，音频原样内联，拒绝时保留上游错误且不重放', async () => {
+  const { mp4, wav, silentMp4 } = generateFixtures(root);
+  const uploads: Buffer[] = [], requests: Wire[] = [];
+  const mock = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c);
+    const bytes = Buffer.concat(chunks);
+    if (req.url === '/v1/files') {
+      uploads.push(bytes);
+      res.writeHead(uploads.length === 1 ? 200 : 404, { 'content-type': 'application/json' })
+        .end(JSON.stringify(uploads.length === 1 ? {id:'file_native'} : {error:{message:'文件接口不可用'}}));
+      return;
+    }
+    requests.push(JSON.parse(bytes.toString()));
+    res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({
+      error:{message:'Audio input is not supported by this model.',param:'input',code:'invalid_value',type:'invalid_request_error'},
+    }));
+  });
+  await startServer(mock);
+  servers.push(mock);
+  const model = 'gpt-6.3-astra';
+  const provider = db.createProvider({ appType:'codex',name:'Only astra',phuketGroupId:155,protocol:'openai-responses',
+    baseUrl:addr(mock)+'/v1',model,apiKey:`fixture-${randomUUID()}` });
+  db.setCurrentProvider('codex', provider.id);
+  await proxy.updateSettings({ ...proxy.getStatus().settings, mediaAllowedRoots: [] });
+  const send = (file: string) => fetch(base + '/v1/responses', {
+    method:'POST',headers:{'content-type':'application/json'}, body:JSON.stringify({model,stream:true,store:false,
+      input:[{role:'user',content:[{type:'input_text',text:`# Files mentioned by the user:\n\n## ${path.basename(file)}: ${file}\n\n## My request:\n请分析附件`}]}] }),
+  });
+  for (const file of [mp4, wav]) {
+    const res = await send(file);
+    assert.equal(res.status, 400);
+    const response = await res.json() as Wire;
+    assert.equal(response.error.code, 'invalid_value');
+    assert.match(response.error.message, /Audio input is not supported/);
+  }
+  const logs = db.logs().items;
+  assert.ok(logs.some(log => log.error?.includes('上游模型不支持音频输入')));
+  assert.ok(logs.some(log => log.error?.includes('上游模型不支持视频中的音轨')));
+  assert.ok(logs.every(log => !log.error?.includes(root)));
+  assert.equal(uploads.length, 1);
+  assert.ok(uploads[0].includes(Buffer.from('user_data')));
+  assert.ok(uploads[0].includes(Buffer.from('Content-Type: video/mp4')));
+  assert.ok(uploads[0].includes(fs.readFileSync(mp4)));
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[0].tools,[{type:'video_read',execution:'server'}]);
+  assert.deepEqual(requests[0].input[0].content.slice(1),[{type:'input_video_reference',execution:'server',file_id:'file_native'}]);
+  assert.deepEqual(requests[1].input[0].content.slice(1),[{type:'input_audio',audio_url:'data:audio/wav;base64,'+fs.readFileSync(wav,'base64')}]);
+  const failedUpload = await send(silentMp4);
+  assert.equal(failedUpload.status, 404);
+  await failedUpload.text();
+  assert.equal(uploads.length, 2);
+  assert.equal(requests.length, 2);
+});
+
+test('仅 Astra 保留原生文件引用和显式客户端模式，服务端或客户端能力错误不降级', async () => {
+  const { mp4 } = generateFixtures(root);
+  const provider = makeProvider('http://127.0.0.1:9/v1', {phuketGroupId:155});
+  const model = 'gpt-6.3-astra', signal = new AbortController().signal;
+  const options = { provider,model,settings:DEFAULT_PROXY_SETTINGS,signal };
+  const caller = {model,tools:[{type:'video_read',execution:'server'}],input:[{role:'user',content:[
+    {type:'input_audio',file_id:'file_native_audio'}, {type:'input_video_reference',file_id:'file_caller',execution:'server'},
+  ]}]};
+  const input = structuredClone(caller);
+  await prepareMediaBridge({...options,body:input});
+  assert.deepEqual(input,caller);
+  const hosted: Wire = {model,tools:[{type:'video_read'}],input:[{role:'user',content:[{type:'input_video_reference',file_id:'file_hosted'}]}]};
+  await prepareMediaBridge({...options,body:hosted});
+  assert.deepEqual(hosted.tools,[{type:'video_read',execution:'server'}]);
+  const body: Wire = {model,store:false,include:['message.output_text.logprobs'],input:`请读 "${mp4}"`,tools:[{type:'video_read',execution:'client'}]};
+  const bridge = await prepareMediaBridge({...options,body});
+  assert.equal(bridge.hasClientVideo,true);
+  assert.deepEqual(body.include,['message.output_text.logprobs','reasoning.encrypted_content']);
+  const retry=mediaRetryHandler({body,provider,model,headers:{},bridge,signal});
+  assert.equal(retry.pending,false);
+  for(const message of ['仅支持服务端处理视频文件。','Unsupported tool type: video_read','Audio input is not supported by this model.']) {
+    assert.equal(await retry.retry(400,message),false);
+    assert.equal(await retry.retry(0,{type:'response.failed',response:{error:{message}}}),false);
+  }
+  assert.equal(body.input[0].content.at(-1).execution,'client');
+  assert.equal(bridge.usedVideoFallback,false);
+  assert.equal(bridge.usedAudioFallback,false);
+});
+
 test('executeClientVideoCalls enforces crop-before-scale, strictly increasing timestamps, WAV audio, silent omit & diagnostic errors', async () => {
   const dir = path.join(root, 'video-exec');
   fs.mkdirSync(dir, { recursive: true });
@@ -397,7 +513,7 @@ test('executeClientVideoCalls enforces crop-before-scale, strictly increasing ti
   const scoped = scopedVideoRegistry([vidWithAudio], () => settings);
   assert.equal(scoped.get(vidWithAudio)?.videoId, vidWithAudio);
   assert.equal(scoped.get(vidSilent), undefined);
-  assert.equal(scopedVideoRegistry([vidWithAudio], () => DEFAULT_PROXY_SETTINGS).get(vidWithAudio), undefined);
+  assert.equal(scopedVideoRegistry([vidWithAudio], () => ({ ...settings, mediaAllowedRoots: [path.join(root, 'home')] })).get(vidWithAudio), undefined);
 
   // Deterministic video_id on repeat
   const body2: Wire = { model: 'gpt-6.3-astra', input: [{ role: 'user', content: `## v1: ${f.mp4}` }] };

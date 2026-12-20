@@ -92,15 +92,20 @@ function SettingsForm({ proxy }: { proxy: ProxyStatus }) {
         />
         OpenAI WebSocket（可选）
       </label>
-      <details style={{width:'100%'}}>
-        <summary>本地音视频授权 · {v.mediaAllowedRoots?.length ?? 0} 个目录</summary>
-        <p className="footnote">仅在最新用户消息中读取以下目录内的音视频。提到完整路径即可触发发送，请只授权专用文件夹。留空关闭本地读取，直接上传的附件不受影响。</p>
+      <details className="proxy-media">
+        <summary>本地音视频 · {v.mediaBridgeEnabled === false ? '已关闭' : v.mediaAllowedRoots?.length ? `仅限 ${v.mediaAllowedRoots.length} 个目录` : '所有本地目录'}</summary>
         <label className="check">
           <input type="checkbox" checked={v.mediaBridgeEnabled !== false} onChange={e => set({...v,mediaBridgeEnabled:e.target.checked})} />
-          允许从授权目录读取附件
+          自动读取本轮用户附加的音视频或提到的完整本地路径
         </label>
-        <textarea aria-label="媒体授权目录" style={{width:'100%'}} rows={3} placeholder="每行一个本地文件夹的绝对路径" value={roots}
-          onChange={e => { setRoots(e.target.value); set({...v,mediaAllowedRoots:[...new Set(e.target.value.split(/\r?\n/).map(r => r.trim()).filter(Boolean))]}); }} />
+        {v.mediaBridgeEnabled !== false && <>
+          <p className="footnote">仅 Astra 按 OpenAI 原生协议发送音频和完整视频（含音轨）。视频会上传至该分组的文件接口。如上游不支持，直接显示错误。</p>
+          <label>仅允许以下目录（可选）
+            <textarea aria-label="媒体目录限制" rows={2} placeholder="留空允许所有本地目录。需要限制时，每行填写一个文件夹的绝对路径。" value={roots}
+              onChange={e => { setRoots(e.target.value); set({...v,mediaAllowedRoots:[...new Set(e.target.value.split(/\r?\n/).map(r => r.trim()).filter(Boolean))]}); }} />
+          </label>
+          {!!v.mediaAllowedRoots?.length && <Btn type="button" onClick={() => {setRoots(''); set({...v,mediaAllowedRoots:[]});}}>清除目录限制</Btn>}
+        </>}
       </details>
       <Btn type="submit" busy={!!pending} disabled={JSON.stringify(v) === JSON.stringify(proxy.settings)}>
         保存

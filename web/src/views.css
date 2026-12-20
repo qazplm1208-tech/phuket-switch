@@ -262,6 +262,11 @@
   color: var(--secondary);
   font-size: 12px;
 }
+.proxy-media { width: 100%; }
+.proxy-media summary { cursor: pointer; }
+.proxy-media > label { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.proxy-media .footnote { margin: 5px 0; line-height: 1.6; }
+.proxy-media textarea { width: 100%; }
 .proxy-form input[type='number'] {
   width: 78px;
   height: 27px;

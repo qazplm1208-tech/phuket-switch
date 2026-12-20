@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Provider, ProxySettings, VideoBridgeMode } from '../shared/types.js';
-import { ApiError, conflict, isRecord, redactRecognizable, stripV1 } from './common.js';
+import { isAstraModel, isOnlyAstraGroup } from '../shared/constants.js';
+import { ApiError, conflict, isPhuketApiHost, isRecord, redactRecognizable, stripV1 } from './common.js';
 import { readJson } from './httpClient.js';
 import type { Wire } from './translatedSse.js';
 import { adaptiveFetch, isLoopbackUrl, readBodyBytes } from './upstreamTransport.js';
@@ -13,8 +14,8 @@ import { adaptiveFetch, isLoopbackUrl, readBodyBytes } from './upstreamTransport
 export const MAX_RAW_MEDIA_BYTES = 512 * 1024 * 1024;
 export const MAX_MEDIA_FILES_PER_ITEM = 4;
 export const MAX_INLINE_DATA_URL_CHARS = 52_428_800; // OpenAI exact 50 MiB limit incl. data: prefix
-export const FAST_AUDIO_MAX_BYTES = 32 * 1024 * 1024;
-export const MAX_AUDIO_DURATION_SECONDS = 1195;
+const MAX_UPLOADED_AUDIO_BYTES = 100 * 1024 * 1024;
+export const MAX_AUDIO_DURATION_SECONDS = 1200;
 export const MAX_AUDIO_WAV_BYTES = 24 * 1024 * 1024;
 export const MIN_VIDEO_AUDIO_SECONDS = 0.0125;
 export const MAX_VIDEO_FRAMES_PER_CALL = 48;
@@ -449,10 +450,11 @@ function normalizeLocalCandidate(raw: string, allowedRoots?: readonly string[]):
 
   const isWinAbs = /^[A-Za-z]:[\\/]/.test(text);
   const isPosixAbs = text.startsWith('/');
-  if (process.platform === 'win32' ? !isWinAbs : (!isPosixAbs && !isWinAbs)) return null;
-
+  // 禁止跨平台误解析盘符、设备路径和 Windows 备用数据流。
+  if (process.platform === 'win32' ? (!isWinAbs || text.slice(2).includes(':')) : !isPosixAbs) return null;
   const resolved = path.resolve(text);
-  if (allowedRoots && !allowedRoots.some(root => {
+  // 未指定目录时允许所有本地目录。显式设置的范围同时约束首次读取和视频回调。
+  if (allowedRoots?.length && !allowedRoots.some(root => {
     const base = path.resolve(root);
     if (!path.isAbsolute(root) || /^(?:\\\\|\/\/)/.test(root) || base === path.parse(base).root) return false;
     const inside = (dir: string, file: string) => {
@@ -704,7 +706,7 @@ async function buildNativeAudioPart(filePath: string, st: fs.Stats, ext: string,
   let payload: CachedAudioPayload;
   if (ext === '.pcm') {
     const estimatedChars = 'data:audio/pcm;base64,'.length + Math.ceil(st.size / 3) * 4;
-    if (st.size <= FAST_AUDIO_MAX_BYTES && estimatedChars <= MAX_INLINE_DATA_URL_CHARS) {
+    if (estimatedChars <= MAX_INLINE_DATA_URL_CHARS) {
       const buf = await fs.promises.readFile(filePath);
       payload = {
         kind: 'audio',
@@ -724,7 +726,6 @@ async function buildNativeAudioPart(filePath: string, st: fs.Stats, ext: string,
     const canFastPath = Boolean(
       directMime
       && !TRANSCODE_AUDIO_EXTS.has(ext)
-      && st.size <= FAST_AUDIO_MAX_BYTES
       && estimatedChars <= MAX_INLINE_DATA_URL_CHARS
       && (duration === null || duration <= MAX_AUDIO_DURATION_SECONDS),
     );
@@ -758,7 +759,13 @@ export function deterministicVideoId(filePath: string, mtimeMs: number, size: nu
   return `vid_${hash}`;
 }
 
-async function uploadServerVideoFile(filePath: string, st: fs.Stats, ext: string, provider: Provider, settings: ProxySettings, signal?: AbortSignal): Promise<string> {
+// 只对明确绑定的仅 Astra 分组启用原生模式，名称相似的自定义供应商不自动上传文件。
+function onlyAstraNative(provider: Provider, model: string): boolean {
+  return isAstraModel(model) && (provider.phuketGroupId === 155 ||
+    (provider.phuketGroupId == null && isPhuketApiHost(provider.baseUrl) && isOnlyAstraGroup(provider)));
+}
+
+async function uploadMediaFile(filePath: string, st: fs.Stats, mime: string, provider: Provider, settings: ProxySettings, signal?: AbortSignal): Promise<string> {
   const cacheKey = `server-file:${capabilityKey(provider, '')}:${filePath}:${st.mtimeMs}:${st.size}`;
   const cached = mediaPayloadCache.get(cacheKey);
   if (cached && cached.kind === 'server-file') return cached.fileId;
@@ -769,10 +776,10 @@ async function uploadServerVideoFile(filePath: string, st: fs.Stats, ext: string
     throw conflict('A provider must not point back to the proxy.');
   }
 
-  const bytes = await fs.promises.readFile(filePath);
+  const bytes = await fs.promises.readFile(filePath, { signal });
   const form = new FormData();
   form.append('purpose', 'user_data');
-  form.append('file', new Blob([bytes], { type: VIDEO_MIMES[ext] ?? 'application/octet-stream' }), path.basename(filePath));
+  form.append('file', new Blob([bytes], { type: mime }), path.basename(filePath));
 
   const uploadSignal = signal ?? AbortSignal.timeout(Math.max(settings.requestTimeoutMs, 300_000));
   const response = await adaptiveFetch(endpoint, {
@@ -786,7 +793,7 @@ async function uploadServerVideoFile(filePath: string, st: fs.Stats, ext: string
   if (!response.ok) {
     const raw = (await readBodyBytes(response, 16 * 1024, true)).toString('utf8').trim();
     const redacted = provider.apiKey ? raw.replaceAll(provider.apiKey, '[REDACTED]') : raw;
-    let message = `Provider /v1/files upload failed with HTTP ${response.status}.`;
+    let message = `上游 /v1/files 上传失败，HTTP ${response.status}。`;
     try {
       const parsed: unknown = JSON.parse(redacted);
       const err = isRecord(parsed) ? (isRecord(parsed.error) ? parsed.error : parsed) : null;
@@ -801,7 +808,7 @@ async function uploadServerVideoFile(filePath: string, st: fs.Stats, ext: string
 
   const json = await readJson(response, 1024 * 1024);
   if (!isRecord(json) || typeof json.id !== 'string' || !json.id.trim() || Buffer.byteLength(json.id) > 64) {
-    throw new ApiError(502, 'UPSTREAM_ERROR', 'Provider /v1/files upload did not return a valid file_id.');
+    throw new ApiError(502, 'UPSTREAM_ERROR', '上游 /v1/files 未返回有效的文件编号。');
   }
   const fileId = json.id.trim();
   mediaPayloadCache.set(cacheKey, { kind: 'server-file', fileId }, Buffer.byteLength(fileId));
@@ -822,7 +829,13 @@ function existingVideoReadTool(tools: unknown): { index: number; execution: Vide
 
 function ensureVideoReadTool(body: Wire, execution: VideoBridgeMode): void {
   const existing = existingVideoReadTool(body.tools);
-  if (existing.index !== -1) return;
+  if (existing.index !== -1) {
+    if (existing.execution === null && body.tools[existing.index].execution == null) {
+      body.tools = body.tools.slice();
+      body.tools[existing.index] = { ...body.tools[existing.index], execution };
+    }
+    return;
+  }
   const current = Array.isArray(body.tools) ? body.tools.slice() : [];
   current.push({ type: 'video_read', execution });
   body.tools = current;
@@ -846,10 +859,12 @@ export async function prepareMediaBridge(options: PrepareMediaBridgeOptions): Pr
   result.hasAudio = requestHasInputAudio(body);
   if (!isMediaBridgeEligible(provider, model, settings, translated)) return result;
 
-  const fallbackVideo = isProviderMediaUnsupported(provider, model, 'video');
-  const fallbackAudio = isProviderMediaUnsupported(provider, model, 'audio');
+  const nativeOnly = onlyAstraNative(provider, model);
+  const fallbackVideo = !nativeOnly && isProviderMediaUnsupported(provider, model, 'video');
+  const fallbackAudio = !nativeOnly && isProviderMediaUnsupported(provider, model, 'audio');
   const existingTool = existingVideoReadTool(body.tools);
-  const configuredMode: VideoBridgeMode = settings.videoBridgeMode === 'server' ? 'server' : 'client';
+  // 仅 Astra 的本地附件按 Files API 上传原片。调用方提供的执行模式和原生媒体项优先。
+  const configuredMode: VideoBridgeMode = nativeOnly || settings.videoBridgeMode === 'server' ? 'server' : 'client';
   // Respect an explicit caller-supplied video_read execution mode; never inject conflicting client tool.
   let effectiveVideoMode: VideoBridgeMode = existingTool.execution ?? configuredMode;
 
@@ -876,7 +891,7 @@ export async function prepareMediaBridge(options: PrepareMediaBridgeOptions): Pr
         } else if (part.type === 'input_video_reference') {
           alreadyHasNativeMedia = true;
           // 客户端自带的 video_id 不代表该请求被授权读取本地文件。
-          if (part.execution === 'server') {
+          if (part.execution === 'server' || (part.execution == null && typeof part.file_id === 'string')) {
             result.hasServerVideo = true;
           }
         }
@@ -887,12 +902,15 @@ export async function prepareMediaBridge(options: PrepareMediaBridgeOptions): Pr
     const combinedText = collectTextFromContent(item.content);
     if (!combinedText || isCodexBoilerplateText(combinedText)) continue;
 
-    // 路径文本不代表授权。只在最后一条新用户消息中处理明确授权目录内的媒体。
+    // 只处理本轮用户指定的媒体。历史消息、工具返回和系统提示不得触发本地读取。
     if (i !== inputList.length - 1) continue;
-    const mediaPaths = extractLocalMediaPaths(combinedText, settings.mediaAllowedRoots ?? []);
+    const mediaPaths = extractLocalMediaPaths(combinedText, settings.mediaAllowedRoots);
     if (!mediaPaths.length && /^# Files mentioned by the user:\s*$/im.test(combinedText) &&
         new RegExp('^##\\s+[^\\r\\n:]+:\\s+[^\\r\\n]+\\.(?:' + MEDIA_EXT_PATTERN + ')\\s*$', 'im').test(combinedText.replace(/^##[^\n]+\.ts\s*$/gim, ''))) {
-      throw new ApiError(400, 'MEDIA_NOT_AUTHORIZED', '未读取媒体文件。请在「本地代理」授权文件所在目录，并确认附件仍可访问。');
+      if (settings.mediaAllowedRoots?.length && extractLocalMediaPaths(combinedText).length) {
+        throw new ApiError(400, 'MEDIA_NOT_AUTHORIZED', '附件不在你指定的目录内。请在「本地代理 → 本地音视频」清除目录限制或添加所在目录。');
+      }
+      throw new ApiError(400, 'MEDIA_UNAVAILABLE', '无法打开本地音视频。请重新附加可读取的本地文件，确认它仍存在、非空且不超过 512 MiB。');
     }
     if (!mediaPaths.length) continue;
 
@@ -921,24 +939,41 @@ export async function prepareMediaBridge(options: PrepareMediaBridgeOptions): Pr
 
       const source = { filePath, size: st.size, mtimeMs: st.mtimeMs };
       if (kind === 'audio') {
+        if (nativeOnly) {
+          if (ext !== '.pcm') probed ??= await probeMedia(filePath, signal);
+          const duration = ext === '.pcm' ? st.size / 32000 : probed?.durationSeconds;
+          if (duration && duration > MAX_AUDIO_DURATION_SECONDS) {
+            throw new ApiError(413, 'AUDIO_TOO_LONG', '单条原生音频不能超过 20 分钟，请分段发送。');
+          }
+          const mime = DIRECT_AUDIO_MIMES[ext];
+          if (mime && `data:${mime};base64,`.length + 4 * Math.ceil(st.size / 3) > MAX_INLINE_DATA_URL_CHARS) {
+            if (st.size > MAX_UPLOADED_AUDIO_BYTES) throw new ApiError(413, 'AUDIO_TOO_LARGE', '原生音频文件不能超过 100 MiB，请分段发送。');
+            const fileId = await uploadMediaFile(filePath, st, mime, provider, settings, signal);
+            injectedParts.push({ type: 'input_audio', file_id: fileId });
+            result.hasAudio = true;
+            continue;
+          }
+        }
         const native = fallbackAudio ? { label: '', part: {} } : await buildNativeAudioPart(filePath, st, ext, probed, signal);
         const label = { type: 'input_text', text: native.label };
-        injectedParts.push(label, native.part);
+        if (nativeOnly) injectedParts.push(native.part);
+        else injectedParts.push(label, native.part);
         result.bridgedAudios.push({ ...source, label, part: native.part, probe: probed });
         result.hasAudio = true;
         continue;
       }
       if (effectiveVideoMode === 'server' && !fallbackVideo) {
         try {
-          const fileId = await uploadServerVideoFile(filePath, st, ext, provider, settings, signal);
+          const fileId = await uploadMediaFile(filePath, st, VIDEO_MIMES[ext] ?? 'application/octet-stream', provider, settings, signal);
           const label = { type: 'input_text', text: `[Phuket Media Bridge] Attached native server video: ${path.basename(filePath)} (file_id=${fileId}).` };
           const part = { type: 'input_video_reference', execution: 'server', file_id: fileId };
-          injectedParts.push(label, part);
+          if (nativeOnly) injectedParts.push(part);
+          else injectedParts.push(label, part);
           result.bridgedVideos.push({ ...source, label, part, probe: probed });
           result.hasServerVideo = true;
           continue;
         } catch (error) {
-          if (!(error instanceof ApiError) || ![400, 404, 405, 415, 422, 501].includes(error.status)) throw error;
+          if (nativeOnly || !(error instanceof ApiError) || ![400, 404, 405, 415, 422, 501].includes(error.status)) throw error;
           effectiveVideoMode = 'client';
           if (existingTool.execution === 'server') {
             body.tools = body.tools.slice();
@@ -995,6 +1030,9 @@ export async function prepareMediaBridge(options: PrepareMediaBridgeOptions): Pr
 
   if (result.hasClientVideo && (existingTool.execution !== 'server' || effectiveVideoMode === 'client')) {
     ensureVideoReadTool(body, 'client');
+    if (body.store === false && (!body.include || Array.isArray(body.include))) {
+      body.include = [...new Set([...(body.include ?? []), 'reasoning.encrypted_content'])];
+    }
     result.modified = true;
   } else if (result.hasServerVideo) {
     ensureVideoReadTool(body, 'server');
@@ -1054,7 +1092,7 @@ async function probeBridgedFile(ref: BridgedMediaRef, signal?: AbortSignal): Pro
   signal?.throwIfAborted();
   const current = await fs.promises.lstat(ref.filePath).catch(() => null);
   if (!current?.isFile() || current.size !== ref.size || current.mtimeMs !== ref.mtimeMs) {
-    throw new ApiError(400, 'MEDIA_CHANGED', 'The local media file changed during the request.');
+    throw new ApiError(400, 'MEDIA_CHANGED', '媒体文件已更改，请重新附加。');
   }
   ref.probe ??= await probeMedia(ref.filePath, signal);
   signal?.throwIfAborted();
@@ -1373,7 +1411,7 @@ export function scopedVideoRegistry(ids: Iterable<string>, settings: () => Proxy
   return { get(id) {
     if (!allowed.has(id)) return undefined;
     const entry = videoRegistry.get(id), prefs = settings();
-    if (!entry || prefs.mediaBridgeEnabled === false || !normalizeLocalCandidate(entry.filePath, prefs.mediaAllowedRoots ?? [])) return undefined;
+    if (!entry || prefs.mediaBridgeEnabled === false || !normalizeLocalCandidate(entry.filePath, prefs.mediaAllowedRoots)) return undefined;
     try {
       const current = fs.lstatSync(entry.filePath);
       return current.size === entry.size && current.mtimeMs === entry.mtimeMs ? entry : undefined;
@@ -1480,8 +1518,11 @@ export function mediaRetryHandler(options: {
   body: Wire; headers: Record<string, string>; provider: Provider; model: string; bridge: MediaBridgeResult; signal: AbortSignal;
 }) {
   const { body, headers, provider, model, bridge, signal } = options;
+  // 原生分组不得因媒体能力错误而丢弃音频、改发图片或重放请求。
+  const nativeOnly = onlyAstraNative(provider, body.model || model);
   let audioRetries = 0;
   const classify = (status: number, error: string | Wire, code?: string) => {
+    if (nativeOnly) return undefined;
     const detail = typeof error === 'string' ? error : extractEventErrorDetail(error);
     if (typeof error !== 'string') {
       const nested = error.error ?? error.response?.error;
@@ -1499,7 +1540,7 @@ export function mediaRetryHandler(options: {
   };
   return {
     get pending() {
-      return canFallbackVideo(bridge) || canFallbackAudio(bridge) || (bridge.hasAudio && audioRetries < MAX_AUDIO_ROUTE_RETRIES);
+      return !nativeOnly && (canFallbackVideo(bridge) || canFallbackAudio(bridge) || (bridge.hasAudio && audioRetries < MAX_AUDIO_ROUTE_RETRIES));
     },
     shouldRetry(status: number, detail: string, code?: string) { return !!classify(status, detail, code); },
     async retry(status: number, error: string | Wire, code?: string): Promise<boolean> {
