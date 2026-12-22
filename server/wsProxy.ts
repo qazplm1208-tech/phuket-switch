@@ -29,6 +29,7 @@ type Attempt = ReturnType<ReturnType<typeof planInference>['prepare']>;
 const terminal = new Set(['response.completed', 'response.incomplete', 'response.failed', 'response.cancelled', 'error']);
 const beta = 'responses_websockets=2026-02-06';
 const wsRecoveryMs = 5 * 60_000;
+const cancelAckMs = 100;
 class WsInterrupted extends ApiError {
   constructor(reason: string, code?: number) {
     super(502, 'WS_UPSTREAM_INTERRUPTED', reason + (code ? '（关闭码 ' + code + '）' : '') +
@@ -225,8 +226,7 @@ class ResponsesSession {
     this.owners.set(id, provider);
     if (this.owners.size > 128) this.owners.delete(this.owners.keys().next().value!);
   }
-  private active?: AbortController;
-  private cancellationRequested = false;
+  private cancelTurn?: (frame: string) => void;
   private readonly guardHeaders: Record<string,string> = {};
   constructor(private readonly db: SwitchDb, req: IncomingMessage, private readonly path: string, private readonly originalUrl: string,
     private readonly client: WebSocketConnection, private readonly onTurn: () => void,
@@ -312,16 +312,27 @@ class ResponsesSession {
       ?? (id && this.last?.id === id ? this.last?.cacheSession : undefined);
     const monitor = new CacheMonitor(this.db, log, cacheSession, settings.logRequests);
     const metrics = new StreamMetrics(start), idle = prewarm ? undefined : createIdleTimeout(settings.requestTimeoutMs);
-    let release: ReturnType<typeof acquireRequest>;
-    this.active = new AbortController();
-    this.cancellationRequested = false;
+    let release: Awaited<ReturnType<typeof acquireRequest>>;
+    const active = new AbortController();
+    let cancellationRequested = false;
+    let cancelTimer: NodeJS.Timeout | undefined;
+    let awaitingResponse: WebSocketConnection | undefined;
     const upgradeMs = Math.max(1, Math.min(8000, Math.floor(settings.requestTimeoutMs / 2)));
-    const signals = [this.active.signal, this.lifetime.signal];
+    const signals = [active.signal, this.lifetime.signal];
     if (idle) signals.push(idle.signal);
     const signal = AbortSignal.any(signals);
     let delivered = false, writing = false;
     const abort = () => { this.upstream?.ws.terminate(); if (writing) this.client.terminate(); };
     signal.addEventListener('abort', abort, { once: true });
+    this.cancelTurn = frame => {
+      if (cancellationRequested || signal.aborted || metrics.terminal) return;
+      cancellationRequested = true;
+      // 仅通知当前正在推理的连接。等待去重、建连和 HTTP 回退时直接取消本轮。
+      if (!awaitingResponse?.isOpen) { active.abort(); return; }
+      // 上游可能忽略取消。短暂等它发回终态，超时就断开旧上游，避免后续请求排到空闲超时。
+      cancelTimer = setTimeout(() => active.abort(), cancelAckMs).unref();
+      void awaitingResponse.sendText(frame).catch(() => active.abort());
+    };
     try {
       const list = plan.selectProviders();
       if (!list.length) throw new ApiError(503, 'NO_PROVIDER', 'No active provider is available for this protocol.');
@@ -343,7 +354,7 @@ class ResponsesSession {
         const translatedInput = history && p.protocol === 'anthropic-messages' ? history.concat(inputItems(body.input)) : undefined;
         const a = plan.prepare(p, i, translatedInput), old = this.upstream;
         if (!prewarm && i === 0) {
-          release = acquireRequest(this.db, p, log, this.originalUrl, body, k => this.guardHeaders[k] ?? this.headers[k], cacheSession);
+          release = await acquireRequest(this.db, p, log, this.originalUrl, body, k => this.guardHeaders[k] ?? this.headers[k], cacheSession, signal);
         }
         const cache = !a.translated && !a.toClaude && p.protocol === 'openai-responses' ? monitor : undefined;
         if (!cache) delete log.nativeCache;
@@ -402,6 +413,7 @@ class ResponsesSession {
           const intercept = (status: number) => firstRound && !delivered && (canHybrid(status) || (retryable(status) && retries.available));
           const deliveries = async (outgoing: Wire, expandedForHttp?: unknown[]) => {
             const connection = eligible && !this.fallback.has(scope) ? await this.connection(p, a, signal, upgradeMs, turnHeaders) : undefined;
+            signal.throwIfAborted();
             const temporary = connection === 'ws_interrupted';
             activeWs = temporary ? undefined : connection?.ws;
             activeWsKey = temporary ? undefined : connection?.key;
@@ -415,6 +427,7 @@ class ResponsesSession {
             log.attempts = (log.attempts ?? 0) + 1;
             if (activeWs) {
               idle.touch();
+              awaitingResponse = activeWs;
               return socketEvents(activeWs, outgoing);
             }
             if (this.turnState) turnHeaders['x-codex-turn-state'] = this.turnState;
@@ -426,6 +439,10 @@ class ResponsesSession {
           };
           const checkEvent = (event: Wire) => {
             signal.throwIfAborted(); received();
+            if (terminal.has(event.type)) {
+              awaitingResponse = undefined;
+              clearTimeout(cancelTimer);
+            }
             const status = errorStatus(event);
             if ((event.type === 'error' || event.type === 'response.failed') && hasResult(event)) {
               log.retryBlocked = 'result';
@@ -502,6 +519,7 @@ class ResponsesSession {
                 }
 
                 idle.touch();
+                if (cancellationRequested) throw new ApiError(499, 'CANCELLED', '客户端已取消请求。');
                 const toolOutputs = await executeClientVideoCalls(output, registry, signal);
                 idle.touch();
                 if (!toolOutputs.length) {
@@ -589,7 +607,9 @@ class ResponsesSession {
             return;
           } catch (e) {
             signal.throwIfAborted();
-            if (e instanceof WsInterrupted && this.cancellationRequested) {
+            awaitingResponse = undefined;
+            if (cancellationRequested && (e instanceof WsInterrupted || e instanceof CacheOptionRejected ||
+                (e instanceof UpstreamStatus && !e.evidence?.block))) {
               await this.retire();
               throw new ApiError(499, 'CANCELLED', '客户端已取消请求。');
             }
@@ -668,20 +688,24 @@ class ResponsesSession {
         }
       }
     } catch (e) {
-      const err = this.lifetime.signal.aborted ? new ApiError(499, 'CLIENT_CLOSED', 'Client disconnected.') : idle?.timedOut ? new ApiError(504, 'TIMEOUT', 'Provider request timed out.')
-        : this.active.signal.aborted ? new ApiError(499, 'CANCELLED', 'Response cancelled.') : e instanceof ApiError ? e : upstreamError();
+      const err = this.lifetime.signal.aborted ? new ApiError(499, 'CLIENT_CLOSED', '客户端已断开连接。') : idle?.timedOut ? new ApiError(504, 'TIMEOUT', 'Provider request timed out.')
+        : active.signal.aborted ? new ApiError(499, 'CANCELLED', '客户端已取消请求。') : e instanceof ApiError ? e : upstreamError();
       log.statusCode = err.status;
       // 上游错误原文可能回显用户输入。仅向本轮调用方返回处理过的详情，不落入本地历史。
       log.error = err instanceof UpstreamStatus ? '上游拒绝了请求（HTTP ' + err.status + '）。' : err.message;
       await this.error(err);
     } finally {
       idle?.clear();
-      signal.removeEventListener('abort', abort); this.active = undefined;
+      clearTimeout(cancelTimer);
+      signal.removeEventListener('abort', abort);
+      this.cancelTurn = undefined;
       if (log.attempts && idle?.timedOut) {
         log.retryBlocked ??= metrics.hasOutput || metrics.inputTokens != null ? 'result' : 'uncertain';
         if (metrics.firstByteMs != null) log.streamInterrupted = true;
       }
-      release?.(metrics);
+      // 1000 是对端明确正常关闭的信号，不能把网络掉线一律当成停止。
+      const clientStopped = cancellationRequested || (this.lifetime.signal.aborted && this.client.peerCloseCode === 1000);
+      release?.(metrics, clientStopped && !idle?.timedOut);
       if (!prewarm) monitor.finish(metrics);
       if (!prewarm && settings.logRequests) recordInferenceLog(this.db, log, plan.all, metrics, start);
     }
@@ -697,9 +721,7 @@ class ResponsesSession {
         try { raw = JSON.parse(text); } catch { /* invalid request below */ }
         if (!isRecord(raw)) { await this.error(bad('Expected a JSON event.')); continue; }
         if (raw.type === 'response.cancel' || raw.type === 'response.interrupt') {
-          if (this.active) this.cancellationRequested = true;
-          if (this.upstream?.ws.isOpen && this.active) await this.upstream.ws.sendText(text);
-          else this.active?.abort();
+          this.cancelTurn?.(text);
           continue;
         }
         if (raw.type !== 'response.create') { await this.error(bad('Expected response.create.')); continue; }

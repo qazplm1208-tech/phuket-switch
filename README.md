@@ -1,8 +1,14 @@
 # Phuket Switch
 
-**v1.5.9 · Windows x64 / macOS arm64（Apple Silicon）与 x64（Intel）**　[下载正式版](https://github.com/qazplm1208-tech/phuket-switch/releases/latest) · [更新日志](CHANGELOG.md) · [本地 API](shared/api-contract.md)
+**v1.5.10 · Windows x64 / macOS arm64（Apple Silicon）与 x64（Intel）**　[下载正式版](https://github.com/qazplm1208-tech/phuket-switch/releases/latest) · [更新日志](CHANGELOG.md) · [本地 API](shared/api-contract.md)
 
 Phuket Switch 是面向 [PhuketAI](https://ai.pukitcore.com) 的 Windows 和 macOS 桌面工作台。在本机管理供应商、切换客户端、接管代理、检查分组额度与渠道状态；也可为不同工具配置自己的兼容端点。
+
+## 1.5.10 修复停止后重发误报 409
+
+在同一会话中点击停止后，可以重新发送相同内容。若新请求略早于旧连接的关闭通知到达，代理最多等待 150 毫秒，只在上一条取消后放行一个新请求。其他内容照常发送。停止前已产生的用量仍可能计费。
+
+**如果仍出现 409**，先看「本地代理 → 请求日志」。标有「拦截重复请求」和「发送 0 次」的记录来自本地保护。相同请求仍在执行时会被拦截。上游断流、超时或带生成结果的失败仍保留 30 秒保护。已提交的同一幂等键，以及已完成或结果不确定的同一请求编号，最长保护 120 秒。请求已发出且日志显示「上游 HTTP 409」时，请按上游返回的错误排查。
 
 ## 1.5.9 仅 Astra 原生音视频输入
 
@@ -22,8 +28,6 @@ Phuket Switch 是面向 [PhuketAI](https://ai.pukitcore.com) 的 Windows 和 mac
 | 这段对话花了多少？ | 登录 PhuketAI 后打开「用量 → 本地代理」，选择会话查看实扣、缓存读写费和计费档位。缓存费已包含在实扣里。 |
 | 哪个分组更稳定？ | 「通道监控 → 本机分组健康度」按最终分组展示成功率、首字延迟中位数、断流率和按输入词元加权的缓存读取率。取消和重复拦截不计入成功率。 |
 | 如何反馈问题？ | 「本地代理 → 请求日志」或「AI 配置助手 → 离线救急工具箱」可导出中文 Markdown 报告，包含最近 100 条请求概要和已有的网络检测结果。报告使用临时代号，不含对话正文、账号、密钥、地址或上游错误原文。 |
-
-**看到 409 重复请求提示时**，先查看上一轮的回复和账单。代理会拦截同一会话中正在执行的相同请求。发生断流、超时或已返回用量的失败后，有会话或续接标识的相同请求会受保护 30 秒。相同请求编号的保护最长为 120 秒。保护状态只保存在当前进程中。缺少可靠标识时，不会仅凭相同文本合并请求。
 
 **会话对账范围**采用最近 1,000 条本地记录和最多 10 页网站账单。仅将分组、模型、时间和词元用量能双向唯一匹配的记录计入合计。待核对、尚未入账或缺少明细的记录不推算费用。会话使用本地匿名标记，应用重启前后可能分开显示。核对本身不调用模型。
 
@@ -96,10 +100,10 @@ OpenAI Responses 新配置默认使用 HTTP 流式连接。在「本地代理 �
 
 | 发行包 | 首次使用 | 之后怎样更新 |
 | --- | --- | --- |
-| `Phuket.Switch.Setup.1.5.9.exe`（NSIS 安装版） | 运行安装向导，选择目录，使用开始菜单或桌面快捷方式启动 | 默认在后台下载并校验更新，正常退出应用时静默安装。也可在「偏好设置 → 软件更新」确认立即重启安装，或关闭「后台静默更新」改为手动下载和安装。 |
-| `Phuket.Switch.1.5.9.exe`（便携版） | 将单文件放到可写目录，直接运行，无需安装 | 同一面板会显示新版说明和下载入口。下载后退出旧程序，再手动替换；不会自动覆盖运行中的文件。 |
-| `Phuket.Switch.1.5.9-arm64.dmg` / `Phuket.Switch.1.5.9-x64.dmg`（macOS） | Apple Silicon 选 `arm64`，Intel 选 `x64`。打开磁盘映像，将 Phuket Switch 拖到「应用程序」。 | 「软件更新」会在浏览器中打开对应架构的新版下载；退出旧版后手动替换应用。 |
-| `Phuket.Switch.1.5.9-arm64.zip` / `Phuket.Switch.1.5.9-x64.zip`（macOS） | 选择同架构的 ZIP，解压后把 `.app` 移到「应用程序」。 | 与 DMG 相同，不会在后台安装。 |
+| `Phuket.Switch.Setup.1.5.10.exe`（NSIS 安装版） | 运行安装向导，选择目录，使用开始菜单或桌面快捷方式启动 | 默认在后台下载并校验更新，正常退出应用时静默安装。也可在「偏好设置 → 软件更新」确认立即重启安装，或关闭「后台静默更新」改为手动下载和安装。 |
+| `Phuket.Switch.1.5.10.exe`（便携版） | 将单文件放到可写目录，直接运行，无需安装 | 同一面板会显示新版说明和下载入口。下载后退出旧程序，再手动替换；不会自动覆盖运行中的文件。 |
+| `Phuket.Switch.1.5.10-arm64.dmg` / `Phuket.Switch.1.5.10-x64.dmg`（macOS） | Apple Silicon 选 `arm64`，Intel 选 `x64`。打开磁盘映像，将 Phuket Switch 拖到「应用程序」。 | 「软件更新」会在浏览器中打开对应架构的新版下载；退出旧版后手动替换应用。 |
+| `Phuket.Switch.1.5.10-arm64.zip` / `Phuket.Switch.1.5.10-x64.zip`（macOS） | 选择同架构的 ZIP，解压后把 `.app` 移到「应用程序」。 | 与 DMG 相同，不会在后台安装。 |
 
 macOS 应用包包含完整的 ad-hoc 签名，但未做 Developer ID 签名或公证。若从浏览器下载后因隔离标记无法打开，先核实应用来自上述官方 Release，再运行 `xattr -cr "/Applications/Phuket Switch.app"` 并重新打开即可。无需自行重签名或关闭系统 Gatekeeper。
 
@@ -177,4 +181,4 @@ npm.cmd run build
 
 本地打包请在对应系统上运行 `npm run dist:win` 或 `npm run dist:mac`（均为 `--publish never`，无需 `GH_TOKEN`）。Windows 的 `release/` 下应有两个 `.exe`、安装包的 `.blockmap` 和 `latest.yml`；macOS 会生成 `arm64` 和 `x64` 各一份 DMG 与 ZIP。`win-unpacked/resources/app-update.yml` 是内嵌更新源配置，不单独上传。完成测试并退出应用后，可删除临时测试目录；上述 macOS 终端退出时会自动清理。
 
-维护者发版时同步 `package.json`、锁文件、`shared/constants.ts` 中的版本与变更记录，验证后推送对应的稳定标签（如 `v1.5.9`）。[发布工作流](.github/workflows/release.yml) 在 Windows 和 macOS 分别检查标签、运行测试并打包；Windows 和 macOS 独立上传产物到同一个 GitHub Release。也可对已有标签手动运行。不要把发布令牌写入应用或配置文件。
+维护者发版时同步 `package.json`、锁文件、`shared/constants.ts` 中的版本与变更记录，验证后推送对应的稳定标签（如 `v1.5.10`）。[发布工作流](.github/workflows/release.yml) 在 Windows 和 macOS 分别检查标签、运行测试并打包；Windows 和 macOS 独立上传产物到同一个 GitHub Release。也可对已有标签手动运行。不要把发布令牌写入应用或配置文件。

@@ -324,10 +324,15 @@ export class ProxyServer {
     const disconnected = new AbortController(), idle = createIdleTimeout(settings.requestTimeoutMs);
     const signal = AbortSignal.any([disconnected.signal, idle.signal]);
     let forwardedTerminal = false;
-    const abort = () => { if (!res.writableEnded) disconnected.abort(); };
+    let clientStopped = false;
+    const abort = () => {
+      if (res.writableEnded || signal.aborted) return;
+      clientStopped = true;
+      disconnected.abort();
+    };
     res.on('close', abort);
     const metrics = new StreamMetrics(start);
-    let release: ReturnType<typeof acquireRequest>;
+    let release: Awaited<ReturnType<typeof acquireRequest>>;
     try {
       const list = selectProviders();
       if (!list.length && discovery) { log.statusCode = 200; res.json(modelList(localNames)); return; }
@@ -343,7 +348,7 @@ export class ProxyServer {
         }
         const eligibleForMedia = responses && !translated && !toClaude && req.method === 'POST' && p.protocol === 'openai-responses';
         if (i === 0 && req.method === 'POST') {
-          release = acquireRequest(this.db, p, log, req.originalUrl, req.body, k => req.get(k), session ?? extractSessionHeader(k => req.get(k)));
+          release = await acquireRequest(this.db, p, log, req.originalUrl, req.body, k => req.get(k), session ?? extractSessionHeader(k => req.get(k)), signal);
         }
         const cache = eligibleForMedia ? monitor : undefined;
         if (!cache) delete log.nativeCache;
@@ -381,7 +386,7 @@ export class ProxyServer {
               await retries.wait(); continue;
             }
             if (discovery && localNames.length && !disconnected.signal.aborted) { log.statusCode = 200; res.json(modelList(localNames)); return; }
-            if (!readOnly && !isPreDeliveryNetworkError(err)) log.retryBlocked = 'uncertain';
+            if (!readOnly && !clientStopped && !isPreDeliveryNetworkError(err)) log.retryBlocked = 'uncertain';
             throw new ApiError(502, 'UPSTREAM_ERROR', '无法连接上游供应商。');
           }
           idle.touch();
@@ -572,7 +577,7 @@ export class ProxyServer {
       throw new ApiError(502, 'UPSTREAM_ERROR', 'No provider could complete this request.');
     } catch (e) {
       if (forwardedTerminal && disconnected.signal.aborted) return;
-      const err = disconnected.signal.aborted ? new ApiError(499, 'CLIENT_CLOSED', 'Client disconnected.') : idle.timedOut ? new ApiError(504, 'TIMEOUT', 'Provider request timed out.') : e instanceof ApiError ? e : new ApiError(502, 'UPSTREAM_ERROR', 'Provider stream failed.');
+      const err = disconnected.signal.aborted ? new ApiError(499, 'CLIENT_CLOSED', '客户端已断开连接。') : idle.timedOut ? new ApiError(504, 'TIMEOUT', 'Provider request timed out.') : e instanceof ApiError ? e : new ApiError(502, 'UPSTREAM_ERROR', 'Provider stream failed.');
       log.error = err.message; log.statusCode = err.status; disconnected.abort();
       if (!res.headersSent && !res.destroyed) {
         res.status(err.status).json(gemini ? googleError(err) : inferenceError(err, anthropic || log.translatedFrom === 'anthropic-messages'));
@@ -589,7 +594,7 @@ export class ProxyServer {
           (idle.timedOut || (res.headersSent && log.statusCode === 502 && log.streaming && !metrics.terminal && !res.writableEnded)))) {
         log.retryBlocked ??= metrics.hasOutput || metrics.inputTokens != null ? 'result' : 'uncertain';
       }
-      release?.(metrics);
+      release?.(metrics, clientStopped && !idle.timedOut);
       monitor?.finish(metrics);
       if (settings.logRequests) recordInferenceLog(this.db, log, all, metrics, start);
     }

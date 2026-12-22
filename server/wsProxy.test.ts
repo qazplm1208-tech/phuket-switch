@@ -1059,3 +1059,146 @@ for (const via of ['HTTP','WS','WS 转 HTTP']) test(via+' 首字前超时，换�
   const repeat = await postResponse({},{...headers,'x-client-request-id':'after-timeout'});
   assert.equal(repeat.status,409); assert.equal(u.posts.length+u.frames.length,1);
 });
+
+for (const phase of ['首包前', '已收到部分内容'] as const) {
+  test('HTTP 停止后立即重发相同内容 · ' + phase, async () => {
+    let accept!: () => void;
+    const accepted = new Promise<void>(resolve => { accept = resolve; });
+    const u = await upstream({ post: (_, res) => {
+      if (u.posts.length === 1) {
+        if (phase === '已收到部分内容') res.writeHead(200, {'content-type':'text/event-stream'}).write(sse(events('partial')[1]));
+        accept();
+        return;
+      }
+      res.writeHead(200, {'content-type':'text/event-stream'}).end(sse(end('second')));
+    } });
+    add(u.baseUrl);
+    const first = new AbortController();
+    const headers = { session_id:'stop-session', 'x-client-request-id':'first' };
+    const pending = fetch(base + '/v1/responses', {
+      method:'POST', headers:{'content-type':'application/json', ...headers},
+      body:encode({model,input,stream:true}), signal:first.signal,
+    });
+    await accepted;
+    if (phase === '已收到部分内容') {
+      const chunk = await (await pending).body!.getReader().read();
+      assert.match(new TextDecoder().decode(chunk.value), /response.output_text.delta/);
+    }
+    first.abort();
+    await pending.catch(() => {});
+    const second = await postResponse({stream:true}, {...headers,'x-client-request-id':'second'});
+    assert.equal(second.status, 200, second.raw);
+    assert.match(second.raw, /response.completed/);
+    assert.equal(u.posts.length, 2);
+    assert.equal(db.logs().items.filter(l=>l.statusCode === 499).length, 1);
+  });
+}
+
+for (const mode of ['WS 关闭', 'WS 确认取消', 'WS 转 HTTP'] as const) {
+  test('WS 停止后立即重发相同内容 · ' + mode, async () => {
+    let creates=0;
+    const u=await upstream({
+      reject: mode==='WS 转 HTTP' ? 426 : undefined,
+      frame: async (w,f) => {
+        if (f.type==='response.cancel') {
+          if (mode==='WS 关闭') return w.close(1000);
+          return w.sendText(encode({type:'response.cancelled',response:{id:'partial',status:'cancelled',usage}}));
+        }
+        await w.sendText(encode(++creates===1?events('partial')[1]:end('second')));
+      },
+      post: (_,res) => {
+        res.writeHead(200,{'content-type':'text/event-stream'});
+        if (++creates===1) res.write(sse(events('partial')[1]));
+        else res.end(sse(end('second')));
+      },
+    });
+    add(u.baseUrl);
+    const ws=await connect('/v1/responses', {session_id:'stop-session','x-client-request-id':'ws-connection'});
+    await ws.sendText(encode(create()));
+    assert.equal((await next(ws)).type,'response.output_text.delta');
+    await ws.sendText(encode({type:'response.cancel'}));
+    await ws.sendText(encode(create()));
+    const cancelled=await next(ws);
+    if (mode==='WS 确认取消') assert.equal(cancelled.type,'response.cancelled');
+    else assert.equal(cancelled.status,499);
+    const second=await next(ws);
+    assert.equal(second.type,'response.completed',encode(second));
+    assert.equal(second.response.id,'second');
+    assert.equal(creates,2);
+  });
+}
+
+test('WS 上游未确认停止时结束旧连接，排队的新请求仍可继续且不重放旧请求', async () => {
+  let creates = 0;
+  const u = await upstream({frame: async (ws,frame) => {
+    if (frame.type !== 'response.create') return;
+    if (++creates === 1) return ws.sendText(encode(events('pending')[1]));
+    await ws.sendText(encode(end('new')));
+  }});
+  add(u.baseUrl);
+  await proxy.updateSettings({...proxy.getStatus().settings, requestTimeoutMs: 900});
+  const ws = await connect('/v1/responses', {session_id:'quick-stop','x-client-request-id':'connection-id'});
+  await ws.sendText(encode(create()));
+  assert.equal((await next(ws)).type, 'response.output_text.delta');
+  await ws.sendText(encode({type:'response.interrupt'}));
+  await ws.sendText(encode(create()));
+  const oldTurn = await next(ws);
+  const newTurn = await next(ws);
+  assert.equal(oldTurn.status, 499);
+  assert.equal(newTurn.response?.id,'new');
+  assert.equal(u.upgrades.length, 2);
+  assert.equal(u.posts.length, 0);
+  assert.deepEqual(u.frames.map(f=>f.type), ['response.create','response.interrupt','response.create']);
+});
+
+test('客户端正常结束 WS 后改走 HTTP 可立即重发，异常断线仍保护已生成内容', async () => {
+  const u = await upstream({frame: async ws => ws.sendText(encode(events('partial')[1]))});
+  add(u.baseUrl);
+  for (const orderly of [true,false]) {
+    const headers={session_id:orderly?'clean-stop':'lost-connection'};
+    const ws=await connect('/v1/responses',headers);
+    await ws.sendText(encode(create()));
+    assert.equal((await next(ws)).type,'response.output_text.delta');
+    if (orderly) await ws.close(1000);
+    else { ws.terminate(); await ws.closed; }
+    const second=await postResponse({stream:true},headers);
+    assert.equal(second.status,orderly?200:409);
+  }
+  assert.equal(u.frames.length,2);
+  assert.equal(u.posts.length,1);
+});
+
+test('HTTP 复用连接时新请求先到，原请求随后停止，只放行一个等待者',async()=>{
+  let accept!:()=>void;
+  const seen = new Promise<void>(resolve=>{accept=resolve;});
+  const u = await upstream({post:(_,res)=>{
+    if (u.posts.length===1) { accept(); return; }
+    res.writeHead(200,{'content-type':'application/json'}).end(encode(end().response));
+  }});
+  add(u.baseUrl);
+  const headers = {session_id:'stop-race'};
+  const stop = new AbortController();
+  const first = fetch(base+'/v1/responses',{method:'POST',headers:{...headers,'content-type':'application/json'},
+    body:encode({model,input}),signal:stop.signal}).catch(()=>undefined);
+  await seen;
+  const waiting = postResponse({}, headers);
+  await delay(10);
+  stop.abort();
+  await first;
+  assert.equal((await waiting).status,200);
+  assert.equal(u.posts.length,2);
+});
+
+test('上游 409 按原样返回，不标记成本地重复拦截',async()=>{
+  const body={error:{code:'provider_conflict',message:'上游繁忙'}};
+  const u=await upstream({post:(_,res)=>res.writeHead(409,{'content-type':'application/json'}).end(encode(body))});
+  add(u.baseUrl);
+  for (let n=0;n<2;n++) {
+    const res=await postResponse({},{session_id:'upstream-conflict'});
+    assert.equal(res.status,409);
+    assert.equal(res.raw,encode(body));
+    assert.equal(db.logs().items[0].outcome,'failed');
+    assert.equal(db.logs().items[0].attempts,1);
+  }
+  assert.equal(u.posts.length,2);
+});

@@ -12,13 +12,36 @@ export function recordRetry(log: ProxyRequestLog, reason: RetryReason, status = 
 
 // 内存中只保留带随机盐的摘要和过期时间。请求正文、认证头、原始请求编号一律不存储。
 const salt = randomBytes(32);
-const registries = new WeakMap<SwitchDb, Map<string,number>>();
+// 同一条请求只留一个短暂等待的位置。只有旧请求取消才唤醒它，正常完成不能放行并发副本。
+const cancellationGraceMs = 150;
+const requestIdWindowMs = 120_000;
+const contentWindowMs = 30_000;
+interface InFlight {
+  waiting?: (cancelled: boolean) => void;
+}
+type Entry = number | InFlight;
+const registries = new WeakMap<SwitchDb, Map<string, Entry>>();
 export function clearRequestGuard(db: SwitchDb) { registries.delete(db); }
 
-export function acquireRequest(db: SwitchDb, p: Provider, log: ProxyRequestLog, route: string,
-  body: Record<string, any>, header: (name: string) => string | undefined, session?: string) {
-  const requestId = header('idempotency-key')?.trim() || header('x-idempotency-key')?.trim() ||
-    header('x-client-request-id')?.trim();
+function waitForCancellation(entry: InFlight, signal: AbortSignal) {
+  return new Promise<boolean>(resolve => {
+    const abort = () => finish(false);
+    const timer = setTimeout(abort, cancellationGraceMs);
+    function finish(cancelled: boolean) {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
+      delete entry.waiting;
+      resolve(cancelled);
+    }
+    entry.waiting = finish;
+    signal.addEventListener('abort', abort, { once: true });
+  });
+}
+
+export async function acquireRequest(db: SwitchDb, p: Provider, log: ProxyRequestLog, route: string,
+  body: Record<string, any>, header: (name: string) => string | undefined, session: string | undefined, signal: AbortSignal) {
+  const idempotency = header('idempotency-key')?.trim() || header('x-idempotency-key')?.trim();
+  const requestId = idempotency || header('x-client-request-id')?.trim();
   const scope = session || (typeof body.previous_response_id === 'string' ? body.previous_response_id.trim() : '');
   if ((!requestId && !scope) || body.generate === false || body.prompt_cache_options?.prewarm) return;
   const h = createHmac('sha256', salt);
@@ -30,38 +53,66 @@ export function acquireRequest(db: SwitchDb, p: Provider, log: ProxyRequestLog, 
       ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v);
     h.update(JSON.stringify(field)).update('\0').update(data ?? '').update('\0');
   }
-  const digest = h.digest('hex'), now = Date.now();
-  // 自动重连有时会生成新的请求编号。并发及失败窗口按本轮内容拦截，正常完成仅保留明确编号。
+  const digest = h.digest('hex');
+  // 重连可能更换跟踪编号。会话内按内容保护，显式幂等键另行保留。
   const bodyKey = scope ? digest : undefined;
   const idKey = requestId ? createHmac('sha256',salt).update(digest).update(requestId).digest('hex') : undefined;
   const keys = [bodyKey,idKey].filter((key):key is string=>!!key);
   let registry = registries.get(db);
   if (!registry) { registry = new Map(); registries.set(db, registry); }
-  if (keys.some(key=>(registry!.get(key) ?? 0)>now)) {
+  function duplicate(message: string): never {
     log.outcome = 'duplicate';
     log.retryBlocked = 'duplicate';
     log.attempts = 0;
-    throw new ApiError(409, 'DUPLICATE_REQUEST', '相同请求仍在执行或已处理，已阻止重复提交。请先核对上一条请求结果。');
+    throw new ApiError(409, 'DUPLICATE_REQUEST', message);
+  }
+  signal.throwIfAborted();
+  // 连接池可能让新 POST 先于上一条连接的 close 到达。仅在冲突时等取消通知，醒来后重新检查所有键。
+  let waited = false;
+  for (;;) {
+    const now = Date.now();
+    const conflicts = keys.map(key => registry.get(key));
+    const remaining = Math.max(0, ...conflicts.map(entry => typeof entry === 'number' ? entry - now : 0));
+    if (remaining) duplicate('相同请求已提交，请先核对上一条请求结果。重复保护还剩约 ' + Math.ceil(remaining / 1000) + ' 秒。');
+    const pending = conflicts.find((entry): entry is InFlight => typeof entry === 'object');
+    if (!pending) break;
+    if (waited || pending.waiting || (idempotency && idKey && registry.get(idKey) === pending)) {
+      duplicate('相同请求仍在执行，已阻止重复提交。');
+    }
+    waited = true;
+    const stopped = await waitForCancellation(pending, signal);
+    signal.throwIfAborted();
+    if (!stopped) duplicate('相同请求仍在执行或刚刚结束，已阻止重复提交。');
   }
   if (registry.size + keys.length > 4096) {
-    for (const [id,expires] of registry) if (expires <= now) registry.delete(id);
+    const now = Date.now();
+    for (const [id,expires] of registry) if (typeof expires === 'number' && expires <= now) registry.delete(id);
     for (const [id,expires] of registry) {
       if (registry.size + keys.length <= 4096) break;
-      if (Number.isFinite(expires)) registry.delete(id);
+      if (typeof expires === 'number') registry.delete(id);
     }
     if (registry.size + keys.length > 4096) throw new ApiError(429,'BUSY','并发请求过多，请稍后再试。');
   }
-  for (const key of keys) registry.set(key,Infinity);
-  return (metrics: StreamMetrics) => {
+  const active: InFlight = {};
+  for (const key of keys) registry.set(key,active);
+  return (metrics: StreamMetrics, clientStopped = false) => {
+    // 客户端中止与上游失败分开处理。显式幂等键仍约束已经提交的同一次操作。
+    const stopped = !metrics.failed && !log.retryBlocked && (metrics.terminal === 'cancelled' ||
+      (clientStopped && log.statusCode === 499 && !metrics.terminal));
     const failed = log.statusCode >= 400 || metrics.failed || log.outcome === 'truncated';
     const evidence = metrics.inputTokens != null || metrics.outputTokens != null || metrics.hasOutput;
     const uncertain = !!log.retryBlocked || (failed && evidence);
     const success = log.statusCode >= 200 && log.statusCode < 300 && !metrics.failed;
     const end = Date.now();
     for (const key of keys) {
-      if (uncertain || (key === idKey && success)) registry.set(key,end + (key === idKey ? 120_000 : 30_000));
+      if (registry.get(key) !== active) continue;
+      const protect = stopped
+        ? key === idKey && !!idempotency && (log.attempts ?? 0) > 0
+        : uncertain || (key === idKey && success);
+      if (protect) registry.set(key, end + (key === idKey ? requestIdWindowMs : contentWindowMs));
       else registry.delete(key);
     }
+    active.waiting?.(stopped);
   };
 }
 
