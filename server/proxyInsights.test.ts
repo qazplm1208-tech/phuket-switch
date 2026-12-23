@@ -5,6 +5,8 @@ import { conversationCosts, groupHealth, tierTrace } from '../shared/proxyInsigh
 import { diagnosticReport } from '../shared/proxyReport.js';
 import { reconcileBilling } from './proxyBilling.js';
 import { hasResult, inspectRejection } from './inferenceGuard.js';
+import { proxyHealth } from './proxyHealth.js';
+import { DEFAULT_PROXY_SETTINGS } from '../shared/constants.js';
 
 const at = '2026-12-19T02:01:03.000Z';
 const record = (id:string, extra:Partial<ProxyRequestLog>={})=>({
@@ -84,5 +86,42 @@ test('普通拒绝与有用量的拒绝、未知的 SSE 错误、损坏的 JSON 
   ] as const) {
     const r = new Response(body,{status:502});
     assert.equal((await inspectRejection(r,()=>{})).block,block); assert.equal(await r.text(),body);
+  }
+});
+
+test('脱敏报告和体检关联上一次 429，不把本地限流等待和保护计为新的上游故障',()=>{
+  const rows=[
+    record('3',{statusCode:409,attempts:0,previousStatus:429,guardReason:'result',outcome:'duplicate',retryBlocked:'duplicate',error:'不要输出此消息'}),
+    record('2',{statusCode:429,attempts:0,previousStatus:429,guardReason:'rate_limit',outcome:'rate_limited',retryAfterMs:19000}),
+    record('1',{statusCode:429,attempts:1,outcome:'failed',retryAfterMs:20000}),
+  ];
+  const report=diagnosticReport(rows);
+  assert.match(report,/上一条 429.*工具调用/);
+  assert.match(report,/→ 本地拦截/);
+  assert.match(report,/限流等待 19000 ms/);
+  assert.match(report,/拦截重复 1，限流等待 1/);
+  assert.doesNotMatch(report,/不要输出此消息|tag-aaa/);
+  assert.equal(groupHealth(rows)[0].count,1);
+  const takeover = {claude:false,codex:true,'gpt-native':false,'claude-desktop':false,gemini:false,antigravity:false,'deepseek-harness':false};
+  const state={running:true,settings:DEFAULT_PROXY_SETTINGS,takeover,baseUrl:null,startedAt:null,requestCount:0};
+  const health=proxyHealth(rows,state,Date.parse(at)+3000);
+  assert.match(health!.detail,/429.*19 秒/);
+  assert.match(health!.title,/429 × 1/);
+  assert.equal(proxyHealth(rows.slice(0,2),state),undefined);
+});
+
+test('失败时空字段允许重试，任何实质内容、工具调用、思考或非零计费字段均保护',async()=>{
+  const envelope={type:'response.failed',response:{status:'failed',error:{code:'server_error'}}};
+  for(const fields of [{usage:{}},{usage:null,output:[]},{output_text:'',output:[],usage:{input_tokens:0,output_tokens:0}}, {usage:{total_tokens:0,output_tokens_details:{reasoning_tokens:0}}}]){
+    const value={...envelope,response:{...envelope.response,...fields}};
+    assert.equal(hasResult(value),false);
+    assert.equal((await inspectRejection(Response.json(value,{status:502}),()=>{})).block,undefined);
+  }
+  for(const fields of [{usage:{input_tokens:1}},{usage:{output_tokens_details:{reasoning_tokens:1}}},{usageMetadata:{thoughtsTokenCount:1}},
+    {output:[{type:'reasoning',encrypted_content:'test'}]},{output:[{type:'function_call'}]},{tool_calls:[{}]},{output_text:'内容'},
+    {output:[{type:'message',role:'assistant',content:[{type:'output_text',text:'结果'}]}]}]){
+    const value={...envelope,response:{...envelope.response,...fields}};
+    assert.equal(hasResult(value),true);
+    assert.equal((await inspectRejection(Response.json(value,{status:502}),()=>{})).block,'result');
   }
 });

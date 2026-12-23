@@ -1202,3 +1202,338 @@ test('上游 409 按原样返回，不标记成本地重复拦截',async()=>{
   }
   assert.equal(u.posts.length,2);
 });
+
+const failedEnvelope = (status: 429 | 502, extra: Wire = {}): Wire => ({
+  type:'response.failed',
+  response:{
+    status:'failed', id:'test-failure', output:[],
+    usage:{input_tokens:0,output_tokens:0,total_tokens:0},
+    error:{code:status === 429 ? 'rate_limit_exceeded' : 'server_error', message:'不应保存到去重状态的原始错误', retry_after:0},
+    ...extra,
+  },
+});
+
+for (const transport of ['HTTP','WS','WS 转 HTTP']) {
+  for (const status of [429,502] as const) test(transport+' 流式空结果失败 '+status+' 后 Codex 五次重试可恢复',async()=>{
+    let calls=0;
+    const batch=()=>{
+      calls++;
+      return [{type:'response.created',response:{id:'attempt-'+calls,status:'in_progress',output:[],usage:null}},
+        calls<6 ? failedEnvelope(status) : end('recover')];
+    };
+    const u=await upstream({
+      reject:transport==='WS 转 HTTP'?426:undefined,
+      post:(_,res)=>res.writeHead(200,{'content-type':'text/event-stream'}).end(batch().map(sse).join('')+'data: [DONE]\n\n'),
+      frame:async ws=>{for (const ev of batch()) await ws.sendText(encode(ev));},
+    });
+    add(u.baseUrl);
+    await proxy.updateSettings({...proxy.getStatus().settings, autoRetryCount:0});
+    const headers={session_id:'history','x-client-request-id':'codex-retry'};
+    const ws=transport==='HTTP'?null:await connect('/v1/responses',headers);
+    const observed:number[]=[];
+    for(let i=0;i<6;i++){
+      if(ws) await turn(ws);
+      else await postResponse({stream:true},headers);
+      observed.push(db.logs().items[0].statusCode);
+    }
+    assert.deepEqual(observed,[status,status,status,status,status,200]);
+    assert.equal(calls,6);
+    assert.equal(db.logs().items[0].outcome,'completed');
+    assert.doesNotMatch(encode(db.logs()),/不应保存|codex-retry/);
+  });
+}
+
+test('429 流式限流后若已有生成结果必须保留原因，五次拦截不刷新保护时间',async t=>{
+  const now=Date.now();
+  let offset=0;
+  t.mock.method(Date,'now',()=>now+offset);
+  const u=await upstream({post:(_,res)=>res.writeHead(200,{'content-type':'text/event-stream'})
+    .end(sse(events('incomplete')[1])+sse(failedEnvelope(429)))});
+  add(u.baseUrl);
+  const headers={session_id:'long-task','x-client-request-id':'codex-retry'};
+  await postResponse({stream:true},headers);
+  const first=db.logs().items[0];
+  assert.equal(first.statusCode,429);
+  for (const n of [100,500,1200,3000,6500]) {
+    offset=n;
+    const response=await postResponse({stream:true},headers);
+    assert.equal(response.status,409);
+    assert.match(response.raw,/429.*限流/);
+    assert.doesNotMatch(response.raw,/不应保存|codex-retry/);
+    if(n===6500) {
+      assert.match(response.raw,/114 秒/);
+      assert.equal(db.logs().items[0].guardRemainingMs,113_500);
+    }
+  }
+  assert.equal(u.posts.length,1);
+  assert.equal(db.logs().items[0].attempts,0);
+});
+
+test('HTTP 502 明确拒绝且没有输出，可用同一编号重新提交',async()=>{
+  const u=await upstream({post:(_,res)=>{
+    if (u.posts.length===1) res.writeHead(502,{'content-type':'application/json'}).end(encode(failedEnvelope(502)));
+    else res.writeHead(200,{'content-type':'application/json'}).end(encode(end().response));
+  }});
+  add(u.baseUrl);
+  await proxy.updateSettings({...proxy.getStatus().settings,autoRetryCount:0});
+  const headers={session_id:'test','idempotency-key':'same-id'};
+  assert.equal((await postResponse({},headers)).status,502);
+  assert.equal((await postResponse({},headers)).status,200);
+  assert.equal(u.posts.length,2);
+});
+
+for (const transport of ['HTTP', 'WS', 'WS 转 HTTP']) {
+  test(transport + ' 限流冷却独立于去重，换请求编号不刷新期限，期满恢复', async t => {
+    const start = Date.now();
+    let offset = 0;
+    t.mock.method(Date,'now',()=>start+offset);
+    const error = failedEnvelope(429, {error:{status:'429',code:'rate_limit_exceeded',retry_after:60}});
+    const u = await upstream({
+      reject:transport === 'WS 转 HTTP' ? 426 : undefined,
+      post:(_,res)=>res.writeHead(200,{'content-type':'text/event-stream'}).end(sse(error)),
+      frame:ws=>ws.sendText(encode(error)),
+    });
+    add(u.baseUrl);
+    const headers = {session_id:'cooling','x-client-request-id':'one'};
+    if (transport === 'HTTP') await postResponse({stream:true},headers);
+    else assert.equal((await turn(await connect('/v1/responses',headers)))[0].type, 'response.failed');
+    const first = db.logs().items[0];
+    assert.equal(first.statusCode,429);
+    assert.equal(first.retryBlocked,undefined);
+    assert.equal(first.retryAfterMs,60_000);
+    assert.equal(first.attempts,1);
+    offset = 2_000;
+    const retry = await fetch(base+'/v1/responses',{method:'POST',
+      headers:{'content-type':'application/json',...headers,'x-client-request-id':'two'},
+      body:encode({model,input,stream:true})});
+    assert.equal(retry.status,429);
+    assert.equal(retry.headers.get('retry-after'),'58');
+    assert.match(await retry.text(),/rate_limit_exceeded/);
+    assert.deepEqual([db.logs().items[0].outcome,db.logs().items[0].attempts],['rate_limited',0]);
+    offset = 6_500;
+    const client=await connect('/v1/responses',headers);
+    const rejected=(await turn(client))[0];
+    assert.equal(rejected.status,429);
+    assert.equal(rejected.retry_after_ms,53_500);
+    assert.equal(u.frames.length+u.posts.length,1);
+    offset = 60_000;
+    await postResponse({stream:true}, headers);
+    assert.equal(u.frames.length+u.posts.length,2);
+  });
+
+  test(transport+' 短期限流仅等待下一次客户端重试，不耗尽连续重试次数',async()=>{
+    const fail = failedEnvelope(429,{error:{code:'rate_limit_exceeded',retry_after_ms:170}});
+    let count=0;
+    const reply=()=>++count===1?fail:end('ok');
+    const u=await upstream({
+      reject:transport==='WS 转 HTTP'?426:undefined,
+      post:(_,res)=>res.writeHead(200,{'content-type':'text/event-stream'}).end(sse(reply())),
+      frame:ws=>ws.sendText(encode(reply())),
+    });
+    add(u.baseUrl);
+    await proxy.updateSettings({...proxy.getStatus().settings,autoRetryCount:0});
+    const headers={session_id:'pause','x-client-request-id':'retry-once'};
+    const ws=transport==='HTTP'?undefined:await connect('/v1/responses',headers);
+    const send=()=>ws?turn(ws):postResponse({stream:true},headers);
+    const start=performance.now();
+    await send();
+    assert.equal(count,1);
+    const received=await send();
+    assert.match(encode(received),/response.completed/);
+    assert.ok(performance.now()-start>=150);
+    assert.equal(count,2);
+    assert.equal(db.logs().items[0].statusCode,200);
+  });
+
+  test(transport + ' 即使错误末帧用量全零，也保护此前的工具调用和非零用量', async ()=>{
+    const initial: Wire[]=[
+      {type:'response.output_item.added',item:{type:'function_call',name:'write_file',arguments:''}},
+      {type:'response.in_progress',response:{usage:{input_tokens:12,output_tokens:0}}},
+      {type:'response.function_call_arguments.delta',delta:'{"path":"example"}'},
+      {type:'response.output_item.done',item:{type:'web_search_call',status:'completed'}},
+    ];
+    let i=0;
+    const u=await upstream({
+      reject:transport==='WS 转 HTTP'?426:undefined,
+      post:(_,res)=>res.writeHead(200,{'content-type':'text/event-stream'}).end(sse(initial[i])+sse(failedEnvelope(502))),
+      frame:async ws=>{await ws.sendText(encode(initial[i]));await ws.sendText(encode(failedEnvelope(502)));},
+    });
+    add(u.baseUrl);
+    for (;i<initial.length;i++){
+      const headers={session_id:'protect-'+i,'x-client-request-id':'original'};
+      if(transport==='HTTP')await postResponse({stream:true},headers);
+      else await turn(await connect('/v1/responses',headers));
+      assert.equal(db.logs().items[0].retryBlocked,'result');
+      const second=await postResponse({stream:true},{...headers,'x-client-request-id':'reconnect'});
+      assert.equal(second.status,409);
+      assert.match(second.raw,/502.*工具调用/);
+      assert.equal(db.logs().items[0].previousStatus,502);
+      assert.equal(db.logs().items[0].guardReason,'result');
+      assert.equal(u.posts.length+u.frames.length,i+1);
+    }
+    assert.doesNotMatch(encode(db.logs()),/write_file|example|不应保存|protect-/);
+  });
+}
+
+test('HTTP 429 优先使用 Retry-After，过早重连不能导致重复发送或延长冷却', async t=>{
+  const start = Date.parse('2026-12-23T00:00:00Z');
+  let offset=0;
+  t.mock.method(Date,'now',()=>start+offset);
+  const u=await upstream({post:(_,res)=>{
+    if (u.posts.length===1) {
+      res.writeHead(429,{'Retry-After':new Date(start+65_000).toUTCString(),'content-type':'application/json'}).end(encode(failedEnvelope(429)));
+    } else res.writeHead(200,{'content-type':'application/json'}).end(encode(end().response));
+  }});
+  add(u.baseUrl);
+  const headers={session_id:'wait','x-client-request-id':'id'};
+  assert.equal((await postResponse({},headers)).status,429);
+  for (const n of [0,100,500,3300,6500]) {
+    offset=n;
+    const r=await postResponse({},headers);
+    assert.equal(r.status,429);
+    assert.match(r.raw,/429 限流/);
+    assert.equal(db.logs().items[0].retryAfterMs,65_000-n);
+  }
+  assert.equal(u.posts.length,1);
+  assert.equal((await postResponse({input:'不同请求'},headers)).status,200);
+  offset=65_001;
+  assert.equal((await postResponse({},headers)).status,200);
+  assert.equal(u.posts.length,3);
+});
+
+test('HTTP 流返回明确失败后保持连接不结束，客户端仍可立即用原编号恢复',async()=>{
+  const u=await upstream({post:(_,res)=>{
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    if(u.posts.length===1){
+      res.write('event: response.created\r\ndata: {"response":{"output":[]}}\r\n\r\n');
+      res.write('event: response.failed\r\ndata: {"response":{"status":"failed","error":{"status_code":429},"output":[]}}\r\n\r\n');
+    }else res.end(sse(end('next')));
+  }});
+  add(u.baseUrl);
+  const headers={session_id:'kept','x-client-request-id':'keep'};
+  const first=await postResponse({stream:true},headers);
+  assert.match(first.raw,/response\.failed/);
+  assert.equal(db.logs().items[0].statusCode,429);
+  const answer=await postResponse({stream:true},headers);
+  assert.match(answer.raw,/response\.completed/);
+  assert.equal(u.posts.length,2);
+});
+
+test('HTTP 错误中不能把空的消息占位当作已交付内容，真实文本必须保护',async()=>{
+  let text='';
+  const u=await upstream({post:(_,res)=>{
+    const item={type:'message',role:'assistant',status:'in_progress',content:text?[{type:'output_text',text}]:[]};
+    res.writeHead(200,{'content-type':'text/event-stream'}).end(sse({type:'response.output_item.added',item})+
+      sse(failedEnvelope(429,{output:[item]})));
+  }});
+  add(u.baseUrl);
+  const headers={session_id:'empty-assistant','x-client-request-id':'same'};
+  await postResponse({stream:true},headers);
+  assert.equal(db.logs().items[0].retryBlocked,undefined);
+  text='真实片段';
+  assert.equal((await postResponse({stream:true},headers)).status,200);
+  assert.equal((await postResponse({stream:true},headers)).status,409);
+  assert.equal(u.posts.length,2);
+});
+
+test('HTTP 200 失败事件含限流时长，重试时取消等待不会额外提交', async()=>{
+  const err = failedEnvelope(429,{error:{code:'rate_limit_exceeded',retry_after_ms:400}});
+  const u = await upstream({post:(_,res)=>res.writeHead(200,{'content-type':'text/event-stream'}).end(
+    sse(u.posts.length===1?err:end('restored')))});
+  add(u.baseUrl);
+  const headers={session_id:'hold','x-client-request-id':'same'};
+  await postResponse({stream:true},headers);
+  const cancel = new AbortController();
+  const retry = fetch(base+'/v1/responses',{method:'POST',headers:{...headers,'content-type':'application/json'},
+    body:encode({model,input,stream:true}),signal:cancel.signal}).catch(()=>undefined);
+  await delay(25);
+  cancel.abort();
+  await retry;
+  await delay(450);
+  assert.equal(u.posts.length,1);
+  assert.match((await postResponse({stream:true},headers)).raw,/restored/);
+  assert.equal(u.posts.length,2);
+});
+
+test('HTTP 长任务失败后的同编号重提不要求写入日志，也不会把正常生成当作可重试',async()=>{
+  const u=await upstream({post:(_,res)=>{
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    res.write(': keepalive\n\n');
+    if (u.posts.length===1) res.end(sse(failedEnvelope(502)));
+    else res.end(sse(end('complete')));
+  }});
+  add(u.baseUrl);
+  await proxy.updateSettings({...proxy.getStatus().settings,logRequests:false});
+  const headers={session_id:'session','x-client-request-id':'same'};
+  assert.match((await postResponse({stream:true},headers)).raw,/response.failed/);
+  assert.match((await postResponse({stream:true},headers)).raw,/response.completed/);
+  const replay=await postResponse({stream:true},headers);
+  assert.equal(replay.status,409);
+  assert.match(replay.raw,/已完成/);
+  assert.equal(u.posts.length,2);
+  assert.equal(db.logs().total,0);
+});
+
+test('WS 转 HTTP 在已提交但未收到有效终帧时保留错误原因，不能靠换编号重发',async()=>{
+  const u=await upstream({reject:426,post:(_,res)=>res.writeHead(200,{'content-type':'text/event-stream'}).end(
+    sse({type:'response.created',response:{id:'test-reply'}}))});
+  add(u.baseUrl);
+  const headers={session_id:'same-conversation','x-client-request-id':'initial'};
+  const output=await turn(await connect('/v1/responses',headers));
+  assert.equal(output.at(-1)?.status,502);
+  assert.equal(db.logs().items[0].retryBlocked,'uncertain');
+  const retry=await postResponse({stream:true},{...headers,'x-client-request-id':'other'});
+  assert.equal(retry.status,409);
+  assert.match(retry.raw,/502.*结果未知/);
+  assert.equal(u.posts.length,1);
+});
+
+test('HTTP 非成功状态的 SSE 仅有创建、进度和明确拒绝时允许恢复，有工具调用则禁止重放',async()=>{
+  let tool=false;
+  const u=await upstream({post:(_,res)=>{
+    if (u.posts.length===2) return res.writeHead(200,{'content-type':'text/event-stream'}).end(sse(end('recovered')));
+    const payload=sse({type:'response.created',response:{output:[],usage:null}})+
+      (tool?sse({type:'response.output_item.added',item:{type:'function_call',arguments:''}}):'')+
+      sse(failedEnvelope(502));
+    res.writeHead(502,{'content-type':'text/event-stream','retry-after':'0'}).end(payload);
+  }});
+  add(u.baseUrl);
+  const headers={session_id:'session','x-client-request-id':'retry-test'};
+  const first=await postResponse({stream:true}, headers);
+  assert.equal(first.status,200);
+  assert.match(first.raw,/recovered/);
+  assert.equal(u.posts.length,2);
+  tool=true;
+  const second=await postResponse({stream:true,input:'新任务'}, headers);
+  assert.equal(second.status,502);
+  assert.equal(db.logs().items[0].retryBlocked,'result');
+  assert.equal((await postResponse({stream:true,input:'新任务'},headers)).status,409);
+  assert.equal(u.posts.length,3);
+});
+
+test('HTTP 在 200 流中给出非零的思考用量后失败，后续空错误帧不能清除保护',async()=>{
+  const u=await upstream({post:(_,res)=>{
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    res.write(sse({type:'response.in_progress',response:{usage:{output_tokens_details:{reasoning_tokens:8}}}}));
+    res.end(sse(failedEnvelope(429)));
+  }});
+  add(u.baseUrl);
+  const headers={session_id:'one','x-client-request-id':'one'};
+  await postResponse({stream:true},headers);
+  const second=await postResponse({stream:true},headers);
+  assert.equal(second.status,409);
+  assert.match(second.raw,/429/);
+  assert.equal(u.posts.length,1);
+});
+
+test('HTTP 状态和响应体相互矛盾时，即便是空完成也不重复推理',async()=>{
+  const u=await upstream({post:(_,res)=>res.writeHead(502,{'content-type':'application/json'}).end(encode({
+    type:'response.completed',response:{id:'already-finished',status:'completed',output:[]},
+  }))});
+  add(u.baseUrl);
+  const headers={session_id:'protected','x-client-request-id':'one'};
+  assert.equal((await postResponse({},headers)).status,502);
+  assert.equal((await postResponse({},headers)).status,409);
+  assert.equal(db.logs().items[0].previousStatus,502);
+  assert.equal(u.posts.length,1);
+});

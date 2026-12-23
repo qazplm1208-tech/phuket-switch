@@ -1,22 +1,9 @@
 import type { CacheDiagnostic, CacheMissReason, NativeCacheOption, ServiceTier } from '../shared/types.js';
 import { cacheOutcomes, missReasons } from '../shared/nativeCache.js';
-import { hasResult } from './inferenceGuard.js';
+import { eventRetryAfterMs, generated, hasOutputItems, hasOutputItemEvent, hasResult, isFailure, nonzeroUsage, streamErrorStatus } from './inferenceOutcome.js';
 import { asNumber, cacheHitRatePct, isRecord, own } from './common.js';
 
-export function streamErrorStatus(ev: Record<string, any>): number {
-  const detail = ev.error ?? ev.response?.error;
-  const status = Number(ev.status ?? detail?.status ?? ev.status_code ?? detail?.status_code);
-  if (Number.isInteger(status) && status >= 400 && status < 600) return status;
-  switch (detail?.code ?? ev.code ?? detail?.type) {
-    case 'overloaded_error': return 529;
-    case 'server_error': return 502;
-    case 'service_unavailable': return 503;
-    case 'timeout': return 504;
-    case 'rate_limit_exceeded': return 429;
-    case 'previous_response_not_found': return 400;
-    default: return 0;
-  }
-}
+export { streamErrorStatus } from './inferenceOutcome.js';
 
 function tokens(value: unknown): number | null {
   const n = asNumber(value);
@@ -94,6 +81,10 @@ export class StreamMetrics {
   rejectedOption?: NativeCacheOption;
   terminal?: 'completed' | 'incomplete' | 'failed' | 'cancelled';
   failedStatus?: number;
+  // 对整轮取并集。末帧的空数组或零用量不能抹去前面已交付的输出、计费或工具调用。
+  hasGeneration = false;
+  unverifiedFrame = false;
+  retryAt?: number;
   constructor(private readonly start: number, private readonly textLimit = 0) {}
   private time() { return Math.round(performance.now() - this.start); }
   private token(value: unknown) {
@@ -119,8 +110,9 @@ export class StreamMetrics {
   }
   observe(value: unknown, event = '') {
     const v = own(value), type = v.type || event, response = own(v.response ?? v.message);
+    this.hasGeneration ||= generated(v, type);
     const items = response.output ?? v.output;
-    if ((Array.isArray(items) && items.length) || type === 'response.output_item.done' ||
+    if (hasOutputItems(items) || hasOutputItemEvent(v, type) ||
       v.choices?.[0]?.delta?.tool_calls?.length || v.choices?.[0]?.message?.tool_calls?.length) this.hasOutput = true;
     if (!type || type === 'response.completed' || v.status === 'completed') {
       const data = isRecord(v.response) ? response : v;
@@ -131,11 +123,18 @@ export class StreamMetrics {
     const tier = response.service_tier ?? v.service_tier;
     if ((!type || type === 'response.completed' || type === 'response.incomplete') &&
         ['default','priority','fast','auto','ultrafast','flex'].includes(tier)) this.actualServiceTier = tier;
-    if (type === 'response.completed' || type === 'message_stop' || v.status === 'completed') this.terminal = 'completed';
-    if (type === 'response.incomplete' || v.status === 'incomplete') this.terminal = 'incomplete';
-    if (type === 'response.cancelled' || v.status === 'cancelled') this.terminal = 'cancelled';
+    if (!this.terminal) {
+      if (type === 'response.completed' || type === 'message_stop' || v.status === 'completed') this.terminal = 'completed';
+      if (type === 'response.incomplete' || v.status === 'incomplete') this.terminal = 'incomplete';
+      if (type === 'response.cancelled' || v.status === 'cancelled') this.terminal = 'cancelled';
+    }
     const usage = v.usageMetadata ?? response.usageMetadata ?? response.usage ?? v.usage;
-    if (isRecord(usage)) this.observeUsage(usage);
+    const failure = isFailure(v, type);
+    // 上游失败时可能用全零的占位统计收尾，保留此前实际报告的计数。
+    if (isRecord(usage) && (!failure || nonzeroUsage(usage) ||
+        !(this.inputTokens || this.outputTokens || this.totalTokens || this.cachedTokens || this.writeTokens))) {
+      this.observeUsage(usage);
+    }
     if (Array.isArray(v.candidates)) for (const candidate of v.candidates) {
       if (Array.isArray(candidate?.content?.parts)) for (const part of candidate.content.parts) this.token(part?.text);
     }
@@ -147,10 +146,13 @@ export class StreamMetrics {
     else if (type === 'response.function_call_arguments.delta' || type === 'response.reasoning_summary_text.delta') this.token(v.delta);
     else if (type === 'content_block_delta') this.token(v.delta?.text ?? v.delta?.partial_json ?? v.delta?.thinking);
     else if (Array.isArray(v.choices)) this.token(v.choices[0]?.delta?.content ?? v.choices[0]?.message?.content);
-    if (type === 'response.failed' || type === 'error' || response.status === 'failed' || v.status === 'failed' || isRecord(v.error)) {
+    if (failure && !this.failed) {
+      if (this.terminal) this.unverifiedFrame = true;
       this.failed = true; this.terminal = 'failed';
       this.failedStatus = streamErrorStatus(v) || 502;
       this.rejectedOption = streamCacheRejection(v);
+      const delay = eventRetryAfterMs(v);
+      if (delay !== undefined) this.retryAt = Math.max(this.retryAt ?? 0, Date.now() + delay);
     }
     if (this.firstTokenMs === null) {
       const output = response.output ?? v.output;
@@ -170,9 +172,16 @@ export class StreamMetrics {
           this.doneMarker = true;
           if (this.hasOutput) this.terminal ??= 'completed';
         }
-        else try { const obj: unknown = JSON.parse(data); if (isRecord(obj)) this.observe(obj, this.event); } catch { /* heartbeat / [DONE] */ }
+        else if (data.trim()) {
+          try {
+            const obj: unknown = JSON.parse(data);
+            if (isRecord(obj)) this.observe(obj, this.event);
+            else this.unverifiedFrame = true;
+          } catch { this.unverifiedFrame = true; }
+        }
       }
       if (this.discard) {
+        this.unverifiedFrame = true;
         // 超大完成帧可以省略用量解析，但仍保留事件终态。
         const kind = this.event || /^data:\s*\{\s*"type"\s*:\s*"([^"]+)"/.exec(this.prefix)?.[1];
         if (kind) this.observe({}, kind);

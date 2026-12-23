@@ -15,7 +15,7 @@ const routeLabel = (r: ProxyRequestLog) => r.appType + ' / ' + (model(r) || '未
 // 日志按写入顺序保存。耗时较长的旧请求可能最后写入，判断恢复情况必须比较请求开始时间。
 export function proxyHealth(logs: ProxyRequestLog[], status: ProxyStatus, now = Date.now()): AssistantRescueFinding | undefined {
   if (!logs.length) return;
-  const useful = logs.filter(r => r.outcome !== 'duplicate');
+  const useful = logs.filter(r => r.outcome !== 'duplicate' && r.outcome !== 'rate_limited');
   if (!useful.length) return;
   const errors = useful.filter(failed).sort((a,b) => time(b) - time(a));
   const cancelledCount = logs.filter(cancelled).length;
@@ -54,6 +54,13 @@ export function proxyHealth(logs: ProxyRequestLog[], status: ProxyStatus, now = 
   const result: AssistantRescueFinding = {
     id:'recent-proxy-errors', severity:pending.length >= 3 ? 'error' : 'warn', title, detail:'',
   };
+  if (latest.statusCode === 429) {
+    const remaining = (latest.retryAfterMs ?? 0) - Math.max(0, now - time(latest) - latest.latencyMs);
+    const pause = remaining > 0 ? '限流预计还需等待约 ' + Math.ceil(remaining / 1000) + ' 秒。' : '请降低并发，等待上游限流解除。';
+    result.detail = routeLabel(latest) + ' 上游返回 429。' + pause +
+      (latest.retryBlocked ? '上一条已有输出或执行状态不明，重试前请核对用量。' : '') + note;
+    return result;
+  }
   if (wsFailure(latest)) {
     const http = successes.some(r => sameRoute(r,latest) && r.upstreamTransport === 'http' && now - time(r) <= 30 * 60_000);
     const onlyWs = !pending.some(r => sameRoute(r,latest) && r.upstreamTransport === 'http');

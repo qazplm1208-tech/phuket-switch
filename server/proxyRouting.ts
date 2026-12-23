@@ -11,6 +11,7 @@ import { anthropicToResponsesRequest, responsesToAnthropicRequest } from './prot
 import { deriveConversationCacheKey } from './protocolJson.js';
 import type { StreamMetrics } from './streamMetrics.js';
 import { recordRetry } from './inferenceGuard.js';
+import { retryAfterMs } from './inferenceOutcome.js';
 
 // 仅为本次代理进程生成不可逆的短标签。不把会话原文、提示词哈希或密钥写入日志。
 const logSalt = randomBytes(32);
@@ -95,7 +96,8 @@ export function sameProviderRetries(settings: ProxySettings): number {
   return Math.max(0, Math.min(5, Math.trunc(settings.autoRetryCount ?? 2)));
 }
 export function retryDelayMs(attempt: number, retryAfter?: string | null, timeoutMs = 300_000): number {
-  if (retryAfter && /^\d+(?:\.\d+)?$/.test(retryAfter.trim())) return Math.min(15_000, Number(retryAfter) * 1000);
+  const specified = retryAfterMs(retryAfter);
+  if (specified !== undefined) return Math.min(15_000, specified);
   return timeoutMs < 2000 ? 15 * attempt : Math.min(2000, 400 * 2 ** (attempt - 1));
 }
 export function firstByteRetryMs(timeoutMs: number): number | null {
@@ -365,13 +367,7 @@ export function recordInferenceLog(db: SwitchDb, log: ProxyRequestLog, all: Prov
   log.model = safe(log.model); log.effectiveModel = safe(log.effectiveModel); if (log.providerName) log.providerName = safe(log.providerName);
   if (log.phuketGroupName) log.phuketGroupName = safe(log.phuketGroupName);
   if (log.error) log.error = safe(log.error);
-  if (metrics.failed) {
-    if (log.statusCode < 400) log.statusCode = metrics.failedStatus ?? 502;
-    log.error ??= '上游返回了失败事件。';
-  }
   log.outcome = log.statusCode === 499 ? 'cancelled' : log.outcome ?? (log.statusCode >= 400 ? 'failed' : metrics.terminal);
-  if (log.statusCode >= 400 && log.statusCode !== 499 && log.outcome !== 'duplicate' &&
-      (metrics.inputTokens != null || metrics.outputTokens != null || metrics.hasOutput)) log.retryBlocked = 'result';
   if (log.streaming && log.outcome !== 'cancelled' && log.outcome !== 'duplicate' &&
       (log.outcome === 'truncated' || (log.statusCode >= 400 && !metrics.terminal && metrics.hasOutput))) log.streamInterrupted = true;
   db.addLog({ ...log, firstTokenMs:metrics.firstTokenMs, actualServiceTier: metrics.actualServiceTier, latencyMs: elapsed(start), ttftMs: metrics.firstTokenMs ?? metrics.firstByteMs,

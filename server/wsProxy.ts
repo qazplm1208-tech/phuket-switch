@@ -22,7 +22,8 @@ import { StreamMetrics, hasInferenceResult, streamErrorStatus } from './streamMe
 import { CacheMonitor, sessionFingerprint } from './cacheMonitor.js';
 import { sseFrames, type Wire } from './translatedSse.js';
 import { adaptiveFetch, isPreDeliveryNetworkError, requestPolicy, dialUpstreamSocket, transportKey } from './upstreamTransport.js';
-import { acquireRequest, hasResult, inspectRejection, recordRetry, type Rejection } from './inferenceGuard.js';
+import { acquireRequest, hasResult, inspectRejection, RateLimitError, recordRetry, settleInference, type Rejection } from './inferenceGuard.js';
+import { eventRetryAfterMs, generated, retryAfterMs, waitBudgetMs } from './inferenceOutcome.js';
 import { connectWebSocket, MAX_WS_MESSAGE, type WebSocketConnection } from './wsCodec.js';
 
 type Attempt = ReturnType<ReturnType<typeof planInference>['prepare']>;
@@ -62,7 +63,10 @@ async function readUpstreamStatus(response: Response, redact: (text: string) => 
     if (rawCode) code = redact(rawCode).slice(0, 128);
     if (rawMsg) message = redact(rawMsg).slice(0, 2000);
   }
-  const result = new UpstreamStatus(response.status, code, message, response.headers.get('retry-after'));
+  const headerWait = retryAfterMs(response.headers.get('retry-after'));
+  const frameWait = parsed ? eventRetryAfterMs(parsed) : undefined;
+  const wait = headerWait == null && frameWait == null ? null : String(Math.max(headerWait ?? 0, frameWait ?? 0) / 1000);
+  const result = new UpstreamStatus(response.status, code, message, wait);
   result.evidence = evidence;
   result.cacheParam = param;
   result.hasOutput = hasOutput;
@@ -131,19 +135,30 @@ function* snapshotEvents(value: Wire, model: string): Generator<Wire> {
   const status = value.status === 'incomplete' || value.status === 'failed' ? value.status : 'completed';
   yield { type: `response.${status}`, sequence_number, response: { ...shell, ...value, output, status } };
 }
-async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, model: string, signal: AbortSignal, redact: (text: string) => string, touch: () => void, onTurnState?: (value: string) => void): AsyncGenerator<Delivery> {
+async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, model: string, signal: AbortSignal, redact: (text: string) => string, touch: () => void, onTurnState: (value: string) => void, metrics: StreamMetrics): AsyncGenerator<Delivery> {
   const { generate: _generate, ...body } = a.body;
   const response = await adaptiveFetch(a.url, { method: 'POST', signal, redirect: 'error', body: JSON.stringify({ ...body, stream: true }),
     headers: { ...a.headers, ...(a.toClaude ? {} : safeHeaders), 'content-type': 'application/json', accept: 'text/event-stream' } });
   touch();
   const nextTurnState = response.headers.get('x-codex-turn-state')?.trim();
-  if (nextTurnState) onTurnState?.(nextTurnState);
+  if (nextTurnState) onTurnState(nextTurnState);
   if (!response.ok) throw await readUpstreamStatus(response, redact, touch);
+  const wait = retryAfterMs(response.headers.get('retry-after'));
+  if (wait != null) metrics.retryAt = Date.now() + wait;
   if (/text\/event-stream/i.test(response.headers.get('content-type') ?? '')) {
     if (!response.body) throw upstreamError();
     const translator = a.toClaude ? anthropicEventTranslator(model) : undefined;
     for await (const v of sseFrames(response.body, a.toClaude ? 16 * 1024 * 1024 : MAX_WS_MESSAGE, touch)) {
-      if (translator && retryable(errorStatus(v)) && !hasResult(v)) throw new UpstreamStatus(errorStatus(v));
+      if (translator) {
+        // 在转换前保留生成证据，避免转换丢失用量或把 429 改成 502。
+        metrics.hasGeneration ||= generated(v);
+        if (retryable(errorStatus(v))) {
+          const waitMs = eventRetryAfterMs(v) ?? wait;
+          const failure = new UpstreamStatus(errorStatus(v), undefined, undefined, waitMs == null ? null : String(waitMs / 1000));
+          if (metrics.hasGeneration || hasResult(v)) failure.evidence = { block:'result', parsed:v };
+          throw failure;
+        }
+      }
       for (const event of translator ? translator.convert(v) : [v]) {
         yield { event }; if (terminal.has(event.type)) return;
       }
@@ -275,7 +290,9 @@ class ResponsesSession {
   }
   private async error(e: unknown) {
     const err = e instanceof ApiError ? e : upstreamError();
-    if (this.client.isOpen) await this.client.sendText(JSON.stringify({ type: 'error', status: err.status, error: { code: err.code, message: err.message } }));
+    const wait = err instanceof RateLimitError ? err.retryAfterMs : err instanceof UpstreamStatus ? retryAfterMs(err.retryAfter) : undefined;
+    if (this.client.isOpen) await this.client.sendText(JSON.stringify({ type: 'error', status: err.status,
+      ...(err.status === 429 && wait ? { retry_after_ms: wait } : {}), error: { code: err.code, message: err.message } }));
   }
   private async turn(raw: Wire, requestBytes: number) {
     if (this.lifetime.signal.aborted || !this.client.isOpen) return;
@@ -354,7 +371,7 @@ class ResponsesSession {
         const translatedInput = history && p.protocol === 'anthropic-messages' ? history.concat(inputItems(body.input)) : undefined;
         const a = plan.prepare(p, i, translatedInput), old = this.upstream;
         if (!prewarm && i === 0) {
-          release = await acquireRequest(this.db, p, log, this.originalUrl, body, k => this.guardHeaders[k] ?? this.headers[k], cacheSession, signal);
+          release = await acquireRequest(this.db, p, log, this.originalUrl, body, k => this.guardHeaders[k] ?? this.headers[k], cacheSession, signal, settings.requestTimeoutMs);
         }
         const cache = !a.translated && !a.toClaude && p.protocol === 'openai-responses' ? monitor : undefined;
         if (!cache) delete log.nativeCache;
@@ -409,6 +426,7 @@ class ResponsesSession {
           let activeWsKey: string | undefined;
           let firstRound = true;
           let receivedEvent = false;
+          metrics.retryAt = undefined;
           const received = idle.touch;
           const intercept = (status: number) => firstRound && !delivered && (canHybrid(status) || (retryable(status) && retries.available));
           const deliveries = async (outgoing: Wire, expandedForHttp?: unknown[]) => {
@@ -435,17 +453,20 @@ class ResponsesSession {
             return httpEvents({ ...a, body: outgoing }, turnHeaders, plan.model, signal, redact, received, ts => {
               this.turnState = ts;
               turnHeaders['x-codex-turn-state'] = ts;
-            });
+            }, metrics);
           };
           const checkEvent = (event: Wire) => {
             signal.throwIfAborted(); received();
+            if (!Object.keys(event).length) metrics.unverifiedFrame = true;
             if (terminal.has(event.type)) {
               awaitingResponse = undefined;
               clearTimeout(cancelTimer);
             }
             const status = errorStatus(event);
-            if ((event.type === 'error' || event.type === 'response.failed') && hasResult(event)) {
-              log.retryBlocked = 'result';
+            // 缓冲的前置帧也可能已经含有工具执行或用量，不能只看最后一帧。
+            metrics.hasGeneration ||= generated(event);
+            if ((event.type === 'error' || event.type === 'response.failed') && (metrics.hasGeneration || metrics.unverifiedFrame || hasResult(event))) {
+              log.retryBlocked = metrics.unverifiedFrame && !metrics.hasGeneration ? 'uncertain' : 'result';
               return status;
             }
             if (!receivedEvent && !delivered && firstRound && event.type === 'error') {
@@ -458,7 +479,12 @@ class ResponsesSession {
             if (mediaRetry.shouldRetry(status, message, code)) {
               throw new UpstreamStatus(status, typeof code === 'string' ? redact(code) : undefined, redact(message));
             }
-            if (intercept(status)) throw new UpstreamStatus(status);
+            if (intercept(status)) {
+              const wait = eventRetryAfterMs(event);
+              const ms = Math.max(wait ?? 0, (metrics.retryAt ?? 0) - Date.now());
+              if (status === 429 && ms > waitBudgetMs(settings.requestTimeoutMs) && !hasFailover) return status;
+              throw new UpstreamStatus(status, undefined, undefined, (ms > 0 || wait === 0) ? String(ms / 1000) : null);
+            }
             if ((id && missingContinuation(status, code, message)) || (i > 0 && [401, 403, 404].includes(status))) {
               throw new UpstreamStatus(status, typeof code === 'string' ? redact(code) : undefined, redact(message));
             }
@@ -550,8 +576,7 @@ class ResponsesSession {
                 const status = errorStatus(event);
                 metrics.observe(event);
                 if (syntheticId) metrics.responseId = undefined;
-                if (metrics.failed) log.error = 'Provider stream failed.';
-                log.statusCode = status || (metrics.failed ? 502 : finalStatus);
+                log.statusCode = status || (metrics.failed ? metrics.failedStatus ?? 502 : finalStatus);
                 this.remember(event.response?.id, scope);
                 delivered = writing = true; this.previousProvider = scope;
                 const payload = text ?? JSON.stringify(event);
@@ -575,8 +600,7 @@ class ResponsesSession {
               const status = errorStatus(event);
               metrics.firstByteMs ??= elapsed(start); metrics.observe(event);
               if (syntheticId) metrics.responseId = undefined;
-              if (metrics.failed) log.error = 'Provider stream failed.';
-              log.statusCode = status || (metrics.failed ? 502 : 200);
+              log.statusCode = status || (metrics.failed ? metrics.failedStatus ?? 502 : 200);
               this.remember(event.response?.id, scope);
               delivered = writing = true; this.previousProvider = scope;
               const payload = text ?? JSON.stringify(event);
@@ -615,7 +639,7 @@ class ResponsesSession {
             }
             if (activeWsKey && e instanceof WsInterrupted) {
               log.streamInterrupted = true;
-              log.retryBlocked = metrics.hasOutput ? 'result' : 'uncertain';
+              log.retryBlocked = metrics.hasGeneration || metrics.hasOutput ? 'result' : 'uncertain';
               // 不能判断上游是否已经接单，绝不在这里重放。本次失败只影响后续新请求。
               if (this.fallbackUntil.size >= 256) this.fallbackUntil.delete(this.fallbackUntil.keys().next().value!);
               this.fallbackUntil.set(activeWsKey, Date.now() + wsRecoveryMs);
@@ -626,7 +650,14 @@ class ResponsesSession {
               if (e.evidence.parsed) metrics.observe(e.evidence.parsed);
               throw e;
             }
+            if (!activeWs && !(e instanceof UpstreamStatus) && !(e instanceof CacheOptionRejected)
+                && log.attempts && !metrics.terminal && !isPreDeliveryNetworkError(e)) {
+              log.retryBlocked ??= metrics.hasGeneration ? 'result' : 'uncertain';
+              throw e;
+            }
             if (delivered || !firstRound) throw e;
+            if (e instanceof UpstreamStatus && e.status === 429 && !hasFailover &&
+                (retryAfterMs(e.retryAfter) ?? 0) > waitBudgetMs(settings.requestTimeoutMs)) throw e;
             if (e instanceof CacheOptionRejected || (e instanceof UpstreamStatus && !receivedEvent && !e.hasOutput && [400, 422].includes(e.status)
                 && cache?.reject({ code: e.code, message: e.message, param: e.cacheParam }))) {
               recordRetry(log,'cache',e instanceof UpstreamStatus ? e.status : 0);
@@ -691,6 +722,10 @@ class ResponsesSession {
       const err = this.lifetime.signal.aborted ? new ApiError(499, 'CLIENT_CLOSED', '客户端已断开连接。') : idle?.timedOut ? new ApiError(504, 'TIMEOUT', 'Provider request timed out.')
         : active.signal.aborted ? new ApiError(499, 'CANCELLED', '客户端已取消请求。') : e instanceof ApiError ? e : upstreamError();
       log.statusCode = err.status;
+      if (err instanceof UpstreamStatus && err.status === 429) {
+        const wait = retryAfterMs(err.retryAfter);
+        if (wait != null) metrics.retryAt = Date.now() + wait;
+      }
       // 上游错误原文可能回显用户输入。仅向本轮调用方返回处理过的详情，不落入本地历史。
       log.error = err instanceof UpstreamStatus ? '上游拒绝了请求（HTTP ' + err.status + '）。' : err.message;
       await this.error(err);
@@ -699,12 +734,16 @@ class ResponsesSession {
       clearTimeout(cancelTimer);
       signal.removeEventListener('abort', abort);
       this.cancelTurn = undefined;
-      if (log.attempts && idle?.timedOut) {
-        log.retryBlocked ??= metrics.hasOutput || metrics.inputTokens != null ? 'result' : 'uncertain';
+      if (log.attempts && idle?.timedOut && !metrics.failedStatus) {
+        log.retryBlocked ??= metrics.hasGeneration || metrics.hasOutput ? 'result' : 'uncertain';
         if (metrics.firstByteMs != null) log.streamInterrupted = true;
       }
       // 1000 是对端明确正常关闭的信号，不能把网络掉线一律当成停止。
       const clientStopped = cancellationRequested || (this.lifetime.signal.aborted && this.client.peerCloseCode === 1000);
+      if (!clientStopped && this.lifetime.signal.aborted && log.attempts && !metrics.terminal) {
+        log.retryBlocked ??= metrics.hasGeneration ? 'result' : 'uncertain';
+      }
+      settleInference(log, metrics);
       release?.(metrics, clientStopped && !idle?.timedOut);
       if (!prewarm) monitor.finish(metrics);
       if (!prewarm && settings.logRequests) recordInferenceLog(this.db, log, plan.all, metrics, start);

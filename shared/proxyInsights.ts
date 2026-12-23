@@ -25,14 +25,18 @@ export function tierTrace(row: Log) {
     + ' → 上游 ' + tierLabel(row.actualServiceTier);
 }
 export const outcomeName = {
-  completed:'完成', incomplete:'未完成', failed:'失败', cancelled:'已取消', truncated:'流中断', duplicate:'拦截重复请求',
+  completed:'完成', incomplete:'未完成', failed:'失败', cancelled:'已取消', truncated:'流中断', duplicate:'拦截重复请求', rate_limited:'限流等待',
 };
 export const retryLabel = {
   fast:'Fast 回退', failover:'切换供应商', retry:'同供应商重试', cache:'缓存参数回退', media:'媒体兼容回退',
   continuation:'补全续接历史', ws:'WS 转 HTTP',
 };
+export const guardReasonName = {
+  in_flight:'上一条仍在执行', completed:'上一条已完成', cancelled:'同一幂等操作已取消',
+  result:'已有输出、工具调用或用量', uncertain:'上一条执行结果未知', rate_limit:'等待上游限流解除',
+};
 export const blockedLabel = {
-  result:'已有输出或用量，不自动重发', uncertain:'结果不确定，不自动重发', duplicate:'重复请求未发送',
+  result:'已有输出或用量，或已触发工具调用，不自动重发', uncertain:'结果不确定，不自动重发', duplicate:'重复请求未发送',
 };
 
 function median(values: number[]) {

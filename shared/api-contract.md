@@ -56,6 +56,15 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 - `PUT /api/network/routing` 使用 `mode`、`allowDirect`、`allowProxy`、`proxyId`。后两种代理相关模式须从诊断结果取得已检测出口标识，不能传代理 URL。自动模式需要两项明确授权。恢复 `inherit` 不重写原有直连配置。
 - `routing` 列出策略、当前出口及原因。`dns` 仅含解析类型、数量和耗时。`direct` 与 `proxy` 各记录首页、API 初次及再次请求的分段时间。`report` 是可复制的中文脱敏文本。
 
+### 推理重试和限流
+
+同一会话、供应商、路由及请求内容下，流式响应的失败事件决定本轮是否失败。客户端收到 HTTP 200 时仍需检查流里的最终事件。已向下游交付的流不会由代理自行重放。
+
+- 上游明确失败且没有实际输出、工具调用或非零用量时，代理解除本次登记，允许客户端再次提交。仅有空输出、空消息占位或全零用量不会占用 120 秒的重复保护。
+- 429 冷却独立于重复保护。支持 `Retry-After` 秒数或 HTTP 日期，以及错误事件中的 `retry_after`、`retry_after_ms`。没有给出时间时默认等待 400 毫秒。短限流只允许一个重试等待，最长等待 15 秒且不超过配置空闲超时的一半。长限流原样返回 429，过早重试不重置期限。HTTP 等待响应附带 `Retry-After`，WebSocket 等待响应附带 `retry_after_ms`。
+- 已有输出、工具调用或用量，或超时、断流无法确认结果时，同一会话内容保护 30 秒，同一请求编号保护 120 秒。成功请求只保护相同编号，重复拦截返回 `409 DUPLICATE_REQUEST`。不缓存模型回复用于重放。
+- `GET /api/proxy/logs` 中 `attempts: 0` 表示未发往上游。`outcome: rate_limited` 为本地限流等待，`outcome: duplicate` 为本地重复拦截。可选字段 `previousStatus`、`guardReason`、`guardRemainingMs` 和 `retryAfterMs` 记录上一条状态、原因和当时的剩余时间。诊断报告仅保留状态码、预定义原因和数值。
+
 ### 后台缓存优化
 
 原生缓存诊断和稳定文本断点默认开启。仅适用于支持的原生 Responses 请求，不提供前端设置页面。以下本地管理接口保留给集成调用方。启动、同步和正常转发都不会调用付费检测接口。

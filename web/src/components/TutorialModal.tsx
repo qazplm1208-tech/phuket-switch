@@ -42,7 +42,7 @@ export default function TutorialModal({ mode, version, close }: { mode: Tutorial
   return <Modal className="tutorial-modal" focusDialog eyebrow={`工作台指南  /  v${version}`} title={title} close={() => void finish()} busy={saving}
     footer={<Btn kind="primary" icon={Check} busy={saving} onClick={() => void finish()}>{mode === 'welcome' ? '开始使用' : '我知道了'}</Btn>}>
     {mode === 'update' && <div className="guide-highlight"><Sparkles size={19} /><div><b>v{version} 新版亮点</b>
-      <p>修复停止后立即重发同一条消息时误报 409 的问题。若仍看到 409，可在「本地代理 → 请求日志」查看是否为本地拦截。上游异常断流或超时后，请先核对上一条回复和账单。</p></div></div>}
+      <p>修复流式请求遇到 429 或 502 后，客户端重试被误拦为 409 的问题。上游明确失败且没有产出时可以重试。若已有输出、工具调用或用量，或执行结果不明，请在「本地代理 → 请求日志」查看上一条状态码和保护原因。</p></div></div>}
     <ol className="guide-chapters">{chapters.map((c, i) => <li key={c.path + c.tab}>
       <button type="button" className="chapter-button" aria-expanded={i === chapter} aria-controls={`${id}-${i}`} disabled={saving} onClick={() => setChapter(i)}>
         <span className="chapter-number">0{i + 1}</span><c.icon size={17} /><b>{c.name}</b><ChevronDown size={15} />

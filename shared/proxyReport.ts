@@ -1,6 +1,6 @@
 import type { ProxyRequestLog, ProxyStatus, StartupNetworkCheckResult, StartupNetworkProbeOutcome } from './types.js';
 import { preferenceReport } from './directDns.js';
-import { blockedLabel, cancelled, outcomeName, retryLabel, success, tierTrace } from './proxyInsights.js';
+import { blockedLabel, cancelled, guardReasonName, outcomeName, retryLabel, success, tierTrace } from './proxyInsights.js';
 
 const clients = {codex:'Codex',claude:'Claude Code','claude-desktop':'Claude 桌面端',
   'gpt-native':'OpenAI',gemini:'Gemini',antigravity:'Antigravity','deepseek-harness':'DeepSeek Harness'};
@@ -47,7 +47,8 @@ export function diagnosticReport(logs: ProxyRequestLog[], network?: StartupNetwo
   }
   const rows = logs.slice(0,100);
   const duplicates = rows.filter(r=>r.outcome === 'duplicate').length;
-  const failed = rows.filter(r=>!success(r) && !cancelled(r) && r.outcome !== 'duplicate');
+  const waiting = rows.filter(r=>r.outcome === 'rate_limited').length;
+  const failed = rows.filter(r=>!success(r) && !cancelled(r) && r.outcome !== 'duplicate' && r.outcome !== 'rate_limited');
   const lines = ['# Phuket Switch 故障报告','',
     '生成于 ' + stamp(now.toISOString()) + ' UTC，版本 ' + (version && /^\d+\.\d+\.\d+(?:-preview\.\d+)?$/.test(version) ? version : '未知'),
     '','仅含本机最近的请求概要，所有时间为 UTC。代号只在本报告内有效。未包含账号、地址、密钥、对话正文及原始错误文本。','',
@@ -55,7 +56,7 @@ export function diagnosticReport(logs: ProxyRequestLog[], network?: StartupNetwo
     proxy ? (proxy.running ? '运行中' : '未启动') + '，WS ' + (proxy.settings.openaiWebSocket ? '已开启' : '已关闭') +
       '，同供应商重试上限 ' + numeric(proxy.settings.autoRetryCount ?? 2) : '未取得代理状态',
     '','共 ' + rows.length + ' 条，成功 ' + rows.filter(success).length + '，异常或未完成 ' + failed.length +
-      '，取消 ' + rows.filter(cancelled).length + '，拦截重复 ' + duplicates,'','## 最近网络检测',''];
+      '，取消 ' + rows.filter(cancelled).length + '，拦截重复 ' + duplicates + '，限流等待 ' + waiting,'','## 最近网络检测',''];
   if (network) {
     const route = network.routing;
     lines.push('选路模式 ' + text(routes,route?.config?.mode) + '，当前出口 ' + text(routes,route?.active) +
@@ -74,10 +75,14 @@ export function diagnosticReport(logs: ProxyRequestLog[], network?: StartupNetwo
     if (!events.length && row.retryCount) events.push('重试 ' + numeric(row.retryCount) + ' 次');
     if (row.fallbackReason) events.push(text(fallbacks,row.fallbackReason));
     if (row.retryBlocked) events.push(text(blockedLabel,row.retryBlocked));
+    if (row.previousStatus != null) events.push('上一条 ' + numeric(row.previousStatus));
+    if (row.guardReason) events.push(text(guardReasonName,row.guardReason));
+    if (row.guardRemainingMs != null) events.push('剩余保护 ' + numeric(row.guardRemainingMs) + ' ms');
+    if (row.retryAfterMs != null) events.push('限流等待 ' + numeric(row.retryAfterMs) + ' ms');
     lines.push('| ' + [
       stamp(row.createdAt),text(clients,row.appType) + ' ' + alias('P',row.providerId) + ' ' + alias('G',row.phuketGroupId),
       alias('C',row.conversationTag) + ' / ' + alias('M',row.effectiveModel || row.model),
-      text(transport,row.transport) + ' → ' + text(transport,row.upstreamTransport),
+      text(transport,row.transport) + ' → ' + (row.attempts === 0 ? '本地拦截' : text(transport,row.upstreamTransport)),
       row.clientServiceTier || row.serviceTier || row.actualServiceTier ? tierTrace(row) : '未记录',
       status + ' ' + text(outcomeName,row.outcome,success(row)?'成功':'') + ' ' + reason,
       numeric(row.attempts), events.join(' → ') || '—',numeric(row.latencyMs)+' / '+numeric(row.firstTokenMs),
@@ -88,8 +93,8 @@ export function diagnosticReport(logs: ProxyRequestLog[], network?: StartupNetwo
     lines.push('- 临时切换到 HTTP 后，请用同一分组及模型后续的 WS → WS 完成记录确认恢复。');
   if (rows.some(l=>l.retryBlocked)) lines.push('- 先核对上次请求和实扣明细，避免重复提交。');
   if (failed.some(l=>l.statusCode === 402 || l.statusCode === 403)) lines.push('- 核查账户余额、分组权限及密钥状态。');
-  if (failed.some(l=>l.statusCode === 429)) lines.push('- 等待限流窗口结束，检查并发请求。');
-  if (failed.some(l=>[502,503,504].includes(l.statusCode))) lines.push('- 对照通道健康度与网络检测，确认失败集中在哪个分组或连接方式。');
+  if (rows.some(l=>l.statusCode === 429 || l.previousStatus === 429)) lines.push('- 等待限流窗口结束，检查并发请求。');
+  if (rows.some(l=>[502,503,504].includes(l.statusCode) || [502,503,504].includes(l.previousStatus ?? 0))) lines.push('- 对照通道健康度与网络检测，确认失败集中在哪个分组或连接方式。');
   if (!lines.at(-1)) lines.push('- 当前记录未指向特定故障。请保留故障时的时间和操作步骤。');
   return lines.join('\n') + '\n';
 }

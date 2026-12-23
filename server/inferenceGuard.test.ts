@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Provider, ProxyRequestLog } from '../shared/types.js';
 import type { SwitchDb } from './db.js';
-import { acquireRequest } from './inferenceGuard.js';
+import { acquireRequest, settleInference } from './inferenceGuard.js';
+import { eventRetryAfterMs, retryAfterMs, streamErrorStatus } from './inferenceOutcome.js';
 import { StreamMetrics } from './streamMetrics.js';
 
 function fixture() {
@@ -100,4 +101,132 @@ test('上游结果不确定或已出现失败证据时，客户端随后关闭�
   t.mock.timers.tick(90_000);
   const later = claim('one');
   (await later.pending)!(later.metrics);
+});
+
+test('未成功的 SSE 不能被后续 DONE 或断开改写成成功或用户停止', async () => {
+  const claim = fixture();
+  const first = claim('one');
+  const finish = await first.pending;
+  first.metrics.push(Buffer.from('event: response.failed\ndata: {"status":"failed","error":{"status":429,"code":"server_error"},"output":[],"usage":{"total_tokens":0}}\n\ndata: [DONE]\n\n'));
+  first.metrics.finish();
+  first.log.statusCode = 499;
+  first.log.error = '客户端已断开连接。';
+  settleInference(first.log, first.metrics);
+  finish!(first.metrics,true);
+  assert.equal(first.metrics.terminal,'failed');
+  assert.equal(first.log.statusCode,429);
+  assert.match(first.log.error!,/429/);
+  const next = claim('one');
+  (await next.pending)!(next.metrics);
+});
+
+test('错误事件含失败前已有用量时保留计数，随后为零的终帧不能清空用量', async () => {
+  const claim = fixture();
+  const req = claim('keep');
+  const finish = await req.pending;
+  req.metrics.observe({type:'response.in_progress',response:{usage:{input_tokens:12,output_tokens:3,total_tokens:15}}});
+  req.metrics.observe({type:'response.failed',response:{status:'failed',error:{status:429},output:[],usage:{input_tokens:0,output_tokens:0,total_tokens:0}}});
+  settleInference(req.log,req.metrics);
+  finish!(req.metrics);
+  assert.deepEqual([req.metrics.inputTokens,req.metrics.outputTokens,req.metrics.totalTokens],[12,3,15]);
+  assert.equal(req.log.retryBlocked,'result');
+  await assert.rejects(claim('new').pending,{...duplicate,message:/429/});
+});
+
+test('未知的流内容和未收到最终事件的截断不允许以换号重放', async () => {
+  for (const chunk of ['event: unknown\ndata: {broken}\n\n','data: {"type":"response.created"}\n\n']) {
+    const claim=fixture();
+    const req=claim('one');
+    const finish=await req.pending;
+    req.metrics.push(Buffer.from(chunk));
+    if (chunk.includes('broken')) req.metrics.observe({type:'response.failed',response:{error:{code:'rate_limit_exceeded'}}});
+    else {req.log.statusCode=502;req.log.outcome='truncated';}
+    settleInference(req.log,req.metrics);
+    finish!(req.metrics);
+    await assert.rejects(claim('two').pending,{...duplicate,message:/执行结果未知/});
+  }
+});
+
+test('正在交付的空结果失败解除保护，刚到的重试无需等待旧窗口过期',async()=>{
+  const claim=fixture();
+  const first=claim('one');
+  const release=await first.pending;
+  const retry=claim('two');
+  first.metrics.observe({type:'response.failed',response:{status:'failed',error:{code:'bad_gateway'},usage:{input_tokens:0},output:[]}});
+  settleInference(first.log,first.metrics);
+  release!(first.metrics);
+  const finish=await retry.pending;
+  assert.ok(finish);
+  assert.equal(first.log.statusCode,502);
+  finish(retry.metrics);
+});
+
+test('限流中仅一条新请求等待，取消等待不触发发送或重置冷却', async t=>{
+  const now = Date.now();
+  t.mock.timers.enable({apis:['Date'], now});
+  const claim = fixture();
+  const first=claim('one');
+  const finish=await first.pending;
+  first.metrics.observe({type:'error',status:429,error:{retry_after_ms:5000}});
+  settleInference(first.log,first.metrics);
+  finish!(first.metrics);
+  const stop=new AbortController();
+  const waiting=claim('one',{},stop.signal);
+  const extra=claim('two');
+  await assert.rejects(extra.pending,{status:429,retryAfterMs:5000});
+  assert.equal(extra.log.attempts,0);
+  stop.abort();
+  await assert.rejects(waiting.pending,{name:'AbortError'});
+  t.mock.timers.tick(5001);
+  const resumed=claim('one');
+  (await resumed.pending)!(resumed.metrics);
+});
+
+test('保护时间长于限流时提示原始故障，冷却长于保护时剩余时段仍返回 429',async t=>{
+  const start=Date.now();
+  t.mock.timers.enable({apis:['Date'],now:start});
+  const claim=fixture();
+  const first=claim('one');
+  const finish=await first.pending;
+  first.metrics.observe({type:'response.output_text.delta',delta:'已交付'});
+  first.metrics.observe({type:'error',error:{code:'rate_limit_exceeded',retry_after:180}});
+  settleInference(first.log,first.metrics);
+  finish!(first.metrics);
+  await assert.rejects(claim('one').pending,{...duplicate,message:/429/});
+  t.mock.timers.tick(31_000);
+  await assert.rejects(claim('two').pending,{status:429,retryAfterMs:149_000});
+  t.mock.timers.tick(90_000);
+  await assert.rejects(claim('one').pending,{status:429,retryAfterMs:59_000});
+  t.mock.timers.tick(60_000);
+  const next=claim('one');
+  (await next.pending)!(next.metrics);
+});
+
+test('重试时间解析覆盖秒数、HTTP 日期和结构化事件，不从报错原文猜时间',()=>{
+  const now=Date.parse('2026-12-23T00:00:00Z');
+  assert.equal(retryAfterMs('0.25',now),250);
+  assert.equal(retryAfterMs(new Date(now+60_000).toUTCString(),now),60_000);
+  assert.equal(retryAfterMs(new Date(now-1000).toUTCString(),now),0);
+  for (const v of [-1,'1 day','-100','NaN','invalid',{},false]) assert.equal(retryAfterMs(v,now),undefined);
+  assert.equal(eventRetryAfterMs({response:{error:{retry_after_ms:2100}}}),2100);
+  assert.equal(eventRetryAfterMs({headers:{'Retry-After':'3'}}),3000);
+  assert.equal(eventRetryAfterMs({error:{message:'try again in 2 seconds'}}),undefined);
+  assert.equal(streamErrorStatus({status:'failed',error:{status:429,code:'server_error'}}),429);
+  assert.equal(streamErrorStatus({status:200,response:{error:{status_code:'502'}}}),502);
+  assert.equal(streamErrorStatus({type:'error',error:{type:'rate_limit_error'}}),429);
+  assert.equal(streamErrorStatus({type:'error',error:{code:'rate_limit_exceeded'}}),429);
+});
+
+test('流式 429 无等待值时采用短退避，零值不追加冷却，非限流失败也不附加等待',async t=>{
+  const now = Date.now();
+  t.mock.timers.enable({apis:['Date'],now});
+  for(const [code,wait,expected] of [[429,undefined,400],[429,0,undefined],[502,3,undefined]] as const){
+    const req=fixture()('one');
+    const done=await req.pending;
+    req.metrics.observe({type:'error',status:code,error:{retry_after:wait}});
+    settleInference(req.log,req.metrics);
+    done!(req.metrics);
+    assert.equal(req.log.retryAfterMs,expected);
+    assert.equal(req.log.retryBlocked,undefined);
+  }
 });
