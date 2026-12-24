@@ -54,6 +54,15 @@ export function proxyHealth(logs: ProxyRequestLog[], status: ProxyStatus, now = 
   const result: AssistantRescueFinding = {
     id:'recent-proxy-errors', severity:pending.length >= 3 ? 'error' : 'warn', title, detail:'',
   };
+  if (latest.appType === 'codex' && (latest.statusCode === 400 || latest.statusCode === 422)) {
+    const cache = latest.nativeCache;
+    const added = cache?.diagnostic === 'sent' || cache?.breakpoint === 'added';
+    const advice = added ? '该请求带有代理添加的缓存扩展，请对照同一模型的首轮和续聊记录。'
+      : '请核对分组、模型和附件类型，并确认是否只在续聊或压缩后发生。';
+    result.detail = routeLabel(latest) + ' 请求被拒（' + latest.statusCode + '）。' + advice +
+      '可在「本地代理 → 请求日志」导出脱敏报告反馈给管理员。' + note;
+    return result;
+  }
   if (latest.statusCode === 429) {
     const remaining = (latest.retryAfterMs ?? 0) - Math.max(0, now - time(latest) - latest.latencyMs);
     const pause = remaining > 0 ? '限流预计还需等待约 ' + Math.ceil(remaining / 1000) + ' 秒。' : '请降低并发，等待上游限流解除。';

@@ -22,6 +22,16 @@ export function streamErrorStatus(ev: Wire): number {
   return 0;
 }
 
+// 部分 Responses 网关只在流内给出结构化参数错误，没有数字状态码。
+// 此推断仅用于诊断，不作为允许重放请求的证据。
+export function reportedErrorStatus(event: Wire): number {
+  const status = streamErrorStatus(event);
+  if (status) return status;
+  const detail = event.error ?? event.response?.error ?? event.message?.error ?? event;
+  return [detail.code, detail.type].some(value => typeof value === 'string' &&
+    /^(?:invalid_parameter|invalid_request_error|unsupported_parameter|unknown_parameter|unrecognized_parameter|invalid_argument|invalid_value)$/.test(value)) ? 400 : 0;
+}
+
 export function isFailure(value: Wire, type = value.type): boolean {
   return type === 'error' || type === 'response.failed' || value.response?.status === 'failed' ||
     value.status === 'failed' || isRecord(value.error) || isRecord(value.response?.error);

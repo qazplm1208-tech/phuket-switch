@@ -1,10 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { isAstraModel, isOnlyAstraGroup } from '../shared/constants.js';
-import { canMark } from '../shared/nativeCache.js';
 import type { CacheSignal, NativeCacheTrace, Provider, ProxyRequestLog, ServiceTier } from '../shared/types.js';
 import { isPhuketApiHost, isRecord, own } from './common.js';
 import type { SwitchDb } from './db.js';
-import { acceptsNativeCache, cacheProfile, cacheScope, pauseCacheOption } from './nativeCache.js';
+import { acceptsNativeCache, cacheExtensions, cacheProfile, cacheScope, pauseCacheOption } from './nativeCache.js';
 import { hasInferenceResult, rejectedCacheField, streamCacheRejection, type StreamMetrics } from './streamMetrics.js';
 
 type Body = Record<string, any>;
@@ -23,8 +22,8 @@ interface Frame {
   input?: number;
   cached?: number;
   cacheKey: string;
+  windowHash?: string;
   filledKey?: boolean;
-  observedWrite?: boolean;
   tools: string;
   options?: string;
   request?: string;
@@ -172,8 +171,9 @@ export class CacheMonitor {
     const enabled = allowInjection && !switched &&
       body.service_tier !== 'ultrafast' && acceptsNativeCache(provider, model);
     const policy = enabled && this.session ? cacheProfile(this.db, scope, model) : undefined;
-    const diagnostic = enabled && policy?.diagnostics !== false && !this.blocked.has('diagnostics');
-    const breakpoint = enabled && policy?.breakpoints !== false && !this.blocked.has('breakpoints');
+    const extensions = enabled && cacheExtensions(provider, policy);
+    const diagnostic = extensions && extensions.diagnostics && !this.blocked.has('diagnostics');
+    const breakpoint = extensions && extensions.breakpoints && !this.blocked.has('breakpoints');
     const astraGroup = isAstraModel(model) && isOnlyAstraGroup(provider) && isPhuketApiHost(provider.baseUrl);
     const candidate = enabled && astraGroup && this.session && policy?.sessionKey !== false &&
       !this.blocked.has('sessionKey') && !Object.hasOwn(body, 'prompt_cache_key')
@@ -181,16 +181,18 @@ export class CacheMonitor {
     if (!this.logging && !diagnostic && !breakpoint && !candidate && !this.blocked.size) return body;
     const last = this.session ? this.history.get(this.session) : undefined;
     const previous = this.previous = last && Date.now() - last.time < lifetime && last.ordinal < this.ordinal ? last : undefined;
-    const sameRoute = previous && previous.scope === scope && previous.model === model;
-    // 仅 Astra 部分节点会在已发送进度事件后才拒绝断点，不能靠重放恢复。
-    // 从同一会话的自然用量中学习写入能力。没有写入信号时仍补键、诊断并保留隐式缓存。
-    const allowMark = !astraGroup || (sameRoute && previous.observedWrite) || canMark(policy);
+    // 压缩后的窗口从新基线开始。只保留本次进程内的摘要，不改会话键。
+    const windowId = body.client_metadata?.['x-codex-window-id'];
+    const windowHash = typeof windowId === 'string' && windowId.length > 0 && windowId.length <= 192 ? fingerprint(windowId) : undefined;
+    const changedWindow = previous?.windowHash !== undefined && windowHash !== undefined && previous.windowHash !== windowHash;
+    const sameRoute = previous && !changedWindow && previous.scope === scope && previous.model === model;
     // 若上轮已接受同一自动键，只撤掉被拒的附加选项，避免恢复时丢失已复用的会话前缀。
     const key = candidate && (!this.blocked.size || sameRoute && previous.filledKey && previous.cacheKey === fingerprint(candidate))
       ? candidate : undefined;
     const trace: NativeCacheTrace = { diagnostic: 'off', breakpoint: 'off', signals: [],
       continuity: !this.session ? 'anonymous' : previous ? 'same' : last && Date.now() - last.time >= lifetime ? 'expired' : 'first' };
     this.log.nativeCache = trace;
+    if (changedWindow) add(trace, 'compacted');
     if (key) {
       body = { ...body, prompt_cache_key: key };
       trace.sessionKey = 'added';
@@ -209,8 +211,7 @@ export class CacheMonitor {
     const parts = Array.isArray(comparison) ? comparison : [];
     const frame: Frame = {
       providerId: provider.id, scope, model, time: Date.now(), ordinal: this.ordinal,
-      observedWrite: !!(sameRoute && previous.observedWrite),
-      cacheKey: fingerprint(body.prompt_cache_key), filledKey: !!key,
+      cacheKey: fingerprint(body.prompt_cache_key), filledKey: !!key, windowHash,
       tools: comparable ? fingerprint([body.tools, ...parts.filter((v: unknown) => isRecord(v) && v.type === 'additional_tools')]) : '',
       points: breakpoint && comparable && !clientMark ? prefixPoints(comparison) : [],
     };
@@ -240,7 +241,7 @@ export class CacheMonitor {
     if (sameRoute && previous.cacheKey !== frame.cacheKey) add(trace, 'cache_key');
     let outgoing = body;
     this.trackId = !!this.session && diagnostic;
-    if (opts.comparison_response_id != null) trace.diagnostic = 'client';
+    if (Object.hasOwn(opts,'comparison_response_id')) trace.diagnostic = 'client';
     else if (diagnostic && !this.blocked.size) {
       if (!this.session) trace.diagnostic = 'anonymous';
       else if (sameRoute && previous.cacheKey === frame.cacheKey && previous.responseId &&
@@ -257,7 +258,7 @@ export class CacheMonitor {
       if (!this.session || !frame.points.length || (opts.mode && opts.mode !== 'implicit') ||
           (opts.ttl && opts.ttl !== '30m') || (body.prompt_cache_options !== undefined && !isRecord(body.prompt_cache_options))) {
         trace.breakpoint = 'skipped';
-      } else if (!allowMark || !point || !sameRoute || previous.tools !== frame.tools || previous.cacheKey !== frame.cacheKey ||
+      } else if (!point || !sameRoute || previous.tools !== frame.tools || previous.cacheKey !== frame.cacheKey ||
           previous.options !== frame.options) {
         trace.breakpoint = 'waiting';
       } else {
@@ -348,7 +349,6 @@ export class CacheMonitor {
         (this.log.outcome && this.log.outcome !== 'completed')) return;
     frame.input = metrics.inputTokens ?? undefined;
     frame.cached = metrics.cachedTokens ?? undefined;
-    frame.observedWrite ||= (metrics.writeTokens ?? 0) > 0;
     frame.transport = this.log.upstreamTransport;
     frame.tier = actual;
     frame.reportedModel = metrics.reportedModel;

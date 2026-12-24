@@ -80,6 +80,53 @@ function add(baseUrl: string, more: Partial<CreateProviderRequest> = {}, active 
   if (active) db.setCurrentProvider(p.appType, p.id); return p;
 }
 const connect = (route = '/v1/responses', headers: Record<string, string> = {}) => connectWebSocket(new URL(base.replace('http:', 'ws:') + route), headers, AbortSignal.timeout(8000));
+
+for (const fallback of [false,true]) test('Codex 压缩后的新窗口不沿用旧握手编号，续接不重放 · '+(fallback?'WS 转 HTTP':'WS'),async()=>{
+  const u = await upstream({reject:fallback?426:undefined});
+  add(u.baseUrl);
+  const id = randomUUID();
+  const ws = await connect('/v1/responses',{'session-id':id,'thread-id':id,'x-codex-window-id':id+':0',
+    'x-codex-routing-hint':'private-window-0',originator:'codex-tui'});
+  const send = (n:number,extra:Wire={})=>turn(ws,{
+    store:false, prompt_cache_key:id, input:'窗口轮次 '+n,
+    client_metadata:{originator:'codex-tui',session_id:id,thread_id:id,'x-codex-window-id':id+':'+n,
+      'x-codex-turn-metadata':JSON.stringify({window_id:id+':'+n,window_number:n,request_kind:'turn'})},
+    ...extra,
+  });
+  const first = await send(0);
+  const follow = await send(0,{previous_response_id:first.at(-1)!.response.id,input:'继续执行'});
+  assert.equal(follow.at(-1)!.type,'response.completed');
+  const after = await send(1);
+  await send(1,{previous_response_id:after.at(-1)!.response.id,input:'继续压缩之后的任务'});
+  assert.deepEqual(u.upgrades.map(r=>r.headers['x-codex-window-id']),fallback?[id+':0']:[id+':0',id+':1']);
+  const upstreamBodies = fallback ? u.posts.map(p=>p.body) : u.frames;
+  assert.equal(upstreamBodies.length,4);
+  if(fallback) assert.deepEqual(u.posts.map(r=>r.headers['x-codex-window-id']),[0,0,1,1].map(n=>id+':'+n));
+  assert.ok(upstreamBodies.every(b=>b.prompt_cache_key===id&&b.client_metadata.originator==='codex-tui'));
+  assert.equal(upstreamBodies[2].prompt_cache_options,undefined);
+  assert.equal(upstreamBodies[2].previous_response_id,undefined);
+  assert.equal((fallback ? u.posts[2] : u.upgrades[1]).headers['x-codex-routing-hint'],undefined);
+  assert.ok(db.logs().items[1].nativeCache?.signals.includes('compacted'));
+  if(!fallback) assert.equal(upstreamBodies[3].previous_response_id,after.at(-1)!.response.id);
+  assert.equal(db.logs().items.length,4);
+  assert.ok(db.logs().items.every(l=>l.attempts===1&&l.statusCode===200));
+  assert.doesNotMatch(encode(db.logs()),new RegExp(id+'|private-window-0'));
+});
+
+test('Codex 只接收同一会话的合法窗口编号，不复制嵌套元数据到请求头',async()=>{
+  const u = await upstream({reject:426}); add(u.baseUrl);
+  const id=randomUUID(),initial=id+':0';
+  const ws=await connect('/v1/responses',{'session-id':id,'x-codex-window-id':initial});
+  for (const [i,bad] of [randomUUID()+':1',id+':1\r\nx-private: test',id+':oops',id+':0:1',id+':99999999999999999999',null].entries()){
+    const value=await turn(ws,{input:'轮次 '+i,client_metadata:{session_id:id,'x-codex-window-id':bad,'x-codex-turn-metadata':'敏感内容'}});
+    assert.equal(value.at(-1)?.type,'response.completed');
+  }
+  assert.equal(u.posts.length,6);
+  for(const {headers} of u.posts){
+    assert.equal(headers['x-codex-window-id'],initial);
+    for(const k of ['x-codex-turn-metadata','x-private'])assert.equal(headers[k],undefined);
+  }
+});
 async function next(ws: WebSocketConnection) {
   const text = await ws.readMessage(); assert.equal(typeof text, 'string', 'expected a Responses text frame'); return JSON.parse(text as string) as Wire;
 }

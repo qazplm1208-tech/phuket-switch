@@ -2,14 +2,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { DEFAULT_SERVER_PORT, MODEL_SLUG, isUltraFastGroup, providerModelNames } from '../shared/constants.js';
 import { canDiagnose, canMark, nativeModel } from '../shared/nativeCache.js';
 import type { CacheProbeResult, NativeCacheOption, NativeCacheProfile, NativeCacheSettings, NativeCacheTarget, Provider } from '../shared/types.js';
-import { conflict, now, stripV1, withPhuketResponsesIdentity } from './common.js';
-import type { SwitchDb } from './db.js';
+import { conflict, isPhuketApiHost, now, stripV1, withPhuketResponsesIdentity } from './common.js';
+import type { SavedCacheProfile as Saved, SwitchDb } from './db.js';
 import { readJson } from './httpClient.js';
 import { StreamMetrics, rejectedCacheField } from './streamMetrics.js';
 import { adaptiveFetch, isLoopbackUrl } from './upstreamTransport.js';
 import { sseFrames } from './translatedSse.js';
 
-type Saved = NativeCacheProfile & { scope: string };
 const probes = new WeakSet<SwitchDb>();
 const pauseMs = 24 * 60 * 60_000;
 
@@ -32,22 +31,39 @@ function resume(profile: Saved): Saved {
   for (const k of ready) { next[k] = true; delete next.resumeAt[k]; }
   return next;
 }
-function publicProfile(saved: Saved): NativeCacheProfile {
-  const { scope: _private, ...profile } = resume(saved);
-  return profile;
+function publicProfile(saved: Saved, provider: Provider): NativeCacheProfile {
+  const active = resume(saved);
+  const { scope: _private, manual: _manual, ...profile } = active;
+  return { ...profile, ...cacheExtensions(provider, active) };
 }
-function save(db: SwitchDb, next: Saved) {
+function save(db: SwitchDb, next: Saved, provider: Provider) {
   const list = db.state('nativeCacheProfiles').filter(v => !same(v, next));
   db.setState('nativeCacheProfiles', [...list, next]);
-  return publicProfile(next);
+  return publicProfile(next, provider);
 }
 export function cacheProfiles(db: SwitchDb) {
-  const scopes = new Map(db.providers().map(p => [p.id, cacheScope(p)]));
-  return db.state('nativeCacheProfiles').filter(p => scopes.get(p.providerId) === p.scope).map(publicProfile);
+  const providers = new Map(db.providers().map(p => [cacheScope(p), p]));
+  return db.state('nativeCacheProfiles').flatMap(profile => {
+    const provider = providers.get(profile.scope);
+    return provider?.id === profile.providerId ? [publicProfile(profile, provider)] : [];
+  });
 }
 export function cacheProfile(db: SwitchDb, scope: string, model: string) {
   const saved = db.state('nativeCacheProfiles').find(p => p.scope === scope && p.model === model);
   return saved && resume(saved);
+}
+
+// 旧版手动设置必写 sessionKey，且不含检测时间和暂停记录。旧的自动默认值不是手动授权。
+function manualOverride(policy?: Saved) {
+  return policy?.manual ?? (!!policy && policy.sessionKey !== undefined && !policy.checkedAt && !policy.paused);
+}
+// 普通缓存读写不代表上游支持对照或显式断点。两项分别沿用同一分组、凭据及模型的检测结论。
+export function cacheExtensions(provider: Provider, policy?: Saved) {
+  const needsProof = isPhuketApiHost(provider.baseUrl) && !manualOverride(policy);
+  return {
+    diagnostics: policy?.diagnostics !== false && (!needsProof || canDiagnose(policy)),
+    breakpoints: policy?.breakpoints !== false && (!needsProof || canMark(policy)),
+  };
 }
 function selected(db: SwitchDb, target: NativeCacheTarget) {
   const provider = db.provider(target.providerId);
@@ -61,15 +77,15 @@ export function setCacheProfile(db: SwitchDb, settings: NativeCacheSettings) {
   const scope = cacheScope(provider), current = cacheProfile(db, scope, settings.model);
   // 明确设置可以关闭默认策略或提前恢复。设置本身不得产生收费请求。
   const sessionKey = settings.sessionKey ?? (settings.diagnostics || settings.breakpoints);
-  return save(db, { ...current, ...settings, sessionKey, scope, paused: undefined, resumeAt: undefined });
+  return save(db, { ...current, ...settings, sessionKey, scope, manual: true, paused: undefined, resumeAt: undefined }, provider);
 }
 export function pauseCacheOption(db: SwitchDb, providerId: string, scope: string, model: string, option: NativeCacheOption) {
   const provider = db.providers().find(p => p.id === providerId);
   if (!provider || cacheScope(provider) !== scope || !acceptsNativeCache(provider, model)) return;
-  const profile: Saved = cacheProfile(db, scope, model) ?? { providerId, scope, model, diagnostics: true, breakpoints: true };
+  const profile: Saved = cacheProfile(db, scope, model) ?? { providerId, scope, model, diagnostics: true, breakpoints: true, manual: false };
   if (profile[option] === false) return;
-  save(db, { ...profile, [option]: false, paused: [...(profile.paused ?? []), option],
-    resumeAt: { ...profile.resumeAt, [option]: Date.now() + pauseMs } });
+  save(db, { ...profile, manual: manualOverride(profile), [option]: false, paused: [...(profile.paused ?? []), option],
+    resumeAt: { ...profile.resumeAt, [option]: Date.now() + pauseMs } }, provider);
 }
 
 async function sample(url: URL, p: Provider, body: Record<string, any>, session: string, send: typeof fetch, lastTurn?: string) {
@@ -148,7 +164,7 @@ export async function checkCacheProfile(db: SwitchDb, target: NativeCacheTarget,
     }
     if (cacheScope(db.provider(provider.id)) !== scope) throw conflict('供应商已变更，未应用旧的检测结果。');
     const old = cacheProfile(db, scope, target.model);
-    const profile: Saved = { ...target, scope, checkedAt: now(), baseline: base.result, comparison, marker,
+    const profile: Saved = { ...target, scope, checkedAt: now(), baseline: base.result, comparison, marker, manual: manualOverride(old),
       diagnostics: old?.diagnostics ?? true, breakpoints: old?.breakpoints ?? true, sessionKey: old?.sessionKey ?? true };
     if (old?.paused?.includes('sessionKey')) {
       profile.paused = ['sessionKey'];
@@ -169,6 +185,6 @@ export async function checkCacheProfile(db: SwitchDb, target: NativeCacheTarget,
         (profile.resumeAt ??= {})[option] = Date.now() + pauseMs;
       }
     }
-    return save(db, profile);
+    return save(db, profile, provider);
   } finally { probes.delete(db); }
 }

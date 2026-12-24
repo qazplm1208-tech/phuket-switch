@@ -1,6 +1,6 @@
 import type { CacheDiagnostic, CacheMissReason, NativeCacheOption, ServiceTier } from '../shared/types.js';
 import { cacheOutcomes, missReasons } from '../shared/nativeCache.js';
-import { eventRetryAfterMs, generated, hasOutputItems, hasOutputItemEvent, hasResult, isFailure, nonzeroUsage, streamErrorStatus } from './inferenceOutcome.js';
+import { eventRetryAfterMs, generated, hasOutputItems, hasOutputItemEvent, hasResult, isFailure, nonzeroUsage, reportedErrorStatus, streamErrorStatus } from './inferenceOutcome.js';
 import { asNumber, cacheHitRatePct, isRecord, own } from './common.js';
 
 export { streamErrorStatus } from './inferenceOutcome.js';
@@ -149,7 +149,7 @@ export class StreamMetrics {
     if (failure && !this.failed) {
       if (this.terminal) this.unverifiedFrame = true;
       this.failed = true; this.terminal = 'failed';
-      this.failedStatus = streamErrorStatus(v) || 502;
+      this.failedStatus = reportedErrorStatus(v) || 502;
       this.rejectedOption = streamCacheRejection(v);
       const delay = eventRetryAfterMs(v);
       if (delay !== undefined) this.retryAt = Math.max(this.retryAt ?? 0, Date.now() + delay);

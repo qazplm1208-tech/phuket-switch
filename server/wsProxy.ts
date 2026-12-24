@@ -91,6 +91,25 @@ function safeClientHeaders(req: IncomingMessage) {
   }
   return headers;
 }
+
+// Codex 压缩后会在同一下游连接发起新一轮。只允许已知会话更新窗口序号，
+// 不把任意正文、嵌套元数据或其它会话的标识提升为请求头。
+function nextCodexWindow(headers: Record<string, string>, meta: Wire) {
+  const previous = headers['x-codex-window-id'], current = meta['x-codex-window-id'];
+  if (!previous || typeof current !== 'string' || current.length > 139 || current === previous) return;
+  const match = /^([a-zA-Z0-9_-]{1,128}):(0|[1-9]\d{0,9})$/.exec(previous);
+  if (!match || !current.startsWith(match[1] + ':')) return;
+  const number = current.slice(match[1].length + 1);
+  if (!/^(0|[1-9]\d{0,9})$/.test(number) || Number(number) <= Number(match[2])) return;
+  const session = headers['session-id'] || headers.session_id;
+  const thread = headers['thread-id'] || headers.thread_id;
+  const sameSession = session === match[1] && meta.session_id === session;
+  const sameThread = thread === match[1] && meta.thread_id === thread;
+  if (!sameSession && !sameThread) return;
+  if (session && meta.session_id != null && meta.session_id !== session) return;
+  if (thread && meta.thread_id != null && meta.thread_id !== thread) return;
+  return current;
+}
 interface Delivery { event: Wire; text?: string; syntheticId?: boolean }
 async function* socketEvents(ws: WebSocketConnection, body: Wire): AsyncGenerator<Delivery> {
   const { stream: _stream, ...create } = body;
@@ -229,7 +248,7 @@ class ResponsesSession {
   private sessionIdentity?: string;
   private turnState?: string;
   private turnScope?: string;
-  private upstream?: { provider: Provider; url: string; network: string; ws: WebSocketConnection };
+  private upstream?: { provider: Provider; url: string; network: string; windowId?: string; ws: WebSocketConnection };
   private previousProvider?: string;
   // Only the last continuation is cached, in memory. Stateless HTTP providers (especially
   // Messages) cannot resolve Codex's incremental previous_response_id + new-input turn.
@@ -270,7 +289,10 @@ class ResponsesSession {
       return 'ws_interrupted' as const;
     }
     this.fallbackUntil.delete(key);
-    if (this.upstream?.ws.isOpen && this.upstream.network === network) return { ws: this.upstream.ws, key };
+    const windowId = headers['x-codex-window-id'];
+    if (this.upstream?.ws.isOpen && this.upstream.network === network && this.upstream.windowId === windowId) {
+      return { ws: this.upstream.ws, key };
+    }
     if (this.upstream) await this.retire();
     // The deadline covers the upgrade, not the lifetime of the successfully warmed socket.
     const dialing = new AbortController(), abort = () => dialing.abort();
@@ -281,7 +303,7 @@ class ResponsesSession {
         (endpoint, deadline) => dialUpstreamSocket(endpoint, deadline, async () => policy));
       const upstreamTurnState = ws.responseHeaders['x-codex-turn-state'];
       if (typeof upstreamTurnState === 'string' && upstreamTurnState.trim()) this.turnState = upstreamTurnState.trim();
-      this.upstream = { provider: p, url: a.url, network, ws }; return { ws, key };
+      this.upstream = { provider: p, url: a.url, network, windowId, ws }; return { ws, key };
     } catch {
       signal.throwIfAborted();
       // No application frame was sent. Includes non-101 handshakes and unreachable WS endpoints.
@@ -309,6 +331,12 @@ class ResponsesSession {
     }
     if (!id && !prewarm) this.sessionVideoIds.clear();
     const meta = own(body.client_metadata);
+    const windowId = !id ? nextCodexWindow(this.headers, meta) : undefined;
+    if (windowId) {
+      this.headers['x-codex-window-id'] = windowId;
+      this.turnState = undefined;
+      delete this.headers['x-codex-routing-hint'];
+    }
     const bodyIdentity = (typeof body.prompt_cache_key === 'string' && body.prompt_cache_key.trim())
       || (typeof meta.session_id === 'string' && meta.session_id.trim())
       || (typeof meta.thread_id === 'string' && meta.thread_id.trim())

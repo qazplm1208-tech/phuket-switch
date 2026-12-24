@@ -110,6 +110,25 @@ test('脱敏报告和体检关联上一次 429，不把本地限流等待和保�
   assert.equal(proxyHealth(rows.slice(0,2),state),undefined);
 });
 
+test('Codex 400 脱敏报告区分实际添加、客户端自带和未添加缓存扩展，不输出用户正文',()=>{
+  const rows=[
+    record('a',{statusCode:400,attempts:1,nativeCache:{continuity:'same',diagnostic:'sent',breakpoint:'added',signals:[]}}),
+    record('b',{statusCode:400,attempts:1,nativeCache:{continuity:'first',diagnostic:'client',breakpoint:'off',signals:[]}}),
+    record('c',{statusCode:400,attempts:1,nativeCache:{continuity:'same',diagnostic:'off',breakpoint:'off',signals:[]},error:'私密信息'}),
+  ];
+  const report=diagnosticReport(rows);
+  assert.match(report,/自动对照.*自动断点/);
+  assert.match(report,/客户端对照/);
+  assert.match(report,/未附加缓存扩展/);
+  assert.doesNotMatch(report,/私密信息|tag-aaa|provider-aaa/);
+  const takeover = {claude:false,codex:true,'gpt-native':false,'claude-desktop':false,gemini:false,antigravity:false,'deepseek-harness':false};
+  const state={running:true,settings:DEFAULT_PROXY_SETTINGS,takeover,baseUrl:null,startedAt:null,requestCount:0};
+  const health = proxyHealth(rows,state,Date.parse(at)+3000);
+  assert.match(health!.detail,/400.*缓存扩展/);
+  assert.equal(health!.recommendedAction,undefined);
+  assert.match(proxyHealth(rows.slice(-1),state,Date.parse(at)+3000)!.detail,/400.*分组、模型和附件类型/);
+});
+
 test('失败时空字段允许重试，任何实质内容、工具调用、思考或非零计费字段均保护',async()=>{
   const envelope={type:'response.failed',response:{status:'failed',error:{code:'server_error'}}};
   for(const fields of [{usage:{}},{usage:null,output:[]},{output_text:'',output:[],usage:{input_tokens:0,output_tokens:0}}, {usage:{total_tokens:0,output_tokens_details:{reasoning_tokens:0}}}]){

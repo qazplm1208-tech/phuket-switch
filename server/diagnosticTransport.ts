@@ -1,6 +1,7 @@
 import type { ConnectionStepError, OnlineCheckStepResult } from '../shared/types.js';
 import { elapsed, own, redactRecognizable } from './common.js';
 import { StreamMetrics } from './streamMetrics.js';
+import { reportedErrorStatus } from './inferenceOutcome.js';
 import { adaptiveFetch } from './upstreamTransport.js';
 
 export const diagnosticPrompt = '请仅回复 OK';
@@ -40,8 +41,8 @@ export async function checkInference(send: typeof fetch, endpoint: string, model
   const metrics = new class extends StreamMetrics {
     override observe(data: unknown, event = '') {
       const v = own(data);
-      if (v.error || v.response?.error || v.status === 'failed' || v.type === 'response.failed' || v.type === 'error' || event === 'error') {
-        error = upstreamDetails(data, 'UPSTREAM_ERROR', '上游报告推理失败。', 200);
+      if (!error && (v.error || v.response?.error || v.status === 'failed' || v.type === 'response.failed' || v.type === 'error' || event === 'error')) {
+        error = upstreamDetails(data, 'UPSTREAM_ERROR', '上游报告推理失败。', reportedErrorStatus(v) || 200);
       }
       super.observe(data, event);
     }
@@ -55,7 +56,15 @@ export async function checkInference(send: typeof fetch, endpoint: string, model
       if (response.body && /text\/event-stream/i.test(response.headers.get('content-type') ?? '')) {
         const reader = response.body.getReader();
         try {
-          while (true) { const { done, value } = await reader.read(); if (done) break; metrics.push(value); }
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            metrics.push(value);
+            if (metrics.failed) {
+              void reader.cancel().catch(() => {});
+              break;
+            }
+          }
           metrics.finish();
         } finally { reader.releaseLock(); }
       } else metrics.observe(await readPayload(response));

@@ -36,6 +36,17 @@ async function diagnoseFailure(online: boolean, status: number | null, phuket: P
   function recommend(guidance: DiagnosticGuidance, contactAdmin: boolean, advice = guidance.title) {
     return { guidance, contactAdmin, advice };
   }
+  if (status === 400 || status === 422) {
+    return recommend({
+      action: 'contact_admin',
+      title: `请求被拒（${status}）：请核对模型和请求参数`,
+      steps: [
+        online ? '工作台也拒绝了请求，请将分组、模型和错误码反馈给管理员。' :
+          '工作台测试已通过。请核对本地选择的分组和模型，查看「本地代理 → 请求日志」中的错误码。',
+        '如果仅续聊失败，请说明是否刚切换模型、压缩上下文或添加附件。反馈时请勿附上密钥或对话正文。',
+      ],
+    }, true);
+  }
   if (status === 403) {
     const balanceCheck = await checkBalance(phuket, token, key);
     const { accountBalance, keyQuota, keyQuotaUsed, checked } = balanceCheck;

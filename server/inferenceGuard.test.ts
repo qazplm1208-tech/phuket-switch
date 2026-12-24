@@ -217,6 +217,25 @@ test('重试时间解析覆盖秒数、HTTP 日期和结构化事件，不从报
   assert.equal(streamErrorStatus({type:'error',error:{code:'rate_limit_exceeded'}}),429);
 });
 
+test('Codex 400 流式参数拒绝不误记为 502，不覆盖上游显式状态，不记录原文',()=>{
+  for (const [error,status] of [
+    [{code:'invalid_parameter',param:'prompt_cache_options'},400],
+    [{type:'invalid_request_error',code:'unsupported_parameter',param:'prompt_cache_breakpoint'},400],
+    [{code:'invalid_value',param:'input'},400],
+    [{type:'invalid_request_error',status:422},422],
+    [{type:'invalid_request_error',code:'rate_limit_exceeded'},429],
+    [{code:'server_error',type:'invalid_request_error'},502],
+    [{code:'other'},502],
+  ] as const) {
+    const metrics = new StreamMetrics(performance.now());
+    const log = { appType:'codex', statusCode:200, attempts:1 } as ProxyRequestLog;
+    metrics.observe({type:'response.failed',response:{status:'failed',error:{...error,message:'私密上游内容'}}});
+    settleInference(log,metrics);
+    assert.equal(log.statusCode,status);
+    assert.doesNotMatch(JSON.stringify(log),/私密上游内容/);
+  }
+});
+
 test('流式 429 无等待值时采用短退避，零值不追加冷却，非限流失败也不附加等待',async t=>{
   const now = Date.now();
   t.mock.timers.enable({apis:['Date'],now});

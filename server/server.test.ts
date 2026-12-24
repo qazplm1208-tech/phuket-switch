@@ -1956,6 +1956,56 @@ function captureInferencePosts(t: TestContext, respond = (_url: URL, _body: Reco
   return calls;
 }
 
+test('Codex 400 回归：Pro 500 与仅 Astra 普通续聊不试发扩展，隐式缓存照常读取，未指明原因的拒绝不重发', async t => {
+  await proxyPort();
+  const {baseUrl} = await api('proxy/start','POST');
+  const calls = captureInferencePosts(t, (_url, body) => {
+    const marked = body.input.some((v: Record<string,any>) => v.content.some((part: Record<string,any>) => part.prompt_cache_breakpoint));
+    if (body.prompt_cache_options || marked || body.model === 'unavailable') {
+      return json({error:{type:'upstream_error',message:'Upstream request failed'}},400);
+    }
+    return new Response('event: response.completed\ndata: '+JSON.stringify({type:'response.completed', response:{
+      id:'resp_'+calls.length, status:'completed', output:[], usage:{input_tokens:1500,output_tokens:5,
+        input_tokens_details:{cached_tokens:calls.length%2===0?1470:0,cache_write_tokens:0}},
+    }})+'\n\n',{headers:{'content-type':'text/event-stream'}});
+  });
+  const input = [{type:'message',role:'developer',content:[{type:'input_text',text:'独立测试前缀'.repeat(350)}]}];
+  for (const [phuketGroupId,model] of [[49,'gpt-6.3-astra'],[142,'gpt-6.2-sol'],[155,'gpt-6.3-astra']] as const) {
+    const p = await create('codex',{name:'本地模拟 '+phuketGroupId,baseUrl:PHUKET_GPT_BASE_URL,phuketGroupId,model});
+    await activate(p.id);
+    const session = 'client-'+phuketGroupId;
+    const send = (n:number,extra:object={}) => fetch(baseUrl+'/v1/responses',{
+      method:'POST', headers:{'content-type':'application/json','session-id':session,'thread-id':session,originator:'codex-tui',
+        'user-agent':'codex-tui/0.179.0','x-client-request-id':session},
+      body:JSON.stringify({model,stream:true,store:false,prompt_cache_key:session,
+        client_metadata:{session_id:session,thread_id:session,originator:'codex-tui'},
+        input:[...input,{role:'user',content:[{type:'input_text',text:'第 '+n+' 轮'}]}],...extra}),
+    });
+    for(const n of [1,2]) {
+      const r=await send(n);
+      assert.equal(r.status,200); assert.match(await r.text(),/response.completed/);
+      const sent=calls.at(-1)!.body;
+      assert.equal(sent.model,model); assert.equal(sent.prompt_cache_key,session);
+      assert.equal(sent.client_metadata.originator,'codex-tui');
+      assert.deepEqual(sent.input[0],input[0]);
+      assert.equal(sent.prompt_cache_options,undefined);
+    }
+    const log=runtime.db.logs().items[0];
+    assert.equal(log.cachedTokens,1470); assert.equal(log.attempts,1);
+    assert.equal(log.nativeCache?.diagnostic,'off'); assert.equal(log.nativeCache?.breakpoint,'off');
+    const original={mode:'implicit',ttl:'12h'};
+    const bad=await send(3,{prompt_cache_options:original});
+    assert.equal(bad.status,400); await bad.text();
+    assert.deepEqual(calls.at(-1)!.body.prompt_cache_options,original);
+    assert.equal(runtime.db.logs().items[0].attempts,1);
+    const other=await send(4,{model:'unavailable'});
+    assert.equal(other.status,400); await other.text();
+    assert.equal(runtime.db.logs().items[0].attempts,1);
+  }
+  assert.equal(calls.length,12);
+  assert.doesNotMatch(JSON.stringify(runtime.db.logs()),/独立测试前缀|client-49|client-155/);
+});
+
 test('proxy attaches PhuketAI identity to native and translated Responses without leaking it to failover', async t => {
   const model = 'gpt-6.2-astra', phuket = await create('codex', { baseUrl: PHUKET_GPT_BASE_URL, model });
   await activate(phuket.id); await create('codex', { baseUrl: 'https://api.openai.com/v1', model, inFailoverQueue: true });
@@ -3005,7 +3055,23 @@ test('direct saved provider connection refusal reports underlying ECONNREFUSED',
   assert.equal(r.overallStatus, 'local_failed'); assert.equal(r.local.error.code, 'ECONNREFUSED'); assert.equal(r.local.error.networkCode, 'ECONNREFUSED'); assert.equal(r.local.error.httpStatus, null);
   assert.match(r.diagnosticReport, /ECONNREFUSED/); assert.equal(r.local.endpoint, baseUrl + '/responses'); noCredentials(r);
 });
+test('Codex 400 连接检测识别流内的参数拒绝，不误报线路故障，不重新发送', async () => {
+  const calls = await diagnosticFixture(url => url.pathname.includes('workbench') ? chatSse() :
+    new Response('event: response.failed\ndata: ' + JSON.stringify({ type:'response.failed', response:{
+      status:'failed',error:{type:'invalid_request_error',code:'invalid_parameter',param:'prompt_cache_options',
+        message:'prompt_cache_options is not supported on this model'},
+    }}) + '\n\n',{headers:{'content-type':'text/event-stream'}}));
+  const result = await api(diagnosticRoute,'POST',checkReq);
+  assert.equal(calls.length,2);
+  assert.equal(result.local.error.httpStatus,400);
+  assert.equal(result.local.error.upstreamCode,'invalid_parameter');
+  assert.equal(result.guidance.action,'contact_admin');
+  assert.match(result.diagnosticReport,/400.*参数/);
+  noCredentials(result);
+});
 for (const scenario of [
+  { stage: 'local', status: 400, action: 'contact_admin', admin: true },
+  { stage: 'online', status: 400, action: 'contact_admin', admin: true },
   { stage: 'local', status: 403, balance: 0, action: 'recharge', admin: false },
   { stage: 'local', status: 403, balance: 88.5, action: 'create_key_and_retest', admin: true },
   { stage: 'online', status: 403, balance: 88.5, quota: 10, used: 10, action: 'recharge', admin: false },

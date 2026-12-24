@@ -10,6 +10,7 @@ import { createManagementApp, createRuntime } from './app.js';
 import { StreamMetrics, parseCacheDiagnostic } from './streamMetrics.js';
 import { CacheMonitor, clearCacheMonitor, sessionFingerprint } from './cacheMonitor.js';
 import { canDiagnose, canMark } from '../shared/nativeCache.js';
+import { cacheScope } from './nativeCache.js';
 import type { NativeCacheProfile, ProxyRequestLog, Provider } from '../shared/types.js';
 
 const model = 'gpt-6.3-astra';
@@ -166,6 +167,7 @@ test('显式关闭断点无需预检。上游无结论时仍记录实际缓存�
   assert.equal(received.length, 0);
   const profile = await check();
   assert.equal(profile.comparison?.diagnostic?.type, 'unavailable'); assert.ok(!canMark(profile));
+  assert.ok(!canDiagnose(profile));
   assert.equal(profile.breakpoints, false);
   await request(); await request();
   assert.equal(db.logs().items[0].cachedTokens, 1372);
@@ -453,9 +455,10 @@ test('仅 Astra 缺键时按可靠会话补齐，跨重启稳定，绝不覆盖�
 });
 
 test('恢复请求保留已被接受的同一会话键，键本身被拒时才移除，不输出任何缓存键', async t => {
-  const { p, db, api } = await fixture(t);
+  const { p, db, api, configure } = await fixture(t);
   db.updateProvider(p.id, { baseUrl: 'https://ai.pukitcore.com/v1' });
   const current = db.provider(p.id);
+  await configure(true, false);
   const data = {model, store:false, input:fixtureInput};
   const sid = sessionFingerprint('private-a',undefined,{});
   const logs: ProxyRequestLog[] = [];
@@ -480,7 +483,7 @@ test('恢复请求保留已被接受的同一会话键，键本身被拒时才�
   assert.ok(!JSON.stringify([logs,await api()]).includes(key));
 });
 
-test('仅 Astra 没有写入信号时只补键和对照，正常上报写入后自动使用断点', async t => {
+test('仅 Astra 仍补齐缓存键，普通缓存读写不能证明支持额外的诊断参数和显式断点', async t => {
   const { p, db, received } = await fixture(t);
   const provider = { ...p, baseUrl:'https://ai.pukitcore.com/v1' };
   const sid = sessionFingerprint(undefined,undefined,{thread_id:'fixed-thread'});
@@ -499,8 +502,93 @@ test('仅 Astra 没有写入信号时只补键和对照，正常上报写入后�
   assert.equal(received.length,0);
   assert.ok(first.prompt_cache_key);
   for (const v of [second,third,fourth]) assert.equal(v.prompt_cache_key,first.prompt_cache_key);
-  assert.equal(second.prompt_cache_options.comparison_response_id,'resp_sensitive_1');
-  assert.deepEqual(second.input,fixtureInput); assert.deepEqual(third.input,fixtureInput);
-  assert.deepEqual(fourth.input[1].content[0].prompt_cache_breakpoint,{mode:'explicit'});
-  assert.deepEqual(run(5,0).input,fourth.input);
+  for (const v of [second,third,fourth,run(5,0)]) {
+    assert.equal(v.prompt_cache_options,undefined);
+    assert.deepEqual(v.input,fixtureInput);
+  }
+});
+
+test('PhuketAI 按线路和模型分别确认缓存扩展，保留原生缓存、客户端自带字段及第三方行为', async t => {
+  const { p, db, api, received, configure } = await fixture(t);
+  const main = db.updateProvider(p.id, { baseUrl: 'https://ai.pukitcore.com/v1', phuketGroupId: 49 });
+  const sid = sessionFingerprint('codex-session', undefined, {});
+  function pair(provider: Provider, payload: Wire = body, log = true) {
+    clearCacheMonitor(db);
+    const begin = () => new CacheMonitor(db,{appType:'codex',statusCode:200,failoverCount:0} as ProxyRequestLog,sid,log);
+    const first = begin();
+    first.prepare(provider,payload);
+    const metrics = new StreamMetrics(performance.now());
+    metrics.observe(answer(1)); first.finish(metrics);
+    return begin().prepare(provider,payload);
+  }
+  const scope = cacheScope(main);
+  for (const host of ['ai.pukitcore.com','ai.phuketcore.com']) {
+    for (const phuketGroupId of [49,142,155]) for (const slug of ['gpt-6.3-astra','gpt-6.2-astra','gpt-6.2-sol','gpt-6.1-terra','gpt-5.6-sol']) {
+      const target = { ...main, baseUrl:'https://' + host + '/v1', phuketGroupId };
+      const payload = { ...body, model:slug, client_metadata:{ originator:'codex-tui' } };
+      for (const log of [true,false]) assert.deepEqual(pair(target,payload,log),payload);
+      const explicit = { ...payload, prompt_cache_options:{comparison_response_id:'from-client',ttl:'12h'},
+        input:[{role:'developer',content:[{type:'input_text',text:'长内容'.repeat(500),prompt_cache_breakpoint:{mode:'explicit'}}]}] };
+      assert.deepEqual(pair(target,explicit),explicit);
+    }
+  }
+  const profile = {providerId:main.id,scope,model,diagnostics:true,breakpoints:true,checkedAt:new Date().toISOString()};
+  const proof = {status:200, diagnostic:{type:'cache_hit' as const}};
+  db.setState('nativeCacheProfiles',[{...profile,comparison:proof}]);
+  const compared = pair(main);
+  assert.equal(compared.prompt_cache_options?.comparison_response_id,'resp_sensitive_1');
+  assert.deepEqual(compared.input,fixtureInput);
+  assert.equal((await api())[0].breakpoints,false);
+  db.setState('nativeCacheProfiles',[{...profile,marker:{status:200,input:1800,written:1300}}]);
+  const marked = pair(main);
+  assert.deepEqual(marked.input[1].content[0].prompt_cache_breakpoint,{mode:'explicit'});
+  assert.equal(marked.prompt_cache_options,undefined);
+  assert.equal((await api())[0].diagnostics,false);
+  for (const comparison of [{status:400,problem:'rejected' as const},{status:200},{status:200,diagnostic:{type:'unavailable' as const}}]) {
+    db.setState('nativeCacheProfiles',[{...profile,comparison,marker:{status:200,input:1800,written:1800}}]);
+    assert.deepEqual(pair(main),body);
+  }
+  db.setState('nativeCacheProfiles',[{...profile,comparison:proof,marker:{status:200,input:1800,written:1300}}]);
+  for (const provider of [{...main,phuketGroupId:142},{...main,apiKey:'replacement'},{...main,id:'different'}]) {
+    assert.deepEqual(pair(provider),body);
+  }
+  const sol = {...body,model:'gpt-6.2-sol'};
+  assert.deepEqual(pair(main,sol),sol);
+  await configure(false,false);
+  assert.deepEqual(pair(main),body);
+  await configure(true,true);
+  const activated = pair(main,body,false);
+  assert.ok(activated.prompt_cache_options?.comparison_response_id);
+  assert.ok(activated.input[1].content[0].prompt_cache_breakpoint);
+  assert.deepEqual(pair(main,{ ...body, prompt_cache_options:{mode:'explicit',comparison_response_id:null} }).prompt_cache_options,
+    {mode:'explicit',comparison_response_id:null});
+  const other = pair({...main,baseUrl:'https://ai.pukitcore.com.example.org/v1'});
+  assert.ok(other.prompt_cache_options?.comparison_response_id);
+  assert.ok(other.input[1].content[0].prompt_cache_breakpoint);
+  assert.equal(received.length,0);
+  assert.doesNotMatch(JSON.stringify(await api()),/scope|manual|fixture-credential|resp_sensitive|codex-session/);
+});
+
+test('Codex 400 升级不把历史自动暂停当手动开启，显式配置与到期恢复仍有效', async t => {
+  const {db,p,api,configure,received}=await fixture(t);
+  const provider=db.updateProvider(p.id,{baseUrl:'https://ai.pukitcore.com/v1',phuketGroupId:142});
+  const saved={scope:cacheScope(provider),providerId:p.id,model,diagnostics:true,breakpoints:true};
+  const effective=async()=>{
+    const [row]=await api();
+    return [row.diagnostics,row.breakpoints];
+  };
+  db.setState('nativeCacheProfiles',[saved]);
+  assert.deepEqual(await effective(),[false,false]);
+  db.setState('nativeCacheProfiles',[{...saved,diagnostics:false,paused:['diagnostics'],resumeAt:{diagnostics:Date.now()-1}}]);
+  assert.deepEqual(await effective(),[false,false]);
+  db.setState('nativeCacheProfiles',[{...saved,sessionKey:true,breakpoints:false}]);
+  assert.deepEqual(await effective(),[true,false]);
+  await configure(false,true);
+  const [configured]=db.state('nativeCacheProfiles');
+  assert.equal(configured.manual,true);
+  db.setState('nativeCacheProfiles',[{...configured,breakpoints:false,paused:['breakpoints'],resumeAt:{breakpoints:Date.now()+60_000}}]);
+  assert.deepEqual(await effective(),[false,false]);
+  db.setState('nativeCacheProfiles',[{...configured,breakpoints:false,paused:['breakpoints'],resumeAt:{breakpoints:Date.now()-1}}]);
+  assert.deepEqual(await effective(),[false,true]);
+  assert.equal(received.length,0);
 });

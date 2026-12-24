@@ -9,7 +9,10 @@ export const missReasons: Record<CacheMissReason, string> = {
   verbosity_changed: '输出详略变化', context_compacted: '上下文已压缩', input_changed: '输入前缀变化', other: '未提供可识别原因',
 };
 export function canDiagnose(p?: NativeCacheProfile) {
-  return !!p?.comparison?.diagnostic && !p.paused?.includes('diagnostics');
+  const comparison = p?.comparison;
+  const outcome = comparison?.diagnostic?.type;
+  return comparison?.status === 200 && !comparison.problem && !p?.paused?.includes('diagnostics') &&
+    (outcome === 'cache_hit' || outcome === 'cache_miss');
 }
 export function canMark(p?: NativeCacheProfile) {
   const m = p?.marker;

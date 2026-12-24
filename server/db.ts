@@ -19,6 +19,7 @@ export const apps = ['claude', 'codex', 'gpt-native', 'claude-desktop', 'gemini'
 export const canonicalApp = (app: AppType) => app === 'claude-desktop' ? 'claude' : app;
 /** Private local state, not a management response DTO. Older sessions contain only token and account. */
 export interface PhuketSession { token: string; refreshToken?: string; expiresAt?: number; account: PhuketAccount }
+export type SavedCacheProfile = import('../shared/types.js').NativeCacheProfile & { scope: string; manual?: boolean };
 interface State {
   networkRouting: import('../shared/types.js').NetworkRouteConfig;
   modelRoutes: ModelRouteRule[];
@@ -27,7 +28,7 @@ interface State {
   directBypass: DirectBypassConfig;
   directDownload: DirectDownloadConfig;
   proxySettings: ProxySettings;
-  nativeCacheProfiles: (import('../shared/types.js').NativeCacheProfile & { scope: string })[];
+  nativeCacheProfiles: SavedCacheProfile[];
   proxyTakeover: ProxyTakeoverState;
   phuketSession: PhuketSession | null;
   proxyOriginalConfigs: Partial<Record<AppType, { providerId: string; backupId: string | null }>>;

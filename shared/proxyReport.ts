@@ -79,6 +79,14 @@ export function diagnosticReport(logs: ProxyRequestLog[], network?: StartupNetwo
     if (row.guardReason) events.push(text(guardReasonName,row.guardReason));
     if (row.guardRemainingMs != null) events.push('剩余保护 ' + numeric(row.guardRemainingMs) + ' ms');
     if (row.retryAfterMs != null) events.push('限流等待 ' + numeric(row.retryAfterMs) + ' ms');
+    if ((row.statusCode === 400 || row.statusCode === 422) && row.nativeCache) {
+      const { diagnostic, breakpoint } = row.nativeCache;
+      const fields = [
+        text({sent:'自动对照',client:'客户端对照',rejected:'对照被拒'}, diagnostic, ''),
+        text({added:'自动断点',client:'客户端断点',rejected:'断点被拒'}, breakpoint, ''),
+      ].filter(Boolean);
+      events.push(fields.join('、') || '未附加缓存扩展');
+    }
     lines.push('| ' + [
       stamp(row.createdAt),text(clients,row.appType) + ' ' + alias('P',row.providerId) + ' ' + alias('G',row.phuketGroupId),
       alias('C',row.conversationTag) + ' / ' + alias('M',row.effectiveModel || row.model),
@@ -93,6 +101,8 @@ export function diagnosticReport(logs: ProxyRequestLog[], network?: StartupNetwo
     lines.push('- 临时切换到 HTTP 后，请用同一分组及模型后续的 WS → WS 完成记录确认恢复。');
   if (rows.some(l=>l.retryBlocked)) lines.push('- 先核对上次请求和实扣明细，避免重复提交。');
   if (failed.some(l=>l.statusCode === 402 || l.statusCode === 403)) lines.push('- 核查账户余额、分组权限及密钥状态。');
+  if (failed.some(l=>l.statusCode === 400 || l.statusCode === 422))
+    lines.push('- 核对分组、模型和请求参数。如果只有续聊失败，请注明是否刚压缩上下文、切换模型或添加附件。缓存字段记录仅说明发送情况。');
   if (rows.some(l=>l.statusCode === 429 || l.previousStatus === 429)) lines.push('- 等待限流窗口结束，检查并发请求。');
   if (rows.some(l=>[502,503,504].includes(l.statusCode) || [502,503,504].includes(l.previousStatus ?? 0))) lines.push('- 对照通道健康度与网络检测，确认失败集中在哪个分组或连接方式。');
   if (!lines.at(-1)) lines.push('- 当前记录未指向特定故障。请保留故障时的时间和操作步骤。');
