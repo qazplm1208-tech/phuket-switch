@@ -152,7 +152,9 @@ if (!app.requestSingleInstanceLock()) {
     // A tray/manual check can run before the eight-second startup check. Honor the saved opt-out first.
     const updatePrefs = await request('/settings').catch(() => ({ autoSilentUpdate: false }));
     if (isQuitting) return;
-    updater = createUpdater({ app, net, request, notify, prepareQuit, platform: process.platform, arch: process.arch, showInstallError: detail => dialog.showErrorBox('Phuket Switch', detail),
+    // 更新请求使用独立的非持久会话，沿用系统网络，不接触主窗口登录态。
+    const updateSession = session.fromPartition('phuket-switch-updates', { cache: false });
+    updater = createUpdater({ app, net: updateSession, isOnline: () => net.isOnline(), request, notify, prepareQuit, platform: process.platform, arch: process.arch, showInstallError: detail => dialog.showErrorBox('Phuket Switch', detail),
       currentVersion: app.getVersion(), owner: 'qazplm1208-tech', repo: 'phuket-switch' });
     updater.syncPreferences(updatePrefs);
     registerIPC();

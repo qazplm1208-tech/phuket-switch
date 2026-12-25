@@ -2,7 +2,7 @@ import type { AssistantRescueFinding, ProxyRequestLog, ProxyStatus } from '../sh
 
 const time = (r: ProxyRequestLog) => Date.parse(r.createdAt) || 0;
 const cancelled = (r: ProxyRequestLog) => r.statusCode === 499 || r.outcome === 'cancelled';
-const failed = (r: ProxyRequestLog) => r.outcome !== 'duplicate' && !cancelled(r) && (r.statusCode >= 400 || !!r.error || r.outcome === 'failed' || r.outcome === 'truncated');
+const failed = (r: ProxyRequestLog) => !cancelled(r) && (r.statusCode >= 400 || !!r.error || r.outcome === 'failed' || r.outcome === 'truncated');
 const completed = (r: ProxyRequestLog) => r.statusCode >= 200 && r.statusCode < 300 && !r.error &&
   (r.outcome === 'completed' || (!r.outcome && r.outputTokens != null));
 const model = (r: ProxyRequestLog) => r.effectiveModel || r.model;
@@ -15,7 +15,7 @@ const routeLabel = (r: ProxyRequestLog) => r.appType + ' / ' + (model(r) || '未
 // 日志按写入顺序保存。耗时较长的旧请求可能最后写入，判断恢复情况必须比较请求开始时间。
 export function proxyHealth(logs: ProxyRequestLog[], status: ProxyStatus, now = Date.now()): AssistantRescueFinding | undefined {
   if (!logs.length) return;
-  const useful = logs.filter(r => r.outcome !== 'duplicate' && r.outcome !== 'rate_limited');
+  const useful = logs.filter(r => r.outcome !== 'not_sent');
   if (!useful.length) return;
   const errors = useful.filter(failed).sort((a,b) => time(b) - time(a));
   const cancelledCount = logs.filter(cancelled).length;

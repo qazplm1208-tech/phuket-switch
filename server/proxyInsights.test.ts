@@ -4,7 +4,7 @@ import type { ProxyRequestLog, StartupNetworkCheckResult } from '../shared/types
 import { conversationCosts, groupHealth, tierTrace } from '../shared/proxyInsights.js';
 import { diagnosticReport } from '../shared/proxyReport.js';
 import { reconcileBilling } from './proxyBilling.js';
-import { hasResult, inspectRejection } from './inferenceGuard.js';
+import { hasResult, inspectRejection } from './inferenceRetry.js';
 import { proxyHealth } from './proxyHealth.js';
 import { DEFAULT_PROXY_SETTINGS } from '../shared/constants.js';
 
@@ -45,16 +45,16 @@ test('会话对账只认双方唯一、时间重叠、分组模型和完整用�
   assert.equal(reconcileBilling([a],[{...delayed,duration_ms:45000}]).items.length,0);
 });
 
-test('分组健康度按最终分组统计。排除重复和取消、无首字与未上报缓存，断流和失败分开',()=>{
+test('分组健康度按最终分组统计。排除未发送和取消、无首字与未上报缓存，断流和失败分开',()=>{
   const [a,b] = groupHealth([
     record('1',{firstTokenMs:300}),record('2',{providerId:'other',firstTokenMs:100,inputTokens:200,cachedTokens:0}),
     record('3',{ttftMs:77,cachedTokens:null,streaming:false}),
-    record('4',{statusCode:502,outcome:'truncated'}),record('5',{statusCode:409,outcome:'duplicate',attempts:0}),
+    record('4',{statusCode:502,outcome:'truncated'}),record('5',{statusCode:409,outcome:'not_sent',attempts:0}),
     record('6',{statusCode:499,outcome:'cancelled'}),record('7',{phuketGroupId:29,streaming:false,cachedTokens:null}),
   ]);
   assert.equal(a.count,4); assert.equal(a.successPct,75); assert.equal(a.firstToken,200);
   assert.equal(a.interrupted,1); assert.equal(a.streams,3); assert.equal(a.cachePct,75);
-  assert.equal(a.duplicates,1); assert.equal(a.cancelled,1);
+  assert.equal(a.cancelled,1);
   assert.equal(b.cachePct,null); assert.equal(b.interruptionPct,null); assert.equal(b.firstToken,null);
   assert.equal(tierTrace(record('3',{serviceTier:'priority',clientServiceTier:'default',actualServiceTier:'default'})),
     '客户端 标准 → 发出 Fast → 上游 标准');
@@ -89,17 +89,17 @@ test('普通拒绝与有用量的拒绝、未知的 SSE 错误、损坏的 JSON 
   }
 });
 
-test('脱敏报告和体检关联上一次 429，不把本地限流等待和保护计为新的上游故障',()=>{
+test('脱敏报告和体检不把旧版未发送的历史记录计为上游故障',()=>{
   const rows=[
-    record('3',{statusCode:409,attempts:0,previousStatus:429,guardReason:'result',outcome:'duplicate',retryBlocked:'duplicate',error:'不要输出此消息'}),
-    record('2',{statusCode:429,attempts:0,previousStatus:429,guardReason:'rate_limit',outcome:'rate_limited',retryAfterMs:19000}),
+    record('3',{statusCode:409,attempts:0,outcome:'not_sent',error:'不要输出此消息'}),
+    record('2',{statusCode:429,attempts:0,outcome:'not_sent'}),
     record('1',{statusCode:429,attempts:1,outcome:'failed',retryAfterMs:20000}),
   ];
   const report=diagnosticReport(rows);
-  assert.match(report,/上一条 429.*工具调用/);
-  assert.match(report,/→ 本地拦截/);
-  assert.match(report,/限流等待 19000 ms/);
-  assert.match(report,/拦截重复 1，限流等待 1/);
+  assert.match(report,/→ 未发送/);
+  assert.match(report,/限流等待 20000 ms/);
+  assert.match(report,/旧版未发送 2/);
+  assert.doesNotMatch(report,/拦截重复|剩余保护/);
   assert.doesNotMatch(report,/不要输出此消息|tag-aaa/);
   assert.equal(groupHealth(rows)[0].count,1);
   const takeover = {claude:false,codex:true,'gpt-native':false,'claude-desktop':false,gemini:false,antigravity:false,'deepseek-harness':false};

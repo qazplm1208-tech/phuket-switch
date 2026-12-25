@@ -158,7 +158,7 @@ async function exercise({ app, dialog }) {
   assert.equal(await run('phuketDesktop.isElectron && typeof require === "undefined"'), true);
   assert.equal(win.isVisible(), false);
   assert.ok(!(await api('settings')).seenTutorialVersion);
-  assert.equal((await texts(`${guide} .chapter-button`)).length, 5);
+  assert.equal((await texts(`${guide} .chapter-button`)).length, 6);
   await click(`${guide} .modal-footer .btn`);
   await done();
   assert.equal((await api('settings')).seenTutorialVersion, version);
@@ -190,7 +190,7 @@ async function exercise({ app, dialog }) {
   assert.match(await run(`${one('.proxy-pill')}.innerText`), /:15722[\s\S]*已停止/);
   const speedLabels = { standard: '标准', fast: '⚡ Fast', ultrafast: '⚡⚡ UltraFast' };
   assert.deepEqual(await texts('.speed-pill b'), [speedLabels[(await api('fast-mode')).speedMode]]);
-  assert.match(await run(`${one('.account-pill')}.innerText`), /登录账户/);
+  assert.match(await run(`${one('.account-pill')}.innerText`), /登录 PhuketAI/);
   for (const page of pages) {
     await navigate(page);
     if (page[0] === '/') {
@@ -206,7 +206,7 @@ async function exercise({ app, dialog }) {
       }
       assert.deepEqual(await texts('main .empty .actions button'), ['登录', '前往官网充值']);
     } else if (page[0] === '/usage') {
-      assert.deepEqual(await texts('main [role="tab"]'), ['PhuketAI 账户', '本地代理']);
+      assert.deepEqual(await texts('main [role="tab"]'), ['PhuketAI 账户', 'Codex 官方', '本地代理']);
       assert.deepEqual(await texts('main .empty strong'), ['登录 PhuketAI 查看账户与调用明细']);
       await click('main [role="tab"]:last-child');
       await wait(`${one('main')}.innerText.includes('暂无本地代理请求')`, 'proxy usage');
@@ -221,12 +221,13 @@ async function exercise({ app, dialog }) {
       await wait(`${one('.net-optimizer')}?.innerText.includes('复制脱敏报告')`, '网络诊断入口');
       assert.equal(await run(`${one('[aria-label="服务出口策略"]')}.value`), 'inherit');
       const ws = 'input[name="openaiWebSocket"]';
-      assert.equal(await run(`${one(ws)}.checked`), true, 'Responses WebSocket defaults on');
-      // Exercise a real WS log without sending a prompt to an external provider or using a live port.
+      assert.equal(await run(`!!${one(ws)}`), false, '代理表单不再显示 WebSocket 勾选项');
+      // 模拟旧版已开启 WS 的配置，保留兼容性，不能依赖已移除的界面选项。
       const settings = (await api('proxy/status')).settings, probe = createServer().listen(0, '127.0.0.1');
       await once(probe, 'listening'); const { port } = probe.address(); await new Promise(resolve => probe.close(resolve));
       try {
-        await api('proxy/settings', { ...settings, port });
+        assert.equal(settings.openaiWebSocket, false);
+        await api('proxy/settings', { ...settings, port, openaiWebSocket: true });
         const { baseUrl } = await api('proxy/start', {}, 'POST');
         const { connectWebSocket } = await import('../dist/server/wsCodec.js');
         const client = await connectWebSocket(new URL('/v1/responses', baseUrl), {}, AbortSignal.timeout(4000));
@@ -238,10 +239,12 @@ async function exercise({ app, dialog }) {
       await click('main [role="tab"]:last-child');
       await wait(`${one('.model-route')}?.innerText.includes('WS')`, 'WebSocket request log badge');
       await click('main [role="tab"]:first-child');
-      await click(ws);
+      await click('.proxy-form > .check:last-of-type input');
       await click('.proxy-form button[type="submit"]');
-      await wait(`${one('.proxy-form button[type="submit"]')}.disabled && document.body.innerText.includes('代理设置已保存') && !${one(ws)}.checked`, 'saved WebSocket opt-out');
-      assert.equal((await api('proxy/status')).settings.openaiWebSocket, false);
+      await wait(`${one('.proxy-form button[type="submit"]')}.disabled && document.body.innerText.includes('代理设置已保存') && !${one(ws)}`, '删除勾选项后仍可保存其他设置');
+      const savedProxy = (await api('proxy/status')).settings;
+      assert.equal(savedProxy.openaiWebSocket, false);
+      assert.equal(savedProxy.logRequests, !settings.logRequests);
       const switchSelector = '[role="switch"][aria-label="启用绕过代理直连"]';
       await wait(`!${one(switchSelector)}.disabled && ${one('.direct-shortcut')}.innerText.includes('未启用')`, 'proxy bypass status');
       assert.equal(adapterScans, 0, 'proxy shortcut must not wait for NIC discovery');
@@ -265,8 +268,12 @@ async function exercise({ app, dialog }) {
       assert.equal(await run(`${one(silentToggle)}.getAttribute('aria-checked')`), 'true');
       const actual = await run('phuketDesktop.updater.getState()');
       const staged = { ...actual, mode: 'nsis', latestVersion: '9.0.1' };
-      wc.send('updater:state', { ...staged, status: 'downloading', silentDownloading: true, progress: { percent: 42 } });
-      await wait(`${one('.software-updates')}.innerText.includes('正在后台静默下载 v9.0.1（42%）')`, 'silent download progress');
+      wc.send('updater:state', { ...staged, status: 'available', partialBytes: 4_000_000 });
+      await wait(`${one('.software-updates')}.innerText.includes('已保留 4.0 MB') && ${one('.software-updates')}.innerText.includes('继续下载')`, '保留断点和手动继续下载');
+      wc.send('updater:state', { ...staged, status: 'downloading', silentDownloading: true, progress: { percent: 42, transferred: 4_200_000, total: 10_000_000 } });
+      await wait(`${one('.software-updates')}.innerText.includes('正在后台下载 v9.0.1（42%）')`, 'silent download progress');
+      wc.send('updater:state', { ...staged, status: 'downloading', progress: { percent: 67, transferred: 6_700_000, total: 10_000_000, resumed: true, differential: true } });
+      await wait(`${one('.software-updates')}.innerText.includes('正在续传 · 差分更新')`, '差分续传标签');
       wc.send('updater:state', { ...staged, status: 'downloaded' });
       await click('.sidebar .update-badge.ready');
       await wait(`location.hash === '#updates' && ${one('.software-updates')}.innerText.includes('退出应用时自动静默安装')`, 'staged update destination');

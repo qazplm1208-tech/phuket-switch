@@ -79,6 +79,7 @@ test('manual portable and dev checks use public GitHub metadata, handle 404 and 
   for (const isPackaged of [true, false]) {
     let status = 200;
     const u = createUpdater({ ...opts, app: { isPackaged }, net: { fetch: async (url: string, init: RequestInit) => {
+      if (url === repoUrl + '/releases/latest/download/latest.yml') return new Response(null,{status});
       assert.equal(url, `https://api.github.com/repos/${owner}/${repo}/releases/latest`);
       assert.deepEqual(init.headers, { Accept: 'application/vnd.github+json', 'User-Agent': 'PhuketSwitch/1.0.0' });
       assert.ok(init.signal); assert.equal(init.credentials, 'omit'); return Response.json(release, { status });
@@ -100,7 +101,9 @@ test('startup waits 8 seconds, respects opt-out and settings failures, and stays
   t.mock.timers.tick(1); await nextTurn(); assert.equal(reads, 1); assert.equal(calls, 0);
   auto = true; availableSettings = false; u.scheduleStartupCheck(); t.mock.timers.tick(8000); await nextTurn(); assert.equal(calls, 0);
   availableSettings = true; u.scheduleStartupCheck(); t.mock.timers.tick(8000); await nextTurn();
-  assert.equal(calls, 1); assert.deepEqual(statuses, ['checking', 'idle']); assert.equal(u.getState().error, undefined);
+  assert.equal(calls, 2); // 公开 API 和正式版清单各试一次。
+  assert.deepEqual(statuses.slice(-2), ['checking', 'idle']); assert.equal(u.getState().error, undefined);
+  assert.equal(u.getState().retryOperation, 'check'); assert.ok(u.getState().retryAt);
   u.scheduleStartupCheck(); u.cancelStartupCheck(); t.mock.timers.tick(8000); assert.equal(reads, 3);
 });
 
@@ -319,4 +322,94 @@ test('NSIS manual native events drive download state and explicit silent restart
   const installing = u.install(); await assert.rejects(u.install()); assert.equal(native.quitAndInstall.mock.callCount(), 0);
   finishCleanup(); await installing; assert.deepEqual(native.quitAndInstall.mock.calls[0].arguments, [true, true]);
   assert.ok(states.includes('downloading') && states.includes('downloaded')); assert.equal(u.getState().releaseNotes, 'Fix');
+});
+
+test('网络检查失败按 30 秒、2 分钟退避，重连可提前恢复，检查成功清除重试', async t=>{
+  t.mock.timers.enable({apis:['Date','setInterval','setTimeout'],now:Date.now()});
+  const native=nativeFixture(t);
+  let online=true, failures=2;
+  native.checkForUpdates.mock.mockImplementation(async()=>{
+    native.emit('checking-for-update');
+    if(failures-->0){
+      const err=Error('不记录临时地址或连接信息');
+      native.emit('error',err);throw err;
+    }
+    native.emit('update-not-available',{version});
+  });
+  const u=createUpdater({...opts,app:{isPackaged:true},nativeUpdater:native,isOnline:()=>online});
+  const tick=async(ms:number)=>{t.mock.timers.tick(ms);await nextTurn();};
+  u.scheduleStartupCheck(); t.after(u.cancelStartupCheck);
+  await tick(8000);
+  assert.equal(Date.parse(u.getState().retryAt)-Date.now(),30000);
+  assert.doesNotMatch(JSON.stringify(u.getState()),/临时地址/);
+  await tick(29999);assert.equal(native.checkForUpdates.mock.callCount(),1);
+  await tick(1);assert.equal(native.checkForUpdates.mock.callCount(),2);
+  assert.equal(Date.parse(u.getState().retryAt)-Date.now(),120000);
+  online=false;await tick(5000);online=true;await tick(5000);
+  assert.equal(native.checkForUpdates.mock.callCount(),3);
+  assert.equal(u.getState().status,'not-available');
+  assert.equal(u.getState().retryAt,undefined);
+  await tick(200000);assert.equal(native.checkForUpdates.mock.callCount(),3);
+});
+
+test('网络恢复也不提前越过上游限流；下载失败单独重试，不再次检查或启动安装程序',async t=>{
+  t.mock.timers.enable({apis:['Date','setInterval','setTimeout'],now:Date.now()});
+  const native=nativeFixture(t);
+  let online=false;
+  native.checkForUpdates.mock.mockImplementation(async()=>{native.emit('update-available',patchInfo);});
+  native.downloadUpdate.mock.mockImplementationOnce(async()=>{
+    native.emit('download-progress',{total:1000,transferred:320,percent:32});
+    const err=Object.assign(Error('临时文件地址，不得转发'),{partialBytes:320,retryAfterMs:65000});
+    native.emit('error',err);throw err;
+  });
+  native.downloadUpdate.mock.mockImplementation(async()=>{native.emit('update-downloaded',patchInfo);});
+  const u=createUpdater({...opts,app:{isPackaged:true},nativeUpdater:native,isOnline:()=>online});
+  const tick=async(ms:number)=>{t.mock.timers.tick(ms);await nextTurn();};
+  u.scheduleStartupCheck();t.after(u.cancelStartupCheck);
+  await tick(8000);
+  assert.equal(u.getState().partialBytes,320);
+  assert.equal(u.getState().retryOperation,'download');
+  assert.equal(Date.parse(u.getState().retryAt)-Date.now(),65000);
+  assert.doesNotMatch(JSON.stringify(u.getState()),/临时文件/);
+  online=true;await tick(64999);
+  assert.equal(native.downloadUpdate.mock.callCount(),1);
+  await tick(1);await tick(100000);
+  assert.equal(native.downloadUpdate.mock.callCount(),2);
+  assert.equal(native.checkForUpdates.mock.callCount(),1);
+  assert.equal(native.quitAndInstall.mock.callCount(),0);
+  assert.equal(u.getState().status,'downloaded');
+  assert.equal(u.getState().retryAt,undefined);
+});
+
+test('用户手动继续、停用检查、停用静默下载或正常退出均清除旧下载定时器',async t=>{
+  t.mock.timers.enable({apis:['Date','setInterval','setTimeout'],now:Date.now()});
+  for(const action of ['continue','check','silent','exit']){
+    const native=nativeFixture(t);
+    native.checkForUpdates.mock.mockImplementation(async()=>{native.emit('update-available',patchInfo);});
+    native.downloadUpdate.mock.mockImplementationOnce(async()=>{throw Error('断线');});
+    native.downloadUpdate.mock.mockImplementation(async()=>{native.emit('update-downloaded',patchInfo);});
+    const u=createUpdater({...opts,app:{isPackaged:true},nativeUpdater:native});
+    u.scheduleStartupCheck();t.mock.timers.tick(8000);await nextTurn();
+    assert.equal(u.getState().retryOperation,'download');
+    if(action==='continue')await u.download();
+    if(action==='check')u.syncPreferences({autoCheckUpdates:false});
+    if(action==='silent')u.syncPreferences({autoSilentUpdate:false});
+    if(action==='exit')u.cancelStartupCheck();
+    assert.equal(u.getState().retryAt,undefined);
+    t.mock.timers.tick(3600_000);await nextTurn();
+    assert.equal(native.downloadUpdate.mock.callCount(),action==='continue'?2:1,action);
+    assert.equal(native.checkForUpdates.mock.callCount(),1);
+    u.cancelStartupCheck();
+  }
+});
+
+test('读取更新偏好暂时失败只重试本地读取，发现关闭检查后不访问外网',async t=>{
+  t.mock.timers.enable({apis:['Date','setInterval','setTimeout'],now:Date.now()});
+  let reads=0;
+  const request=async()=>{if(++reads===1)throw Error();return {autoCheckUpdates:false};};
+  const native=nativeFixture(t),u=createUpdater({...opts,app:{isPackaged:true},request,nativeUpdater:native});
+  u.scheduleStartupCheck();t.after(u.cancelStartupCheck);
+  for(const ms of [8000,30000,4*3600_000]){t.mock.timers.tick(ms);await nextTurn();}
+  assert.equal(native.checkForUpdates.mock.callCount(),0);
+  assert.equal(reads,2);assert.equal(u.getState().retryAt,undefined);
 });

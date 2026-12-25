@@ -12,7 +12,10 @@ export interface DesktopUpdateState {
   releaseUrl?: string;
   downloadUrl?: string;
   silentDownloading?: boolean;
-  progress?: { percent: number; transferred: number; total: number; bytesPerSecond: number };
+  retryAt?: string;
+  retryOperation?: 'check' | 'download';
+  partialBytes?: number;
+  progress?: { percent: number; transferred: number; total: number; bytesPerSecond: number; resumed?: boolean; differential?: boolean };
   error?: string;
 }
 

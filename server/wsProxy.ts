@@ -22,7 +22,7 @@ import { StreamMetrics, hasInferenceResult, streamErrorStatus } from './streamMe
 import { CacheMonitor, sessionFingerprint } from './cacheMonitor.js';
 import { sseFrames, type Wire } from './translatedSse.js';
 import { adaptiveFetch, isPreDeliveryNetworkError, requestPolicy, dialUpstreamSocket, transportKey } from './upstreamTransport.js';
-import { acquireRequest, hasResult, inspectRejection, RateLimitError, recordRetry, settleInference, type Rejection } from './inferenceGuard.js';
+import { hasResult, inspectRejection, recordRetry, settleInference, type Rejection } from './inferenceRetry.js';
 import { eventRetryAfterMs, generated, retryAfterMs, waitBudgetMs } from './inferenceOutcome.js';
 import { connectWebSocket, MAX_WS_MESSAGE, type WebSocketConnection } from './wsCodec.js';
 
@@ -261,15 +261,10 @@ class ResponsesSession {
     if (this.owners.size > 128) this.owners.delete(this.owners.keys().next().value!);
   }
   private cancelTurn?: (frame: string) => void;
-  private readonly guardHeaders: Record<string,string> = {};
   constructor(private readonly db: SwitchDb, req: IncomingMessage, private readonly path: string, private readonly originalUrl: string,
     private readonly client: WebSocketConnection, private readonly onTurn: () => void,
     private readonly fallbackUntil: Map<string, number>) {
     this.headers = safeClientHeaders(req);
-    for (const name of ['idempotency-key','x-idempotency-key']) {
-      const value = req.headers[name];
-      if (typeof value === 'string') this.guardHeaders[name] = value;
-    }
     this.sessionIdentity = extractSessionHeader(k => this.headers[k]);
     this.turnState = this.headers['x-codex-turn-state'];
     delete this.headers['x-codex-turn-state'];
@@ -312,7 +307,7 @@ class ResponsesSession {
   }
   private async error(e: unknown) {
     const err = e instanceof ApiError ? e : upstreamError();
-    const wait = err instanceof RateLimitError ? err.retryAfterMs : err instanceof UpstreamStatus ? retryAfterMs(err.retryAfter) : undefined;
+    const wait = err instanceof UpstreamStatus ? retryAfterMs(err.retryAfter) : undefined;
     if (this.client.isOpen) await this.client.sendText(JSON.stringify({ type: 'error', status: err.status,
       ...(err.status === 429 && wait ? { retry_after_ms: wait } : {}), error: { code: err.code, message: err.message } }));
   }
@@ -357,7 +352,6 @@ class ResponsesSession {
       ?? (id && this.last?.id === id ? this.last?.cacheSession : undefined);
     const monitor = new CacheMonitor(this.db, log, cacheSession, settings.logRequests);
     const metrics = new StreamMetrics(start), idle = prewarm ? undefined : createIdleTimeout(settings.requestTimeoutMs);
-    let release: Awaited<ReturnType<typeof acquireRequest>>;
     const active = new AbortController();
     let cancellationRequested = false;
     let cancelTimer: NodeJS.Timeout | undefined;
@@ -372,7 +366,7 @@ class ResponsesSession {
     this.cancelTurn = frame => {
       if (cancellationRequested || signal.aborted || metrics.terminal) return;
       cancellationRequested = true;
-      // 仅通知当前正在推理的连接。等待去重、建连和 HTTP 回退时直接取消本轮。
+      // 仅通知当前正在推理的连接。建连和 HTTP 回退时直接取消本轮。
       if (!awaitingResponse?.isOpen) { active.abort(); return; }
       // 上游可能忽略取消。短暂等它发回终态，超时就断开旧上游，避免后续请求排到空闲超时。
       cancelTimer = setTimeout(() => active.abort(), cancelAckMs).unref();
@@ -398,9 +392,6 @@ class ResponsesSession {
         const history = stale && prior ? portableHistory(prior.items) : prior?.items;
         const translatedInput = history && p.protocol === 'anthropic-messages' ? history.concat(inputItems(body.input)) : undefined;
         const a = plan.prepare(p, i, translatedInput), old = this.upstream;
-        if (!prewarm && i === 0) {
-          release = await acquireRequest(this.db, p, log, this.originalUrl, body, k => this.guardHeaders[k] ?? this.headers[k], cacheSession, signal, settings.requestTimeoutMs);
-        }
         const cache = !a.translated && !a.toClaude && p.protocol === 'openai-responses' ? monitor : undefined;
         if (!cache) delete log.nativeCache;
         const eligible = codexSupportsWebSockets(p, undefined, settings);
@@ -772,7 +763,6 @@ class ResponsesSession {
         log.retryBlocked ??= metrics.hasGeneration ? 'result' : 'uncertain';
       }
       settleInference(log, metrics);
-      release?.(metrics, clientStopped && !idle?.timedOut);
       if (!prewarm) monitor.finish(metrics);
       if (!prewarm && settings.logRequests) recordInferenceLog(this.db, log, plan.all, metrics, start);
     }

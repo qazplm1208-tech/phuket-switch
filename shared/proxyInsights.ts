@@ -4,7 +4,7 @@ type Log = ProxyRequestLog;
 export const success = (row: Log) => row.statusCode >= 200 && row.statusCode < 300 && !row.error &&
   (row.outcome == null || row.outcome === 'completed');
 export const cancelled = (row: Log) => row.outcome === 'cancelled' || row.statusCode === 499;
-export const counted = (row: Log) => row.inference !== false && row.outcome !== 'duplicate' && !cancelled(row) && row.attempts !== 0;
+export const counted = (row: Log) => row.inference !== false && !cancelled(row) && row.attempts !== 0;
 
 export function tierLabel(tier?: string) {
   switch (tier) {
@@ -25,18 +25,14 @@ export function tierTrace(row: Log) {
     + ' → 上游 ' + tierLabel(row.actualServiceTier);
 }
 export const outcomeName = {
-  completed:'完成', incomplete:'未完成', failed:'失败', cancelled:'已取消', truncated:'流中断', duplicate:'拦截重复请求', rate_limited:'限流等待',
+  completed:'完成', incomplete:'未完成', failed:'失败', cancelled:'已取消', truncated:'流中断', not_sent:'旧版未发送',
 };
 export const retryLabel = {
   fast:'Fast 回退', failover:'切换供应商', retry:'同供应商重试', cache:'缓存参数回退', media:'媒体兼容回退',
   continuation:'补全续接历史', ws:'WS 转 HTTP',
 };
-export const guardReasonName = {
-  in_flight:'上一条仍在执行', completed:'上一条已完成', cancelled:'同一幂等操作已取消',
-  result:'已有输出、工具调用或用量', uncertain:'上一条执行结果未知', rate_limit:'等待上游限流解除',
-};
 export const blockedLabel = {
-  result:'已有输出或用量，或已触发工具调用，不自动重发', uncertain:'结果不确定，不自动重发', duplicate:'重复请求未发送',
+  result:'已有输出或用量，或已触发工具调用，不自动重发', uncertain:'结果不确定，不自动重发',
 };
 
 function median(values: number[]) {
@@ -48,7 +44,7 @@ function median(values: number[]) {
 export function groupHealth(rows: Log[]) {
   const groups = new Map<string,Log[]>();
   for (const row of rows) {
-    if (row.inference === false || (!row.phuketGroupId && !row.providerId)) continue;
+    if (row.inference === false || row.outcome === 'not_sent' || (!row.phuketGroupId && !row.providerId)) continue;
     const key = row.phuketGroupId ? 'group-' + row.phuketGroupId : 'provider-' + row.providerId;
     const group = groups.get(key) ?? [];
     group.push(row); groups.set(key,group);
@@ -75,7 +71,7 @@ export function groupHealth(rows: Log[]) {
       streams:streams.length, interrupted,
       interruptionPct:streams.length ? interrupted * 100 / streams.length : null,
       cachePct:input > 0 ? read * 100 / input : null,
-      duplicates:logs.filter(l=>l.outcome === 'duplicate').length, cancelled:logs.filter(cancelled).length,
+      cancelled:logs.filter(cancelled).length,
     };
   }).sort((a,b)=>b.count-a.count);
 }

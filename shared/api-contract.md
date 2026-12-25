@@ -58,12 +58,11 @@ Proxy logs may include `inputTokens`, `cachedTokens`, `outputTokens`, `totalToke
 
 ### 推理重试和限流
 
-同一会话、供应商、路由及请求内容下，流式响应的失败事件决定本轮是否失败。客户端收到 HTTP 200 时仍需检查流里的最终事件。已向下游交付的流不会由代理自行重放。
+每次客户端提交都独立处理，不按内容、请求编号或幂等键登记、排队、拦截或回放结果。并发提交或重发可能产生多次用量。上游冲突仍返回 409，配置冲突和本地代理循环检查不变。
 
-- 上游明确失败且没有实际输出、工具调用或非零用量时，代理解除本次登记，允许客户端再次提交。仅有空输出、空消息占位或全零用量不会占用 120 秒的重复保护。
-- 429 冷却独立于重复保护。支持 `Retry-After` 秒数或 HTTP 日期，以及错误事件中的 `retry_after`、`retry_after_ms`。没有给出时间时默认等待 400 毫秒。短限流只允许一个重试等待，最长等待 15 秒且不超过配置空闲超时的一半。长限流原样返回 429，过早重试不重置期限。HTTP 等待响应附带 `Retry-After`，WebSocket 等待响应附带 `retry_after_ms`。
-- 已有输出、工具调用或用量，或超时、断流无法确认结果时，同一会话内容保护 30 秒，同一请求编号保护 120 秒。成功请求只保护相同编号，重复拦截返回 `409 DUPLICATE_REQUEST`。不缓存模型回复用于重放。
-- `GET /api/proxy/logs` 中 `attempts: 0` 表示未发往上游。`outcome: rate_limited` 为本地限流等待，`outcome: duplicate` 为本地重复拦截。可选字段 `previousStatus`、`guardReason`、`guardRemainingMs` 和 `retryAfterMs` 记录上一条状态、原因和当时的剩余时间。诊断报告仅保留状态码、预定义原因和数值。
+- 客户端收到 HTTP 200 时仍需检查流里的最终事件。单次请求内已有输出、工具调用、用量或执行结果不明时，代理不会自动重放。这个判断不影响下一次客户端提交。
+- 上游限流时保留 429 及可用的等待提示，识别 HTTP 的 `Retry-After`（秒数或日期）和事件中的 `retry_after`、`retry_after_ms`。代理内部的有限重试仍遵循等待预算，不跨请求施加冷却。
+- `GET /api/proxy/logs` 中 `attempts: 0` 表示未发往上游。旧版拦截记录只读为 `outcome: not_sent`，不参与用量或健康度统计，不改写数据库。`retryAfterMs` 记录当次请求的上游等待提示。
 
 ### 后台缓存优化
 

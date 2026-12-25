@@ -237,10 +237,9 @@ test('流式对照保持事件内容，提前结束不保存，交付后参数�
   assert.equal(await request({ stream: true }), content + completed(1));
   assert.equal(await request({ stream: true }), content);
   assert.equal(db.logs().items[0].outcome, 'truncated');
-  await request({stream:true}, 'private-session', 409);
-  assert.equal(db.logs().items[0].outcome, 'duplicate');
-  // 新一轮保留会话内缓存对照，同时不能重放已经交付部分内容的上一轮。
-  assert.equal(await request({ stream: true, max_output_tokens: 128 }), content + completed(3));
+  // 不擅自重放断流请求。客户端自行重发相同消息时仍沿用上次完整的缓存对照。
+  assert.equal(received.length, 2);
+  assert.equal(await request({ stream: true }), content + completed(3));
   assert.equal(received[2].prompt_cache_options.comparison_response_id, 'resp_sensitive_1');
   assert.equal(db.logs().items[0].nativeCache?.result?.type, 'cache_hit');
   assert.equal(await request({ stream: true, max_output_tokens: 256 }), content + failed);

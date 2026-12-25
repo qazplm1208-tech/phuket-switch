@@ -10,7 +10,7 @@ import { isLoopbackUrl } from './upstreamTransport.js';
 import { anthropicToResponsesRequest, responsesToAnthropicRequest } from './protocolTranslator.js';
 import { deriveConversationCacheKey } from './protocolJson.js';
 import type { StreamMetrics } from './streamMetrics.js';
-import { recordRetry } from './inferenceGuard.js';
+import { recordRetry } from './inferenceRetry.js';
 import { retryAfterMs } from './inferenceOutcome.js';
 
 // 仅为本次代理进程生成不可逆的短标签。不把会话原文、提示词哈希或密钥写入日志。
@@ -368,7 +368,7 @@ export function recordInferenceLog(db: SwitchDb, log: ProxyRequestLog, all: Prov
   if (log.phuketGroupName) log.phuketGroupName = safe(log.phuketGroupName);
   if (log.error) log.error = safe(log.error);
   log.outcome = log.statusCode === 499 ? 'cancelled' : log.outcome ?? (log.statusCode >= 400 ? 'failed' : metrics.terminal);
-  if (log.streaming && log.outcome !== 'cancelled' && log.outcome !== 'duplicate' &&
+  if (log.streaming && log.outcome !== 'cancelled' &&
       (log.outcome === 'truncated' || (log.statusCode >= 400 && !metrics.terminal && metrics.hasOutput))) log.streamInterrupted = true;
   db.addLog({ ...log, firstTokenMs:metrics.firstTokenMs, actualServiceTier: metrics.actualServiceTier, latencyMs: elapsed(start), ttftMs: metrics.firstTokenMs ?? metrics.firstByteMs,
     inputTokens: metrics.inputTokens, cachedTokens: metrics.cachedTokens, outputTokens: metrics.outputTokens, totalTokens: metrics.totalTokens, cacheHitRatePct: metrics.cacheHitRatePct }, log.phuketGroupId ? billingOwners.get(log) : undefined);

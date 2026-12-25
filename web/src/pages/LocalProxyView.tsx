@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { ArrowRight, Cable, Copy, Play, RefreshCw, Square, Trash2 } from 'lucide-react';
 import type { ProxySettings, ProxyStatus } from '@shared/types';
 import { api } from '../api/client';
-import { blockedLabel, guardReasonName, outcomeName, retryLabel, tierTrace } from '@shared/proxyInsights';
+import { blockedLabel, outcomeName, retryLabel, tierTrace } from '@shared/proxyInsights';
 import { appIcon, appName, ms, num, systemNote, time } from '../lib/display';
 import { copyText, useAction, useFeedback } from '../lib/feedback';
 import { usePoll, useResource } from '../lib/resource';
@@ -82,15 +82,6 @@ function SettingsForm({ proxy }: { proxy: ProxyStatus }) {
           onChange={(e) => set({ ...v, logRequests: e.target.checked })}
         />
         记录请求
-      </label>
-      <label className="check" title="默认使用 HTTP 流式连接。确认上游支持 WebSocket 后再开启，速度档位不受影响。">
-        <input
-          type="checkbox"
-          name="openaiWebSocket"
-          checked={v.openaiWebSocket === true}
-          onChange={(e) => set({ ...v, openaiWebSocket: e.target.checked })}
-        />
-        OpenAI WebSocket（可选）
       </label>
       <details className="proxy-media">
         <summary>本地音视频 · {v.mediaBridgeEnabled === false ? '已关闭' : v.mediaAllowedRoots?.length ? `仅限 ${v.mediaAllowedRoots.length} 个目录` : '所有本地目录'}</summary>
@@ -174,7 +165,7 @@ function Logs() {
                   <ArrowRight size={12} />
                   <code>{l.effectiveModel || '—'}</code>
                   {(l.serviceTier || l.clientServiceTier || l.actualServiceTier) && <Badge>{tierTrace(l)}</Badge>}
-                  {l.transport && <Badge>{l.transport === 'websocket' ? 'WS' : 'HTTP'} → {l.attempts === 0 ? '本地拦截' : l.upstreamTransport === 'websocket' ? 'WS' : l.upstreamTransport === 'http' ? 'HTTP' : '未知'}</Badge>}
+                  {l.transport && <Badge>{l.transport === 'websocket' ? 'WS' : 'HTTP'} → {l.attempts === 0 ? '未发送' : l.upstreamTransport === 'websocket' ? 'WS' : l.upstreamTransport === 'http' ? 'HTTP' : '未知'}</Badge>}
                   {l.outcome && <Badge tone={l.outcome === 'completed' ? 'good' : 'amber'}>{outcomeName[l.outcome]}</Badge>}
                   {l.cacheHitRatePct != null && <Badge>缓存 {l.cacheHitRatePct}%</Badge>}
                   {l.translatedFrom && <span title={l.translatedFrom === 'anthropic-messages' ? 'Anthropic → Responses' : 'Responses → Anthropic'}><Badge>跨协议</Badge></span>}
@@ -186,16 +177,12 @@ function Logs() {
                   {!!l.retryCount && <Badge tone="amber">重试 ×{l.retryCount}</Badge>}
                 </div>
                 {l.retryEvents?.length ? <small>{l.retryEvents.map(e => (e.status ? e.status + ' ' : '') + retryLabel[e.reason]).join(' → ')}</small> : null}
-                {l.guardReason && <small>
-                  {l.previousStatus && l.previousStatus >= 400 ? '上一条 ' + l.previousStatus + ' · ' : ''}{guardReasonName[l.guardReason]}
-                  {l.guardRemainingMs != null && ' · 当时还需等待 ' + Math.ceil(l.guardRemainingMs / 1000) + ' 秒'}
-                </small>}
                 {l.retryAfterMs != null && <small>限流时长 {l.retryAfterMs < 1000 ? ms(l.retryAfterMs) : Math.ceil(l.retryAfterMs / 1000) + ' 秒'}</small>}
-                {l.retryBlocked && !l.guardReason && <small>{blockedLabel[l.retryBlocked]}</small>}
-                {l.error && !l.guardReason && <small className="bad">{l.error}</small>}
+                {l.retryBlocked && <small>{blockedLabel[l.retryBlocked]}</small>}
+                {l.error && <small className="bad">{l.error}</small>}
               </td>
               <td>
-                <Badge tone={l.statusCode >= 400 ? 'bad' : 'good'}>{l.statusCode}</Badge>
+                <Badge tone={l.outcome === 'not_sent' ? 'muted' : l.statusCode >= 400 ? 'bad' : 'good'}>{l.statusCode}</Badge>
               </td>
               <td className="mono">
                 {ms(l.latencyMs)}

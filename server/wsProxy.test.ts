@@ -970,7 +970,7 @@ const postResponse = async (body: Wire, headers: Record<string,string> = {}) => 
 };
 
 for (const route of ['HTTP','WS','WS 转 HTTP']) {
-  test(route + ' 的 502 携带用量和部分输出时禁止重试、Fast 回退和切换供应商', async () => {
+  test(route + ' 的 502 携带用量和部分输出时不自动重试、回退 Fast 或切换供应商，但允许客户端重发', async () => {
     const failure = { type:'response.failed',status:502, response:{status:'failed',error:{code:'server_error'},usage,
       output:[{type:'message',content:[{type:'output_text',text:'部分结果'}]}]} };
     const u = await upstream({
@@ -994,12 +994,12 @@ for (const route of ['HTTP','WS','WS 转 HTTP']) {
     assert.equal(log.inputTokens,10); assert.equal(log.outputTokens,3);
     assert.equal(log.retryBlocked,'result'); assert.equal(log.attempts,1);
     assert.equal(log.retryCount ?? 0,0);
-    assert.equal((await postResponse({service_tier:'priority'},headers)).status,409);
-    assert.equal(db.logs().items[0].outcome,'duplicate');
+    assert.equal((await postResponse({service_tier:'priority'},headers)).status,502);
+    assert.equal(db.logs().items[0].outcome,'failed');
     const changedId = await postResponse({service_tier:'priority',input:[{content:'private user message',role:'user'}]},
       {...headers,'x-client-request-id':'different-on-reconnect'});
-    assert.equal(changedId.status,409);
-    assert.equal(u.posts.length + u.frames.length,1);
+    assert.equal(changedId.status,502);
+    assert.equal(u.posts.length + u.frames.length,3);
     assert.equal(backup.posts.length + backup.frames.length,0);
   });
 
@@ -1027,7 +1027,7 @@ for (const route of ['HTTP','WS','WS 转 HTTP']) {
   });
 }
 
-test('重复请求按会话和正文隔离。跨连接并发、有效期内的同一请求编号只发送一次',async()=>{
+test('同一幂等键、会话和内容允许跨 HTTP 和 WS 并发提交，成功后也可以立刻重发',async()=>{
   let ready!:()=>void, release!:()=>void;
   const first = new Promise<void>(resolve=>{ ready=resolve; });
   const go = new Promise<void>(resolve=>{ release=resolve; });
@@ -1040,16 +1040,16 @@ test('重复请求按会话和正文隔离。跨连接并发、有效期内的�
   const pending = postResponse({stream:false},headers);
   await first;
   try {
-    const duplicate = (await turn(await connect('/v1/responses',headers)))[0];
-    assert.equal(duplicate.status,409); assert.equal(duplicate.error.code,'DUPLICATE_REQUEST');
-    assert.equal(u.frames.length,0);
+    const peer = await turn(await connect('/v1/responses',headers));
+    assert.equal(peer.at(-1)?.type,'response.completed');
+    assert.equal(u.frames.length,1);
   } finally { release(); }
   assert.equal((await pending).status,200);
-  assert.equal((await postResponse({},headers)).status,409);
+  assert.equal((await postResponse({},headers)).status,200);
   assert.equal((await postResponse({input:'不同消息'},headers)).status,200);
   assert.equal((await postResponse({},{...headers,session_id:'other'})).status,200);
   for (let i=0;i<2;i++) assert.equal((await postResponse({},{session_id:'session-private'})).status,200);
-  assert.equal(u.posts.length,5);
+  assert.equal(u.posts.length,6);
   assert.doesNotMatch(encode(db.logs()),/request-private|session-private|private user message|不同消息/);
 });
 
@@ -1095,7 +1095,7 @@ test('仅有结束标记不能冒充成功。有效文本与工具输出仍兼�
   assert.equal(u.posts.length,entries.length+1);
 });
 
-for (const via of ['HTTP','WS','WS 转 HTTP']) test(via+' 首字前超时，换编号重连也不会重放同一次推理',async()=>{
+for (const via of ['HTTP','WS','WS 转 HTTP']) test(via+' 首字前超时不会自行重放，客户端再次提交后仍能收到真实超时',async()=>{
   const u = await upstream({reject:via === 'WS 转 HTTP'?426:undefined,frame:async()=>{},post:()=>{}});
   add(u.baseUrl);
   await proxy.updateSettings({...proxy.getStatus().settings,requestTimeoutMs:280});
@@ -1104,7 +1104,7 @@ for (const via of ['HTTP','WS','WS 转 HTTP']) test(via+' 首字前超时，换�
     (await turn(await connect('/v1/responses',headers)))[0].status;
   assert.equal(status,504); assert.equal(db.logs().items[0].retryBlocked,'uncertain');
   const repeat = await postResponse({},{...headers,'x-client-request-id':'after-timeout'});
-  assert.equal(repeat.status,409); assert.equal(u.posts.length+u.frames.length,1);
+  assert.equal(repeat.status,504); assert.equal(u.posts.length+u.frames.length,2);
 });
 
 for (const phase of ['首包前', '已收到部分内容'] as const) {
@@ -1198,7 +1198,7 @@ test('WS 上游未确认停止时结束旧连接，排队的新请求仍可继�
   assert.deepEqual(u.frames.map(f=>f.type), ['response.create','response.interrupt','response.create']);
 });
 
-test('客户端正常结束 WS 后改走 HTTP 可立即重发，异常断线仍保护已生成内容', async () => {
+test('WS 正常停止和异常断线后均可立即改走 HTTP 重发', async () => {
   const u = await upstream({frame: async ws => ws.sendText(encode(events('partial')[1]))});
   add(u.baseUrl);
   for (const orderly of [true,false]) {
@@ -1209,13 +1209,13 @@ test('客户端正常结束 WS 后改走 HTTP 可立即重发，异常断线仍�
     if (orderly) await ws.close(1000);
     else { ws.terminate(); await ws.closed; }
     const second=await postResponse({stream:true},headers);
-    assert.equal(second.status,orderly?200:409);
+    assert.equal(second.status,200);
   }
   assert.equal(u.frames.length,2);
-  assert.equal(u.posts.length,1);
+  assert.equal(u.posts.length,2);
 });
 
-test('HTTP 复用连接时新请求先到，原请求随后停止，只放行一个等待者',async()=>{
+test('HTTP 多个相同请求可以在原请求停止前完成，不排队等待',async()=>{
   let accept!:()=>void;
   const seen = new Promise<void>(resolve=>{accept=resolve;});
   const u = await upstream({post:(_,res)=>{
@@ -1228,11 +1228,30 @@ test('HTTP 复用连接时新请求先到，原请求随后停止，只放行一
   const first = fetch(base+'/v1/responses',{method:'POST',headers:{...headers,'content-type':'application/json'},
     body:encode({model,input}),signal:stop.signal}).catch(()=>undefined);
   await seen;
-  const waiting = postResponse({}, headers);
-  await delay(10);
-  stop.abort();
-  await first;
-  assert.equal((await waiting).status,200);
+  try {
+    const replies = await Promise.all([postResponse({}, headers),postResponse({}, headers)]);
+    assert.deepEqual(replies.map(r=>r.status),[200,200]);
+    assert.equal(u.posts.length,3);
+  } finally { stop.abort(); await first; }
+});
+
+test('旧版未转发记录只读兼容，不影响账单归属和新的请求', async()=>{
+  const u = await upstream();
+  add(u.baseUrl);
+  await postResponse({});
+  for (const outcome of ['duplicate','rate_limited']) {
+    const historical = {...db.logs().items[0], id:randomUUID(), statusCode:outcome==='duplicate'?409:429,
+      previousStatus:502, guardReason:'result', guardRemainingMs:30000, error:'旧版提示',
+      retryAfterMs:12000, retryBlocked:'duplicate', outcome};
+    db.addLog(historical as unknown as Parameters<SwitchDb['addLog']>[0], 8);
+    const row=db.logs().items[0];
+    assert.equal(row.outcome,'not_sent');
+    assert.equal(row.attempts,0);
+    assert.doesNotMatch(encode(row),/guard|previousStatus|旧版提示|retryBlocked|retryAfterMs|_billingOwner/);
+    assert.deepEqual(db.billingLogs(8)[0],row);
+    assert.equal(db.billingLogs(9).length,1);
+  }
+  assert.equal((await postResponse({})).status,200);
   assert.equal(u.posts.length,2);
 });
 
@@ -1255,7 +1274,7 @@ const failedEnvelope = (status: 429 | 502, extra: Wire = {}): Wire => ({
   response:{
     status:'failed', id:'test-failure', output:[],
     usage:{input_tokens:0,output_tokens:0,total_tokens:0},
-    error:{code:status === 429 ? 'rate_limit_exceeded' : 'server_error', message:'不应保存到去重状态的原始错误', retry_after:0},
+    error:{code:status === 429 ? 'rate_limit_exceeded' : 'server_error', message:'不应保存到日志的原始错误', retry_after:0},
     ...extra,
   },
 });
@@ -1290,10 +1309,7 @@ for (const transport of ['HTTP','WS','WS 转 HTTP']) {
   });
 }
 
-test('429 流式限流后若已有生成结果必须保留原因，五次拦截不刷新保护时间',async t=>{
-  const now=Date.now();
-  let offset=0;
-  t.mock.method(Date,'now',()=>now+offset);
+test('流式 429 含部分结果时不由代理重放，连续五次客户端重试均收到真实上游事件',async()=>{
   const u=await upstream({post:(_,res)=>res.writeHead(200,{'content-type':'text/event-stream'})
     .end(sse(events('incomplete')[1])+sse(failedEnvelope(429)))});
   add(u.baseUrl);
@@ -1301,19 +1317,16 @@ test('429 流式限流后若已有生成结果必须保留原因，五次拦截�
   await postResponse({stream:true},headers);
   const first=db.logs().items[0];
   assert.equal(first.statusCode,429);
-  for (const n of [100,500,1200,3000,6500]) {
-    offset=n;
+  assert.equal(first.retryBlocked,'result');
+  for (let n=0;n<5;n++) {
     const response=await postResponse({stream:true},headers);
-    assert.equal(response.status,409);
-    assert.match(response.raw,/429.*限流/);
-    assert.doesNotMatch(response.raw,/不应保存|codex-retry/);
-    if(n===6500) {
-      assert.match(response.raw,/114 秒/);
-      assert.equal(db.logs().items[0].guardRemainingMs,113_500);
-    }
+    assert.equal(response.status,200);
+    assert.match(response.raw,/rate_limit_exceeded/);
+    assert.equal(db.logs().items[0].statusCode,429);
+    assert.equal(db.logs().items[0].attempts,1);
   }
-  assert.equal(u.posts.length,1);
-  assert.equal(db.logs().items[0].attempts,0);
+  assert.equal(u.posts.length,6);
+  assert.doesNotMatch(encode(db.logs()),/不应保存|codex-retry/);
 });
 
 test('HTTP 502 明确拒绝且没有输出，可用同一编号重新提交',async()=>{
@@ -1330,7 +1343,7 @@ test('HTTP 502 明确拒绝且没有输出，可用同一编号重新提交',asy
 });
 
 for (const transport of ['HTTP', 'WS', 'WS 转 HTTP']) {
-  test(transport + ' 限流冷却独立于去重，换请求编号不刷新期限，期满恢复', async t => {
+  test(transport + ' 记录上游要求的限流时间，不跨请求拦截同编号或不同编号的重试', async t => {
     const start = Date.now();
     let offset = 0;
     t.mock.method(Date,'now',()=>start+offset);
@@ -1353,22 +1366,16 @@ for (const transport of ['HTTP', 'WS', 'WS 转 HTTP']) {
     const retry = await fetch(base+'/v1/responses',{method:'POST',
       headers:{'content-type':'application/json',...headers,'x-client-request-id':'two'},
       body:encode({model,input,stream:true})});
-    assert.equal(retry.status,429);
-    assert.equal(retry.headers.get('retry-after'),'58');
+    assert.equal(retry.status,200);
     assert.match(await retry.text(),/rate_limit_exceeded/);
-    assert.deepEqual([db.logs().items[0].outcome,db.logs().items[0].attempts],['rate_limited',0]);
+    assert.deepEqual([db.logs().items[0].outcome,db.logs().items[0].attempts],['failed',1]);
     offset = 6_500;
     const client=await connect('/v1/responses',headers);
-    const rejected=(await turn(client))[0];
-    assert.equal(rejected.status,429);
-    assert.equal(rejected.retry_after_ms,53_500);
-    assert.equal(u.frames.length+u.posts.length,1);
-    offset = 60_000;
-    await postResponse({stream:true}, headers);
-    assert.equal(u.frames.length+u.posts.length,2);
+    assert.equal((await turn(client))[0].type,'response.failed');
+    assert.equal(u.frames.length+u.posts.length,3);
   });
 
-  test(transport+' 短期限流仅等待下一次客户端重试，不耗尽连续重试次数',async()=>{
+  test(transport+' 短期限流后可以直接在同一连接中重试',async()=>{
     const fail = failedEnvelope(429,{error:{code:'rate_limit_exceeded',retry_after_ms:170}});
     let count=0;
     const reply=()=>++count===1?fail:end('ok');
@@ -1382,17 +1389,15 @@ for (const transport of ['HTTP', 'WS', 'WS 转 HTTP']) {
     const headers={session_id:'pause','x-client-request-id':'retry-once'};
     const ws=transport==='HTTP'?undefined:await connect('/v1/responses',headers);
     const send=()=>ws?turn(ws):postResponse({stream:true},headers);
-    const start=performance.now();
     await send();
     assert.equal(count,1);
     const received=await send();
     assert.match(encode(received),/response.completed/);
-    assert.ok(performance.now()-start>=150);
     assert.equal(count,2);
     assert.equal(db.logs().items[0].statusCode,200);
   });
 
-  test(transport + ' 即使错误末帧用量全零，也保护此前的工具调用和非零用量', async ()=>{
+  test(transport + ' 末帧用量全零也不掩盖此前工具调用和非零用量', async ()=>{
     const initial: Wire[]=[
       {type:'response.output_item.added',item:{type:'function_call',name:'write_file',arguments:''}},
       {type:'response.in_progress',response:{usage:{input_tokens:12,output_tokens:0}}},
@@ -1412,17 +1417,16 @@ for (const transport of ['HTTP', 'WS', 'WS 转 HTTP']) {
       else await turn(await connect('/v1/responses',headers));
       assert.equal(db.logs().items[0].retryBlocked,'result');
       const second=await postResponse({stream:true},{...headers,'x-client-request-id':'reconnect'});
-      assert.equal(second.status,409);
-      assert.match(second.raw,/502.*工具调用/);
-      assert.equal(db.logs().items[0].previousStatus,502);
-      assert.equal(db.logs().items[0].guardReason,'result');
-      assert.equal(u.posts.length+u.frames.length,i+1);
+      assert.equal(second.status,200);
+      assert.match(second.raw,/response.failed/);
+      assert.equal(db.logs().items[0].retryBlocked,'result');
+      assert.equal(u.posts.length+u.frames.length,(i+1)*2);
     }
     assert.doesNotMatch(encode(db.logs()),/write_file|example|不应保存|protect-/);
   });
 }
 
-test('HTTP 429 优先使用 Retry-After，过早重连不能导致重复发送或延长冷却', async t=>{
+test('HTTP 429 传回原始 Retry-After，不以本地倒计时代替客户端请求', async t=>{
   const start = Date.parse('2026-12-23T00:00:00Z');
   let offset=0;
   t.mock.method(Date,'now',()=>start+offset);
@@ -1433,19 +1437,16 @@ test('HTTP 429 优先使用 Retry-After，过早重连不能导致重复发送�
   }});
   add(u.baseUrl);
   const headers={session_id:'wait','x-client-request-id':'id'};
-  assert.equal((await postResponse({},headers)).status,429);
-  for (const n of [0,100,500,3300,6500]) {
-    offset=n;
-    const r=await postResponse({},headers);
-    assert.equal(r.status,429);
-    assert.match(r.raw,/429 限流/);
-    assert.equal(db.logs().items[0].retryAfterMs,65_000-n);
-  }
+  const r=await fetch(base+'/v1/responses',{method:'POST',headers:{...headers,'content-type':'application/json'},
+    body:encode({model,input})});
+  assert.equal(r.status,429);
+  assert.equal(r.headers.get('retry-after'),new Date(start+65_000).toUTCString());
+  assert.match(await r.text(),/rate_limit_exceeded/);
+  assert.equal(db.logs().items[0].retryAfterMs,65_000);
   assert.equal(u.posts.length,1);
-  assert.equal((await postResponse({input:'不同请求'},headers)).status,200);
-  offset=65_001;
+  offset=100;
   assert.equal((await postResponse({},headers)).status,200);
-  assert.equal(u.posts.length,3);
+  assert.equal(u.posts.length,2);
 });
 
 test('HTTP 流返回明确失败后保持连接不结束，客户端仍可立即用原编号恢复',async()=>{
@@ -1466,7 +1467,7 @@ test('HTTP 流返回明确失败后保持连接不结束，客户端仍可立即
   assert.equal(u.posts.length,2);
 });
 
-test('HTTP 错误中不能把空的消息占位当作已交付内容，真实文本必须保护',async()=>{
+test('HTTP 错误中不能把空的消息占位当作已交付内容，真实文本阻止代理自行重放',async()=>{
   let text='';
   const u=await upstream({post:(_,res)=>{
     const item={type:'message',role:'assistant',status:'in_progress',content:text?[{type:'output_text',text}]:[]};
@@ -1479,30 +1480,24 @@ test('HTTP 错误中不能把空的消息占位当作已交付内容，真实文
   assert.equal(db.logs().items[0].retryBlocked,undefined);
   text='真实片段';
   assert.equal((await postResponse({stream:true},headers)).status,200);
-  assert.equal((await postResponse({stream:true},headers)).status,409);
+  assert.equal(db.logs().items[0].retryBlocked,'result');
   assert.equal(u.posts.length,2);
 });
 
-test('HTTP 200 失败事件含限流时长，重试时取消等待不会额外提交', async()=>{
+test('HTTP 200 失败事件的限流时长记入日志，不再延迟下一次提交', async()=>{
   const err = failedEnvelope(429,{error:{code:'rate_limit_exceeded',retry_after_ms:400}});
   const u = await upstream({post:(_,res)=>res.writeHead(200,{'content-type':'text/event-stream'}).end(
     sse(u.posts.length===1?err:end('restored')))});
   add(u.baseUrl);
   const headers={session_id:'hold','x-client-request-id':'same'};
   await postResponse({stream:true},headers);
-  const cancel = new AbortController();
-  const retry = fetch(base+'/v1/responses',{method:'POST',headers:{...headers,'content-type':'application/json'},
-    body:encode({model,input,stream:true}),signal:cancel.signal}).catch(()=>undefined);
-  await delay(25);
-  cancel.abort();
-  await retry;
-  await delay(450);
+  assert.ok((db.logs().items[0].retryAfterMs ?? 0)>0);
   assert.equal(u.posts.length,1);
   assert.match((await postResponse({stream:true},headers)).raw,/restored/);
   assert.equal(u.posts.length,2);
 });
 
-test('HTTP 长任务失败后的同编号重提不要求写入日志，也不会把正常生成当作可重试',async()=>{
+test('关闭日志后同一编号的失败和成功都不影响后续提交',async()=>{
   const u=await upstream({post:(_,res)=>{
     res.writeHead(200,{'content-type':'text/event-stream'});
     res.write(': keepalive\n\n');
@@ -1515,13 +1510,13 @@ test('HTTP 长任务失败后的同编号重提不要求写入日志，也不会
   assert.match((await postResponse({stream:true},headers)).raw,/response.failed/);
   assert.match((await postResponse({stream:true},headers)).raw,/response.completed/);
   const replay=await postResponse({stream:true},headers);
-  assert.equal(replay.status,409);
-  assert.match(replay.raw,/已完成/);
-  assert.equal(u.posts.length,2);
+  assert.equal(replay.status,200);
+  assert.match(replay.raw,/response.completed/);
+  assert.equal(u.posts.length,3);
   assert.equal(db.logs().total,0);
 });
 
-test('WS 转 HTTP 在已提交但未收到有效终帧时保留错误原因，不能靠换编号重发',async()=>{
+test('WS 转 HTTP 在已提交但未收到有效终帧时不自动重试，但客户端可重新提交',async()=>{
   const u=await upstream({reject:426,post:(_,res)=>res.writeHead(200,{'content-type':'text/event-stream'}).end(
     sse({type:'response.created',response:{id:'test-reply'}}))});
   add(u.baseUrl);
@@ -1530,9 +1525,9 @@ test('WS 转 HTTP 在已提交但未收到有效终帧时保留错误原因，�
   assert.equal(output.at(-1)?.status,502);
   assert.equal(db.logs().items[0].retryBlocked,'uncertain');
   const retry=await postResponse({stream:true},{...headers,'x-client-request-id':'other'});
-  assert.equal(retry.status,409);
-  assert.match(retry.raw,/502.*结果未知/);
-  assert.equal(u.posts.length,1);
+  assert.equal(retry.status,200);
+  assert.match(retry.raw,/response.created/);
+  assert.equal(u.posts.length,2);
 });
 
 test('HTTP 非成功状态的 SSE 仅有创建、进度和明确拒绝时允许恢复，有工具调用则禁止重放',async()=>{
@@ -1554,11 +1549,12 @@ test('HTTP 非成功状态的 SSE 仅有创建、进度和明确拒绝时允许�
   const second=await postResponse({stream:true,input:'新任务'}, headers);
   assert.equal(second.status,502);
   assert.equal(db.logs().items[0].retryBlocked,'result');
-  assert.equal((await postResponse({stream:true,input:'新任务'},headers)).status,409);
   assert.equal(u.posts.length,3);
+  assert.equal((await postResponse({stream:true,input:'新任务'},headers)).status,502);
+  assert.equal(u.posts.length,4);
 });
 
-test('HTTP 在 200 流中给出非零的思考用量后失败，后续空错误帧不能清除保护',async()=>{
+test('HTTP 在 200 流中给出非零的思考用量后失败，后续空错误帧不影响用量判断',async()=>{
   const u=await upstream({post:(_,res)=>{
     res.writeHead(200,{'content-type':'text/event-stream'});
     res.write(sse({type:'response.in_progress',response:{usage:{output_tokens_details:{reasoning_tokens:8}}}}));
@@ -1568,9 +1564,10 @@ test('HTTP 在 200 流中给出非零的思考用量后失败，后续空错误�
   const headers={session_id:'one','x-client-request-id':'one'};
   await postResponse({stream:true},headers);
   const second=await postResponse({stream:true},headers);
-  assert.equal(second.status,409);
-  assert.match(second.raw,/429/);
-  assert.equal(u.posts.length,1);
+  assert.equal(second.status,200);
+  assert.match(second.raw,/rate_limit_exceeded/);
+  assert.equal(db.logs().items[0].retryBlocked,'result');
+  assert.equal(u.posts.length,2);
 });
 
 test('HTTP 状态和响应体相互矛盾时，即便是空完成也不重复推理',async()=>{
@@ -1580,7 +1577,7 @@ test('HTTP 状态和响应体相互矛盾时，即便是空完成也不重复推
   add(u.baseUrl);
   const headers={session_id:'protected','x-client-request-id':'one'};
   assert.equal((await postResponse({},headers)).status,502);
-  assert.equal((await postResponse({},headers)).status,409);
-  assert.equal(db.logs().items[0].previousStatus,502);
   assert.equal(u.posts.length,1);
+  assert.equal((await postResponse({},headers)).status,502);
+  assert.equal(u.posts.length,2);
 });

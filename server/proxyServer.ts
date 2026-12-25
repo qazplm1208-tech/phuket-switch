@@ -3,7 +3,7 @@ import http from 'node:http';
 import { Socket } from 'node:net';
 import { acceptWebSocket, MAX_WS_MESSAGE, rejectUpgrade, type WebSocketConnection } from './wsCodec.js';
 import { handleResponsesWebSocket } from './wsProxy.js';
-import { acquireRequest, clearRequestGuard, hasResult, inspectRejection, RateLimitError, recordRetry, settleInference } from './inferenceGuard.js';
+import { hasResult, inspectRejection, recordRetry, settleInference } from './inferenceRetry.js';
 import { eventRetryAfterMs, generated, retryAfterMs, waitBudgetMs } from './inferenceOutcome.js';
 import { adaptiveFetch, isPreDeliveryNetworkError, readBodyBytes } from './upstreamTransport.js';
 import { once } from 'node:events';
@@ -73,7 +73,7 @@ export class ProxyServer {
   }
   private exclusive<T>(fn: () => Promise<T>): Promise<T> { const job = this.queue.then(fn, fn); this.queue = job.catch(() => {}); return job; }
   start() { return this.exclusive(async () => { await this.listen(); return this.getStatus(); }); }
-  stop() { return this.exclusive(async () => { await this.close(); clearCacheMonitor(this.db); clearRequestGuard(this.db); return this.getStatus(); }); }
+  stop() { return this.exclusive(async () => { await this.close(); clearCacheMonitor(this.db); return this.getStatus(); }); }
   private async listen() {
     if (this.server?.listening) return;
     const cfg = this.db.state('proxySettings');
@@ -336,7 +336,6 @@ export class ProxyServer {
     };
     res.on('close', abort);
     const metrics = new StreamMetrics(start);
-    let release: Awaited<ReturnType<typeof acquireRequest>>;
     try {
       const list = selectProviders();
       if (!list.length && discovery) { log.statusCode = 200; res.json(modelList(localNames)); return; }
@@ -351,9 +350,6 @@ export class ProxyServer {
           res.json({ input_tokens: Math.max(1, Math.ceil(Buffer.byteLength(prompt) / 4)) }); return;
         }
         const eligibleForMedia = responses && !translated && !toClaude && req.method === 'POST' && p.protocol === 'openai-responses';
-        if (i === 0 && req.method === 'POST') {
-          release = await acquireRequest(this.db, p, log, req.originalUrl, req.body, k => req.get(k), session ?? extractSessionHeader(k => req.get(k)), signal, settings.requestTimeoutMs);
-        }
         const cache = eligibleForMedia ? monitor : undefined;
         if (!cache) delete log.nativeCache;
         const bridge = eligibleForMedia
@@ -599,7 +595,6 @@ export class ProxyServer {
       const err = disconnected.signal.aborted ? new ApiError(499, 'CLIENT_CLOSED', '客户端已断开连接。') : idle.timedOut ? new ApiError(504, 'TIMEOUT', 'Provider request timed out.') : e instanceof ApiError ? e : new ApiError(502, 'UPSTREAM_ERROR', '上游响应流异常中断。');
       log.error = err.message; log.statusCode = err.status; disconnected.abort();
       if (!res.headersSent && !res.destroyed) {
-        if (err instanceof RateLimitError) res.setHeader('Retry-After', String(Math.ceil(err.retryAfterMs / 1000)));
         res.status(err.status).json(gemini ? googleError(err) : inferenceError(err, anthropic || log.translatedFrom === 'anthropic-messages'));
       } else if (!res.writableEnded) res.destroy();
     } finally {
@@ -615,7 +610,6 @@ export class ProxyServer {
         log.retryBlocked ??= metrics.hasGeneration || metrics.hasOutput ? 'result' : 'uncertain';
       }
       settleInference(log, metrics);
-      release?.(metrics, clientStopped && !idle.timedOut);
       monitor?.finish(metrics);
       if (settings.logRequests) recordInferenceLog(this.db, log, all, metrics, start);
     }

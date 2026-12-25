@@ -127,6 +127,19 @@ function migrateClientState(sql: DatabaseSync) {
   migrate<DirectDownloadConfig>('directDownload', c => ({ ...c, targets: { ...c.targets, 'deepseek-harness': c.targets?.['deepseek-harness'] ?? false } }));
 }
 
+// 只兼容读取旧版未发送的记录；不改写历史数据库，不将其算作上游或计费请求。
+function readProxyLog(raw: string) {
+  const { _billingOwner, guardReason, guardRemainingMs, previousStatus, ...log } = JSON.parse(raw);
+  if (log.outcome === 'duplicate' || log.outcome === 'rate_limited') {
+    log.attempts = 0;
+    log.outcome = 'not_sent';
+    delete log.error;
+    delete log.retryBlocked;
+    delete log.retryAfterMs;
+  }
+  return { owner: _billingOwner, log: log as ProxyRequestLog };
+}
+
 export class SwitchDb {
   private readonly sql: DatabaseSync;
   constructor() {
@@ -217,17 +230,14 @@ export class SwitchDb {
   }
   logs(cursor?: string, limit = 100) {
     const rows = this.sql.prepare(`SELECT metadata FROM proxy_logs ${cursor ? 'WHERE rowid < (SELECT rowid FROM proxy_logs WHERE id=?)' : ''} ORDER BY rowid DESC LIMIT ?`).all(...(cursor ? [cursor, limit] : [limit]));
-    return { items: rows.map(r => {
-      const { _billingOwner, ...log } = JSON.parse(String(r.metadata));
-      return log as ProxyRequestLog;
-    }), total: Number(this.sql.prepare('SELECT count(*) n FROM proxy_logs').get()!.n) };
+    return { items: rows.map(r => readProxyLog(String(r.metadata)).log), total: Number(this.sql.prepare('SELECT count(*) n FROM proxy_logs').get()!.n) };
   }
   // 账单归属仅在本地核对，不随普通请求记录或故障报告返回。
   billingLogs(accountId: number): ProxyRequestLog[] {
     const rows = this.sql.prepare('SELECT metadata FROM proxy_logs ORDER BY rowid DESC LIMIT 1000').all();
     return rows.flatMap(row => {
-      const { _billingOwner, ...log } = JSON.parse(String(row.metadata));
-      return _billingOwner == null || _billingOwner === accountId ? [log as ProxyRequestLog] : [];
+      const { owner, log } = readProxyLog(String(row.metadata));
+      return owner == null || owner === accountId ? [log] : [];
     });
   }
   clearLogs() { this.sql.exec('DELETE FROM proxy_logs'); }

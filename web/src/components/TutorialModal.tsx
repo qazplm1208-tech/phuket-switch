@@ -42,7 +42,7 @@ export default function TutorialModal({ mode, version, close }: { mode: Tutorial
   return <Modal className="tutorial-modal" focusDialog eyebrow={`工作台指南  /  v${version}`} title={title} close={() => void finish()} busy={saving}
     footer={<Btn kind="primary" icon={Check} busy={saving} onClick={() => void finish()}>{mode === 'welcome' ? '开始使用' : '我知道了'}</Btn>}>
     {mode === 'update' && <div className="guide-highlight"><Sparkles size={19} /><div><b>v{version} 新版亮点</b>
-      <p>修复部分分组在 Codex 续聊时返回 400 的问题，保留原生缓存。压缩上下文后，WebSocket 和 HTTP 回退会使用新窗口编号。若仍遇到 400，请在「本地代理 → 请求日志」导出脱敏报告。</p></div></div>}
+      <p>客户端重发相同请求不再被本地重复保护拦截，重发前请核对上一次结果。Windows 安装版支持差分更新和断点续传。网络不稳时会自动重试，可在「扩展与设置 → 软件更新」查看进度。</p></div></div>}
     <ol className="guide-chapters">{chapters.map((c, i) => <li key={c.path + c.tab}>
       <button type="button" className="chapter-button" aria-expanded={i === chapter} aria-controls={`${id}-${i}`} disabled={saving} onClick={() => setChapter(i)}>
         <span className="chapter-number">0{i + 1}</span><c.icon size={17} /><b>{c.name}</b><ChevronDown size={15} />

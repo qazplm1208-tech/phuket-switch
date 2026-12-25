@@ -55,7 +55,7 @@ export function reconcileBilling(logs: Candidate[], ledger: Row[], partial = fal
   const result: ProxyBilling = {items:[],eligible:[],ambiguous:[],partial,checkedAt:now()};
   for (const log of logs) {
     const model = log.effectiveModel || log.model;
-    if (!model || log.outcome === 'duplicate' || log.attempts === 0 || log.inputTokens == null ||
+    if (!model || log.attempts === 0 || log.inputTokens == null ||
         log.outputTokens == null || !Number.isFinite(Date.parse(log.createdAt))) continue;
     const id = key(log.phuketGroupId, model, log.inputTokens, log.outputTokens);
     const list = index.get(id) ?? [];
@@ -117,7 +117,7 @@ async function fetchBills(db: SwitchDb, client: PhuketClient, owner: number): Pr
   const logs = db.billingLogs(owner).flatMap(log=>{
     // 旧版记录没有分组快照，只允许仍然指向官网的原供应商参与核对。
     const phuketGroupId = log.phuketGroupId ?? (log.attempts == null && log.providerId ? groups.get(log.providerId) : undefined);
-    return phuketGroupId && log.outcome !== 'duplicate' && log.attempts !== 0 &&
+    return phuketGroupId && log.attempts !== 0 &&
       log.inputTokens != null && log.outputTokens != null && Number.isFinite(Date.parse(log.createdAt))
       ? [{...log,phuketGroupId}] : [];
   });

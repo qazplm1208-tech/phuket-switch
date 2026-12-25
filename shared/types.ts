@@ -1011,7 +1011,7 @@ export interface ProxyRequestLog {
   conversationTag?: string;
   fallbackReason?: 'ws_unavailable' | 'ws_no_account' | 'ws_interrupted' | 'protocol' | 'disabled';
   actualServiceTier?: ServiceTier;
-  outcome?: 'completed' | 'incomplete' | 'failed' | 'truncated' | 'cancelled' | 'duplicate' | 'rate_limited';
+  outcome?: 'completed' | 'incomplete' | 'failed' | 'truncated' | 'cancelled' | 'not_sent';
   /** 客户端原始档位和改写后实际发送的 serviceTier 分开记录。 */
   clientServiceTier?: ServiceTier | 'standard' | 'unspecified' | 'other';
   phuketGroupId?: number;
@@ -1022,11 +1022,8 @@ export interface ProxyRequestLog {
   streaming?: boolean;
   streamInterrupted?: boolean;
   firstTokenMs?: number | null;
-  retryBlocked?: 'result' | 'uncertain' | 'duplicate';
-  /** 仅保存状态码、原因枚举和等待时间，禁止保存出错的请求及其响应。 */
-  previousStatus?: number;
-  guardRemainingMs?: number;
-  guardReason?: 'in_flight' | 'completed' | 'cancelled' | 'result' | 'uncertain' | 'rate_limit';
+  retryBlocked?: 'result' | 'uncertain';
+  /** 本次请求收到的上游限流等待时间。 */
   retryAfterMs?: number;
   retryEvents?: { status: number; reason: 'fast' | 'failover' | 'retry' | 'cache' | 'media' | 'continuation' | 'ws' }[];
   id: string;
