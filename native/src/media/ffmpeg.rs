@@ -177,9 +177,19 @@ pub(super) fn parse_probe(data: &Value) -> Probe {
 
 pub(super) async fn probe(core: &Core, path: &Path) -> Result<Probe> {
     let mut cmd = command(core, "ffprobe")?;
-    cmd.args(["-print_format","json","-show_entries",
-        "format=duration:stream=codec_type,width,height,duration,avg_frame_rate,r_frame_rate,nb_frames:stream_tags=rotate:stream_disposition=attached_pic:stream_side_data=rotation"])
-        .arg(path).stdout(Stdio::piped());
+    // 随 Mac arm64 分发的 FFprobe 5.0.1 只有流级列表名，5.1 才支持 stream_side_data。
+    // 不用通用的 side_data=rotation；它会让 FFprobe 额外读取整片的帧和数据包。
+    cmd.args([
+        "-print_format",
+        "json",
+        "-show_entries",
+        concat!(
+            "format=duration:stream=codec_type,width,height,duration,avg_frame_rate,r_frame_rate,nb_frames:",
+            "stream_tags=rotate:stream_disposition=attached_pic:stream_side_data_list",
+        ),
+    ])
+    .arg(path)
+    .stdout(Stdio::piped());
     let read = async {
         let mut child = cmd.spawn().map_err(|_| read_error())?;
         let mut output = Vec::new();

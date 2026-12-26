@@ -1038,6 +1038,45 @@ async fn no_lossy_fallback_audio_webm_classification_and_limits() {
     assert_eq!(mock.hits.lock().len(), 1);
 }
 
+#[tokio::test]
+async fn bundled_probe_reads_a_rotated_video_with_audio() {
+    let (temp, core) = isolated();
+    let input = temp.path().join("带音轨.mp4");
+    let rotated = temp.path().join("带旋转信息 90度.mp4");
+    fixture(&core, &input, "av");
+    // 只改变显示矩阵，不转码；核对实际随包探测器的参数兼容性和方向识别。
+    let mut child = std::process::Command::new(ffmpeg::binary(&core, "ffmpeg").unwrap());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        child.creation_flags(0x08000000);
+    }
+    let result = child
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-display_rotation:v:0",
+            "90",
+            "-i",
+        ])
+        .arg(&input)
+        .args(["-c", "copy"])
+        .arg(&rotated)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "制备旋转样片失败：{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let meta = ffmpeg::probe(&core, &rotated).await.unwrap().video.unwrap();
+    assert_eq!((meta.width, meta.height), (120, 160));
+    assert!(meta.has_audio);
+    assert_eq!(meta.source_fps, 10.);
+    assert!((meta.duration_seconds - 2.).abs() < 0.1);
+}
+
 #[test]
 fn probe_rotation_crop_before_scale_and_strict_times() {
     let info = ffmpeg::parse_probe(&json!({"streams":[

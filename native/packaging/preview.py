@@ -1,11 +1,14 @@
 """原生预发布只提升来自同仓库、同提交且已通过验收的附件；不创建或移动标签。"""
 import argparse
+import hashlib
+import http.client
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 import artifacts as a
@@ -102,7 +105,7 @@ def publish(directory):
     release = current[0]
     endpoint = "releases/" + str(int(release["id"]))
     if release["draft"]:
-        a.require(release["name"] == title and release["body"].strip() == NOTES.read_text(encoding="utf-8").strip(), "草稿不属于本次构建。")
+        a.require(release["name"] == title and release["body"].replace("\r\n", "\n").strip() == NOTES.read_text(encoding="utf-8").strip(), "草稿不属于本次构建。")
         present = {item["name"]: item for item in release["assets"]}
         a.require(set(present) <= expected.keys(), "草稿存在不属于预览版的附件，未修改。")
         for name, pair in expected.items():
@@ -128,20 +131,50 @@ def publish(directory):
     print(f'已核对预发布 {result["html_url"]}；当前正式版 {latest["tag_name"]}。')
 
 
+def check_public(directory):
+    # 不加载模型或用户配置，不发送发布凭据。仅在托管构建机流式核验公开附件，不落盘。
+    expected = check(directory)
+    tag = validate_version()
+    base = f"https://github.com/{REPOSITORY}/releases/download/{tag}"
+    for name, (size, digest) in expected.items():
+        for attempt in range(5):
+            try:
+                with urllib.request.urlopen(f"{base}/{name}", timeout=45) as response:
+                    a.require(response.status == 200 and response.geturl().startswith("https://"),
+                              "公开下载未返回完整的 HTTPS 响应。")
+                    total, checksum = 0, hashlib.sha256()
+                    for part in iter(lambda: response.read(1024 * 1024), b""):
+                        total += len(part)
+                        a.require(total <= size, "公开附件超过声明大小。")
+                        checksum.update(part)
+                a.require(total == size and digest == "sha256:" + checksum.hexdigest(),
+                          "公开附件内容与验收文件不符。")
+                print(f"外部回读通过：{name}，{total} 字节。", flush=True)
+                break
+            except (OSError, ValueError, http.client.HTTPException) as error:
+                # 日志不输出下载重定向中的限时签名。
+                if attempt == 4:
+                    raise ValueError(f"公开回读失败：{name}（{type(error).__name__}）") from None
+                time.sleep(2 ** (attempt + 1))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("source", "check", "publish"))
+    parser.add_argument("action", choices=("source", "check", "publish", "public"))
     parser.add_argument("directory", nargs="?", type=Path)
     args = parser.parse_args()
     if args.action == "source":
         source()
     else:
         a.require(args.directory is not None, "请指定构建附件目录。")
-        (publish if args.action == "publish" else check)(args.directory)
+        {"publish": publish, "check": check, "public": check_public}[args.action](args.directory)
 
 
 if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, subprocess.SubprocessError, KeyError) as exc:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            msg = str(exc).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print(f"::error title=原生预发布失败::{msg}")
         sys.exit(f"原生预发布检查失败：{exc}")
