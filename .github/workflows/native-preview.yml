@@ -41,7 +41,7 @@ jobs:
             target: aarch64-apple-darwin
           - name: macOS Intel
             platform: mac-x64
-            machine: macos-15-intel
+            machine: macos-26-intel
             target: x86_64-apple-darwin
     env:
       PHUKET_SWITCH_USER_HOME: ${{ github.workspace }}/.desktop/native/ci-profile/home
@@ -74,7 +74,13 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
           rustup override set 1.99.1
           rustup target add '${{ matrix.target }}'
-          cargo fetch --manifest-path native/Cargo.toml --locked --target '${{ matrix.target }}'
+          # 构建脚本和过程宏在宿主执行。交叉打包须同时预取宿主与目标依赖。
+          host=$(rustc -vV | awk '/^host:/ {print $2}' | tr -d '\r')
+          test -n "$host"
+          cargo fetch --manifest-path native/Cargo.toml --locked --target "$host"
+          if [[ "$host" != '${{ matrix.target }}' ]]; then
+            cargo fetch --manifest-path native/Cargo.toml --locked --target '${{ matrix.target }}'
+          fi
           node scripts/fetch-ffmpeg.mjs --platform "${{ runner.os == 'Windows' && 'win' || 'mac' }}"
       - name: 格式、静态检查及隔离回归
         shell: bash
@@ -88,8 +94,14 @@ jobs:
           fi
           if [[ "${{ matrix.platform }}" == mac-arm64 && "$(uname -m)" != arm64 ]]; then
             # 交叉目标也链接全部测试程序；在同一提交的 Intel 作业实际执行 macOS 回归。
-            cargo test "${args[@]}" --all-targets --no-run
-            cargo test "${args[@]}" --all-targets --no-default-features --no-run
+            for mode in desktop headless; do
+              flags=(--all-targets --no-run)
+              if [[ "$mode" == headless ]]; then flags+=(--no-default-features); fi
+              if ! cargo test "${args[@]}" "${flags[@]}" 2>&1 | tee "link-$mode.log"; then
+                python -X utf8 -c 'import pathlib,sys; print("::error title=交叉目标测试链接失败::"+pathlib.Path(sys.argv[1]).read_text(errors="replace")[-2500:].replace("%","%25").replace("\n","%0A").replace("\r","%0D"))' "link-$mode.log"
+                exit 1
+              fi
+            done
             echo '已完成 ARM64 编译和测试链接。当前机器非 ARM64，不计为原生执行通过。' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
