@@ -31,7 +31,7 @@ jobs:
             target: x86_64-pc-windows-msvc
           - name: macOS Apple Silicon
             platform: mac-arm64
-            machine: macos-15
+            machine: macos-26
             target: aarch64-apple-darwin
           - name: macOS Intel
             platform: mac-x64
