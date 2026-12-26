@@ -9,7 +9,8 @@ name: 原生版构建与预发布
 
 concurrency:
   group: native-preview-${{ github.ref }}
-  cancel-in-progress: false
+  # 分支出现下一轮修复时，停止旧提交的验收；标签发布绝不能被打断。
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
 
 permissions:
   contents: read
@@ -113,8 +114,11 @@ jobs:
             exit 1
           fi
           tools="native-out/${{ matrix.platform == 'mac-arm64' && 'arm64' || 'x64' }}/Phuket Switch Native.app/Contents"
-          "$tools/MacOS/phuket-switch" --version
-          "$tools/Resources/bin/phuket-dl" --self-check --json
+          version=$(python3 -B native/packaging/artifacts.py version)
+          test "$("$tools/MacOS/phuket-switch" --version)" = "Phuket Switch Native $version"
+          "$tools/Resources/bin/phuket-dl" --self-check --json | python3 -c 'import sys, json; sys.exit(0 if json.load(sys.stdin)["ok"] is True else 1)'
+          "$tools/Resources/bin/ffmpeg" -version
+          "$tools/Resources/bin/ffprobe" -version
           "$tools/MacOS/phuket-switch" --headless --offline-start --profile "$RUNNER_TEMP/isolated" --port 0 --ready-file "$RUNNER_TEMP/ready" --quit-after 1
           test -s "$RUNNER_TEMP/ready"
       - uses: actions/upload-artifact@v4

@@ -69,7 +69,7 @@ out="${out:-$root/.desktop/native/packages/mac-$arch/$version}"
 check_program() {
     local file="$1" deps arch_ok
     [[ -s "$file" && -f "$file" && ! -L "$file" ]] || die "缺少程序或检测到链接：$file"
-    lipo -verify_arch "$cpu" "$file" || die "程序不包含 $cpu 架构：$file"
+    lipo "$file" -verify_arch "$cpu" || die "程序不包含 $cpu 架构：$file"
     arch_ok="$(otool -arch "$cpu" -hv "$file")" || die "无法检查程序格式：$file"
     [[ "$arch_ok" == *EXECUTE* ]] || die "不是可执行的 Mach-O 程序：$file"
     deps="$(otool -arch "$cpu" -L "$file")" || die "无法检查动态库：$file"
