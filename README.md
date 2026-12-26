@@ -1,5 +1,11 @@
 # Phuket Switch
 
+> **[Rust 原生预览版 2.0.0-preview.1](https://github.com/qazplm1208-tech/phuket-switch/releases/tag/v2.0.0-preview.1)** · [打开原生版指南](native/README.md) · [构建及打包](native/packaging/使用说明.md) · [原生源代码](native/src/)
+>
+> 预览版用 Rust 实现桌面窗口、托盘、代理及业务逻辑。安装包不含 Electron、Node、Python 或 WebView。原生版可用 `--preview` 与旧版隔离体验，默认启动则复用本机业务库和管理端口。目录中原有 TypeScript、前端、Electron 和 Python 是 1.x 正式版与回归参考；下文的版本、更新源和安装说明仅对应 1.x。两条发行线相互独立。
+
+## 1.x 正式版
+
 **v1.5.13 · Windows x64 / macOS arm64（Apple Silicon）与 x64（Intel）**　[下载正式版](https://github.com/qazplm1208-tech/phuket-switch/releases/latest) · [更新日志](CHANGELOG.md) · [本地 API](shared/api-contract.md)
 
 Phuket Switch 是面向 [PhuketAI](https://ai.pukitcore.com) 的 Windows 和 macOS 桌面工作台。在本机管理供应商、切换客户端、接管代理、检查分组额度与渠道状态；也可为不同工具配置自己的兼容端点。

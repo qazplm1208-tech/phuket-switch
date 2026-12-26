@@ -1,0 +1,2246 @@
+//! 所有数据放在隔离临时目录中，回环上游只使用虚构凭据，禁止外部模型请求。
+use super::*;
+use axum::{
+    body::Body,
+    extract::{ConnectInfo, WebSocketUpgrade, ws::Message},
+    http::Uri,
+};
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt, stream};
+use std::{
+    collections::VecDeque,
+    net::{Ipv4Addr, SocketAddr},
+};
+use tokio::time::{sleep, timeout};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream,
+    tungstenite::{Message as ClientMessage, client::IntoClientRequest},
+};
+
+const MODEL: &str = "gpt-6.3-astra";
+const TOKEN: &str = "mock-secret-123456";
+const ROUTE: &str = "/v1/responses";
+
+struct Sandbox {
+    core: Core,
+    _dir: tempfile::TempDir,
+}
+impl Sandbox {
+    fn new() -> Self {
+        let exe = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let mut core = Core::isolated(dir.path()).unwrap();
+        core.client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        core.base_url = "http://127.0.0.1:1".to_owned();
+        Self { core, _dir: dir }
+    }
+    fn provider(
+        &self,
+        app: &str,
+        protocol: &str,
+        url: &str,
+        token: &str,
+        patch: Value,
+        current: bool,
+    ) -> Value {
+        let mut provider = json!({"appType":app,"protocol":protocol,"baseUrl":url,"apiKey":token,"name":"模拟分组","model":MODEL});
+        if let Value::Object(patch) = patch {
+            provider.as_object_mut().unwrap().extend(patch);
+        }
+        let p = self.core.db.create_provider(&provider).unwrap();
+        if current {
+            self.core.db.set_current(app, s(&p, "id")).unwrap()
+        } else {
+            p
+        }
+    }
+    fn main(&self, url: &str) -> Value {
+        self.provider("codex", OPENAI, url, TOKEN, json!({}), true)
+    }
+    fn cfg(&self, patch: Value) {
+        let mut cfg = self.core.db.get("proxySettings").unwrap();
+        cfg.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        self.core.db.set("proxySettings", &cfg).unwrap();
+    }
+    async fn start(&self, ws: bool) -> String {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        self.cfg(json!({"port":port,"openaiWebSocket":ws,"requestTimeoutMs":5000}));
+        listen(&self.core, listener, port);
+        s(&status(&self.core).unwrap(), "baseUrl").to_owned()
+    }
+    fn post(&self, root: &str, body: Value) -> reqwest::RequestBuilder {
+        self.core
+            .client
+            .post(format!("{root}{ROUTE}"))
+            .json(&body)
+            .timeout(Duration::from_secs(6))
+    }
+    fn logs(&self) -> Value {
+        self.core.db.logs(None, 100).unwrap()["items"].clone()
+    }
+    async fn wait_logs(&self, n: usize) -> Value {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let logs = self.logs();
+                if list(&logs).len() >= n {
+                    return logs;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("等待请求日志超时")
+    }
+    fn plan(&self, path: &str, body: &Value, headers: HeaderMap) -> routing::Plan {
+        routing::Plan::new(
+            &self.core,
+            self.core.db.get("proxySettings").unwrap(),
+            if path.ends_with("/models") {
+                Method::GET
+            } else {
+                Method::POST
+            },
+            &path.parse::<Uri>().unwrap(),
+            headers,
+            body,
+        )
+        .unwrap()
+    }
+}
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        self.core.shutdown.cancel();
+    }
+}
+
+struct Seen {
+    peer: SocketAddr,
+    path: String,
+    headers: HeaderMap,
+    body: Value,
+}
+struct Reply {
+    code: u16,
+    kind: &'static str,
+    body: Body,
+    headers: HeaderMap,
+}
+impl Reply {
+    fn raw(code: u16, kind: &'static str, body: impl Into<Body>) -> Self {
+        Self {
+            code,
+            kind,
+            body: body.into(),
+            headers: HeaderMap::new(),
+        }
+    }
+    fn json(code: u16, body: Value) -> Self {
+        Self::raw(code, "application/json", body.to_string())
+    }
+    fn success(id: &str) -> Self {
+        Self::json(200, completed(id))
+    }
+    fn sse(text: impl Into<Body>) -> Self {
+        Self::raw(200, "text/event-stream", text)
+    }
+    fn header(mut self, name: &'static str, val: &str) -> Self {
+        put_header(&mut self.headers, name, val);
+        self
+    }
+}
+fn completed(id: &str) -> Value {
+    json!({"id":id,"model":MODEL,"status":"completed","service_tier":"priority","output":[{"type":"message","role":"assistant",
+        "content":[{"type":"output_text","text":"模拟回复"}]}],
+        "usage":{"input_tokens":2048,"input_tokens_details":{"cached_tokens":1536,"cache_write_tokens":256},"output_tokens":8,"total_tokens":2056}})
+}
+fn event(v: Value) -> String {
+    format!("data: {v}\n\n")
+}
+fn complete_event(id: &str) -> Value {
+    json!({"type":"response.completed","response":completed(id)})
+}
+#[derive(Clone, Default)]
+struct Mock {
+    seen: Arc<Mutex<Vec<Seen>>>,
+    replies: Arc<Mutex<VecDeque<Reply>>>,
+    upgrades: Arc<Mutex<Vec<HeaderMap>>>,
+    frames: Arc<Mutex<Vec<Value>>>,
+    pattern: Arc<Mutex<VecDeque<WsReply>>>,
+}
+impl Mock {
+    fn push(&self, reply: Reply) {
+        self.replies.lock().push_back(reply);
+    }
+    fn ws(&self, reply: WsReply) {
+        self.pattern.lock().push_back(reply);
+    }
+    async fn start(&self) -> String {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .fallback(mock_request)
+            .with_state(self.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        url
+    }
+}
+enum WsReply {
+    Events(Vec<Value>),
+    Disconnect,
+    NoAccount,
+    WaitCancel,
+    Silent,
+}
+async fn mock_request(
+    State(mock): State<Mock>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+) -> Response {
+    if req.headers().contains_key("upgrade") {
+        mock.upgrades.lock().push(req.headers().clone());
+        if mock.pattern.lock().is_empty() {
+            return StatusCode::UPGRADE_REQUIRED.into_response();
+        }
+        let (mut parts, _) = req.into_parts();
+        use axum::extract::FromRequestParts;
+        let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &())
+            .await
+            .unwrap();
+        let mut response=upgrade.on_upgrade(|mut socket|async move{
+            while let Some(Ok(Message::Text(t)))=socket.next().await{
+                let v:Value=serde_json::from_str(&t).unwrap();
+                mock.frames.lock().push(v);
+                let row=mock.pattern.lock().pop_front();
+                match row{
+                    Some(WsReply::Events(events))=>for ev in events{
+                        if socket.send(Message::Text(ev.to_string().into())).await.is_err(){return;}
+                    }
+                    Some(WsReply::Disconnect)|None=>return,
+                    Some(WsReply::NoAccount)=>{
+                        let _=socket.send(Message::Close(Some(axum::extract::ws::CloseFrame{code:1013,reason:"no available account".into()}))).await;
+                        return;
+                    }
+                    Some(WsReply::WaitCancel)=>{
+                        let _=socket.send(Message::Text(json!({"type":"response.created","response":{"id":"waiting"}}).to_string().into())).await;
+                        if let Some(Ok(Message::Text(cancel)))=socket.next().await{
+                            mock.frames.lock().push(serde_json::from_str(&cancel).unwrap());
+                            let _=socket.send(Message::Text(json!({"type":"response.cancelled","response":{"id":"waiting"}}).to_string().into())).await;
+                        }
+                    }
+                    Some(WsReply::Silent)=>sleep(Duration::from_secs(10)).await,
+                }
+            }
+        });
+        put_header(response.headers_mut(), "x-codex-turn-state", "turn-via-101");
+        return response;
+    }
+    let (parts, body) = req.into_parts();
+    let bytes = axum::body::to_bytes(body, MAX_BODY).await.unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap_or_default();
+    mock.seen.lock().push(Seen {
+        peer,
+        path: parts.uri.to_string(),
+        headers: parts.headers,
+        body,
+    });
+    let Some(reply) = mock.replies.lock().pop_front() else {
+        return StatusCode::IM_A_TEAPOT.into_response();
+    };
+    let mut response = Response::new(reply.body);
+    *response.status_mut() = StatusCode::from_u16(reply.code).unwrap();
+    *response.headers_mut() = reply.headers;
+    put_header(response.headers_mut(), "content-type", reply.kind);
+    response
+}
+
+type Client = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+async fn ws_client(root: &str, path: &str) -> Client {
+    let mut request = format!("{}{path}", root.replacen("http:", "ws:", 1))
+        .into_client_request()
+        .unwrap();
+    for (name, val) in [
+        ("session_id", "session-test"),
+        ("thread_id", "thread-test"),
+        ("x-codex-window-id", "session-test:0"),
+        ("x-codex-routing-hint", "first-group"),
+        ("authorization", "Bearer unwanted"),
+        ("cookie", "mock-cookie"),
+        ("x-codex-turn-metadata", "private"),
+    ] {
+        put_header(request.headers_mut(), name, val);
+    }
+    tokio_tungstenite::connect_async(request).await.unwrap().0
+}
+async fn ws_write(client: &mut Client, v: Value) {
+    client
+        .send(ClientMessage::Text(v.to_string().into()))
+        .await
+        .unwrap();
+}
+async fn ws_read(client: &mut Client) -> Value {
+    let msg = timeout(Duration::from_secs(5), client.next())
+        .await
+        .expect("等待本机事件超时")
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(msg.to_text().unwrap()).unwrap()
+}
+async fn ws_turn(client: &mut Client, mut body: Value) -> Vec<Value> {
+    body["type"] = json!("response.create");
+    ws_write(client, body).await;
+    let mut out = Vec::new();
+    loop {
+        let ev = ws_read(client).await;
+        let done = ws::terminal(&ev);
+        out.push(ev);
+        if done {
+            break out;
+        }
+        assert!(out.len() < 128);
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_settings_bind_guard_and_origin() {
+    let test = Sandbox::new();
+    let core = &test.core;
+    let root = test.start(false).await;
+    assert_eq!(start(core).await.unwrap()["baseUrl"], root);
+    let cfg = core.db.get("proxySettings").unwrap();
+    let mut change = cfg.clone();
+    change["host"] = json!("0.0.0.0");
+    assert!(update(core, change).await.is_err());
+    let mut invalid = cfg.clone();
+    invalid["autoRetryCount"] = json!(6);
+    assert!(update(core, invalid).await.is_err());
+    let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut next = cfg.clone();
+    next["port"] = json!(other.local_addr().unwrap().port());
+    assert!(update(core, next.clone()).await.is_err());
+    assert_eq!(status(core).unwrap()["baseUrl"], root);
+    assert_eq!(core.db.get("proxySettings").unwrap(), cfg);
+    for (key, value) in [
+        ("host", "exterior.example"),
+        ("origin", "https://exterior.example"),
+        ("sec-fetch-site", "cross-site"),
+        ("origin", "null"),
+    ] {
+        let res = core
+            .client
+            .get(format!("{root}/v1/models"))
+            .header(key, value)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 403);
+    }
+    let response = core
+        .client
+        .get(format!("{root}/v1/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.json::<Value>().await.unwrap()["data"], json!([]));
+    assert_eq!(
+        core.client
+            .post(format!("{root}/api/proxy/stop"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        test.post(&root, json!({})).send().await.unwrap().status(),
+        503
+    );
+    let mut takeover = core.db.get("proxyTakeover").unwrap();
+    takeover["codex"] = json!(true);
+    core.db.set("proxyTakeover", &takeover).unwrap();
+    drop(other);
+    assert_eq!(update(core, next.clone()).await.unwrap_err().status, 409);
+    takeover["codex"] = json!(false);
+    core.db.set("proxyTakeover", &takeover).unwrap();
+    let changed = update(core, next).await.unwrap();
+    assert_ne!(changed["baseUrl"], root);
+    assert!(
+        core.client
+            .get(format!("{root}/v1/models"))
+            .send()
+            .await
+            .is_err()
+    );
+    assert_eq!(stop(core).await.unwrap()["running"], false);
+    assert_eq!(
+        handle(core, "POST", "/api/proxy/start", json!({}))
+            .await
+            .unwrap()["running"],
+        true
+    );
+    assert_eq!(stop(core).await.unwrap()["baseUrl"], Value::Null);
+    assert_eq!(stop(core).await.unwrap()["running"], false);
+}
+
+#[test]
+fn url_guards_and_request_settings() {
+    let cfg = json!({"port":15722});
+    for base in [
+        "http://localhost:15722",
+        "http://127.3.4.5:15722",
+        "http://[::ffff:127.0.0.1]:15722",
+        "http://[::]:15722",
+        "http://0.0.0.0:15722",
+        "http://127.0.0.1:15720",
+        "file:///a",
+        "http://a:b@x",
+        "http://x/?token=abc",
+        "http://x/#bad",
+        "http://x\\bad",
+    ] {
+        assert!(
+            routing::endpoint(&json!({"baseUrl":base}), ROUTE, None, &cfg).is_err(),
+            "{base}"
+        );
+    }
+    let p = json!({"baseUrl":"https://example.invalid/a/v1","protocol":OPENAI});
+    for path in [
+        "/v1/../outside",
+        "/v1/%2e%2e/b",
+        "/v1/%252e%252e%252fadmin",
+        "//host/v1/responses",
+        "/v1beta/a\\b",
+    ] {
+        assert!(routing::endpoint(&p, path, None, &cfg).is_err(), "{path}");
+    }
+    assert_eq!(
+        routing::endpoint(
+            &p,
+            ROUTE,
+            Some("key=bad&%61pi_key=bad&alt=sse&foo=10%2B2"),
+            &cfg
+        )
+        .unwrap()
+        .as_str(),
+        "https://example.invalid/a/v1/responses?alt=sse&foo=10%2B2"
+    );
+    let required = json!({"host":"127.0.0.1","port":15722,"logRequests":true,"failoverEnabled":true,"requestTimeoutMs":300000});
+    let cfg = settings(required).unwrap();
+    assert_eq!(cfg["autoRetryCount"], 2);
+    assert_eq!(cfg["videoBridgeMode"], "client");
+    for roots in [
+        json!(["relative"]),
+        json!(["\\\\remote\\share"]),
+        json!(["C:\\"]),
+        json!(["C:\\temp\\.."]),
+        json!([null]),
+    ] {
+        let mut next = cfg.clone();
+        next["mediaAllowedRoots"] = roots;
+        assert!(settings(next).is_err());
+    }
+}
+
+#[test]
+fn group_selection_virtual_tiers_catalog_and_dedicated_isolation() {
+    let t = Sandbox::new();
+    let normal = t.main("http://127.0.0.1:11111");
+    let dedicated = t.provider(
+        "codex",
+        OPENAI,
+        "http://127.0.0.1:11112",
+        "mock-ultra",
+        json!({"phuketGroupId":153,"inFailoverQueue":true,"availableModels":[MODEL,"gpt-6.4-sol"]}),
+        false,
+    );
+    let astra = t.provider(
+        "codex",
+        OPENAI,
+        "http://127.0.0.1:11113",
+        "mock-astra",
+        json!({"phuketGroupId":155,"inFailoverQueue":true}),
+        false,
+    );
+    let mut takeover = t.core.db.get("proxyTakeover").unwrap();
+    takeover["codex"] = json!(true);
+    let mut fast = t.core.db.get("fastMode").unwrap();
+    fast["routeAstraToOnlyAstra"] = json!(true);
+    fast["strategy"] = json!("hybrid");
+    fast["fastModelMap"] = json!({MODEL:"gpt-6.3-astra-fast"});
+    t.core
+        .db
+        .set_many(&[("proxyTakeover", &takeover), ("fastMode", &fast)])
+        .unwrap();
+    let route = |m: &str| t.plan(ROUTE, &json!({"model":m}), HeaderMap::new());
+    let plan = route("gpt-6.3-astra--ultrafast");
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan.provider(0)["id"], dedicated["id"]);
+    let attempt = plan
+        .prepare(0, json!({"model":"gpt-6.3-astra--ultrafast"}))
+        .unwrap();
+    assert_eq!(attempt.body["service_tier"], "ultrafast");
+    assert_eq!(attempt.body["model"], MODEL);
+    let plan = route("gpt-6.3-astra--fast");
+    assert_eq!(plan.len(), 2);
+    assert_eq!(plan.provider(0)["id"], astra["id"]);
+    assert_eq!(plan.provider(1)["id"], normal["id"]);
+    assert_eq!(plan.prepare(0, json!({})).unwrap().body["model"], MODEL);
+    let plan = route(MODEL);
+    let attempt = plan.prepare(0, json!({"model":MODEL})).unwrap();
+    assert_eq!(attempt.body["model"], "gpt-6.3-astra-fast");
+    assert_eq!(attempt.hybrid.as_deref(), Some(MODEL));
+    let plain = route("gpt-6.2-sol");
+    assert_eq!(plain.len(), 1);
+    assert_eq!(plain.provider(0)["id"], normal["id"]);
+    let discovery = t.plan("/v1/models", &json!({}), HeaderMap::new());
+    let models = discovery.models(json!({"data":[{"id":MODEL,"owned_by":"mock"}]}));
+    assert_eq!(models["data"][0]["owned_by"], "mock");
+    assert_eq!(
+        list(&models["data"])
+            .iter()
+            .filter(|m| m["id"] == MODEL)
+            .count(),
+        1
+    );
+    for id in [
+        "gpt-6.3-astra--fast",
+        "gpt-6.3-astra--ultrafast",
+        "gpt-6.4-sol--ultrafast",
+    ] {
+        assert!(list(&models["data"]).iter().any(|m| m["id"] == id));
+    }
+    assert!(!speed::astra("gpt-astral"));
+    assert!(!speed::only_astra(
+        &json!({"id":"155","name":"notonly-astra-v2"})
+    ));
+    assert!(speed::only_astra(&json!({"name":"仅 Astra"})));
+    assert!(!speed::ultra(&json!({"id":"154"})));
+    let invalid = routing::Plan::new(
+        &t.core,
+        t.core.db.get("proxySettings").unwrap(),
+        Method::POST,
+        &ROUTE.parse().unwrap(),
+        HeaderMap::new(),
+        &json!({"model":"gpt-6--fast--ultrafast"}),
+    );
+    assert!(invalid.is_err());
+}
+#[test]
+fn explicit_mapping_beats_wildcard_and_claude_aliases_are_native() {
+    let t = Sandbox::new();
+    let codex = t.main("http://127.0.0.1:11111");
+    let claude=t.provider("claude",CLAUDE,"http://127.0.0.1:11112","mock-claude",
+        json!({"model":"sonnet","claudeModelMap":{"opus":"custom-opus","defaultModel":"custom-default"}}),true);
+    t.core.db.set("modelRoutes",&json!([
+        {"enabled":true,"sourceClient":"codex","sourceModel":"*","targetProviderId":codex["id"],"targetModel":"fallback"},
+        {"enabled":true,"sourceClient":"codex","sourceModel":"route","targetProviderId":claude["id"],"targetModel":"mapped-claude"},
+        {"enabled":true,"sourceClient":"claude","sourceModel":"gpt","targetProviderId":codex["id"],"targetModel":MODEL}
+    ])).unwrap();
+    let mut headers = HeaderMap::new();
+    put_header(&mut headers, "session_id", "session-x");
+    let body = json!({"model":"route","input":"模拟","stream":true});
+    let to_claude = t
+        .plan("/v1/responses?beta=test", &body, headers)
+        .prepare(0, body)
+        .unwrap();
+    assert_eq!(
+        to_claude.direction,
+        Some(crate::protocol::Direction::OpenAiToClaude)
+    );
+    assert_eq!(to_claude.body["model"], "mapped-claude");
+    assert_eq!(to_claude.headers["x-claude-code-session-id"], "session-x");
+    assert_eq!(to_claude.headers["x-api-key"], "mock-claude");
+    assert!(!to_claude.headers.contains_key("authorization"));
+    assert_eq!(
+        to_claude.url.as_str(),
+        "http://127.0.0.1:11112/v1/messages?beta=test"
+    );
+    let body = json!({"model":"gpt","metadata":{"user_id":"user_x_session_12345678"},"messages":[{"role":"user","content":"模拟"}]});
+    let to_gpt = t
+        .plan("/claude-desktop/v1/messages", &body, HeaderMap::new())
+        .prepare(0, body.clone())
+        .unwrap();
+    assert_eq!(
+        to_gpt.direction,
+        Some(crate::protocol::Direction::ClaudeToOpenAi)
+    );
+    assert_eq!(to_gpt.body["model"], MODEL);
+    assert_eq!(to_gpt.body["service_tier"], "priority");
+    assert_eq!(to_gpt.headers["session_id"], "12345678");
+    assert_eq!(to_gpt.url.path(), ROUTE);
+    assert!(
+        t.plan("/v1/messages/count_tokens", &body, HeaderMap::new())
+            .prepare(0, body)
+            .unwrap()
+            .count_tokens
+    );
+    let body = json!({"model":"claude-opus-6"});
+    let alias = t
+        .plan("/v1/messages", &body, HeaderMap::new())
+        .prepare(0, body)
+        .unwrap();
+    assert_eq!(alias.body["model"], "custom-opus");
+    assert_eq!(alias.headers["anthropic-version"], "2023-06-01");
+}
+#[test]
+fn gemini_and_harness_native_model_and_headers() {
+    let t = Sandbox::new();
+    let url = "http://127.0.0.1:11111/v1beta";
+    t.provider("gemini", GOOGLE, url, "mock-gemini", json!({}), true);
+    t.provider(
+        "antigravity",
+        GOOGLE,
+        "http://127.0.0.1:11112",
+        "mock-agy",
+        json!({}),
+        true,
+    );
+    let dsh = t.provider(
+        DSH,
+        GOOGLE,
+        "http://127.0.0.1:11113",
+        "mock-dsh",
+        json!({"model":"gemini-3"}),
+        true,
+    );
+    let path = "/gemini/v1beta/models/gemini-3:streamGenerateContent?key=unwanted&alt=sse";
+    let mut headers = HeaderMap::new();
+    put_header(&mut headers, "session_id", "unwanted");
+    let plan = t.plan(path, &json!({}), headers);
+    assert_eq!(plan.model, "gemini-3");
+    let a = plan.prepare(0, json!({"contents":[]})).unwrap();
+    assert_eq!(
+        a.url.as_str(),
+        "http://127.0.0.1:11111/v1beta/models/gemini-3:streamGenerateContent?alt=sse"
+    );
+    assert_eq!(a.headers["x-goog-api-key"], "mock-gemini");
+    assert_eq!(a.headers["authorization"], "Bearer mock-gemini");
+    assert!(!a.headers.contains_key("session_id"));
+    let agy = t.plan(
+        "/antigravity/v1beta/models/gemini-3:generateContent",
+        &json!({}),
+        HeaderMap::new(),
+    );
+    assert_eq!(agy.provider(0)["apiKey"], "mock-agy");
+    let dsh_models = t.plan("/deepseek-harness/v1/models", &json!({}), HeaderMap::new());
+    assert_eq!(
+        dsh_models.prepare(0, json!({})).unwrap().url.path(),
+        "/v1beta/models"
+    );
+    let models = dsh_models.models(json!({"models":[{"name":"models/gemini-other"}]}));
+    assert_eq!(models["data"][0]["id"], "gemini-other");
+    t.core.db.set("modelRoutes",&json!([{"enabled":true,"sourceClient":DSH,"sourceModel":"gpt","targetProviderId":dsh["id"],"targetModel":"gemini-4.0"}])).unwrap();
+    let plan = t.plan(
+        "/deepseek-harness/v1beta/models/gpt:generateContent",
+        &json!({}),
+        HeaderMap::new(),
+    );
+    assert_eq!(
+        plan.prepare(0, json!({})).unwrap().url.path(),
+        "/v1beta/models/gemini-4.0:generateContent"
+    );
+    let unsupported = t.plan(
+        "/deepseek-harness/v1/responses",
+        &json!({"model":"gpt"}),
+        HeaderMap::new(),
+    );
+    assert_eq!(unsupported.len(), 0);
+}
+
+#[tokio::test]
+async fn http_stream_first_chunk_usage_headers_and_pool_reuse() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&format!("{url}/v1"));
+    let root = t.start(false).await;
+    let first = event(json!({"type":"response.output_text.delta","delta":"字节不改"}));
+    let last = event(complete_event("resp_end"));
+    let first_copy = first.clone();
+    let last_copy = last.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let stream = stream::once(async move { Ok::<_, std::io::Error>(Bytes::from(first_copy)) })
+        .chain(stream::once(async move {
+            let _ = rx.await;
+            Ok::<_, std::io::Error>(Bytes::from(last_copy))
+        }));
+    mock.push(
+        Reply::sse(Body::from_stream(stream))
+            .header("x-codex-turn-state", "return-turn")
+            .header("set-cookie", "unwanted")
+            .header("request-id", "req-x"),
+    );
+    let mut res = t
+        .post(
+            &root,
+            json!({"model":MODEL,"input":"只用于测试的正文","stream":true}),
+        )
+        .header("authorization", "Bearer client-secret")
+        .header("session_id", "private-session-id")
+        .header("x-codex-turn-state", "client-turn")
+        .header("cookie", "bad")
+        .header("x-codex-turn-metadata", "private")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["x-accel-buffering"], "no");
+    assert!(!res.headers().contains_key("set-cookie"));
+    assert_eq!(res.headers()["x-codex-turn-state"], "return-turn");
+    let got = timeout(Duration::from_secs(1), res.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.as_ref(), first.as_bytes());
+    tx.send(()).unwrap();
+    assert_eq!(res.text().await.unwrap(), last);
+    mock.push(Reply::success("resp_second"));
+    let response = t
+        .post(&root, json!({"model":MODEL,"input":"只用于测试的正文"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.json::<Value>().await.unwrap()["id"], "resp_second");
+    let logs = t.wait_logs(2).await;
+    {
+        let seen = mock.seen.lock();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].peer, seen[1].peer);
+        assert_eq!(seen[0].path, ROUTE);
+        assert_eq!(seen[0].headers["authorization"], format!("Bearer {TOKEN}"));
+        assert_eq!(seen[0].headers["session_id"], "private-session-id");
+        assert_eq!(seen[0].headers["x-codex-turn-state"], "client-turn");
+        assert!(
+            !seen[0].headers.contains_key("cookie")
+                || seen[0].headers.contains_key("x-codex-turn-metadata")
+        );
+        assert_eq!(seen[0].body["service_tier"], "priority");
+    }
+    let row = &logs[1];
+    assert_eq!(row["outcome"], "completed");
+    assert_eq!(row["inputTokens"], 2048);
+    assert_eq!(row["cachedTokens"], 1536);
+    assert_eq!(row["cacheHitRatePct"], 75.0);
+    assert_eq!(row["totalTokens"], 2056);
+    assert_eq!(row["nativeCache"]["writeTokens"], 256);
+    assert!(row["firstTokenMs"].is_number());
+    assert_eq!(row["conversationTag"].as_str().unwrap().len(), 12);
+    for sensitive in [
+        "只用于测试的正文",
+        "private-session-id",
+        "client-turn",
+        "字节不改",
+        TOKEN,
+        "resp_end",
+        "client-secret",
+    ] {
+        assert!(!logs.to_string().contains(sensitive));
+    }
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn http_failover_same_scope_and_unsupported_models_filtered() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    t.provider(
+        "codex",
+        OPENAI,
+        &url,
+        TOKEN,
+        json!({"inFailoverQueue":true}),
+        false,
+    );
+    t.provider(
+        "codex",
+        OPENAI,
+        &url,
+        "wrong-model",
+        json!({"inFailoverQueue":true,"model":"other","availableModels":["other"]}),
+        false,
+    );
+    t.provider(
+        "codex",
+        OPENAI,
+        &url,
+        "backup-one",
+        json!({"inFailoverQueue":true}),
+        false,
+    );
+    t.provider(
+        "codex",
+        OPENAI,
+        &url,
+        "backup-two",
+        json!({"inFailoverQueue":true}),
+        false,
+    );
+    let root = t.start(false).await;
+    for code in [502, 401] {
+        mock.push(Reply::json(code, json!({"error":{"message":"拒绝"}})));
+    }
+    mock.push(Reply::success("accepted"));
+    let res=t.post(&root,json!({"model":MODEL,"input":"模拟","prompt_cache_options":{"comparison_response_id":"private","ttl":"30m"}}))
+        .header("x-codex-routing-hint","old").header("x-codex-turn-state","account-bound").send().await.unwrap();
+    assert_eq!(res.json::<Value>().await.unwrap()["id"], "accepted");
+    let logs = t.wait_logs(1).await;
+    assert_eq!(logs[0]["attempts"], 3);
+    assert_eq!(logs[0]["failoverCount"], 2);
+    {
+        let seen = mock.seen.lock();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[1].headers["authorization"], "Bearer backup-one");
+        assert_eq!(seen[2].headers["authorization"], "Bearer backup-two");
+        assert!(!seen[1].headers.contains_key("x-codex-routing-hint"));
+        assert!(seen[2].body["prompt_cache_options"]["comparison_response_id"].is_null());
+        assert_eq!(seen[2].body["prompt_cache_options"]["ttl"], "30m");
+    }
+    let plan = t.plan(ROUTE, &json!({"model":MODEL}), HeaderMap::new());
+    assert_eq!(plan.len(), 2);
+    assert_eq!(plan.provider(1)["apiKey"], "backup-two");
+    mock.push(Reply::json(503, json!({})));
+    let res = t
+        .post(
+            &root,
+            json!({"model":MODEL,"previous_response_id":"private"}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+    assert_eq!(mock.seen.lock().len(), 4);
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn http_fast_hybrid_budget_and_client_resubmission() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    let mut cfg = t.core.db.get("fastMode").unwrap();
+    cfg["strategy"] = json!("hybrid");
+    cfg["fastModelMap"] = json!({MODEL:"gpt-6.3-astra-fast"});
+    t.core.db.set("fastMode", &cfg).unwrap();
+    let root = t.start(false).await;
+    t.cfg(json!({"autoRetryCount":1}));
+    mock.push(Reply::json(502, json!({"error":{"message":"未接单"}})));
+    mock.push(Reply::json(503, json!({"error":{"message":"未接单"}})));
+    mock.push(Reply::success("new"));
+    let req = || {
+        t.post(&root, json!({"model":MODEL,"input":"重复内容"}))
+            .header("idempotency-key", "same")
+            .header("session_id", "same")
+    };
+    let first = req().send().await.unwrap();
+    assert_eq!(first.status(), 503);
+    let _ = first.bytes().await.unwrap();
+    let next = req().send().await.unwrap();
+    assert_eq!(next.json::<Value>().await.unwrap()["id"], "new");
+    let logs = t.wait_logs(2).await;
+    assert_eq!(logs[1]["fastFallback"], true);
+    assert_eq!(logs[1]["retryCount"], 1);
+    assert_eq!(logs[1]["retryEvents"][0]["reason"], "fast");
+    assert_eq!(logs[0]["attempts"], 1);
+    {
+        let seen = mock.seen.lock();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].body["model"], "gpt-6.3-astra-fast");
+        assert_eq!(seen[1].body["model"], MODEL);
+    }
+    stop(&t.core).await.unwrap();
+}
+
+#[test]
+fn rejection_and_metric_evidence_is_monotonic() {
+    use retry::Evidence;
+    let inspect =
+        |v: Value| Evidence::inspect(502, "application/json", v.to_string().as_bytes()).block;
+    for ev in [
+        json!({"error":{"code":"server_error"},"usage":{"output_tokens":1}}),
+        json!({"response":{"error":{},"output":[{"type":"reasoning","encrypted_content":"已执行"}]}}),
+        json!({"type":"error","partial_output":"片段"}),
+        json!({"error":{"data":{"type":"video_read_call"}}}),
+        json!({"error":{},"choices":[{"delta":{"tool_calls":[{}]}}]}),
+        json!({"response":{"status":"failed","output":[{"type":"function_call","name":"模拟"}]}}),
+        json!({"type":"response.output_item.done","item":{"type":"image_generation_call"}}),
+        json!({"type":"response.audio.done","audio":"模拟"}),
+        json!({"type":"response.failed","response":{"usage":{"output_tokens_details":{"reasoning_tokens":1}}}}),
+    ] {
+        assert_eq!(inspect(ev), Some("result"));
+    }
+    for v in [
+        json!({"status":"completed","output":[]}),
+        json!({"type":"response.created"}),
+        json!({"response":{"status":"in_progress"}}),
+        json!([]),
+    ] {
+        assert_eq!(inspect(v), Some("uncertain"));
+    }
+    let empty = json!({"error":{"type":"bad_gateway"},"usage":{"input_tokens":0},"output":[{"type":"message","role":"assistant","status":"failed","content":[]}]});
+    assert_eq!(inspect(empty), None);
+    assert_eq!(
+        Evidence::inspect(502, "application/json", b"{").block,
+        Some("uncertain")
+    );
+    let mut sse = event(json!({"type":"response.created","response":{"output":[]}}));
+    let end = event(json!({"type":"response.failed","response":{"error":{"code":"bad_gateway"}}}));
+    assert_eq!(
+        Evidence::inspect(502, "text/event-stream", format!("{sse}{end}").as_bytes()).block,
+        None
+    );
+    sse += &event(json!({"type":"response.output_item.done","item":{"type":"function_call"}}));
+    assert_eq!(
+        Evidence::inspect(502, "text/event-stream", format!("{sse}{end}").as_bytes()).block,
+        Some("result")
+    );
+    let mut metrics = metrics::Metrics::default();
+    let raw = format!(
+        ": 心跳\r\nevent: response.output_text.delta\r\ndata: {{\"delta\":\r\ndata: \"测试\"}}\r\n\r\n{}\n{}\ndata: [DONE]\n\n",
+        event(json!({"usage":{"input_tokens":99,"output_tokens":5}})),
+        event(
+            json!({"type":"response.failed","response":{"error":{"status_code":429},"usage":{"input_tokens":0,"output_tokens":0}}})
+        )
+    );
+    let mut decoder = metrics::Sse::new(4096);
+    for byte in raw.bytes() {
+        metrics.frames(decoder.push(&[byte]), 7);
+    }
+    metrics.frames(decoder.finish(), 8);
+    assert_eq!(metrics.input, Some(99));
+    assert_eq!(metrics.tokens, Some(5));
+    assert!(metrics.output && metrics.generation);
+    assert_eq!(metrics.failed, Some(429));
+    assert_eq!(metrics.terminal, Some("failed"));
+    let mut metrics = metrics::Metrics::default();
+    metrics.observe(&json!({"type":"message_start","message":{"usage":{"input_tokens":25,"cache_read_input_tokens":15,"cache_creation_input_tokens":10}}}),1);
+    metrics.observe(
+        &json!({"type":"message_delta","usage":{"output_tokens":7}}),
+        2,
+    );
+    assert_eq!(metrics.input, Some(50));
+    assert_eq!(metrics.cached, Some(15));
+    assert_eq!(metrics.tokens, Some(7));
+    let mut google = metrics::Metrics::default();
+    google.observe(&json!({"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"thoughtsTokenCount":3,"cachedContentTokenCount":8}}),4);
+    assert_eq!(google.tokens, Some(5));
+    assert_eq!(google.cached, Some(8));
+    assert_eq!(retry::after("0.005"), Some(5));
+    assert_eq!(retry::after("-1"), None);
+    assert_eq!(retry::after("明天"), None);
+    assert_eq!(retry::after("Wed, 21 Oct 2015 07:28:00 GMT"), Some(0));
+}
+#[tokio::test]
+async fn no_automatic_replay_on_ambiguous_result_or_http200_failure() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    t.provider(
+        "codex",
+        OPENAI,
+        &url,
+        "backup",
+        json!({"inFailoverQueue":true}),
+        false,
+    );
+    let root = t.start(false).await;
+    let fail = event(
+        json!({"type":"response.failed","response":{"error":{"status":429,"retry_after_ms":5000,"message":"模拟敏感正文"}}}),
+    );
+    let first = event(json!({"type":"response.output_text.delta","delta":"部分输出"}));
+    mock.push(Reply::json(
+        502,
+        json!({"error":{"message":TOKEN},"usage":{"input_tokens":1}}),
+    ));
+    mock.push(Reply::raw(502, "application/json", "{"));
+    mock.push(Reply::json(503, json!({"status":"completed","output":[]})));
+    mock.push(Reply::sse(first.clone() + &fail));
+    mock.push(Reply::sse("data: [DONE]\n\n"));
+    mock.push(Reply::sse(first));
+    mock.push(Reply::raw(502, "application/json", "x".repeat(300 * 1024)));
+    for (index, (status, reason)) in [
+        (502, "result"),
+        (502, "uncertain"),
+        (503, "uncertain"),
+        (429, "result"),
+        (502, "uncertain"),
+        (502, "result"),
+        (502, "uncertain"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let res = t
+            .post(
+                &root,
+                json!({"model":MODEL,"input":"相同输入","stream":true}),
+            )
+            .header("session_id", "repeat")
+            .send()
+            .await
+            .unwrap();
+        let is_stream = (3..=5).contains(&index);
+        assert_eq!(res.status().as_u16(), if is_stream { 200 } else { status });
+        let text = res.text().await.unwrap();
+        if index == 0 {
+            assert!(!text.contains(TOKEN));
+        }
+        let logs = t.wait_logs(index + 1).await;
+        assert_eq!(logs[0]["statusCode"], status, "{index}");
+        assert_eq!(logs[0]["retryBlocked"], reason, "{index}");
+        if index == 3 {
+            assert!(logs[0]["retryAfterMs"].as_u64().unwrap() > 0);
+        }
+        assert_eq!(mock.seen.lock().len(), index + 1);
+        assert!(!logs.to_string().contains("模拟敏感正文"));
+    }
+    stop(&t.core).await.unwrap();
+}
+#[tokio::test]
+async fn short_and_long_retry_after_no_cross_request_gate() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    let root = t.start(false).await;
+    mock.push(
+        Reply::json(429, json!({"error":{"retry_after_ms":20}})).header("retry-after", "0.001"),
+    );
+    mock.push(Reply::success("after"));
+    mock.push(Reply::json(429, json!({"error":{"retry_after":30}})));
+    mock.push(Reply::success("manual"));
+    let request = || {
+        t.post(&root, json!({"model":MODEL,"input":"相同内容"}))
+            .header("x-client-request-id", "same")
+    };
+    let started = Instant::now();
+    let first = request().send().await.unwrap();
+    assert_eq!(first.json::<Value>().await.unwrap()["id"], "after");
+    assert!(started.elapsed() >= Duration::from_millis(18));
+    let second = request().send().await.unwrap();
+    assert_eq!(second.status(), 429);
+    assert_eq!(second.headers()["retry-after"], "30");
+    let _ = second.bytes().await.unwrap();
+    let last = request().send().await.unwrap();
+    assert_eq!(last.json::<Value>().await.unwrap()["id"], "manual");
+    let rows = t.wait_logs(3).await;
+    assert_eq!(rows[2]["retryEvents"][0]["status"], 429);
+    assert_eq!(rows[2]["attempts"], 2);
+    assert!(rows[1]["retryAfterMs"].as_u64().unwrap() > 20000);
+    assert_eq!(mock.seen.lock().len(), 4);
+    stop(&t.core).await.unwrap();
+}
+#[tokio::test]
+async fn accepted_post_disconnect_does_not_retry_or_fail_over() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let t = Sandbox::new();
+    let backup = Mock::default();
+    let backup_url = backup.start().await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    t.main(&url);
+    t.provider(
+        "codex",
+        OPENAI,
+        &backup_url,
+        "backup",
+        json!({"inFailoverQueue":true}),
+        false,
+    );
+    let root = t.start(false).await;
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0; 16384];
+        let mut read = 0;
+        while read < buf.len() {
+            let n = stream.read(&mut buf[read..]).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            read += n;
+            if String::from_utf8_lossy(&buf[..read]).contains("unique-delivered") {
+                break;
+            }
+        }
+        stream.shutdown().await.unwrap();
+        String::from_utf8_lossy(&buf[..read]).contains("unique-delivered")
+    });
+    let res = t
+        .post(&root, json!({"input":"unique-delivered","model":MODEL}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 502);
+    assert!(task.await.unwrap());
+    assert!(backup.seen.lock().is_empty());
+    let row = t.wait_logs(1).await;
+    assert_eq!(row[0]["attempts"], 1);
+    assert_eq!(row[0]["retryBlocked"], "uncertain");
+    stop(&t.core).await.unwrap();
+}
+#[tokio::test]
+async fn simultaneous_identical_http_requests_are_independent() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    let root = t.start(false).await;
+    let (signal, release) = tokio::sync::oneshot::channel::<()>();
+    let slow =
+        stream::once(async { Ok::<_, std::io::Error>(Bytes::from_static(b": keepalive\n\n")) })
+            .chain(stream::once(async move {
+                let _ = release.await;
+                Ok::<_, std::io::Error>(Bytes::from(event(complete_event("first"))))
+            }));
+    mock.push(Reply::sse(Body::from_stream(slow)));
+    mock.push(Reply::success("second"));
+    let request = || {
+        t.post(&root, json!({"model":MODEL,"input":"相同内容"}))
+            .header("idempotency-key", "exact")
+            .header("session_id", "exact")
+    };
+    let mut first = request().send().await.unwrap();
+    first.chunk().await.unwrap();
+    let second = timeout(Duration::from_secs(1), request().send())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.json::<Value>().await.unwrap()["id"], "second");
+    signal.send(()).unwrap();
+    let _ = first.bytes().await.unwrap();
+    assert_eq!(mock.seen.lock().len(), 2);
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn ws_old_handshake_prewarm_reuse_and_affinity() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    mock.ws(WsReply::Events(vec![complete_event("real-1")]));
+    mock.ws(WsReply::Events(vec![complete_event("real-2")]));
+    mock.ws(WsReply::Events(vec![complete_event("real-3")]));
+    let root = t.start(true).await;
+    let mut client = ws_client(&root, ROUTE).await;
+    let warm = ws_turn(
+        &mut client,
+        json!({"model":MODEL,"input":"预热内容","instructions":"预置规则","generate":false,
+        "prompt_cache_key":"explicit-key","prompt_cache_options":{"prewarm":true,"ttl":"30m"}}),
+    )
+    .await;
+    assert_eq!(warm.len(), 2);
+    assert_eq!(warm[0]["type"], "response.created");
+    assert!(mock.frames.lock().is_empty());
+    assert_eq!(mock.upgrades.lock().len(), 1);
+    assert_eq!(status(&t.core).unwrap()["requestCount"], 0);
+    let first = ws_turn(
+        &mut client,
+        json!({"model":MODEL,"previous_response_id":warm[1]["response"]["id"],"input":"实际请求"}),
+    )
+    .await;
+    assert_eq!(first[0]["response"]["id"], "real-1", "{first:?}");
+    let second = ws_turn(
+        &mut client,
+        json!({"model":MODEL,"previous_response_id":"real-1","input":"第二轮"}),
+    )
+    .await;
+    assert_eq!(second[0]["response"]["id"], "real-2");
+    {
+        let upgrades = mock.upgrades.lock();
+        assert_eq!(upgrades.len(), 1);
+        assert_eq!(
+            upgrades[0]["openai-beta"],
+            "responses_websockets=2026-02-06"
+        );
+        assert_eq!(upgrades[0]["session_id"], "session-test");
+        assert_eq!(upgrades[0]["authorization"], format!("Bearer {TOKEN}"));
+        for name in [
+            "cookie",
+            "x-codex-turn-metadata",
+            "x-openai-actor-authorization",
+        ] {
+            assert!(!upgrades[0].contains_key(name));
+        }
+        let frames = mock.frames.lock();
+        assert_eq!(frames.len(), 2);
+        assert!(
+            frames[0].get("stream").is_none() && frames[0].get("previous_response_id").is_none()
+        );
+        assert_eq!(frames[0]["input"][0]["content"], "预热内容");
+        assert_eq!(frames[0]["input"][1]["content"], "实际请求");
+        assert_eq!(frames[0]["instructions"], "预置规则");
+        assert_eq!(frames[0]["prompt_cache_key"], "explicit-key");
+        assert_eq!(frames[0]["prompt_cache_options"], json!({"ttl":"30m"}));
+        assert_eq!(frames[1]["previous_response_id"], "real-1");
+    }
+    let third=ws_turn(&mut client,json!({"model":MODEL,"input":"压缩后","client_metadata":{"session_id":"session-test","x-codex-window-id":"session-test:2"}})).await;
+    assert_eq!(third[0]["response"]["id"], "real-3");
+    {
+        let upgrades = mock.upgrades.lock();
+        assert_eq!(upgrades.len(), 2);
+        assert_eq!(upgrades[1]["x-codex-window-id"], "session-test:2");
+        assert!(!upgrades[1].contains_key("x-codex-routing-hint"));
+    }
+    let logs = t.wait_logs(3).await;
+    assert_eq!(logs[0]["transport"], "websocket");
+    assert_eq!(logs[0]["upstreamTransport"], "websocket");
+    assert_eq!(status(&t.core).unwrap()["requestCount"], 3);
+    assert!(!logs.to_string().contains("预热内容"));
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn ws_interruption_never_replays_then_new_request_uses_http() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    mock.ws(WsReply::Disconnect);
+    mock.push(Reply::success("http-ok"));
+    let root = t.start(true).await;
+    let mut client = ws_client(&root, ROUTE).await;
+    let body = json!({"model":MODEL,"input":"测试断开"});
+    let fail = ws_turn(&mut client, body.clone()).await;
+    assert_eq!(
+        fail[0]["error"]["code"], "WS_UPSTREAM_INTERRUPTED",
+        "{fail:?}"
+    );
+    assert_eq!(mock.frames.lock().len(), 1);
+    assert!(mock.seen.lock().is_empty());
+    let mut next = ws_client(&root, ROUTE).await;
+    let events = ws_turn(&mut next, body).await;
+    assert_eq!(events.last().unwrap()["response"]["id"], "http-ok");
+    assert_eq!(events[2]["type"], "response.output_item.done");
+    assert_eq!(mock.seen.lock().len(), 1);
+    assert_eq!(mock.upgrades.lock().len(), 1);
+    let rows = t.wait_logs(2).await;
+    assert_eq!(rows[0]["fallbackReason"], "ws_interrupted");
+    assert_eq!(rows[0]["upstreamTransport"], "http");
+    assert_eq!(rows[1]["retryBlocked"], "uncertain");
+    assert_eq!(rows[1]["streamInterrupted"], true);
+    stop(&t.core).await.unwrap();
+}
+#[tokio::test]
+async fn ws_no_account_1013_only_before_events_and_fallback_sse() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    mock.ws(WsReply::NoAccount);
+    let ev = json!({"type":"response.output_text.delta","delta":"内容"});
+    mock.push(Reply::sse(
+        event(ev.clone()) + &event(complete_event("via-http")),
+    ));
+    let root = t.start(true).await;
+    let mut client = ws_client(&root, ROUTE).await;
+    let events = ws_turn(&mut client, json!({"model":MODEL,"input":"模拟"})).await;
+    assert_eq!(events[0], ev, "{events:?}");
+    assert_eq!(events[1]["response"]["id"], "via-http");
+    let logs = t.wait_logs(1).await;
+    assert_eq!(logs[0]["attempts"], 2);
+    assert_eq!(logs[0]["retryEvents"][0]["reason"], "ws");
+    assert_eq!(logs[0]["fallbackReason"], "ws_no_account");
+    assert_eq!(mock.frames.lock().len(), 1);
+    {
+        let seen = mock.seen.lock();
+        assert_eq!(seen.len(), 1);
+        assert!(!seen[0].headers.contains_key("x-codex-turn-state"));
+        assert!(!seen[0].headers.contains_key("x-codex-routing-hint"));
+    }
+    stop(&t.core).await.unwrap();
+}
+#[tokio::test]
+async fn ws_retry_first_rejection_but_never_after_delivery() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    let rejected = json!({"type":"response.failed","response":{"error":{"status":503,"retry_after_ms":0},"output":[],"usage":{"input_tokens":0}}});
+    mock.ws(WsReply::Events(vec![rejected.clone()]));
+    mock.ws(WsReply::Events(vec![complete_event("ok")]));
+    mock.ws(WsReply::Events(vec![
+        json!({"type":"response.output_text.delta","delta":"已输出"}),
+        rejected.clone(),
+    ]));
+    let root = t.start(true).await;
+    let mut client = ws_client(&root, ROUTE).await;
+    let first = ws_turn(&mut client, json!({"model":MODEL,"input":"模拟"})).await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["response"]["id"], "ok", "{first:?}");
+    let second = ws_turn(&mut client, json!({"model":MODEL,"input":"模拟"})).await;
+    assert_eq!(second.len(), 2);
+    assert_eq!(second[1], rejected);
+    assert_eq!(mock.frames.lock().len(), 3);
+    assert!(mock.seen.lock().is_empty());
+    let rows = t.wait_logs(2).await;
+    assert_eq!(rows[1]["retryCount"], 1);
+    assert_eq!(rows[0]["retryBlocked"], "result");
+    assert_eq!(
+        mock.upgrades.lock()[1]["x-codex-turn-state"],
+        "turn-via-101"
+    );
+    stop(&t.core).await.unwrap();
+}
+#[tokio::test]
+async fn ws_missing_continuation_expanded_once_then_scoped_switch() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    let mut first = complete_event("previous");
+    first["response"]["output"] = json!([{"type":"reasoning","encrypted_content":"仅原账号可用"},{"id":"old-id","role":"assistant","type":"message","content":"历史回复"}]);
+    mock.ws(WsReply::Events(vec![first]));
+    mock.ws(WsReply::Events(vec![
+        json!({"type":"error","status":400,"error":{"code":"previous_response_not_found"}}),
+    ]));
+    mock.ws(WsReply::Events(vec![complete_event("restored")]));
+    mock.ws(WsReply::Events(vec![complete_event("new-owner")]));
+    let root = t.start(true).await;
+    let mut client = ws_client(&root, ROUTE).await;
+    let one = ws_turn(&mut client, json!({"model":MODEL,"input":"旧消息"})).await;
+    assert_eq!(one[0]["response"]["id"], "previous");
+    let two = ws_turn(
+        &mut client,
+        json!({"model":MODEL,"input":"增量","previous_response_id":"previous"}),
+    )
+    .await;
+    assert_eq!(two[0]["response"]["id"], "restored", "{two:?}");
+    assert_eq!(mock.frames.lock()[2]["input"].as_array().unwrap().len(), 4);
+    t.provider("codex", OPENAI, &url, "other-key", json!({}), true);
+    let three = ws_turn(
+        &mut client,
+        json!({"model":MODEL,"input":"换组","previous_response_id":"restored"}),
+    )
+    .await;
+    assert_eq!(three[0]["response"]["id"], "new-owner", "{three:?}");
+    {
+        let frames = mock.frames.lock();
+        let last = &frames[3];
+        assert_eq!(last["input"][0]["content"], "旧消息");
+        assert!(last.get("previous_response_id").is_none());
+        assert!(!last.to_string().contains("仅原账号可用") && !last.to_string().contains("old-id"));
+        assert_eq!(
+            last["input"].as_array().unwrap().last().unwrap()["content"],
+            "换组"
+        );
+    }
+    let unknown = ws_turn(
+        &mut client,
+        json!({"model":MODEL,"input":"无法续接","previous_response_id":"previous"}),
+    )
+    .await;
+    assert_eq!(unknown[0]["error"]["code"], "previous_response_not_found");
+    assert_eq!(mock.frames.lock().len(), 4);
+    stop(&t.core).await.unwrap();
+}
+#[tokio::test]
+async fn ws_cancel_reaches_active_upstream_and_fifo_continues() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    mock.ws(WsReply::WaitCancel);
+    mock.ws(WsReply::Events(vec![complete_event("next")]));
+    let root = t.start(true).await;
+    let mut client = ws_client(&root, ROUTE).await;
+    ws_write(
+        &mut client,
+        json!({"type":"response.create","model":MODEL,"input":"第一轮"}),
+    )
+    .await;
+    assert_eq!(ws_read(&mut client).await["type"], "response.created");
+    ws_write(
+        &mut client,
+        json!({"type":"response.create","model":MODEL,"input":"排队轮"}),
+    )
+    .await;
+    ws_write(&mut client, json!({"type":"response.interrupt"})).await;
+    let stopped = ws_read(&mut client).await;
+    assert!(
+        stopped["type"] == "response.cancelled" || stopped["status"] == 499,
+        "{stopped}"
+    );
+    assert_eq!(ws_read(&mut client).await["response"]["id"], "next");
+    {
+        let frames = mock.frames.lock();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[1]["type"], "response.interrupt");
+        assert_eq!(frames[2]["input"], "排队轮");
+    }
+    assert!(mock.seen.lock().is_empty());
+    stop(&t.core).await.unwrap();
+}
+#[tokio::test]
+async fn ws_timeout_disable_and_http_compatibility() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    mock.ws(WsReply::Silent);
+    let root = t.start(true).await;
+    t.cfg(json!({"requestTimeoutMs":500}));
+    let mut client = ws_client(&root, ROUTE).await;
+    let events = ws_turn(&mut client, json!({"model":MODEL,"input":"超时"})).await;
+    assert_eq!(events[0]["status"], 504);
+    let row = t.wait_logs(1).await;
+    assert_eq!(row[0]["attempts"], 1);
+    assert_eq!(row[0]["retryBlocked"], "uncertain");
+    let mut cfg = t.core.db.get("proxySettings").unwrap();
+    cfg["openaiWebSocket"] = json!(false);
+    update(&t.core, cfg).await.unwrap();
+    let closing = timeout(Duration::from_secs(2), client.next())
+        .await
+        .unwrap();
+    assert!(matches!(closing, Some(Ok(ClientMessage::Close(_))) | None));
+    for path in ["/v1/responses", "/deepseek-harness/v1/responses"] {
+        let result =
+            tokio_tungstenite::connect_async(format!("{}{path}", root.replace("http:", "ws:")))
+                .await;
+        assert!(
+            matches!(result,Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status()==426)
+        );
+    }
+    mock.push(Reply::success("after-ws"));
+    assert_eq!(
+        t.post(&root, json!({"model":MODEL,"input":"HTTP"}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["id"],
+        "after-ws"
+    );
+    stop(&t.core).await.unwrap();
+}
+
+fn cache_input(tracking: &str, extra: bool) -> Value {
+    let mut parts = vec![
+        json!({"type":"additional_tools","id":tracking,"tools":[{"type":"function","name":"mock-tool","parameters":{"id":"value"}}]}),
+        json!({"role":"developer","content":[{"type":"input_text","text":"长前缀".repeat(600)}]}),
+        json!({"role":"user","content":[{"type":"input_text","text":"任务"}]}),
+    ];
+    if extra {
+        parts.push(json!({"role":"user","content":"继续"}));
+    }
+    json!({"model":MODEL,"input":parts,"reasoning":{"effort":"high"}})
+}
+#[tokio::test]
+async fn cache_affinity_breakpoints_comparison_pause_and_private_trace() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    let p = t.main(&url);
+    let root = t.start(false).await;
+    let req = |body: Value| {
+        t.post(&root, body)
+            .header("session_id", "conversation-private")
+    };
+    let mut second = completed("baseline-2");
+    second["prompt_cache_diagnostics"] = json!({"type":"cache_miss","reason":"自由文本绝不记录","cache_missed_tokens":500,"comparison_reusable_tokens":100,"key":TOKEN});
+    mock.push(Reply::success("baseline-private"));
+    mock.push(Reply::json(200, second));
+    mock.push(Reply::json(400,json!({"error":{"code":"invalid_parameter","param":"prompt_cache_options.comparison_response_id","message":"unknown field"}})));
+    mock.push(Reply::success("restored"));
+    mock.push(Reply::success("paused"));
+    for (tracking, extra, expected) in [
+        ("alpha", false, "baseline-private"),
+        ("beta", true, "baseline-2"),
+        ("gamma", true, "restored"),
+        ("delta", true, "paused"),
+    ] {
+        let res = req(cache_input(tracking, extra)).send().await.unwrap();
+        assert_eq!(res.json::<Value>().await.unwrap()["id"], expected);
+    }
+    let rows = t.wait_logs(4).await;
+    assert_eq!(rows[3]["nativeCache"]["diagnostic"], "baseline");
+    assert_eq!(rows[2]["nativeCache"]["diagnostic"], "sent");
+    assert_eq!(rows[2]["nativeCache"]["breakpoint"], "added");
+    assert_eq!(rows[2]["nativeCache"]["result"]["reason"], "other");
+    assert!(
+        !list(&rows[2]["nativeCache"]["signals"])
+            .iter()
+            .any(|s| s == "tools" || s == "prefix")
+    );
+    assert_eq!(rows[1]["nativeCache"]["diagnostic"], "rejected");
+    assert_eq!(rows[1]["retryEvents"][0]["reason"], "cache");
+    assert_eq!(rows[0]["nativeCache"]["diagnostic"], "off");
+    let profiles = handle(&t.core, "GET", "/api/proxy/native-cache", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(profiles[0]["diagnostics"], false);
+    assert_eq!(profiles[0]["paused"], json!(["diagnostics"]));
+    assert!(profiles[0].get("scope").is_none() && profiles[0].get("manual").is_none());
+    {
+        let seen = mock.seen.lock();
+        assert_eq!(seen.len(), 5);
+        assert_eq!(seen[1].body["input"][0]["id"], "beta");
+        assert_eq!(
+            seen[1].body["prompt_cache_options"]["comparison_response_id"],
+            "baseline-private"
+        );
+        assert_eq!(
+            seen[1].body["input"][1]["content"][0]["prompt_cache_breakpoint"]["mode"],
+            "explicit"
+        );
+        assert!(seen[3].body.get("prompt_cache_options").is_none());
+        assert!(
+            seen[3].body["input"][1]["content"][0]
+                .get("prompt_cache_breakpoint")
+                .is_none()
+        );
+        assert!(seen[4].body.get("prompt_cache_options").is_none());
+    }
+    for data in [
+        TOKEN,
+        "baseline-private",
+        "自由文本绝不记录",
+        "长前缀",
+        "conversation-private",
+    ] {
+        assert!(!rows.to_string().contains(data) && !profiles.to_string().contains(data));
+    }
+    let manual = handle(
+        &t.core,
+        "PUT",
+        "/api/proxy/native-cache",
+        json!({"providerId":p["id"],"model":MODEL,"diagnostics":true,"breakpoints":false}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(manual["diagnostics"], true);
+    assert_eq!(manual["breakpoints"], false);
+    assert!(manual["paused"].is_null());
+    assert_eq!(mock.seen.lock().len(), 5);
+    stop(&t.core).await.unwrap();
+}
+#[tokio::test]
+async fn cache_sse_only_retries_rejected_automatic_first_event_once() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    let root = t.start(false).await;
+    let req = || {
+        t.post(&root, cache_input("stable", false))
+            .header("session_id", "cache-stream")
+    };
+    let rejected = event(
+        json!({"type":"error","error":{"type":"invalid_request_error","message":"unsupported prompt_cache_breakpoint"}}),
+    );
+    let first = event(complete_event("first"));
+    let last = event(complete_event("second"));
+    mock.push(Reply::sse(first.clone()));
+    mock.push(Reply::sse(format!(": heartbeat\r\n\r\n{rejected}")));
+    mock.push(Reply::sse(last.clone()));
+    assert_eq!(req().send().await.unwrap().text().await.unwrap(), first);
+    assert_eq!(req().send().await.unwrap().text().await.unwrap(), last);
+    let after = event(json!({"type":"response.output_text.delta","delta":"已交付"}))
+        + &event(
+            json!({"type":"error","error":{"code":"invalid_parameter","message":"unknown comparison_response_id"}}),
+        );
+    mock.push(Reply::sse(after.clone()));
+    assert_eq!(req().send().await.unwrap().text().await.unwrap(), after);
+    let logs = t.wait_logs(3).await;
+    assert_eq!(logs[1]["retryCount"], 1);
+    assert_eq!(logs[1]["nativeCache"]["breakpoint"], "rejected");
+    assert_eq!(logs[0]["retryBlocked"], "result");
+    assert_eq!(logs[0]["statusCode"], 400);
+    assert_eq!(logs[0]["nativeCache"]["diagnostic"], "rejected");
+    assert_eq!(mock.seen.lock().len(), 4);
+    stop(&t.core).await.unwrap();
+}
+#[tokio::test]
+async fn cache_manual_probe_three_isolated_calls_no_keys_or_inference_logs() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    let p = t.main(&url);
+    let target = json!({"providerId":p["id"],"model":MODEL});
+    let mut compare = completed("probe-2");
+    compare["prompt_cache_diagnostics"] = json!({"type":"cache_hit"});
+    let mut marker = completed("probe-3");
+    marker["usage"]["input_tokens_details"] = json!({"cached_tokens":0,"cache_write_tokens":1536});
+    mock.push(Reply::json(200, completed("probe-1")).header("x-codex-turn-state", "probe-turn"));
+    mock.push(Reply::sse(event(
+        json!({"type":"response.completed","response":compare}),
+    )));
+    mock.push(Reply::json(200, marker));
+    let result = handle(
+        &t.core,
+        "POST",
+        "/api/proxy/native-cache/check",
+        target.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["baseline"]["input"], 2048);
+    assert_eq!(result["comparison"]["diagnostic"]["type"], "cache_hit");
+    assert_eq!(result["marker"]["written"], 1536);
+    {
+        let seen = mock.seen.lock();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].body["store"], false);
+        assert_eq!(seen[0].body["stream"], false);
+        assert_eq!(
+            seen[1].body["prompt_cache_options"]["comparison_response_id"],
+            "probe-1"
+        );
+        assert_eq!(seen[1].headers["x-codex-turn-state"], "probe-turn");
+        assert_eq!(seen[0].headers["session_id"], seen[1].headers["session_id"]);
+        assert_ne!(seen[0].headers["session_id"], seen[2].headers["session_id"]);
+        assert_eq!(seen[2].body["prompt_cache_options"]["mode"], "explicit");
+    }
+    assert_eq!(t.logs(), json!([]));
+    for needle in [TOKEN, "probe-turn", "probe-1", "scope", "缓存兼容性测试"] {
+        assert!(!result.to_string().contains(needle));
+    }
+    t.core
+        .db
+        .update_provider(s(&p, "id"), &json!({"apiKey":"different-mock"}))
+        .unwrap();
+    assert_eq!(profile::profiles(&t.core).unwrap(), json!([]));
+    mock.push(Reply::json(429, json!({"error":{"message":"拒绝"}})));
+    let reject = profile::check(&t.core, target).await.unwrap();
+    assert_eq!(reject["baseline"]["problem"], "http");
+    assert_eq!(mock.seen.lock().len(), 4);
+}
+#[test]
+fn native_profile_compatibility_and_only_astra_session_scope() {
+    let t = Sandbox::new();
+    // 此测试只构造请求，不建立外部连接。
+    let p = t.provider(
+        "codex",
+        OPENAI,
+        "https://ai.pukitcore.com/v1",
+        TOKEN,
+        json!({"phuketGroupId":155}),
+        true,
+    );
+    let mut headers = HeaderMap::new();
+    put_header(&mut headers, "session_id", "same-user");
+    let input = json!({"model":MODEL,"input":"模拟"});
+    let plan = t.plan(ROUTE, &input, headers);
+    let session = cache::session(&plan.headers, &input);
+    let mut trace = metrics::Trace::new(
+        &t.core,
+        &plan,
+        &input,
+        session.clone(),
+        false,
+        Instant::now(),
+    );
+    let mut a = plan.prepare(0, input.clone()).unwrap();
+    trace.select(&plan, 0, &a);
+    let patch = transport::prepare_cache(&mut trace, &plan, 0, &mut a, false, true);
+    assert_eq!(a.body["client_metadata"]["session_id"], "same-user");
+    let key = s(&a.body, "prompt_cache_key").to_owned();
+    assert!(key.starts_with("ps_"));
+    assert_eq!(trace.log["nativeCache"]["sessionKey"], "added");
+    assert_eq!(trace.log["nativeCache"]["diagnostic"], "off");
+    patch.restore(&mut a.body);
+    assert!(a.body.get("prompt_cache_key").is_none());
+    trace.observe(&completed("resp-private"));
+    trace.finish(200);
+    let mut next = cache::Monitor::new(&t.core, session, true);
+    let mut log = json!({"appType":"codex"});
+    let patch = next.prepare(&t.core, &p, &mut a.body, &mut log, false, true);
+    assert_eq!(a.body["prompt_cache_key"], key);
+    patch.restore(&mut a.body);
+    a.body["prompt_cache_key"] = json!("client-owned");
+    next.prepare(&t.core, &p, &mut a.body, &mut log, false, true);
+    assert_eq!(a.body["prompt_cache_key"], "client-owned");
+    assert!(!profile::enabled(
+        &p,
+        &json!({"baseline":{"cached":2048}}),
+        "breakpoints"
+    ));
+    assert!(!profile::enabled(
+        &p,
+        &json!({"marker":{"status":200,"input":1536,"written":1536}}),
+        "breakpoints"
+    ));
+    assert!(profile::enabled(
+        &p,
+        &json!({"marker":{"status":200,"input":2000,"written":1536}}),
+        "breakpoints"
+    ));
+    assert!(!profile::enabled(
+        &p,
+        &json!({"comparison":{"status":200,"diagnostic":{"type":"unavailable"}}}),
+        "diagnostics"
+    ));
+    assert!(profile::enabled(
+        &p,
+        &json!({"comparison":{"status":200,"diagnostic":{"type":"cache_hit"}}}),
+        "diagnostics"
+    ));
+    for id in ["gpt-5.6", "gpt-5.10-mini", "gpt-6.3-astra", "gpt-15.1"] {
+        assert!(profile::eligible(&p, id));
+    }
+    for id in [
+        "gpt-5.5",
+        "gpt-5.6--fast",
+        "gpt-6--ultrafast",
+        "gpt-5.6evil",
+        "claude-sonnet",
+    ] {
+        assert!(!profile::eligible(&p, id));
+    }
+    assert!(!t.logs().to_string().contains(&key));
+}
+#[tokio::test]
+async fn ws_cache_rejection_once_and_same_bytes_on_following_turn() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    mock.ws(WsReply::Events(vec![complete_event("baseline")]));
+    mock.ws(WsReply::Events(vec![json!({"type":"error","error":{"code":"invalid_parameter","param":"comparison_response_id","message":"not supported"}})]));
+    mock.ws(WsReply::Events(vec![complete_event("recovered")]));
+    let root = t.start(true).await;
+    let mut client = ws_client(&root, ROUTE).await;
+    let input = json!({"model":MODEL,"input":"原始请求"});
+    let _ = ws_turn(&mut client, input.clone()).await;
+    let result = ws_turn(&mut client, input).await;
+    assert_eq!(result[0]["response"]["id"], "recovered");
+    let rows = t.wait_logs(2).await;
+    assert_eq!(rows[0]["retryEvents"][0]["reason"], "cache");
+    {
+        let frames = mock.frames.lock();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(
+            frames[1]["prompt_cache_options"]["comparison_response_id"],
+            "baseline"
+        );
+        assert!(frames[2].get("prompt_cache_options").is_none());
+        assert_eq!(frames[2]["input"], "原始请求");
+    }
+    stop(&t.core).await.unwrap();
+}
+
+fn claude_stream() -> String {
+    [
+        json!({"type":"message_start","message":{"id":"msg_1","model":"claude-test","type":"message","role":"assistant","content":[],
+            "usage":{"input_tokens":10,"cache_read_input_tokens":7,"cache_creation_input_tokens":3,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"跨协议回复"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}),
+        json!({"type":"message_stop"})
+    ].into_iter().map(event).collect()
+}
+
+#[tokio::test]
+async fn cross_protocol_real_http_json_sse_and_websocket() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    let gpt = t.main(&url);
+    let claude = t.provider(
+        "claude",
+        CLAUDE,
+        &url,
+        "mock-anthropic",
+        json!({"model":"claude-test"}),
+        true,
+    );
+    t.core.db.set("modelRoutes",&json!([
+        {"enabled":true,"sourceClient":"codex","sourceModel":"to-claude","targetProviderId":claude["id"],"targetModel":"claude-test"},
+        {"enabled":true,"sourceClient":"claude","sourceModel":"to-gpt","targetProviderId":gpt["id"],"targetModel":MODEL}
+    ])).unwrap();
+    let root = t.start(true).await;
+    let claude_body = json!({"model":"to-gpt","system":"规则","max_tokens":128,"messages":[{"role":"user","content":"模拟消息"}]});
+    let estimate = t
+        .core
+        .client
+        .post(format!("{root}/v1/messages/count_tokens"))
+        .json(&claude_body)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(estimate["input_tokens"].as_u64().unwrap() > 0);
+    assert!(mock.seen.lock().is_empty());
+    mock.push(Reply::success("converted"));
+    let reply = t
+        .core
+        .client
+        .post(format!("{root}/v1/messages"))
+        .header("x-claude-code-session-id", "claude-session")
+        .json(&claude_body)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(reply["type"], "message");
+    assert_eq!(reply["content"][0]["text"], "模拟回复");
+    let openai_body =
+        json!({"model":"to-claude","instructions":"系统规则","input":"测试消息","stream":true});
+    mock.push(Reply::sse(claude_stream()));
+    let stream = t
+        .post(&root, openai_body.clone())
+        .header("session_id", "openai-session")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        stream.contains("event: response.output_text.delta")
+            && stream.contains("跨协议回复")
+            && stream.contains("event: response.completed")
+    );
+    mock.push(Reply::sse(claude_stream()));
+    let mut client = ws_client(&root, ROUTE).await;
+    let events = ws_turn(&mut client, openai_body).await;
+    assert_eq!(
+        events.last().unwrap()["type"],
+        "response.completed",
+        "{events:?}"
+    );
+    assert!(events.iter().any(|v| v["delta"] == "跨协议回复"));
+    assert!(mock.upgrades.lock().is_empty());
+    let logs = t.wait_logs(4).await;
+    assert_eq!(logs[1]["translatedFrom"], OPENAI);
+    assert_eq!(logs[1]["inputTokens"], 20);
+    assert_eq!(logs[1]["cachedTokens"], 7);
+    assert_eq!(logs[0]["fallbackReason"], "protocol");
+    {
+        let seen = mock.seen.lock();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].path, "/v1/responses");
+        assert_eq!(seen[0].body["prompt_cache_key"], "claude-session");
+        assert_eq!(seen[0].body["max_output_tokens"], 128);
+        assert_eq!(seen[1].path, "/v1/messages");
+        assert_eq!(seen[1].body["model"], "claude-test");
+        assert_eq!(seen[1].body["metadata"]["user_id"], "openai-session");
+        assert_eq!(
+            seen[1].body["system"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert_eq!(seen[1].headers["x-api-key"], "mock-anthropic");
+    }
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn media_routes_dedicated_images_files_and_native_audio_video_preserved() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    t.core
+        .db
+        .set(
+            "imagePrompt",
+            &json!({"baseUrl":url,"apiKey":"mock-image","defaultModel":"gpt-image-2"}),
+        )
+        .unwrap();
+    let root = t.start(true).await;
+    for path in ["/v1/images/generations", "/v1/images/edits"] {
+        mock.push(Reply::json(200, json!({"data":[{"b64_json":"AAECAw=="}]})));
+        let reply=t.core.client.post(format!("{root}{path}")).header("authorization","Bearer unwanted")
+            .json(&json!({"model":"gpt-image-2","prompt":"模拟图片请求","image":[{"image_url":"data:image/png;base64,AAECAw=="}]})).send().await.unwrap();
+        assert_eq!(reply.status(), 200);
+        assert_eq!(
+            reply.json::<Value>().await.unwrap()["data"][0]["b64_json"],
+            "AAECAw=="
+        );
+    }
+    mock.push(Reply::json(200, json!({"data":[]})));
+    let files = t
+        .core
+        .client
+        .get(format!("{root}/v1/files"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(files.status(), 200);
+    let _ = files.bytes().await.unwrap();
+    mock.push(Reply::raw(
+        200,
+        "application/octet-stream",
+        vec![0, 1, 0, 255, 128],
+    ));
+    let raw = t
+        .core
+        .client
+        .get(format!("{root}/v1/files/file-test/content"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(raw.as_ref(), &[0u8, 1, 0, 255, 128]);
+    let parts = json!([{"type":"input_audio","file_id":"file-audio"},{"type":"input_video_reference","execution":"server","file_id":"file-video"}]);
+    let original = json!({"model":MODEL,"tools":[{"type":"video_read","execution":"server"}],"input":[{"role":"user","content":parts}]});
+    mock.push(Reply::json(400,json!({"error":{"code":"invalid_value","message":"Audio input is not supported by this model."}})));
+    let res = t.post(&root, original.clone()).send().await.unwrap();
+    assert_eq!(res.status(), 400);
+    let _ = res.bytes().await.unwrap();
+    mock.ws(WsReply::Events(vec![complete_event("video-ok")]));
+    let mut client = ws_client(&root, ROUTE).await;
+    let result = ws_turn(&mut client, original).await;
+    assert_eq!(result[0]["response"]["id"], "video-ok");
+    {
+        let seen = mock.seen.lock();
+        assert_eq!(seen.len(), 5);
+        assert_eq!(seen[0].headers["authorization"], "Bearer mock-image");
+        assert_eq!(seen[1].headers["authorization"], "Bearer mock-image");
+        assert_eq!(seen[2].headers["authorization"], format!("Bearer {TOKEN}"));
+        assert_eq!(seen[4].body["input"][0]["content"], parts);
+        assert_eq!(mock.frames.lock()[0]["input"][0]["content"], parts);
+    }
+    let logs = t.wait_logs(6).await;
+    assert!(!logs.to_string().contains("模拟图片请求") && !logs.to_string().contains("file-audio"));
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn native_audio_local_attachment_and_denied_directory() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    let pcm = t.core.home.join("test.pcm");
+    std::fs::write(&pcm, [0u8, 1, 2, 3]).unwrap();
+    let root = t.start(true).await;
+    let request = json!({"model":MODEL,"input":format!("# Files mentioned by the user:\n\n## 附件: {}\n\n## My request:\n分析附件",pcm.display().to_string().replace('\\',"/"))});
+    mock.push(Reply::success("audio"));
+    let res = t.post(&root, request.clone()).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let _ = res.bytes().await.unwrap();
+    assert!(
+        mock.seen.lock()[0]
+            .body
+            .to_string()
+            .contains("data:audio/pcm;base64,AAECAw==")
+    );
+    t.cfg(json!({"mediaAllowedRoots":[t.core.data]}));
+    let res = t
+        .post(&root, request)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(res["error"]["code"], "MEDIA_NOT_AUTHORIZED");
+    assert_eq!(mock.seen.lock().len(), 1);
+    let logs = t.wait_logs(2).await;
+    assert!(!logs.to_string().contains("test.pcm") && !logs.to_string().contains("AAECAw=="));
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn ws_http_fallback_on_non101_preserves_bytes_and_prevents_unsafe_rejection() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    let root = t.start(true).await;
+    mock.push(Reply::json(502,json!({"error":{"code":"bad_gateway","message":format!("模拟 {TOKEN}")},"usage":{"input_tokens":5}})));
+    mock.push(Reply::sse(event(complete_event("valid"))));
+    let mut client = ws_client(&root, ROUTE).await;
+    let input = json!({"model":MODEL,"input":"模拟推理"});
+    let failed = ws_turn(&mut client, input.clone()).await;
+    assert_eq!(failed[0]["status"], 502);
+    assert!(!failed[0].to_string().contains(TOKEN));
+    assert_eq!(mock.seen.lock().len(), 1);
+    let res = ws_turn(&mut client, input).await;
+    assert_eq!(res[0]["response"]["id"], "valid");
+    assert_eq!(mock.upgrades.lock().len(), 1);
+    let rows = t.wait_logs(2).await;
+    assert_eq!(rows[1]["retryBlocked"], "result");
+    assert_eq!(rows[0]["fallbackReason"], "ws_unavailable");
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn real_video_callback_keeps_rounds_scoped_and_hidden() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    let p = t.main(&url);
+    let mut ffmpeg = std::env::var_os("PHUKET_FFMPEG_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .map(|dir| dir.join("vendor/ffmpeg/win-x64"))
+                .find(|dir| dir.is_dir())
+        })
+        .expect("缺少隔离测试所需的 FFmpeg 工具目录");
+    ffmpeg.push(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX));
+    let video = t.core.home.join("原生客户端回调.mp4");
+    let mut command = std::process::Command::new(ffmpeg);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    assert!(
+        command
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=96x64:rate=4:duration=1",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1",
+                "-pix_fmt",
+                "yuv420p"
+            ])
+            .arg(&video)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let request = json!({"model":MODEL,"store":false,"stream":true,
+        "input":format!("# Files mentioned by the user:\n\n## 附件: {}\n\n## My request:\n读取附件",video.display().to_string().replace('\\',"/"))});
+    let mut normalized = request.clone();
+    let scope = crate::media::prepare_scoped(&t.core, &p, &mut normalized, None)
+        .await
+        .unwrap();
+    assert!(!scope.is_empty());
+    let reference = list(&normalized["input"])
+        .iter()
+        .flat_map(|item| list(&item["content"]))
+        .find(|part| part["type"] == "input_video_reference")
+        .unwrap();
+    let id = s(reference, "video_id");
+    assert!(!id.is_empty());
+    let call =
+        json!({"type":"video_metadata_call","execution":"client","video_id":id,"call_id":"tool-1"});
+    let done = json!({"type":"response.output_item.done","item":call});
+    let intermediate = json!({"type":"response.completed","response":{"id":"hidden","output":[],"status":"completed"}});
+    let final_event = complete_event("visible");
+    let root = t.start(true).await;
+    mock.push(Reply::sse(
+        event(done.clone()) + &event(intermediate.clone()),
+    ));
+    mock.push(Reply::sse(event(final_event.clone())));
+    let response = t
+        .post(&root, request.clone())
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(response, event(final_event));
+    {
+        let seen = mock.seen.lock();
+        assert_eq!(seen.len(), 2);
+        let tool = list(&seen[1].body["input"]).last().unwrap();
+        assert_eq!(tool["type"], "video_metadata_call_output");
+        assert_eq!(tool["output"]["width"], 96);
+        assert_eq!(tool["output"]["height"], 64);
+    }
+    mock.ws(WsReply::Events(vec![done.clone(), intermediate.clone()]));
+    mock.ws(WsReply::Events(vec![complete_event("final-ws")]));
+    mock.ws(WsReply::Events(vec![done.clone(), intermediate.clone()]));
+    mock.ws(WsReply::Events(vec![complete_event("continuation-ws")]));
+    let mut client = ws_client(&root, ROUTE).await;
+    let events = ws_turn(&mut client, request.clone()).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["response"]["id"], "final-ws", "{events:?}");
+    let next = ws_turn(
+        &mut client,
+        json!({"model":MODEL,"previous_response_id":"final-ws","input":"继续"}),
+    )
+    .await;
+    assert_eq!(next[0]["response"]["id"], "continuation-ws");
+    {
+        let frames = mock.frames.lock();
+        assert_eq!(frames.len(), 4);
+        assert_eq!(
+            list(&frames[1]["input"]).last().unwrap()["output"]["width"],
+            96
+        );
+        assert_eq!(frames[3]["previous_response_id"], "hidden");
+        assert_eq!(frames[3]["input"][0]["output"]["height"], 64);
+    }
+    mock.push(Reply::sse(event(done) + &event(intermediate)));
+    mock.push(Reply::json(
+        502,
+        json!({"error":{"message":"回调之后上游拒绝"}}),
+    ));
+    let res = t.post(&root, request).send().await.unwrap();
+    assert_eq!(res.status(), 502);
+    let _ = res.bytes().await.unwrap();
+    assert_eq!(mock.seen.lock().len(), 4);
+    let rows = t.wait_logs(4).await;
+    assert_eq!(rows[0]["attempts"], 2);
+    assert_eq!(rows[0]["retryBlocked"], "result");
+    assert!(!rows.to_string().contains("原生客户端回调") && !rows.to_string().contains(id));
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn large_payload_and_stream_terminal_are_bounded_and_preserved() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    let root = t.start(true).await;
+    let text = "原始大请求".repeat(70000);
+    let prompt = json!({"input":text,"model":MODEL});
+    let final_frame = event(
+        json!({"type":"response.completed","response":{"id":"ok","output_text":"文本".repeat(80000)}}),
+    );
+    mock.push(Reply::sse(final_frame.clone()));
+    let res = t.post(&root, prompt.clone()).send().await.unwrap();
+    assert_eq!(res.text().await.unwrap(), final_frame);
+    assert_eq!(mock.seen.lock()[0].body["input"], text);
+    let logs = t.wait_logs(1).await;
+    assert_eq!(logs[0]["outcome"], "completed");
+    assert!(logs[0]["inputTokens"].is_null());
+    mock.ws(WsReply::Events(vec![complete_event("large-ok")]));
+    let mut client = ws_client(&root, ROUTE).await;
+    let replies = ws_turn(&mut client, prompt).await;
+    assert_eq!(replies.last().unwrap()["response"]["id"], "large-ok");
+    assert_eq!(mock.frames.lock()[0]["input"], text);
+    stop(&t.core).await.unwrap();
+}
+#[tokio::test]
+async fn translated_stream_incomplete_returns_failure_and_correct_log() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    let claude = t.provider(
+        "claude",
+        CLAUDE,
+        &url,
+        "mock-claude",
+        json!({"model":"claude-test"}),
+        true,
+    );
+    t.core.db.set("modelRoutes",&json!([{"enabled":true,"sourceClient":"codex","sourceModel":"needs-claude","targetProviderId":claude["id"],"targetModel":"claude-test"}])).unwrap();
+    let root = t.start(false).await;
+    let stream = event(
+        json!({"type":"message_start","message":{"id":"msg","type":"message","usage":{"input_tokens":1}}}),
+    );
+    mock.push(Reply::sse(stream));
+    let res = t
+        .post(
+            &root,
+            json!({"model":"needs-claude","input":"模拟","stream":true}),
+        )
+        .send()
+        .await
+        .unwrap();
+    let body = res.text().await.unwrap();
+    assert!(body.contains("response.failed"));
+    let rows = t.wait_logs(1).await;
+    assert_eq!(rows[0]["outcome"], "truncated");
+    assert_eq!(rows[0]["statusCode"], 502);
+    assert_eq!(mock.seen.lock().len(), 1);
+    stop(&t.core).await.unwrap();
+}
+#[tokio::test]
+async fn http_models_native_and_harness_real_wire() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    t.provider(
+        DSH,
+        GOOGLE,
+        &url,
+        "mock-dsh",
+        json!({"model":"gemini-test"}),
+        true,
+    );
+    let root = t.start(false).await;
+    mock.push(Reply::json(
+        200,
+        json!({"data":[{"id":"server-model","owned_by":"upstream"}]}),
+    ));
+    let models = t
+        .core
+        .client
+        .get(format!("{root}/v1/models?api_key=bad&after=foo"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(models["first_id"], "server-model");
+    assert_eq!(models["data"][0]["owned_by"], "upstream");
+    assert!(list(&models["data"]).iter().any(|m| m["id"] == MODEL));
+    mock.push(Reply::json(
+        200,
+        json!({"models":[{"name":"models/official"}]}),
+    ));
+    let models = t
+        .core
+        .client
+        .get(format!("{root}/deepseek-harness/v1/models?key=drop"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(models["data"][0]["id"], "official");
+    mock.push(Reply::sse(event(json!({"candidates":[{"content":{"parts":[{"text":"内容"}]}}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}))));
+    let path = "/deepseek-harness/v1beta/models/gemini-test:streamGenerateContent?key=skip&alt=sse";
+    let res = t
+        .core
+        .client
+        .post(format!("{root}{path}"))
+        .json(&json!({"contents":[]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let _ = res.bytes().await.unwrap();
+    {
+        let seen = mock.seen.lock();
+        assert_eq!(seen[0].path, "/v1/models?after=foo");
+        assert_eq!(seen[1].path, "/v1beta/models");
+        assert_eq!(
+            seen[2].path,
+            "/v1beta/models/gemini-test:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(seen[2].headers["x-goog-api-key"], "mock-dsh");
+        assert_eq!(seen[2].body, json!({"contents":[]}));
+    }
+    let rows = t.wait_logs(3).await;
+    assert_eq!(rows[0]["appType"], DSH);
+    assert_eq!(rows[0]["inputTokens"], 5);
+    stop(&t.core).await.unwrap();
+}

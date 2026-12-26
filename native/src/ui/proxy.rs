@@ -1,0 +1,1066 @@
+use super::*;
+
+pub(super) struct State {
+    pub auto_logs: bool,
+    draft: Option<Value>,
+    roots: String,
+    fast: Option<Value>,
+    search: String,
+    log_filter: usize,
+    log_page: usize,
+    map_from: String,
+    map_to: String,
+    show_fast_map: bool,
+    bind_group: Option<bool>,
+    bind_key: String,
+    bind_secret: String,
+}
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            auto_logs: true,
+            draft: None,
+            roots: String::new(),
+            fast: None,
+            search: String::new(),
+            log_filter: 0,
+            log_page: 0,
+            map_from: String::new(),
+            map_to: String::new(),
+            show_fast_map: false,
+            bind_group: None,
+            bind_key: String::new(),
+            bind_secret: String::new(),
+        }
+    }
+}
+impl State {
+    pub(super) fn clear_sensitive(&mut self) {
+        self.bind_secret = String::new();
+        self.bind_key.clear();
+        self.bind_group = None;
+    }
+}
+const PROXY_REFRESH: &[&str] = &["overview", "status", "providers", "accounts", "network"];
+const FAST_REFRESH: &[&str] = &["fast", "overview", "providers", "status", "settings"];
+const SETTINGS: &str = "/api/proxy/settings";
+const STATUS: &str = "/api/proxy/status";
+
+impl Studio {
+    pub(super) fn toggle_proxy(&mut self) {
+        if self.data("status")["running"] == true {
+            self.confirm(
+                "停止本地代理",
+                "已接管的客户端将暂时无法连接，未完成的请求会中断。",
+                "切换代理",
+                "POST",
+                "/api/proxy/stop",
+                json!({}),
+                "本地代理已停止。",
+                PROXY_REFRESH,
+            );
+        } else {
+            self.action(
+                "切换代理",
+                "POST",
+                "/api/proxy/start",
+                json!({}),
+                "本地代理已启动。",
+                PROXY_REFRESH,
+            );
+        }
+    }
+    pub(super) fn change_speed(&mut self, mode: &str) {
+        let mut cfg = (*self.data("fast")).clone();
+        if !cfg.is_object() {
+            self.warn("速度偏好尚未加载。");
+            return;
+        }
+        if mode == "ultrafast"
+            && !cfg["ultraFastProviderId"].is_string()
+            && !arr(&self.data("providers"))
+                .iter()
+                .any(|p| p["phuketGroupId"] == 153 || p["phuketGroupId"] == 154)
+        {
+            self.warn("请先在极速模式中绑定 UltraFast 专属通道。");
+            self.go_tab(Page::Proxy, 1);
+            return;
+        }
+        cfg["speedMode"] = json!(mode);
+        self.save_fast(cfg);
+    }
+    fn should_sync_speed(&self) -> bool {
+        let status = self.data("status");
+        let overview = self.data("overview");
+        let providers = self.data("providers");
+        sync_speed(&status, &overview, &providers)
+    }
+    fn save_fast(&mut self, cfg: Value) {
+        let apply = self.should_sync_speed();
+        self.save_fast_choice(cfg, apply);
+    }
+    fn save_fast_choice(&mut self, cfg: Value, apply: bool) {
+        let payload = json!({"config":cfg,"applyToCodex":apply});
+        if apply && self.data("settings")["backupBeforeSwitch"] != true {
+            self.confirm(
+                "同步到 Codex？",
+                "切换前备份已关闭。同步将直接修改当前 Codex 的模型和服务配置。",
+                "保存加速",
+                "PUT",
+                "/api/fast-mode",
+                payload,
+                "已保存并同步 Codex 配置。",
+                FAST_REFRESH,
+            );
+        } else {
+            self.action(
+                "保存加速",
+                "PUT",
+                "/api/fast-mode",
+                payload,
+                if apply {
+                    "已保存并同步 Codex 配置。"
+                } else {
+                    "已保存速度偏好，未修改 Codex 配置。"
+                },
+                FAST_REFRESH,
+            )
+        }
+    }
+    pub(super) fn copy_report(&mut self) {
+        self.request("复制报告", "GET", "/api/desktop/report", json!({}));
+    }
+}
+pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
+    if app.tab > 5 {
+        app.tab = 0;
+    }
+    let mut tab = match app.tab {
+        1 => 1,
+        2 => 2,
+        5 => 3,
+        _ => 0,
+    };
+    if tabs(
+        ui,
+        &mut tab,
+        &["代理与接管", "极速模式", "跨协议路由", "请求日志"],
+    ) {
+        app.proxy.clear_sensitive();
+        app.tab = [0, 1, 2, 5][tab];
+        if app.tab == 5 && !app.launch.demo {
+            app.invalidate("logs")
+        }
+    }
+    if let Some(Ok(_)) = app.take_result("保存代理") {
+        app.proxy.draft = None;
+        app.proxy.roots.clear();
+    }
+    if let Some(Ok(_)) = app.take_result("保存加速") {
+        app.proxy.fast = None;
+    }
+    if let Some(Ok(_)) = app.take_result("专属绑定") {
+        app.proxy.fast = None;
+        app.proxy.clear_sensitive();
+    }
+    match app.tab {
+        0 => overview(app, ui),
+        1 => fast(app, ui),
+        2 => routes::show(app, ui),
+        3 => network::show(app, ui),
+        4 => routes::cache(app, ui),
+        _ => logs(app, ui),
+    }
+}
+fn overview(app: &mut Studio, ui: &mut Ui) {
+    let p = palette(ui);
+    app.load("status", STATUS);
+    let state = app.data("status");
+    let saved = &state["settings"];
+    if !saved.is_object() {
+        app.feedback(ui, "status");
+        return;
+    }
+    let running = state["running"] == true;
+    let base = format!("http://127.0.0.1:{}", display(&saved["port"]));
+    let taken = state["takeover"]
+        .as_object()
+        .map(|o| o.values().filter(|v| **v == true).count())
+        .unwrap_or_default();
+    let mut draft = app.proxy.draft.take().unwrap_or_else(|| saved.clone());
+    if draft == *saved {
+        app.proxy.roots = arr(&draft["mediaAllowedRoots"])
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    let mut cancel = false;
+    let mut save = false;
+    card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let c = if running { p.good } else { p.muted };
+            let (badge, _) = ui.allocate_exact_size(vec2(63., 22.), Sense::hover());
+            ui.painter().rect(
+                badge,
+                11.,
+                p.faint,
+                Stroke::new(1_f32, p.border),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().circle_filled(
+                badge.left_center() + vec2(12., 0.),
+                3.,
+                if running { p.live() } else { p.idle() },
+            );
+            ui.painter().text(
+                badge.left_center() + vec2(20., 0.),
+                Align2::LEFT_CENTER,
+                if running { "运行中" } else { "已停止" },
+                heading(11.8),
+                c,
+            );
+            let b = Button::new(RichText::new(&base).monospace().size(12.))
+                .stroke(Stroke::NONE)
+                .fill(p.faint);
+            if ui
+                .add(b)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("复制兼容地址（含 /v1）")
+                .clicked()
+            {
+                ui.ctx().copy_text(format!("{base}/v1"));
+                app.notice("已复制 OpenAI 兼容地址（含 /v1）。");
+            }
+            right(ui, |ui| {
+                let pressed = ui
+                    .add_enabled_ui(!app.busy("切换代理"), |ui| {
+                        if running {
+                            button(ui, "停止")
+                        } else {
+                            primary(ui, "▷  启动")
+                        }
+                    })
+                    .inner;
+                if pressed.clicked() {
+                    app.toggle_proxy();
+                }
+            });
+        });
+        if !s(&state, "lastError").is_empty() {
+            ui.colored_label(p.bad, s(&state, "lastError"));
+        }
+        ui.add_space(5.);
+        ui.columns(3, |cols| {
+            for (i, (key, value)) in [
+                ("接管客户端", taken.to_string()),
+                ("请求数", display(&state["requestCount"])),
+                ("启动时间", time_label(s(&state, "startedAt"))),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let col = &mut cols[i];
+                col.spacing_mut().item_spacing.y = 5.;
+                hint(col, key);
+                col.label(RichText::new(value).font(heading(14.)));
+            }
+        });
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().interact_size.y = 27.;
+            for (k, text, min, max) in [
+                ("port", "端口", 1, 65535),
+                ("requestTimeoutMs", "空闲超时 (ms)", 1, 1_800_000),
+                ("autoRetryCount", "报错自动重试", 0, 5),
+            ] {
+                ui.label(RichText::new(text).size(12.).color(p.secondary()));
+                let mut num = draft[k].as_i64().unwrap_or_default();
+                if ui
+                    .add_enabled_ui(k != "port" || taken == 0, |ui| {
+                        ui.add_sized([78., 27.], egui::DragValue::new(&mut num).range(min..=max))
+                    })
+                    .inner
+                    .on_disabled_hover_text("先关闭客户端接管再修改代理端口")
+                    .changed()
+                {
+                    draft[k] = json!(num);
+                }
+            }
+            for (key, title) in [("failoverEnabled", "故障转移"), ("logRequests", "记录请求")]
+            {
+                let mut flag = draft[key] == true;
+                if ui
+                    .checkbox(&mut flag, RichText::new(title).size(12.))
+                    .changed()
+                {
+                    draft[key] = flag.into();
+                }
+            }
+        });
+        let n = arr(&draft["mediaAllowedRoots"]).len();
+        let source = if draft["mediaBridgeEnabled"] == false {
+            "已关闭".to_owned()
+        } else if n > 0 {
+            format!("仅限 {n} 个目录")
+        } else {
+            "所有本地目录".to_owned()
+        };
+        egui::CollapsingHeader::new(RichText::new(format!("本地音视频 · {source}")).color(p.secondary()).size(12.)).id_salt("授权目录").show(ui,|ui|{
+            let mut enabled=draft["mediaBridgeEnabled"]!=false;
+            if ui.checkbox(&mut enabled,"自动读取本轮用户附加的音视频或提到的完整本地路径").changed(){draft["mediaBridgeEnabled"]=enabled.into();}
+            if !enabled{return}
+            let mut mode=s(&draft,"videoBridgeMode").to_owned();
+            hint(ui,"仅 Astra 按 OpenAI 原生协议发送音频和完整视频（含音轨）。原视频会上传到该分组的文件接口。");
+            ui.horizontal_wrapped(|ui|{
+                ui.label("其他分组视频");
+                for (value,label) in [("client","本地按需读取"),("server","上传原文件")]{if ui.radio_value(&mut mode,value.to_owned(),label).changed(){draft["videoBridgeMode"]=json!(mode);}}
+            });
+            ui.label("仅允许以下目录（可选）");
+            if ui.add(TextEdit::multiline(&mut app.proxy.roots).desired_width(f32::INFINITY).desired_rows(2).hint_text("每行一个文件夹的绝对路径，留空允许所有本地目录。")).changed(){
+                let list=app.proxy.roots.lines().map(str::trim).filter(|x|!x.is_empty()).collect::<Vec<_>>();
+                draft["mediaAllowedRoots"]=json!(list)
+            }
+            if n>0&&button(ui,"清除目录限制").clicked(){app.proxy.roots.clear();draft["mediaAllowedRoots"]=json!([]);}
+        });
+        ui.horizontal(|ui| {
+            right(ui, |ui| {
+                save = ui
+                    .add_enabled_ui(*saved != draft && !app.busy("保存代理"), |ui| {
+                        button(ui, "保存")
+                    })
+                    .inner
+                    .clicked();
+                if *saved != draft {
+                    cancel = button(ui, "撤销修改").clicked();
+                }
+            })
+        });
+    });
+    if cancel {
+        app.proxy.roots.clear();
+    } else if draft != *saved {
+        if save {
+            if draft["videoBridgeMode"] == "server" && saved["videoBridgeMode"] != "server" {
+                app.confirm(
+                    "改为上传完整视频？",
+                    "这会将后续附加的视频原文件和音轨上传到所选供应商。",
+                    "保存代理",
+                    "PUT",
+                    SETTINGS,
+                    draft.clone(),
+                    "已保存代理设置。",
+                    &["status"],
+                );
+            } else {
+                app.action(
+                    "保存代理",
+                    "PUT",
+                    SETTINGS,
+                    draft.clone(),
+                    "已保存代理设置。",
+                    &["status"],
+                );
+            }
+        }
+        app.proxy.draft = Some(draft);
+    }
+    for name in ["保存代理", "切换代理"] {
+        if app.error(name).is_some() {
+            app.feedback(ui, name);
+        }
+    }
+    ui.add_space(7.);
+    network::compact(app, ui);
+    ui.add_space(6.);
+    let providers = app.data("providers");
+    let live = app.data("overview");
+    section(ui, "客户端接管");
+    hint(
+        ui,
+        "开启后将客户端指向本机代理。原配置自动备份，关闭接管可恢复直连。",
+    );
+    card(ui, |ui| {
+        for (index, app_id) in [
+            "codex",
+            "claude",
+            "gemini",
+            "antigravity",
+            "deepseek-harness",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index > 0 {
+                ui.separator();
+            }
+            let mut enabled = state["takeover"][app_id] == true;
+            let current = arr(&providers)
+                .iter()
+                .find(|v| v["appType"] == app_id && v["isCurrent"] == true);
+            let official = app_id == "codex"
+                && arr(&live["liveCliStates"])
+                    .iter()
+                    .any(|v| v["codexOfficial"] == true);
+            let name = app_name(app_id);
+            ui.push_id(app_id, |ui| {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(159., 33.),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.strong(name);
+                        },
+                    );
+                    if official {
+                        chip(ui, "官方订阅", p.accent);
+                    } else if let Some(current) = current {
+                        hint(ui, &short(s(current, "name"), 25));
+                    } else {
+                        hint(ui, "未启用供应商");
+                    }
+                    right(ui, |ui| {
+                        if current.is_none() && !enabled {
+                            if button(ui, "添加配置").clicked() {
+                                app.client = app_id.to_owned();
+                                app.goto(Page::Providers);
+                            }
+                        } else if ui
+                            .add_enabled_ui(!app.busy("调整接管"), |ui| {
+                                toggle(ui, &mut enabled, "")
+                            })
+                            .inner
+                        {
+                            let action = if enabled { "接管" } else { "解除接管" };
+                            app.confirm(
+                                &format!("{action} {name}"),
+                                if enabled {
+                                    "将启动本地代理并改写客户端配置。请在切换后重启客户端。"
+                                } else {
+                                    "将恢复客户端的直连配置。请确认没有正在运行的任务。"
+                                },
+                                "调整接管",
+                                "POST",
+                                "/api/proxy/takeover",
+                                json!({"appType":app_id,"enable":enabled}),
+                                "已更新接管状态。",
+                                PROXY_REFRESH,
+                            )
+                        }
+                    });
+                })
+            });
+        }
+    });
+    app.feedback(ui, "调整接管");
+}
+fn sync_speed(status: &Value, overview: &Value, providers: &Value) -> bool {
+    status["takeover"]["codex"] == true
+        && arr(providers)
+            .iter()
+            .any(|p| p["appType"] == "codex" && p["isCurrent"] == true)
+        && arr(&overview["liveCliStates"])
+            .iter()
+            .any(|s| s["appType"] == "codex" && s["codexOfficial"] != true)
+}
+fn fast(app: &mut Studio, ui: &mut Ui) {
+    let data = app.data("fast");
+    if !data.is_object() {
+        app.feedback(ui, "fast");
+        return;
+    }
+    let mut cfg = app.proxy.fast.take().unwrap_or_else(|| (*data).clone());
+    let p = palette(ui);
+    let all = app.data("providers");
+    let compatible = arr(&all)
+        .iter()
+        .filter(|v| {
+            v["protocol"] == "openai-responses" && matches!(s(v, "appType"), "codex" | "gpt-native")
+        })
+        .collect::<Vec<_>>();
+    let auto_sync = app.should_sync_speed();
+    let official = arr(&app.data("overview")["liveCliStates"])
+        .iter()
+        .any(|s| s["codexOfficial"] == true);
+    let current = compatible
+        .iter()
+        .any(|v| v["appType"] == "codex" && v["isCurrent"] == true);
+    let syncable = current && !official && app.data("overview")["liveCliStates"].is_array();
+    section(ui, "Codex 速度");
+    card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (mode, label) in [
+                ("standard", "标准速度"),
+                ("fast", "Fast"),
+                ("ultrafast", "UltraFast"),
+            ] {
+                if ui
+                    .selectable_label(cfg["speedMode"] == mode, RichText::new(label).size(15.))
+                    .clicked()
+                {
+                    cfg["speedMode"] = json!(mode)
+                }
+            }
+            right(ui, |ui| {
+                if primary(
+                    ui,
+                    if auto_sync {
+                        "保存并同步"
+                    } else {
+                        "保存偏好"
+                    },
+                )
+                .clicked()
+                {
+                    app.save_fast(cfg.clone())
+                }
+                if !auto_sync && syncable && button(ui, "同步到 Codex").clicked() {
+                    app.save_fast_choice(cfg.clone(), true);
+                }
+                if *data != cfg && button(ui, "还原").clicked() {
+                    cfg = (*data).clone();
+                }
+            });
+        });
+        if official {
+            hint(ui, "当前使用 Codex 官方订阅。保存偏好不会改写官方配置。");
+        } else if !auto_sync {
+            hint(
+                ui,
+                "未接管 Codex，保存只会更新本地偏好。需要写入客户端时请点「同步到 Codex」。",
+            );
+        }
+        hint(
+            ui,
+            "Fast 发送 priority 档位；UltraFast 走独立通道。最终档位以返回的服务层级或账单为准。",
+        );
+        for (key, label) in [
+            ("respectClientServiceTier", "优先遵循客户端速度档位"),
+            ("catalogSpeedVariants", "在 Codex 目录提供速度变体"),
+        ] {
+            let mut flag = cfg[key] == true;
+            if toggle(ui, &mut flag, label) {
+                cfg[key] = flag.into();
+            }
+        }
+    });
+    app.feedback(ui, "保存加速");
+    section(ui, "专属通道");
+    card(ui, |ui| {
+        let mut astra = cfg["routeAstraToOnlyAstra"] == true;
+        if toggle(ui, &mut astra, "Astra 模型优先使用仅 Astra 分组") {
+            cfg["routeAstraToOnlyAstra"] = astra.into();
+        }
+        let mut choices = vec![("".to_owned(), "按分组自动识别".into())];
+        choices.extend(compatible.iter().map(|v| {
+            (
+                s(v, "id").into(),
+                format!("{}  ·  {}", s(v, "name"), app_name(s(v, "appType"))),
+            )
+        }));
+        for (idx, (key, name)) in [
+            ("astraOnlyProviderId", "仅 Astra"),
+            ("ultraFastProviderId", "UltraFast"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.allocate_ui(vec2(95., 32.), |ui| {
+                    ui.label(*name);
+                });
+                let mut selected = s(&cfg, key).to_owned();
+                if select(ui, ("专属", idx), &mut selected, &choices, "自动识别") {
+                    cfg[*key] = if selected.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(selected)
+                    };
+                }
+                if ui
+                    .add_enabled_ui(!official, |ui| button(ui, "一键配置"))
+                    .inner
+                    .on_disabled_hover_text("请先从官方订阅切换到 Codex 供应商。")
+                    .clicked()
+                {
+                    app.proxy.clear_sensitive();
+                    app.proxy.bind_group = Some(idx == 0)
+                }
+            });
+        }
+        hint(
+            ui,
+            "需要切换专属分组时直接绑定已保存的 Responses 供应商，一键配置可复用本机配置或同组网站密钥。",
+        );
+        if let Some(astra) = app.proxy.bind_group {
+            let group = if astra { 155 } else { 153 };
+            let label = if astra { "仅 Astra" } else { "UltraFast" };
+            ui.separator();
+            ui.strong(format!("配置 {label} · 分组 {group}"));
+            let mut opts = vec![
+                ("".into(), "优先复用现有密钥".into()),
+                ("manual".into(), "手动填写".into()),
+            ];
+            if app.data("auth")["authenticated"] == true {
+                app.load_with("keys", "/api/phuket/keys", json!({"page":1,"pageSize":50}));
+                for v in arr(&app.data("keys")["items"])
+                    .iter()
+                    .filter(|v| v["group_id"] == group && v["status"] == "active")
+                {
+                    opts.push((display(&v["id"]), s(v, "name").into()));
+                }
+                opts.push(("new".into(), "新建分组密钥".into()));
+            }
+            select(ui, "专属密钥", &mut app.proxy.bind_key, &opts, "密钥来源");
+            if app.proxy.bind_key == "manual" {
+                secret(ui, &mut app.proxy.bind_secret, "仅输入该分组的密钥");
+            }
+            ui.horizontal_wrapped(|ui| {
+                if primary(ui, "确认配置").clicked() {
+                    let mut params = if app.proxy.bind_key.is_empty() {
+                        json!({})
+                    } else {
+                        json!({"groupId":group})
+                    };
+                    let route = if astra {
+                        params["enableProxyTakeover"] = json!(true);
+                        "/api/fast-mode/setup-astra-only"
+                    } else {
+                        params["enableCodexMenu"] = json!(true);
+                        params["applyToCodex"] = json!(true);
+                        "/api/fast-mode/setup-ultrafast"
+                    };
+                    let create = app.proxy.bind_key == "new";
+                    if create {
+                        params["autoCreatePhuketKey"] = json!(true)
+                    }
+                    if app.proxy.bind_key == "manual" {
+                        params["apiKey"] = json!(std::mem::take(&mut app.proxy.bind_secret))
+                    }
+                    if let Ok(key) = app.proxy.bind_key.parse::<i64>() {
+                        params["phuketKeyId"] = json!(key)
+                    }
+                    app.confirm(
+                        &format!("配置 {label}"),
+                        if create {
+                            "将创建新的分组密钥并同步本地代理接管。"
+                        } else {
+                            "会绑定对应通道并同步 Codex 代理配置。"
+                        },
+                        "专属绑定",
+                        "POST",
+                        route,
+                        params,
+                        "专属通道已配置。",
+                        FAST_REFRESH,
+                    );
+                }
+                if button(ui, "取消").clicked() {
+                    app.proxy.clear_sensitive();
+                }
+            });
+            app.feedback(ui, "专属绑定");
+        }
+    });
+    section(ui, "Fast 模型映射");
+    card(ui, |ui| {
+        let strategies = [
+            ("tier_only", "仅档位（推荐）"),
+            ("fast_suffix", "映射为 Fast 模型"),
+            ("hybrid", "混合模式 · 拒绝时回退"),
+        ]
+        .map(|(v, t)| (v.into(), t.into()));
+        let mut strategy = s(&cfg, "strategy").to_owned();
+        if select(ui, "速度策略", &mut strategy, &strategies, "选择策略") {
+            cfg["strategy"] = json!(strategy);
+        }
+        let mut list = compatible
+            .iter()
+            .flat_map(|v| crate::api::model_names(v))
+            .collect::<Vec<_>>();
+        list.sort();
+        list.dedup();
+        let items = list
+            .iter()
+            .map(|v| (v.clone(), v.clone()))
+            .collect::<Vec<_>>();
+        let mut removed = None;
+        let mut add = None;
+        ui.horizontal_wrapped(|ui| {
+            if button(ui, "自动匹配全部").clicked() {
+                for name in &list {
+                    if let Some(base) = name.strip_suffix("-fast").filter(|v| !v.ends_with('-')) {
+                        cfg["fastModelMap"][base] = json!(name);
+                    }
+                }
+                app.proxy.show_fast_map = true;
+            }
+            let size = cfg["fastModelMap"].as_object().map_or(0, |obj| obj.len());
+            if button(
+                ui,
+                format!(
+                    "{} {size} 条映射",
+                    if app.proxy.show_fast_map {
+                        "收起"
+                    } else {
+                        "展开"
+                    }
+                ),
+            )
+            .clicked()
+            {
+                app.proxy.show_fast_map = !app.proxy.show_fast_map;
+            }
+        });
+        if app.proxy.show_fast_map {
+            if let Some(mapping) = cfg["fastModelMap"].as_object() {
+                for (name, target) in mapping {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("{name}  →  {}", display(target)));
+                        if ui.link("移除").clicked() {
+                            removed = Some(name.to_owned())
+                        }
+                    });
+                }
+            }
+            if let Some(name) = removed
+                && let Some(obj) = cfg["fastModelMap"].as_object_mut()
+            {
+                obj.remove(&name);
+            }
+            ui.horizontal_wrapped(|ui| {
+                select(ui, "原模型", &mut app.proxy.map_from, &items, "原模型");
+                select(ui, "目标模型", &mut app.proxy.map_to, &items, "目标模型");
+                if button(ui, "添加").clicked()
+                    && !app.proxy.map_from.is_empty()
+                    && !app.proxy.map_to.is_empty()
+                {
+                    add = Some((app.proxy.map_from.clone(), app.proxy.map_to.clone()))
+                }
+            });
+            if let Some((key, name)) = add {
+                cfg["fastModelMap"][key] = json!(name);
+            }
+        }
+        if cfg != *data {
+            ui.colored_label(p.warn, "有未保存的修改。请点击上方「保存并应用」。");
+        }
+    });
+    if cfg != *data {
+        app.proxy.fast = Some(cfg)
+    }
+}
+
+pub(super) fn tier(t: &str) -> &'static str {
+    match t {
+        "default" | "standard" => "标准",
+        "fast" | "priority" => "Fast",
+        "ultrafast" => "UltraFast",
+        "auto" => "自动",
+        "flex" => "Flex",
+        "unspecified" => "未指定",
+        _ => "未知",
+    }
+}
+pub(super) fn elapsed(v: &Value) -> String {
+    match v.as_f64() {
+        Some(ms) if ms >= 1000. => format!("{:.2} s", ms / 1000.),
+        Some(ms) => format!("{ms:.0} ms"),
+        None => "—".into(),
+    }
+}
+pub(super) fn pct(v: &Value) -> String {
+    v.as_f64()
+        .map(|f| format!("{f:.1}%"))
+        .unwrap_or_else(|| "—".into())
+}
+pub(super) fn status(row: &Value) -> (&'static str, bool) {
+    match s(row, "outcome") {
+        "not_sent" => ("旧版未发送", false),
+        "incomplete" => ("未完成", false),
+        "truncated" => ("流中断", false),
+        "cancelled" => ("已取消", false),
+        "failed" => ("失败", false),
+        _ if row["statusCode"] == 499 => ("已取消", false),
+        _ if row["statusCode"]
+            .as_u64()
+            .is_some_and(|c| (200..300).contains(&c))
+            && s(row, "error").is_empty() =>
+        {
+            ("完成", true)
+        }
+        _ => ("失败", false),
+    }
+}
+fn transport(val: &str) -> &'static str {
+    match val {
+        "websocket" => "WS",
+        "http" => "HTTP",
+        _ => "未知",
+    }
+}
+pub(super) fn log_item(ui: &mut Ui, row: &Value) {
+    let p = palette(ui);
+    let (label, ok) = status(row);
+    let code = display(&row["statusCode"]);
+    let color = if ok {
+        p.good
+    } else if matches!(label, "已取消" | "旧版未发送") {
+        p.warn
+    } else {
+        p.bad
+    };
+    let route = format!(
+        "{} → {}",
+        transport(s(row, "transport")),
+        if row["attempts"] == 0 {
+            "未发送"
+        } else {
+            transport(s(row, "upstreamTransport"))
+        }
+    );
+    ui.horizontal_wrapped(|ui| {
+        let t = time_label(s(row, "createdAt"));
+        ui.label(RichText::new(t).size(12.).monospace().color(p.muted));
+        ui.strong(app_name(s(row, "appType")));
+        let (requested, actual) = (s(row, "model"), s(row, "effectiveModel"));
+        let model = if !requested.is_empty() && !actual.is_empty() && requested != actual {
+            format!("{} → {}", short(requested, 24), short(actual, 24))
+        } else {
+            short(if actual.is_empty() { requested } else { actual }, 38)
+        };
+        ui.label(model);
+        chip(ui, &format!("{code} · {label}"), color);
+        right(ui, |ui| {
+            ui.strong(elapsed(&row["latencyMs"]));
+            if row["cacheHitRatePct"].is_number() {
+                chip(
+                    ui,
+                    &format!("缓存 {}", pct(&row["cacheHitRatePct"])),
+                    p.accent,
+                );
+            }
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        let name = if s(row, "phuketGroupName").is_empty() {
+            s(row, "providerName")
+        } else {
+            s(row, "phuketGroupName")
+        };
+        hint(ui, &short(name, 30));
+        ui.separator();
+        hint(ui, &route);
+        ui.separator();
+        hint(
+            ui,
+            &format!(
+                "客户端 {}  /  发出 {}  /  上游 {}",
+                tier(s(row, "clientServiceTier")),
+                tier(s(row, "serviceTier")),
+                tier(s(row, "actualServiceTier"))
+            ),
+        );
+        if row["attempts"].is_number() {
+            hint(ui, &format!("发送 {} 次", display(&row["attempts"])));
+        }
+        if row["firstTokenMs"].is_number() {
+            hint(ui, &format!("首字 {}", elapsed(&row["firstTokenMs"])));
+        }
+    });
+    if let Some(e) = row["error"].as_str().filter(|t| !t.is_empty()) {
+        ui.colored_label(p.bad, short(e, 195));
+    }
+    ui.collapsing("用量与转发详情", |ui| {
+        ui.label(format!(
+            "请求模型  {}　实际模型  {}",
+            display(&row["model"]),
+            display(&row["effectiveModel"])
+        ));
+        ui.label(format!(
+            "输入 {}　缓存读取 {}　输出 {}　总计 {} 词元",
+            display(&row["inputTokens"]),
+            display(&row["cachedTokens"]),
+            display(&row["outputTokens"]),
+            display(&row["totalTokens"])
+        ));
+        if !s(row, "conversationTag").is_empty() {
+            hint(
+                ui,
+                &format!("会话  {}", short(s(row, "conversationTag"), 16)),
+            )
+        }
+        if row["retryAfterMs"].is_number() {
+            hint(
+                ui,
+                &format!("上游建议等待 {}", elapsed(&row["retryAfterMs"])),
+            );
+        }
+        if let Some(reason) = row["retryBlocked"].as_str() {
+            ui.label(if reason == "result" {
+                "已产生输出、用量或调用，不自动重放。"
+            } else {
+                "执行结果不明确，不自动重放。"
+            });
+        }
+        let native = &row["nativeCache"];
+        if native.is_object() {
+            let reason = &native["result"];
+            ui.label(format!(
+                "缓存连续性 {} · 诊断 {} · 断点 {} · 结果 {}",
+                display(&native["continuity"]),
+                display(&native["diagnostic"]),
+                display(&native["breakpoint"]),
+                display(&reason["type"])
+            ));
+        }
+        for event in arr(&row["retryEvents"]) {
+            let reason = match s(event, "reason") {
+                "fast" => "速度回退",
+                "failover" => "故障转移",
+                "cache" => "缓存参数回退",
+                "media" => "媒体兼容回退",
+                "continuation" => "补全续接历史",
+                "ws" => "WebSocket 转 HTTP",
+                _ => "上游重试",
+            };
+            hint(ui, &format!("{} · {reason}", display(&event["status"])));
+        }
+    });
+}
+fn logs(app: &mut Studio, ui: &mut Ui) {
+    app.load_with("logs", "/api/proxy/logs", json!({"limit":100}));
+    let data = app.data("logs");
+    let items = arr(&data["items"]);
+    ui.horizontal_wrapped(|ui| {
+        filter(ui, &mut app.proxy.search, "搜索模型、分组或状态码");
+        toggle(ui, &mut app.proxy.auto_logs, "自动刷新");
+        right(ui, |ui| {
+            if danger(ui, "清空").clicked() {
+                app.confirm(
+                    "清空请求日志？",
+                    "只清除本机请求记录，不影响网站账单或历史对话。",
+                    "清空日志",
+                    "DELETE",
+                    "/api/proxy/logs",
+                    json!({}),
+                    "已清空请求日志。",
+                    &["logs", "billing", "logs-health"],
+                );
+            }
+            if button(ui, "复制脱敏报告").clicked() {
+                app.copy_report()
+            }
+            if icon_button(ui, Icon::Refresh, "立即刷新").clicked() {
+                app.invalidate("logs");
+            }
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        for (i, t) in ["全部", "完成", "失败或断流", "取消", "命中缓存"]
+            .iter()
+            .enumerate()
+        {
+            if ui
+                .selectable_value(&mut app.proxy.log_filter, i, *t)
+                .changed()
+            {
+                app.proxy.log_page = 0;
+            }
+        }
+    });
+    let q = app.proxy.search.trim().to_lowercase();
+    let rows = items
+        .iter()
+        .filter(|v| {
+            let (state, ok) = status(v);
+            let active = match app.proxy.log_filter {
+                1 => ok,
+                2 => !ok && state != "已取消",
+                3 => state == "已取消",
+                4 => v["cachedTokens"].as_u64().unwrap_or(0) > 0,
+                _ => true,
+            };
+            active
+                && (q.is_empty()
+                    || [
+                        "model",
+                        "effectiveModel",
+                        "phuketGroupName",
+                        "providerName",
+                        "appType",
+                        "statusCode",
+                        "conversationTag",
+                    ]
+                    .iter()
+                    .any(|k| display(&v[*k]).to_lowercase().contains(&q)))
+        })
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
+        app.feedback(ui, "logs");
+        empty(
+            ui,
+            "没有符合条件的请求",
+            "仅记录经过本地代理的请求。客户端未接管时，网站请求不会出现在此处。",
+        );
+        return;
+    }
+    let pages = rows.len().div_ceil(18);
+    app.proxy.log_page = app.proxy.log_page.min(pages - 1);
+    ui.horizontal(|ui| {
+        hint(
+            ui,
+            &format!(
+                "共 {} 条 · 第 {} / {} 页",
+                rows.len(),
+                app.proxy.log_page + 1,
+                pages
+            ),
+        );
+        right(ui, |ui| {
+            if ui
+                .add_enabled(app.proxy.log_page + 1 < pages, Button::new("下一页"))
+                .clicked()
+            {
+                app.proxy.log_page += 1;
+            }
+            if ui
+                .add_enabled(app.proxy.log_page > 0, Button::new("上一页"))
+                .clicked()
+            {
+                app.proxy.log_page -= 1;
+            }
+        });
+    });
+    card(ui, |ui| {
+        for (index, row) in rows
+            .iter()
+            .skip(app.proxy.log_page * 18)
+            .take(18)
+            .enumerate()
+        {
+            if index > 0 {
+                ui.separator();
+            }
+            ui.push_id(s(row, "id"), |ui| log_item(ui, row));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn default_save_only_syncs_managed_non_official_clients() {
+        let on = json!({"takeover":{"codex":true}});
+        let off = json!({"takeover":{"codex":false}});
+        let selected = json!([{"appType":"codex","isCurrent":true}]);
+        let view = json!({"liveCliStates":[{"appType":"codex","codexOfficial":false}]});
+        let official = json!({"liveCliStates":[{"appType":"codex","codexOfficial":true}]});
+        assert!(sync_speed(&on, &view, &selected));
+        assert!(!sync_speed(&off, &view, &selected));
+        assert!(!sync_speed(&on, &official, &selected));
+        assert!(!sync_speed(&on, &Value::Null, &selected));
+        assert!(!sync_speed(&on, &view, &json!([])));
+    }
+}

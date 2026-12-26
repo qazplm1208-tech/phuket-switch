@@ -1,0 +1,358 @@
+//! WS 只保留最近一轮完整历史；换组时剔除原组的私有标识、推理项和不可移植文件引用。
+use super::forward::resend;
+use super::*;
+use std::{collections::VecDeque, io::Write};
+
+const LIMIT: usize = 32 * 1024 * 1024;
+const PREWARM_FIELDS: [&str; 11] = [
+    "instructions",
+    "tools",
+    "prompt_cache_key",
+    "prompt_cache_retention",
+    "prompt_cache_options",
+    "reasoning",
+    "text",
+    "parallel_tool_calls",
+    "tool_choice",
+    "include",
+    "service_tier",
+];
+pub(super) fn items(v: Value) -> Vec<Value> {
+    match v {
+        Value::Array(v) => v,
+        Value::String(text) => vec![json!({"role":"user","content":text})],
+        _ => Vec::new(),
+    }
+}
+struct Measure(usize);
+impl Write for Measure {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0 += data.len();
+        if self.0 > LIMIT {
+            return Err(std::io::Error::other("历史超过内存上限。"));
+        }
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn size(v: &Value) -> usize {
+    let mut measure = Measure(0);
+    if serde_json::to_writer(&mut measure, v).is_ok() {
+        measure.0
+    } else {
+        LIMIT + 1
+    }
+}
+pub(super) fn portable(v: &[Value]) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for item in v {
+        if item["type"] == "reasoning" {
+            continue;
+        }
+        if !item.is_object()
+            || (!item["role"].is_string()
+                && !matches!(s(item, "type"), "function_call" | "function_call_output"))
+            || !item["file_id"].is_null()
+            || !item["video_id"].is_null()
+            || list(&item["content"])
+                .iter()
+                .any(|part| !part["file_id"].is_null() || !part["video_id"].is_null())
+        {
+            return Err(resend());
+        }
+        let mut visible = item.clone();
+        remove(&mut visible, "id");
+        remove(&mut visible, "encrypted_content");
+        out.push(visible);
+    }
+    Ok(out)
+}
+
+pub(super) struct Last {
+    pub id: String,
+    pub items: Vec<Value>,
+    pub session: Option<String>,
+    pub bytes: usize,
+}
+#[derive(Default)]
+pub(super) struct History {
+    pub last: Option<Last>,
+    owners: VecDeque<(String, Option<String>)>,
+    prewarms: VecDeque<(String, Value, usize)>,
+    warm_bytes: usize,
+}
+impl History {
+    pub fn prior(&self, id: &str) -> Option<&Last> {
+        self.last
+            .as_ref()
+            .filter(|last| !id.is_empty() && last.id == id)
+    }
+    pub fn remember(&mut self, id: &str, owner: Option<&str>) {
+        if id.is_empty() || id.len() > 512 {
+            return;
+        }
+        self.owners.retain(|(k, _)| k != id);
+        self.owners
+            .push_back((id.to_owned(), owner.map(str::to_owned)));
+        if self.owners.len() > 128 {
+            self.owners.pop_front();
+        }
+    }
+    pub fn stale(
+        &self,
+        id: &str,
+        scope: &str,
+        previous: Option<&str>,
+        backup: bool,
+    ) -> Result<bool> {
+        if id.is_empty() {
+            return Ok(false);
+        }
+        let owner = match self.owners.iter().rev().find(|(key, _)| key == id) {
+            Some((_, Some(owner))) => Some(owner.as_str()),
+            Some((_, None)) => return Err(resend()),
+            None => previous,
+        };
+        let stale = owner.map_or(backup, |owner| owner != scope);
+        if stale && self.prior(id).is_none() {
+            return Err(resend());
+        }
+        Ok(stale)
+    }
+    pub fn warm(&mut self, id: &str, mut body: Value, bytes: usize) -> Result<()> {
+        if bytes > LIMIT {
+            return Err(Error::new(
+                413,
+                "REQUEST_TOO_LARGE",
+                "预热内容超出本地历史上限。",
+            ));
+        }
+        let mut keep = json!({});
+        for k in PREWARM_FIELDS.into_iter().chain(["input"]) {
+            if let Some(v) = remove(&mut body, k) {
+                keep[k] = v;
+            }
+        }
+        if keep["prompt_cache_options"].is_object() {
+            remove(&mut keep["prompt_cache_options"], "prewarm");
+            if keep["prompt_cache_options"]
+                .as_object()
+                .is_some_and(|o| o.is_empty())
+            {
+                remove(&mut keep, "prompt_cache_options");
+            }
+        }
+        while self.prewarms.len() >= 8 || self.warm_bytes + bytes > LIMIT {
+            let Some((_, _, size)) = self.prewarms.pop_front() else {
+                break;
+            };
+            self.warm_bytes = self.warm_bytes.saturating_sub(size);
+        }
+        self.remember(id, None);
+        self.prewarms.push_back((id.to_owned(), keep, bytes));
+        self.warm_bytes += bytes;
+        Ok(())
+    }
+    pub fn expand_warm(&self, body: &mut Value) -> usize {
+        let id = s(body, "previous_response_id");
+        let Some((_, prev, bytes)) = self.prewarms.iter().find(|(key, _, _)| key == id) else {
+            return 0;
+        };
+        let mut input = items(prev["input"].clone());
+        input.extend(items(body["input"].take()));
+        body["input"] = Value::Array(input);
+        remove(body, "previous_response_id");
+        for k in PREWARM_FIELDS {
+            if body.get(k).is_none()
+                && let Some(v) = prev.get(k)
+            {
+                body[k] = v.clone();
+            }
+        }
+        *bytes
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Capture {
+    input: Vec<Value>,
+    output: Vec<Value>,
+    text: String,
+    bytes: usize,
+    output_bytes: usize,
+    pending_tool: bool,
+    overflow: bool,
+    prepend_prior: bool,
+}
+impl Capture {
+    pub fn new(input: &Value, prior: Option<&Last>, known: bool, expanded: bool) -> Self {
+        let bytes = size(input).saturating_add(if expanded {
+            0
+        } else {
+            prior.map_or(0, |last| last.bytes)
+        });
+        let mut ret = Self {
+            bytes,
+            overflow: !known || bytes > LIMIT,
+            ..Self::default()
+        };
+        if !ret.overflow {
+            // 完成本轮后再移动旧历史；取消、失败和重试都不会复制或破坏上一轮。
+            ret.prepend_prior = !expanded && prior.is_some();
+            ret.input = items(input.clone());
+        }
+        ret
+    }
+    pub fn append_tools(&mut self, response: &Value, done: &[Value], next: &Value) {
+        if self.overflow {
+            return;
+        }
+        let mut output = list(&response["output"]);
+        if output.is_empty() {
+            output = done;
+        }
+        // store=false 的新请求已带完整前缀，只追加本次新产生的工具结果。
+        let input = list(&next["input"]);
+        let from = input
+            .iter()
+            .rposition(|v| {
+                !matches!(
+                    s(v, "type"),
+                    "video_read_call_output" | "video_metadata_call_output"
+                )
+            })
+            .map_or(0, |i| i + 1);
+        for item in output.iter().chain(&input[from..]) {
+            self.bytes = self.bytes.saturating_add(size(item));
+            if self.bytes > LIMIT {
+                self.overflow = true;
+                self.input.clear();
+                break;
+            }
+            self.input.push(item.clone());
+        }
+    }
+    pub fn observe(&mut self, v: &Value) {
+        if self.overflow {
+            return;
+        }
+        match s(v, "type") {
+            "response.output_text.delta" => {
+                let text = s(v, "delta");
+                if self.bytes + self.text.len() + text.len() <= LIMIT {
+                    self.text.push_str(text);
+                } else {
+                    self.overflow = true;
+                }
+            }
+            "response.function_call_arguments.delta" => self.pending_tool = true,
+            "response.output_item.done" if v["item"].is_object() => {
+                self.output_bytes += size(&v["item"]);
+                if self.bytes + self.output_bytes <= LIMIT {
+                    self.output.push(v["item"].clone());
+                } else {
+                    self.overflow = true;
+                }
+            }
+            _ => (),
+        }
+    }
+    pub fn finish(
+        mut self,
+        v: &Value,
+        session: Option<String>,
+        prior: &mut Option<Last>,
+    ) -> Option<Last> {
+        let response = &v["response"];
+        let id = s(response, "id");
+        if self.overflow || id.is_empty() || id.len() > 512 {
+            return None;
+        }
+        if !list(&response["output"]).is_empty() {
+            self.output_bytes = size(&response["output"]);
+            if self.bytes + self.output_bytes > LIMIT {
+                return None;
+            }
+            self.output = list(&response["output"]).to_vec();
+        } else {
+            if self.pending_tool
+                && !self
+                    .output
+                    .iter()
+                    .any(|item| item["type"] == "function_call")
+            {
+                return None;
+            }
+            if !self.text.is_empty() && !self.output.iter().any(|item| item["role"] == "assistant")
+            {
+                let item =
+                    json!({"role":"assistant","content":[{"type":"output_text","text":self.text}]});
+                self.output_bytes += size(&item);
+                self.output.push(item);
+            }
+        }
+        if self.bytes + self.output_bytes > LIMIT {
+            return None;
+        }
+        let mut history = if self.prepend_prior {
+            let mut history = prior.take()?.items;
+            history.append(&mut self.input);
+            history
+        } else {
+            self.input
+        };
+        history.extend(self.output);
+        Some(Last {
+            id: id.to_owned(),
+            items: history,
+            bytes: self.bytes + self.output_bytes,
+            session,
+        })
+    }
+}
+
+pub(super) fn expand(body: &mut Value, previous: &[Value]) {
+    let mut full = previous.to_vec();
+    full.extend(items(body["input"].take()));
+    body["input"] = Value::Array(full);
+    remove(body, "previous_response_id");
+}
+
+pub(super) fn next_window(headers: &HeaderMap, meta: &Value) -> Option<String> {
+    let old = header_text(headers, "x-codex-window-id");
+    let current = s(meta, "x-codex-window-id");
+    let (identity, number) = old.split_once(':')?;
+    let (next_id, next) = current.split_once(':')?;
+    let valid = |s: &str| {
+        s.len() <= 10
+            && !s.is_empty()
+            && (s == "0" || !s.starts_with('0'))
+            && s.bytes().all(|b| b.is_ascii_digit())
+    };
+    if identity.is_empty()
+        || identity.len() > 128
+        || !identity
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || identity != next_id
+        || !valid(number)
+        || !valid(next)
+        || next.parse::<u64>().ok()? <= number.parse::<u64>().ok()?
+    {
+        return None;
+    }
+    let mut matched = false;
+    for (a, b) in [("session-id", "session_id"), ("thread-id", "thread_id")] {
+        let expected = [header_text(headers, a), header_text(headers, b)]
+            .into_iter()
+            .find(|v| !v.is_empty())
+            .unwrap_or("");
+        if !expected.is_empty() && !meta[b].is_null() && meta[b] != expected {
+            return None;
+        }
+        matched |= expected == identity && meta[b] == expected;
+    }
+    matched.then(|| current.to_owned())
+}

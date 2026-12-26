@@ -1,0 +1,991 @@
+//! 原生界面的颜色、字体、交互控件和线性图标。浅色和深色使用同一布局。
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct Palette {
+    pub text: Color32,
+    pub muted: Color32,
+    pub accent: Color32,
+    pub soft: Color32,
+    pub border: Color32,
+    pub panel: Color32,
+    pub bg: Color32,
+    pub good: Color32,
+    pub warn: Color32,
+    pub bad: Color32,
+    pub faint: Color32,
+    pub rail: Color32,
+    pub primary: Color32,
+}
+const fn rgb(n: u32) -> Color32 {
+    Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)
+}
+pub(super) fn colors(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            text: rgb(0xfafafa),
+            muted: rgb(0xa1a1aa),
+            accent: rgb(0xfafafa),
+            soft: rgb(0x1f1f24),
+            border: rgb(0x2a2a2e),
+            panel: rgb(0x121215),
+            bg: rgb(0x09090b),
+            good: rgb(0x4ade80),
+            warn: rgb(0xfbbf24),
+            bad: rgb(0xfb7185),
+            faint: rgb(0x18181b),
+            rail: rgb(0x0c0c0e),
+            primary: rgb(0xfafafa),
+        }
+    } else {
+        Palette {
+            text: rgb(0x09090b),
+            muted: rgb(0x62626c),
+            accent: rgb(0x09090b),
+            soft: rgb(0xf4f4f5),
+            border: rgb(0xe8e8ea),
+            panel: Color32::WHITE,
+            bg: rgb(0xfafafa),
+            good: rgb(0x168345),
+            warn: rgb(0xb45309),
+            bad: rgb(0xdc2626),
+            faint: rgb(0xf4f4f5),
+            rail: rgb(0xf4f4f5),
+            primary: rgb(0x09090b),
+        }
+    }
+}
+impl Palette {
+    pub(super) fn contrast(self) -> Color32 {
+        if self.primary.r() < 100 {
+            Color32::WHITE
+        } else {
+            rgb(0x09090b)
+        }
+    }
+    pub(super) fn strong_border(self) -> Color32 {
+        self.panel.lerp_to_gamma(self.text, 0.16)
+    }
+    pub(super) fn secondary(self) -> Color32 {
+        self.panel.lerp_to_gamma(self.text, 0.69)
+    }
+    pub(super) fn live(self) -> Color32 {
+        rgb(0x22c55e)
+    }
+    pub(super) fn idle(self) -> Color32 {
+        rgb(0xa1a1aa)
+    }
+}
+pub(super) fn palette(ui: &Ui) -> Palette {
+    colors(ui.visuals().dark_mode)
+}
+pub(super) fn set_style(ctx: &egui::Context, dark: bool) {
+    ctx.set_theme(if dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    });
+    let p = colors(dark);
+    let mut v = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    v.override_text_color = None;
+    v.weak_text_color = Some(p.muted);
+    v.panel_fill = p.bg;
+    v.window_fill = p.panel;
+    v.faint_bg_color = p.faint;
+    v.extreme_bg_color = p.faint;
+    v.text_edit_bg_color = Some(p.bg);
+    v.warn_fg_color = p.warn;
+    v.error_fg_color = p.bad;
+    v.selection.bg_fill = p.strong_border();
+    v.selection.stroke = Stroke::new(1.5_f32, p.text);
+    v.hyperlink_color = p.accent;
+    v.window_corner_radius = CornerRadius::same(14);
+    v.menu_corner_radius = CornerRadius::same(10);
+    v.window_stroke = Stroke::new(1_f32, p.border);
+    v.widgets.noninteractive.weak_bg_fill = p.panel;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, p.border);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.4_f32, p.text);
+    v.widgets.inactive.bg_stroke = Stroke::new(1_f32, p.border);
+    v.widgets.inactive.weak_bg_fill = p.panel;
+    v.widgets.inactive.fg_stroke = Stroke::new(1.4_f32, p.text);
+    v.widgets.inactive.bg_fill = p.faint;
+    v.widgets.hovered.weak_bg_fill = p.soft;
+    v.widgets.hovered.bg_stroke = Stroke::new(1_f32, p.accent);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.4_f32, p.accent);
+    v.widgets.hovered.bg_fill = p.soft;
+    v.widgets.active.bg_stroke = Stroke::new(1.25_f32, p.accent);
+    v.widgets.active.fg_stroke = Stroke::new(1.4_f32, p.accent);
+    v.widgets.active.weak_bg_fill = p.soft;
+    v.widgets.open.weak_bg_fill = p.soft;
+    for w in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.active,
+        &mut v.widgets.hovered,
+        &mut v.widgets.open,
+    ] {
+        w.corner_radius = CornerRadius::same(7);
+        w.expansion = 0.;
+    }
+    ctx.set_visuals(v);
+    ctx.style_mut(|style| {
+        style.spacing.item_spacing = vec2(8., 8.);
+        style.spacing.interact_size = vec2(34., 30.);
+        style.spacing.combo_width = 165.;
+        style.spacing.button_padding = vec2(11., 5.);
+        style.spacing.icon_width = 16.;
+        style.spacing.menu_margin = Margin::same(7);
+        style.spacing.window_margin = Margin::same(18);
+        style.visuals.resize_corner_size = 8.;
+        style.animation_time = 0.09;
+        for (kind, size) in [
+            (egui::TextStyle::Small, 11.5),
+            (egui::TextStyle::Body, 13.),
+            (egui::TextStyle::Button, 13.),
+            (egui::TextStyle::Heading, 20.),
+        ] {
+            style.text_styles.insert(kind, FontId::proportional(size));
+        }
+        style
+            .text_styles
+            .insert(egui::TextStyle::Monospace, FontId::monospace(12.));
+    });
+}
+pub(super) fn load_fonts(ctx: &egui::Context) {
+    // 使用操作系统的简体中文字体；仅上传当前界面实际需要的字形。
+    let mut fonts = egui::FontDefinitions::default();
+    let win = std::env::var_os("WINDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "C:/Windows".into())
+        .join("Fonts");
+    let chinese = [
+        win.join("msyh.ttc"),
+        win.join("Deng.ttf"),
+        win.join("simhei.ttf"),
+        win.join("NotoSansSC-VF.ttf"),
+        "/System/Library/Fonts/PingFang.ttc".into(),
+        "/System/Library/Fonts/STHeiti Medium.ttc".into(),
+        "/System/Library/Fonts/Supplemental/Songti.ttc".into(),
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".into(),
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc".into(),
+    ];
+    // 字体只来自系统目录。只读映射由进程持有到退出，避免 FontData 和字体解析器各复制一份大字库。
+    type Map = std::sync::OnceLock<Option<(memmap2::Mmap, u32)>>;
+    static CJK: Map = Map::new();
+    static LATIN: Map = Map::new();
+    static CJK_BOLD: Map = Map::new();
+    static LATIN_BOLD: Map = Map::new();
+    fn register(
+        fonts: &mut egui::FontDefinitions,
+        cache: &'static Map,
+        paths: &[std::path::PathBuf],
+        name: &str,
+    ) -> bool {
+        let data = cache.get_or_init(|| {
+            paths.iter().find_map(|path| {
+                let mut opts = std::fs::File::options();
+                opts.read(true);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    opts.share_mode(1 | 4);
+                }
+                let file = opts.open(path).ok()?;
+                if !file.metadata().ok()?.is_file() {
+                    return None;
+                }
+                // 系统字体文件只读，Windows 禁止并发写入；映射不会用于用户可编辑的字体。
+                let data = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+                let index = if path.ends_with("NotoSansCJK-Regular.ttc") {
+                    2
+                } else {
+                    0
+                };
+                Some((data, index))
+            })
+        });
+        let Some((data, index)) = data else {
+            return false;
+        };
+        let mut font = egui::FontData::from_static(data);
+        font.index = *index;
+        fonts.font_data.insert(name.into(), Arc::new(font));
+        true
+    }
+    if register(&mut fonts, &CJK, &chinese, "系统中文") {
+        for family in fonts.families.values_mut() {
+            family.push("系统中文".into())
+        }
+    }
+    if register(&mut fonts, &LATIN, &[win.join("segoeui.ttf")], "界面西文") {
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "界面西文".into());
+    }
+    let mut bold = Vec::new();
+    if register(
+        &mut fonts,
+        &LATIN_BOLD,
+        &[win.join("seguisb.ttf"), win.join("segoeuib.ttf")],
+        "西文标题",
+    ) {
+        bold.push("西文标题".into())
+    }
+    if register(&mut fonts, &CJK_BOLD, &[win.join("msyhbd.ttc")], "中文标题") {
+        bold.push("中文标题".into())
+    }
+    bold.extend_from_slice(&fonts.families[&egui::FontFamily::Proportional]);
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("标题".into()), bold);
+    // Windows 使用系统符号字体补全对勾、箭头等符号。
+    static SYMBOLS: Map = Map::new();
+    if register(&mut fonts, &SYMBOLS, &[win.join("seguisym.ttf")], "符号") {
+        for family in fonts.families.values_mut() {
+            family.push("符号".into())
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+pub(super) fn heading(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name("标题".into()))
+}
+pub(super) fn elevated() -> egui::Shadow {
+    egui::Shadow {
+        offset: [0, 1],
+        blur: 3,
+        spread: 0,
+        color: Color32::from_black_alpha(12),
+    }
+}
+pub(super) fn chip(ui: &mut Ui, text: &str, color: Color32) {
+    let p = palette(ui);
+    let plain = color == p.muted || color == p.text || color == p.secondary();
+    let fill = if plain {
+        p.soft
+    } else {
+        p.panel.lerp_to_gamma(color, 0.075)
+    };
+    let border = if plain {
+        p.border
+    } else {
+        p.panel.lerp_to_gamma(color, 0.2)
+    };
+    Frame::new()
+        .corner_radius(14.)
+        .fill(fill)
+        .stroke(Stroke::new(1_f32, border))
+        .inner_margin(Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.5).color(if plain {
+                p.secondary()
+            } else {
+                color
+            }));
+        });
+}
+pub(super) fn section(ui: &mut Ui, title: &str) {
+    ui.label(
+        RichText::new(title)
+            .font(heading(15.))
+            .color(palette(ui).text),
+    );
+}
+pub(super) fn hint(ui: &mut Ui, body: &str) {
+    ui.label(RichText::new(body).size(12.5).color(palette(ui).muted));
+}
+pub(super) fn empty(ui: &mut Ui, title: &str, description: &str) {
+    let p = palette(ui);
+    Frame::new()
+        .fill(p.panel)
+        .stroke(Stroke::new(1_f32, p.border))
+        .corner_radius(12.)
+        .inner_margin(20.)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.add_space(10.);
+                let (r, _) = ui.allocate_exact_size(vec2(48., 48.), Sense::hover());
+                ui.painter().circle_filled(r.center(), 24., p.soft);
+                draw_icon(ui, r.center(), 20., Icon::Stack, p.accent);
+                section(ui, title);
+                hint(ui, description);
+                ui.add_space(8.);
+            });
+        });
+}
+pub(super) fn card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
+    let p = palette(ui);
+    let result = Frame::new()
+        .fill(p.panel)
+        .stroke(Stroke::new(1_f32, p.border))
+        .shadow(elevated())
+        .corner_radius(9.)
+        .inner_margin(14.)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width().max(1.));
+            ui.vertical(content).inner
+        });
+    ui.add_space(4.);
+    result.inner
+}
+pub(super) fn right<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.with_layout(Layout::right_to_left(Align::Center), content)
+        .inner
+}
+fn btn(ui: &mut Ui, label: String, kind: u8) -> Response {
+    let p = palette(ui);
+    let (fg, bg, stroke) = match kind {
+        1 => (p.contrast(), p.primary, p.primary),
+        2 => (p.bad, p.panel, p.strong_border()),
+        _ => (p.text, p.panel, p.strong_border()),
+    };
+    let text = RichText::new(label).font(heading(12.5)).color(fg);
+    let r = ui
+        .add(
+            Button::new(text)
+                .min_size(vec2(0., 32.))
+                .corner_radius(7.)
+                .fill(bg)
+                .stroke(Stroke::new(1_f32, stroke)),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if r.hovered() {
+        ui.painter().rect_stroke(
+            r.rect,
+            7.,
+            Stroke::new(1.3_f32, if kind == 2 { p.bad } else { p.accent }),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if r.is_pointer_button_down_on() {
+        ui.painter()
+            .rect_filled(r.rect, 7., Color32::from_black_alpha(18));
+    }
+    r
+}
+pub(super) fn primary(ui: &mut Ui, label: impl Into<String>) -> Response {
+    btn(ui, label.into(), 1)
+}
+pub(super) fn button(ui: &mut Ui, label: impl Into<String>) -> Response {
+    btn(ui, label.into(), 0)
+}
+pub(super) fn danger(ui: &mut Ui, label: impl Into<String>) -> Response {
+    btn(ui, label.into(), 2)
+}
+pub(super) fn tabs(ui: &mut Ui, chosen: &mut usize, names: &[&str]) -> bool {
+    let p = palette(ui);
+    let previous = *chosen;
+    let start = ui.cursor().left();
+    let end = ui.max_rect().right();
+    let width = ui.available_width();
+    let tight = names.len() >= 7 && width < 770.;
+    let (size, pad) = if tight { (12., 8.) } else { (12.8, 12.) };
+    let row = ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(3., 4.);
+        for (i, name) in names.iter().enumerate() {
+            let on = *chosen == i;
+            let font = if on {
+                heading(size)
+            } else {
+                FontId::proportional(size)
+            };
+            let title = ui.painter().layout_no_wrap(
+                (*name).to_string(),
+                font,
+                if on { p.text } else { p.muted },
+            );
+            let (rect, r) =
+                ui.allocate_exact_size(vec2(title.size().x + 2. * pad, 38.), Sense::click());
+            let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if (r.hovered() || r.has_focus()) && !on {
+                ui.painter().rect_filled(rect.shrink(2.), 6., p.faint);
+            }
+            ui.painter().galley(
+                rect.center() - title.size() * 0.5 - vec2(0., 1.),
+                title,
+                p.text,
+            );
+            if on {
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.bottom() - 1.,
+                    Stroke::new(2_f32, p.text),
+                );
+            }
+            if r.clicked() {
+                *chosen = i;
+            }
+        }
+    });
+    ui.painter().hline(
+        start..=end,
+        row.response.rect.bottom() + 0.5,
+        Stroke::new(1_f32, p.border),
+    );
+    ui.add_space(13.);
+    previous != *chosen
+}
+pub(super) fn login_prompt(ui: &mut Ui, title: &str) -> bool {
+    let p = palette(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 164.), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 9., p.faint);
+    let corner = 8.;
+    for y in [rect.top() + 0.5, rect.bottom() - 0.5] {
+        painter.extend(egui::Shape::dashed_line(
+            &[
+                pos2(rect.left() + corner, y),
+                pos2(rect.right() - corner, y),
+            ],
+            Stroke::new(1_f32, p.strong_border()),
+            3.,
+            3.,
+        ));
+    }
+    for x in [rect.left() + 0.5, rect.right() - 0.5] {
+        painter.extend(egui::Shape::dashed_line(
+            &[
+                pos2(x, rect.top() + corner),
+                pos2(x, rect.bottom() - corner),
+            ],
+            Stroke::new(1_f32, p.strong_border()),
+            3.,
+            3.,
+        ));
+    }
+    let center = rect.center();
+    let mark = Rect::from_center_size(center - vec2(0., 37.), Vec2::splat(36.));
+    painter.rect(
+        mark,
+        9.,
+        p.panel,
+        Stroke::new(1_f32, p.strong_border()),
+        egui::StrokeKind::Inside,
+    );
+    draw_icon(ui, mark.center(), 18., Icon::Person, p.text);
+    painter.text(
+        center + vec2(0., 2.),
+        Align2::CENTER_CENTER,
+        title,
+        heading(13.),
+        p.text,
+    );
+    let submit = Rect::from_center_size(center + vec2(0., 39.), vec2(49., 32.));
+    let r = ui
+        .interact(submit, ui.id().with(("登录提示", title)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    painter.rect_filled(
+        submit,
+        6.,
+        if r.hovered() {
+            p.secondary()
+        } else {
+            p.primary
+        },
+    );
+    painter.text(
+        submit.center(),
+        Align2::CENTER_CENTER,
+        "登录",
+        heading(12.5),
+        p.contrast(),
+    );
+    r.clicked()
+}
+pub(super) fn toggle(ui: &mut Ui, v: &mut bool, label: &str) -> bool {
+    let p = palette(ui);
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(13.5), p.text);
+    let width = if label.is_empty() {
+        36.
+    } else {
+        44. + text.size().x
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(width, 29.), Sense::click());
+    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() {
+        *v = !*v;
+        resp.mark_changed();
+    }
+    let anim = ui.ctx().animate_bool_with_time(resp.id, *v, 0.11);
+    let center = rect.left_center() + vec2(18., 0.);
+    let track = Rect::from_center_size(center, vec2(36., 20.));
+    let base = if ui.visuals().dark_mode {
+        rgb(0x52525b)
+    } else {
+        rgb(0xd4d4d8)
+    };
+    ui.painter()
+        .rect_filled(track, 10., if *v { p.primary } else { base });
+    ui.painter().circle_filled(
+        center + vec2(16. * anim - 8., 0.),
+        7.4,
+        if *v { p.contrast() } else { Color32::WHITE },
+    );
+    if !label.is_empty() {
+        ui.painter().galley(
+            rect.left_center() + vec2(44., -text.size().y / 2.),
+            text,
+            p.text,
+        );
+    }
+    resp.changed()
+}
+pub(super) fn select(
+    ui: &mut Ui,
+    key: impl std::hash::Hash,
+    selected: &mut String,
+    items: &[(String, String)],
+    placeholder: &str,
+) -> bool {
+    select_width(
+        ui,
+        key,
+        selected,
+        items,
+        placeholder,
+        ui.available_width().clamp(112., 320.),
+    )
+}
+pub(super) fn select_width(
+    ui: &mut Ui,
+    key: impl std::hash::Hash,
+    selected: &mut String,
+    items: &[(String, String)],
+    placeholder: &str,
+    w: f32,
+) -> bool {
+    let before = selected.clone();
+    let value = items
+        .iter()
+        .find(|i| i.0 == *selected)
+        .map(|i| i.1.as_str())
+        .unwrap_or(if selected.is_empty() {
+            placeholder
+        } else {
+            selected.as_str()
+        });
+    ComboBox::from_id_salt(key)
+        .width(w)
+        .truncate()
+        .selected_text(value.to_owned())
+        .show_ui(ui, |ui| {
+            ui.set_min_width((w - 18.).max(0.));
+            for (v, t) in items {
+                ui.selectable_value(selected, v.clone(), t);
+            }
+        });
+    *selected != before
+}
+pub(super) fn input(ui: &mut Ui, v: &mut String, placeholder: &str) -> Response {
+    ui.add(
+        TextEdit::singleline(v)
+            .hint_text(placeholder)
+            .min_size(vec2(0., 30.))
+            .margin(Margin::symmetric(10, 7))
+            .desired_width(ui.available_width().min(470.)),
+    )
+}
+pub(super) fn secret(ui: &mut Ui, v: &mut String, placeholder: &str) -> Response {
+    groups::protect_editor(
+        ui.add(
+            TextEdit::singleline(v)
+                .password(true)
+                .hint_text(placeholder)
+                .margin(Margin::symmetric(10, 7))
+                .desired_width(ui.available_width().min(470.)),
+        ),
+    )
+}
+pub(super) fn filter(ui: &mut Ui, v: &mut String, placeholder: &str) -> Response {
+    ui.add(
+        TextEdit::singleline(v)
+            .hint_text(placeholder)
+            .margin(Margin::symmetric(9, 6))
+            .desired_width(ui.available_width().min(250.)),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Icon {
+    Stack,
+    Wand,
+    Key,
+    Chart,
+    Pulse,
+    Plug,
+    Speed,
+    Settings,
+    Update,
+    Sun,
+    Moon,
+    Search,
+    Check,
+    Refresh,
+    Person,
+    Eye,
+    EyeOff,
+    Shield,
+    Link,
+    Routes,
+    Tag,
+    Book,
+    Users,
+    Timer,
+    Folder,
+    Terminal,
+    Star,
+    Orbit,
+    Nodes,
+    Boxes,
+    Claude,
+}
+pub(super) fn icon_button(ui: &mut Ui, icon: Icon, title: &str) -> Response {
+    let p = palette(ui);
+    let (r, resp) = ui.allocate_exact_size(vec2(34., 34.), Sense::click());
+    let resp = resp
+        .on_hover_text(title)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 7., p.faint);
+    }
+    draw_icon(
+        ui,
+        r.center(),
+        17.,
+        icon,
+        if resp.hovered() { p.accent } else { p.muted },
+    );
+    resp
+}
+pub(super) fn draw_icon(ui: &Ui, center: Pos2, size: f32, icon: Icon, color: Color32) {
+    let painter = ui.painter();
+    let scale = size / 24.;
+    let pos = |x: f32, y: f32| center + vec2(x - 12., y - 12.) * scale;
+    let stroke = Stroke::new((1.65 * scale).max(1.1), color);
+    let line = |points: &[(i8, i8)]| {
+        painter.add(egui::Shape::line(
+            points
+                .iter()
+                .map(|&(x, y)| pos(x.into(), y.into()))
+                .collect(),
+            stroke,
+        ));
+    };
+    let ring = |x, y, r: f32| {
+        painter.circle_stroke(pos(x, y), r * scale, stroke);
+    };
+    let dot = |x, y| {
+        painter.circle_filled(pos(x, y), 1.45 * scale, color);
+    };
+    match icon {
+        Icon::Stack => {
+            line(&[(2, 7), (12, 1), (22, 7), (12, 13), (2, 7)]);
+            line(&[
+                (5, 12),
+                (2, 14),
+                (2, 16),
+                (12, 22),
+                (22, 16),
+                (22, 14),
+                (19, 12),
+            ])
+        }
+        Icon::Wand => {
+            painter.rect_stroke(
+                Rect::from_min_max(pos(4., 7.), pos(20., 20.)),
+                2.,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            line(&[(12, 7), (12, 3), (8, 3)]);
+            line(&[(4, 13), (1, 13)]);
+            line(&[(20, 13), (23, 13)]);
+            line(&[(9, 12), (9, 15)]);
+            line(&[(15, 12), (15, 15)]);
+        }
+        Icon::Tag => {
+            line(&[(3, 3), (12, 3), (22, 13), (13, 22), (3, 12), (3, 3)]);
+            dot(8., 8.)
+        }
+        Icon::Book => line(&[
+            (12, 6),
+            (10, 4),
+            (2, 4),
+            (2, 19),
+            (10, 19),
+            (12, 21),
+            (14, 19),
+            (22, 19),
+            (22, 4),
+            (14, 4),
+            (12, 6),
+            (12, 21),
+        ]),
+        Icon::Routes => {
+            ring(18., 5., 3.);
+            ring(6., 19., 3.);
+            line(&[
+                (15, 5),
+                (6, 5),
+                (3, 7),
+                (3, 10),
+                (6, 12),
+                (18, 12),
+                (21, 14),
+                (21, 17),
+                (18, 19),
+                (9, 19),
+            ])
+        }
+        Icon::Users => {
+            ring(9., 8., 4.);
+            line(&[(2, 21), (3, 17), (6, 15), (12, 15), (15, 17), (16, 21)]);
+            line(&[(16, 4), (19, 6), (19, 10), (16, 12)]);
+            line(&[(18, 15), (21, 17), (22, 21)])
+        }
+        Icon::Timer => {
+            ring(12., 12., 9.);
+            line(&[(12, 6), (12, 12), (16, 15)])
+        }
+        Icon::Folder => {
+            line(&[
+                (2, 10),
+                (2, 4),
+                (10, 4),
+                (13, 7),
+                (22, 7),
+                (22, 21),
+                (2, 21),
+                (2, 18),
+            ]);
+            line(&[(1, 14), (13, 14)]);
+            line(&[(9, 10), (13, 14), (9, 18)])
+        }
+        Icon::Terminal => {
+            painter.rect_stroke(
+                Rect::from_min_max(pos(3., 3.), pos(21., 21.)),
+                1.6,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            line(&[(6, 7), (9, 10), (6, 13)]);
+            line(&[(11, 14), (16, 14)])
+        }
+        Icon::Star => {
+            line(&[
+                (10, 2),
+                (13, 10),
+                (21, 12),
+                (13, 14),
+                (10, 22),
+                (8, 14),
+                (1, 12),
+                (8, 10),
+                (10, 2),
+            ]);
+            line(&[(20, 2), (20, 8)]);
+            line(&[(17, 5), (23, 5)]);
+            ring(3., 20., 1.7)
+        }
+        Icon::Orbit => {
+            ring(12., 12., 3.6);
+            ring(19., 4., 2.);
+            ring(5., 20., 2.);
+            line(&[(2, 15), (2, 10), (5, 5), (10, 2), (14, 2)]);
+            line(&[(22, 9), (22, 14), (19, 19), (14, 22), (10, 22)])
+        }
+        Icon::Nodes => {
+            for (x, y) in [(3., 12.), (12., 4.), (12., 20.), (21., 12.)] {
+                ring(x, y, 2.45)
+            }
+            line(&[(5, 10), (10, 6)]);
+            line(&[(6, 12), (18, 12)]);
+            line(&[(14, 18), (19, 14)])
+        }
+        Icon::Boxes => {
+            for (x, y) in [(12, 7), (6, 16), (18, 16)] {
+                line(&[
+                    (x - 5, y - 2),
+                    (x, y - 5),
+                    (x + 5, y - 2),
+                    (x + 5, y + 3),
+                    (x, y + 6),
+                    (x - 5, y + 3),
+                    (x - 5, y - 2),
+                    (x, y + 1),
+                    (x + 5, y - 2),
+                ]);
+                line(&[(x, y + 1), (x, y + 6)])
+            }
+        }
+        Icon::Claude => {
+            line(&[(12, 5), (12, 19)]);
+            line(&[(6, 8), (18, 16)]);
+            line(&[(6, 16), (18, 8)])
+        }
+        Icon::Key => {
+            ring(16., 8., 5.5);
+            line(&[(12, 12), (3, 21), (3, 17), (7, 17), (7, 13), (11, 13)]);
+            dot(17., 7.)
+        }
+        Icon::Chart => {
+            line(&[(3, 3), (3, 21), (22, 21)]);
+            for (x, h) in [(8, 12), (13, 5), (18, 9)] {
+                line(&[(x, 17), (x, h)])
+            }
+        }
+        Icon::Pulse => line(&[(1, 12), (6, 12), (10, 3), (15, 21), (18, 12), (23, 12)]),
+        Icon::Plug => {
+            line(&[(4, 2), (4, 6), (8, 6), (8, 2)]);
+            line(&[(2, 6), (10, 6), (10, 9), (8, 11), (4, 11), (2, 9), (2, 6)]);
+            line(&[
+                (6, 11),
+                (6, 18),
+                (7, 20),
+                (10, 21),
+                (12, 20),
+                (13, 18),
+                (13, 7),
+                (14, 4),
+                (16, 3),
+                (18, 4),
+                (19, 6),
+                (19, 13),
+            ]);
+            line(&[
+                (16, 18),
+                (16, 15),
+                (17, 13),
+                (21, 13),
+                (22, 15),
+                (22, 18),
+                (16, 18),
+            ]);
+            line(&[(17, 18), (17, 22)]);
+            line(&[(21, 18), (21, 22)])
+        }
+        Icon::Speed => {
+            line(&[
+                (3, 18),
+                (2, 13),
+                (4, 8),
+                (8, 5),
+                (12, 4),
+                (16, 5),
+                (20, 8),
+                (22, 13),
+                (21, 18),
+                (3, 18),
+            ]);
+            line(&[(12, 14), (17, 9)]);
+            dot(12., 14.)
+        }
+        Icon::Settings => {
+            for (y, x) in [(6, 9), (12, 16), (18, 7)] {
+                line(&[(2, y), (x - 3, y)]);
+                ring(x as f32, y as f32, 2.6);
+                line(&[(x + 3, y), (22, y)])
+            }
+        }
+        Icon::Update => {
+            line(&[(12, 3), (12, 16)]);
+            line(&[(6, 10), (12, 16), (18, 10)]);
+            line(&[(3, 15), (3, 21), (21, 21), (21, 15)])
+        }
+        Icon::Sun => {
+            ring(12., 12., 4.);
+            for n in 0..8 {
+                let u = Vec2::angled(n as f32 * std::f32::consts::FRAC_PI_4);
+                painter.line_segment([center + u * size * 0.32, center + u * size * 0.45], stroke);
+            }
+        }
+        Icon::Moon => {
+            line(&[
+                (12, 2),
+                (8, 4),
+                (4, 8),
+                (3, 13),
+                (6, 19),
+                (12, 22),
+                (18, 20),
+                (22, 14),
+                (17, 15),
+                (13, 13),
+                (10, 10),
+                (10, 6),
+                (12, 2),
+            ]);
+        }
+        Icon::Search => {
+            ring(10., 10., 7.);
+            line(&[(15, 15), (21, 21)])
+        }
+        Icon::Check => line(&[(3, 12), (9, 18), (21, 5)]),
+        Icon::Refresh => {
+            line(&[
+                (21, 10),
+                (18, 5),
+                (13, 3),
+                (8, 4),
+                (4, 8),
+                (3, 12),
+                (5, 17),
+                (10, 21),
+                (15, 21),
+                (20, 17),
+            ]);
+            line(&[(21, 3), (21, 10), (14, 10)])
+        }
+        Icon::Person => {
+            ring(12., 7., 4.);
+            line(&[(4, 21), (5, 17), (9, 14), (15, 14), (19, 17), (20, 21)])
+        }
+        Icon::Eye | Icon::EyeOff => {
+            line(&[
+                (2, 12),
+                (5, 8),
+                (9, 6),
+                (15, 6),
+                (19, 8),
+                (22, 12),
+                (19, 16),
+                (15, 18),
+                (9, 18),
+                (5, 16),
+                (2, 12),
+            ]);
+            ring(12., 12., 3.);
+            if icon == Icon::EyeOff {
+                line(&[(3, 3), (21, 21)])
+            }
+        }
+        Icon::Shield => {
+            line(&[
+                (12, 2),
+                (21, 6),
+                (20, 15),
+                (17, 19),
+                (12, 22),
+                (7, 19),
+                (4, 15),
+                (3, 6),
+                (12, 2),
+            ]);
+            line(&[(8, 11), (11, 14), (16, 9)])
+        }
+        Icon::Link => {
+            line(&[(13, 6), (21, 6), (21, 14)]);
+            line(&[(10, 17), (21, 6)]);
+            line(&[(9, 5), (4, 5), (4, 21), (19, 21), (19, 17)])
+        }
+    }
+}

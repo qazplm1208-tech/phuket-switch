@@ -1,0 +1,303 @@
+//! 同一套业务入口供桌面和本地集成调用。只在本机监听，桌面特权操作从不经 HTTP 暴露。
+pub mod contract;
+mod providers;
+mod routes;
+use crate::{APPS, Core, Error, Result, cloud, configs, proxy};
+use axum::{
+    Json, Router,
+    body::to_bytes,
+    extract::{Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+fn matches_endpoint(pattern: &str, actual: &str) -> bool {
+    if !pattern.contains(':') {
+        return pattern == actual;
+    }
+    let mut parts = actual.split('/');
+    for segment in pattern.split('/') {
+        let Some(part) = parts.next() else {
+            return false;
+        };
+        if segment.starts_with(':') {
+            if part.is_empty()
+                || part.len() > 1536
+                || matches!(part, "." | "..")
+                || part.contains(['\0', '\\'])
+            {
+                return false;
+            }
+        } else if segment != part {
+            return false;
+        }
+    }
+    parts.next().is_none()
+}
+fn definition(method: &str, path: &str) -> Option<(u16, bool)> {
+    contract::ROUTES.iter().find_map(|(m, r, code, empty)| {
+        (*m == method && matches_endpoint(r, path)).then_some((*code, *empty))
+    })
+}
+fn local(headers: &HeaderMap) -> bool {
+    if headers.get_all(header::HOST).iter().count() != 1
+        || headers.get_all(header::ORIGIN).iter().count() > 1
+    {
+        return false;
+    }
+    let Some(host) = headers.get(header::HOST).and_then(|s| s.to_str().ok()) else {
+        return false;
+    };
+    let Ok(authority) = host.parse::<http::uri::Authority>() else {
+        return false;
+    };
+    if host.contains('@')
+        || host.ends_with(':')
+        || !matches!(
+            authority.host().to_ascii_lowercase().as_str(),
+            "127.0.0.1" | "localhost" | "[::1]"
+        )
+        || (authority.port_u16().is_none() && authority.host().len() != host.len())
+    {
+        return false;
+    }
+    if matches!(
+        headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()),
+        Some("cross-site")
+    ) {
+        return false;
+    }
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let Some(raw) = origin.to_str().ok() else {
+            return false;
+        };
+        let Ok(url) = url::Url::parse(raw) else {
+            return false;
+        };
+        return matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.path() == "/";
+    }
+    true
+}
+
+pub fn router(core: Core) -> Router {
+    Router::new().fallback(endpoint).with_state(core)
+}
+
+async fn endpoint(State(core): State<Core>, req: Request) -> Response {
+    let mut response = match dispatch(&core, req).await {
+        Ok(v) => v,
+        Err(e) => e.into_response(),
+    };
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+async fn dispatch(core: &Core, req: Request) -> Result<Response> {
+    if !local(req.headers()) {
+        return Err(Error::new(403, "LOOPBACK_ONLY", "仅允许本机请求。"));
+    }
+    let (parts, body) = req.into_parts();
+    let head = parts.method == Method::HEAD;
+    let method = if head { "GET" } else { parts.method.as_str() };
+    let path = parts.uri.path().trim_end_matches('/');
+    let (code, no_body) =
+        definition(method, path).ok_or_else(|| Error::missing("没有此管理接口。"))?;
+    let input = if method == "GET" {
+        let mut query = json!({});
+        for (key, value) in
+            url::form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
+        {
+            if query.get(&*key).is_some() {
+                return Err(Error::bad("请求参数重复。"));
+            }
+            query[&*key] = Value::String(value.into_owned());
+        }
+        query
+    } else {
+        let is_json = parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|s| s.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"));
+        let bytes = to_bytes(body, 2 * 1024 * 1024)
+            .await
+            .map_err(|_| Error::new(413, "BODY_TOO_LARGE", "请求过大，管理数据上限为 2 MiB。"))?;
+        if bytes.is_empty() {
+            json!({})
+        } else {
+            if !is_json {
+                return Err(Error::new(415, "JSON_REQUIRED", "管理接口仅接受 JSON。"));
+            }
+            serde_json::from_slice(&bytes)?
+        }
+    };
+    if no_body && !input.as_object().is_some_and(|o| o.is_empty()) {
+        return Err(Error::bad("此操作不接受附加参数。"));
+    }
+    if path == "/api/settings" && input.get("autoInstallSignedUpdates").is_some() {
+        return Err(Error::new(
+            403,
+            "DESKTOP_ONLY",
+            "退出时自动安装只能在桌面窗口设置。",
+        ));
+    }
+    let mut result = core.call(method, path, input).await?;
+    if path == "/api/settings"
+        && let Some(map) = result.as_object_mut()
+    {
+        map.remove("autoInstallSignedUpdates");
+    }
+    let status = StatusCode::from_u16(code).map_err(|_| Error::internal("接口状态不正确。"))?;
+    if code == 204 || head {
+        Ok(status.into_response())
+    } else {
+        Ok((status, Json(result)).into_response())
+    }
+}
+
+pub(super) fn field<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or_default()
+}
+pub(super) fn only(v: &Value, allowed: &[&str]) -> Result<()> {
+    if !v
+        .as_object()
+        .is_some_and(|o| o.keys().all(|s| allowed.contains(&s.as_str())))
+    {
+        return Err(Error::bad("请求参数不符合此操作的格式。"));
+    }
+    Ok(())
+}
+fn text(val: &Value, limit: usize) -> bool {
+    val.as_str().is_some_and(|s| {
+        !s.trim().is_empty() && s.chars().count() <= limit && !s.chars().any(char::is_control)
+    })
+}
+pub fn model_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/@-".contains(&b))
+}
+pub fn model_names(p: &Value) -> Vec<String> {
+    let mut set = HashSet::new();
+    std::iter::once(&p["model"])
+        .chain(p["availableModels"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && set.insert(*s))
+        .map(str::to_string)
+        .collect()
+}
+pub fn not_applied() -> Value {
+    json!({"applied":false,"backupId":null,"changedPaths":[]})
+}
+pub async fn handle(core: &Core, method: &str, path: &str, mut params: Value) -> Result<Value> {
+    if params.is_null() {
+        params = json!({});
+    }
+    if !params.is_object() {
+        return Err(Error::bad("参数必须是 JSON 对象。"));
+    }
+    // 这些方法只给原生窗口使用，不列入管理端口的公开接口。
+    if path.starts_with("/api/desktop/accounts/") {
+        return crate::accounts::handle(core, method, path, params).await;
+    }
+    if path.starts_with("/api/desktop/updates/") {
+        return crate::updates::handle(core, method, path, params).await;
+    }
+    if path == "/api/desktop/report" && method == "GET" {
+        return Ok(Value::String(crate::diagnostics::report(core)?));
+    }
+    if path == "/api/desktop/health" && method == "GET" {
+        let rows = core.db.logs(None, 1000)?;
+        return Ok(crate::diagnostics::health(
+            rows["items"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        ));
+    }
+    let (_, empty) =
+        definition(method, path).ok_or_else(|| Error::missing("接口不存在或方法不匹配。"))?;
+    if empty {
+        only(&params, &[])?
+    }
+    let part = path.split('/').nth(2).unwrap_or_default();
+    match part {
+        "health" => Ok(json!({"ok":true,"app":"phuket-switch","apiVersion":1})),
+        "overview" => {
+            let providers = core.db.snapshot()?;
+            let mut counts = json!({"claude-desktop":0});
+            let mut current = vec![];
+            for app in APPS {
+                counts[app] = json!(providers.iter().filter(|p| p["appType"] == app).count())
+            }
+            for p in providers.iter().filter(|p| p["isCurrent"] == true) {
+                current.push(crate::db::provider_view(p))
+            }
+            let status = cloud::handle(core, "GET", "/api/phuket/status", json!({})).await?;
+            let c = core.clone();
+            let live = tokio::task::spawn_blocking(move || configs::live(&c)).await??;
+            Ok(
+                json!({"currentProviders":current,"providerCounts":counts,"liveCliStates":live,
+               "proxy":core.proxy_status()?,"fastMode":core.db.get("fastMode")?,"phuket":status,"updatedAt":crate::now()}),
+            )
+        }
+        "phuket" | "monitors" => cloud::handle(core, method, path, params).await,
+        "network" => crate::network::handle(core, method, path, params).await,
+        "assistant" => crate::assistant::handle(core, method, path, params).await,
+        "lab" | "diagnostics" => crate::diagnostics::handle(core, method, path, params).await,
+        "extensions" | "cc-switch" | "image-prompt" | "direct-download" => {
+            crate::extensions::handle(core, method, path, params).await
+        }
+        "providers" | "fast-mode" | "settings" => {
+            providers::handle(core, method, path, params).await
+        }
+        "backups" => configs::handle(core, method, path, params).await,
+        "routes" if path.ends_with("-codex-catalog") => {
+            configs::handle(core, method, path, params).await
+        }
+        "routes" => routes::handle(core, method, path, params).await,
+        "proxy" => match (method, path) {
+            ("POST", "/api/proxy/takeover") => configs::handle(core, method, path, params).await,
+            ("GET", "/api/proxy/billing") => {
+                crate::diagnostics::handle(core, method, path, params).await
+            }
+            ("GET", "/api/proxy/logs") => {
+                only(&params, &["limit", "cursor"])?;
+                let limit = match params.get("limit") {
+                    None => 100,
+                    Some(v) => v
+                        .as_u64()
+                        .or_else(|| v.as_str()?.parse().ok())
+                        .filter(|v| (1..=1000).contains(v))
+                        .ok_or_else(|| Error::bad("日志条数应在 1 到 1000 之间。"))?,
+                };
+                core.db.logs(params["cursor"].as_str(), limit as usize)
+            }
+            ("DELETE", "/api/proxy/logs") => {
+                core.db.clear_logs()?;
+                proxy::clear_cache_monitor(core);
+                Ok(Value::Null)
+            }
+            _ => proxy::handle(core, method, path, params).await,
+        },
+        _ => Err(Error::missing("没有此管理操作。")),
+    }
+}

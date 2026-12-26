@@ -1,0 +1,400 @@
+//! 每次尝试只进行一次上游提交。复用统一出口的连接池，读超时按数据活动续期。
+use super::metrics::{Frame, Sse, Trace};
+use super::retry::{Budget, Evidence, Next};
+use super::routing::{Attempt, Plan};
+use super::*;
+use bytes::Bytes;
+use std::collections::VecDeque;
+use tokio::time::{timeout, timeout_at};
+
+pub(super) const MAX_DIAGNOSTIC: usize = 256 * 1024;
+const MAX_OPTION: usize = 64 * 1024;
+const RESPONSE_HEADERS: &[&str] = &[
+    "retry-after",
+    "request-id",
+    "x-request-id",
+    "x-codex-turn-state",
+    "x-codex-routing-hint",
+    "x-reasoning-included",
+];
+
+pub(super) fn streaming(headers: &HeaderMap) -> bool {
+    header_text(headers, "content-type")
+        .to_ascii_lowercase()
+        .contains("text/event-stream")
+}
+pub(super) fn payload(req: reqwest::RequestBuilder, bytes: Bytes) -> reqwest::RequestBuilder {
+    // 不向传输层提供可克隆的 POST 体，所有自动重试只由本模块的证据判定触发。
+    let size = bytes.len();
+    let body = reqwest::Body::wrap_stream(futures_util::stream::once(async move {
+        Ok::<_, std::io::Error>(bytes)
+    }));
+    req.header(header::CONTENT_LENGTH, size).body(body)
+}
+pub(super) async fn encode(body: &mut Value, large: bool) -> Result<Bytes> {
+    if large {
+        let data = body.take();
+        let (data, result) = tokio::task::spawn_blocking(move || {
+            let bytes = serde_json::to_vec(&data);
+            (data, bytes)
+        })
+        .await
+        .map_err(|_| Error::internal("无法编码请求数据。"))?;
+        *body = data;
+        return Ok(result?.into());
+    }
+    Ok(serde_json::to_vec(body)?.into())
+}
+pub(super) fn prepare_cache(
+    trace: &mut Trace,
+    plan: &Plan,
+    index: usize,
+    a: &mut Attempt,
+    switched: bool,
+    allow: bool,
+) -> cache::Patch {
+    if !a.native {
+        return cache::Patch::default();
+    }
+    trace.monitor.prepare(
+        &trace.core,
+        plan.provider(index),
+        &mut a.body,
+        &mut trace.log,
+        switched || index > 0,
+        allow,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Deadline {
+    idle: Duration,
+    end: Instant,
+}
+impl Deadline {
+    pub fn new(start: Instant, ms: u64) -> Self {
+        let total = if ms >= 10_000 {
+            (ms * 6).max(1_800_000)
+        } else {
+            (ms * 20).max(60_000)
+        };
+        Self {
+            idle: Duration::from_millis(ms),
+            end: start + Duration::from_millis(total),
+        }
+    }
+    pub fn left(&self) -> Duration {
+        self.end.saturating_duration_since(Instant::now())
+    }
+    pub fn idle(&self) -> Duration {
+        self.idle.min(self.left())
+    }
+    pub async fn run<T>(&self, job: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        timeout(self.idle(), job)
+            .await
+            .map_err(|_| timeout_error())?
+    }
+}
+
+pub(super) struct Wire {
+    response: reqwest::Response,
+    pending: VecDeque<Bytes>,
+    failure: Option<Error>,
+    eof: bool,
+    pub status: u16,
+    pub headers: HeaderMap,
+    pub content_type: String,
+    pub sse: bool,
+    pub wait: Option<u64>,
+    pub deadline: Deadline,
+}
+impl Wire {
+    fn new(response: reqwest::Response, deadline: Deadline, plan: &Plan) -> Self {
+        let status = response.status().as_u16();
+        let all = response.headers();
+        let sse = streaming(all);
+        let content_type = header_text(all, "content-type").to_ascii_lowercase();
+        let wait = retry::after(header_text(all, "retry-after"));
+        let mut headers = routing::pick(all, RESPONSE_HEADERS);
+        if let Some(v) = all.get(header::CONTENT_TYPE) {
+            headers.insert(header::CONTENT_TYPE, v.clone());
+        }
+        headers.retain(|_, value| {
+            value.to_str().is_ok_and(|t| {
+                !plan.all.iter().any(|p| {
+                    let key = s(p, "apiKey");
+                    !key.is_empty() && t.contains(key)
+                })
+            })
+        });
+        if sse {
+            put_header(&mut headers, "x-accel-buffering", "no");
+        }
+        Self {
+            response,
+            pending: VecDeque::new(),
+            failure: None,
+            eof: false,
+            status,
+            headers,
+            content_type,
+            sse,
+            wait,
+            deadline,
+        }
+    }
+    pub fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+    pub async fn next(&mut self) -> Result<Option<Bytes>> {
+        if let Some(chunk) = self.pending.pop_front() {
+            return Ok(Some(chunk));
+        }
+        if let Some(err) = self.failure.take() {
+            return Err(err);
+        }
+        if self.eof {
+            return Ok(None);
+        }
+        timeout(self.deadline.idle(), self.response.chunk())
+            .await
+            .map_err(|_| timeout_error())?
+            .map_err(|_| Error::upstream("上游响应流异常中断。"))
+    }
+    pub async fn read(&mut self, limit: usize) -> Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        while let Some(chunk) = self.next().await? {
+            if buf.len().saturating_add(chunk.len()) > limit {
+                return Err(Error::upstream("上游响应超出处理上限。"));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf)
+    }
+    pub async fn json(&mut self, limit: usize) -> Result<Value> {
+        let bytes = self.read(limit).await?;
+        serde_json::from_slice(&bytes).map_err(|_| Error::upstream("上游未返回有效的 JSON 数据。"))
+    }
+    // 仅在明确需要判定重试时偷看有界前缀；原字节保存在队列内，超时或证据不足直接交付。
+    async fn peek(&mut self, option: bool) -> Evidence {
+        let max = if option { MAX_OPTION } else { MAX_DIAGNOSTIC };
+        if !(self.sse && option)
+            && self
+                .response
+                .content_length()
+                .is_some_and(|n| n > max as u64)
+        {
+            return Evidence::unknown();
+        }
+        let mut decoder = Sse::new(max);
+        let mut bytes = Vec::new();
+        let deadline =
+            tokio::time::Instant::now() + self.deadline.idle().min(Duration::from_millis(1200));
+        loop {
+            match timeout_at(deadline, self.response.chunk()).await {
+                Err(_) => return Evidence::unknown(),
+                Ok(Err(_)) => {
+                    self.failure = Some(Error::upstream("上游拒绝响应未完整传输。"));
+                    return Evidence::unknown();
+                }
+                Ok(Ok(None)) => {
+                    self.eof = true;
+                    break;
+                }
+                Ok(Ok(Some(chunk))) => {
+                    self.pending.push_back(chunk.clone());
+                    if bytes.len() + chunk.len() > max {
+                        return Evidence::unknown();
+                    }
+                    bytes.extend_from_slice(&chunk);
+                    if self.sse
+                        && option
+                        && let Some(frame) = decoder.push(&chunk).into_iter().next()
+                    {
+                        return match frame {
+                            Frame::Data(v) => Evidence {
+                                event: v,
+                                block: None,
+                            },
+                            _ => Evidence::unknown(),
+                        };
+                    }
+                }
+            }
+        }
+        if option && self.sse {
+            if let Some(Frame::Data(v)) = decoder.finish().into_iter().next() {
+                return Evidence {
+                    event: v,
+                    block: None,
+                };
+            }
+            return Evidence::unknown();
+        }
+        Evidence::inspect(self.status, &self.content_type, &bytes)
+    }
+    pub async fn inspect(&mut self, plan: &Plan, trace: &mut Trace, injected: bool) -> Evidence {
+        let mut evidence = Evidence::default();
+        if !plan.read_only() && !self.ok() {
+            evidence = self.peek(false).await;
+            if self.status == 429 {
+                self.wait = self.wait.max(retry::event_after(&evidence.event));
+                if let Some(wait) = self.wait
+                    && !self.headers.contains_key(header::RETRY_AFTER)
+                {
+                    put_header(
+                        &mut self.headers,
+                        "retry-after",
+                        &wait.div_ceil(1000).to_string(),
+                    );
+                }
+            }
+            if let Some(reason) = evidence.block {
+                trace.log["retryBlocked"] = json!(reason);
+                if evidence.event.is_object() {
+                    trace.observe(&evidence.event);
+                }
+            }
+            // 长错误体不用于重试；对于有界且已收齐的错误，去掉上游可能回显的凭据。
+            if self.eof && !self.pending.is_empty() {
+                let joined = self
+                    .pending
+                    .iter()
+                    .flat_map(|b| b.iter().copied())
+                    .collect::<Vec<_>>();
+                if let Ok(text) = std::str::from_utf8(&joined) {
+                    let safe = metrics::safe(&plan.all, text);
+                    if safe != text {
+                        self.pending.clear();
+                        self.pending.push_back(Bytes::from(safe));
+                    }
+                }
+            }
+        } else if injected
+            && self.status == 200
+            && (self.sse || self.content_type.contains("application/json"))
+        {
+            evidence = self.peek(true).await;
+        }
+        trace.metrics.wait(self.wait);
+        evidence
+    }
+}
+
+pub(super) enum Open {
+    Reply(Box<Wire>, Evidence),
+    Repeat,
+    Backup,
+}
+pub(super) struct Post<'a> {
+    pub plan: &'a Plan,
+    pub index: usize,
+    pub budget: &'a mut Budget,
+    pub deadline: Deadline,
+    pub large: bool,
+    pub switched: bool,
+    pub allow_cache: bool,
+    pub follow_up: bool,
+}
+impl Post<'_> {
+    pub async fn open(&mut self, a: &mut Attempt, trace: &mut Trace) -> Result<Open> {
+        let plan = self.plan;
+        let mut req = trace
+            .core
+            .http(a.url.as_str())
+            .await
+            .request(plan.method.clone(), a.url.clone())
+            .headers(a.headers.clone());
+        let mut injected = false;
+        if !plan.read_only() {
+            let patch = if !self.follow_up {
+                prepare_cache(trace, plan, self.index, a, self.switched, self.allow_cache)
+            } else {
+                cache::Patch::default()
+            };
+            injected = patch.any();
+            let bytes = encode(&mut a.body, self.large).await;
+            patch.restore(&mut a.body);
+            req = payload(req, bytes?);
+        }
+        trace.model(plan, a);
+        trace.attempt("http");
+        let wait = Duration::from_millis(self.budget.first_byte(plan.read_only()))
+            .min(self.deadline.idle());
+        let result = timeout(wait, req.send()).await;
+        let response = match result {
+            Ok(Ok(response)) => response,
+            err => {
+                let (safe, timed_out) = match err {
+                    Ok(Err(e)) => (e.is_connect() || plan.read_only(), e.is_timeout()),
+                    _ => (plan.read_only(), true),
+                };
+                if safe && !self.follow_up && !self.deadline.left().is_zero() {
+                    match self.budget.decide(plan, a, trace, 0, None).await? {
+                        Next::Repeat => return Ok(Open::Repeat),
+                        Next::Backup => return Ok(Open::Backup),
+                        Next::Deliver => (),
+                    }
+                }
+                if !safe || self.follow_up {
+                    trace.block();
+                }
+                return Err(if timed_out {
+                    timeout_error()
+                } else {
+                    Error::upstream("无法连接上游供应商或连接已中断。")
+                });
+            }
+        };
+        let mut wire = Wire::new(response, self.deadline, plan);
+        if (300..400).contains(&wire.status) {
+            trace.block();
+            return Err(Error::new(
+                502,
+                "UPSTREAM_REDIRECT",
+                "上游返回意外跳转，未跟随。",
+            ));
+        }
+        if !plan.read_only()
+            && wire.ok()
+            && (wire.status == 204 || wire.content_type.contains("text/html"))
+        {
+            trace.block();
+            return Err(Error::new(
+                502,
+                "INVALID_RESPONSE",
+                "上游返回了空响应或网页，未收到有效的模型回复。",
+            ));
+        }
+        let evidence = wire.inspect(plan, trace, injected).await;
+        if !self.follow_up && evidence.block.is_none() {
+            if injected
+                && matches!(wire.status, 200 | 400 | 422)
+                && trace.monitor.reject(
+                    &trace.core,
+                    &mut trace.log,
+                    &evidence.event,
+                    wire.status == 200,
+                )
+            {
+                trace.retry("cache", wire.status);
+                return Ok(Open::Repeat);
+            }
+            if !wire.ok()
+                && !(a.body["previous_response_id"].is_string()
+                    && ws::missing_continuation(wire.status, &evidence.event))
+            {
+                match self
+                    .budget
+                    .decide(plan, a, trace, wire.status, wire.wait)
+                    .await?
+                {
+                    Next::Repeat => return Ok(Open::Repeat),
+                    Next::Backup => return Ok(Open::Backup),
+                    Next::Deliver => (),
+                }
+            }
+        }
+        Ok(Open::Reply(Box::new(wire), evidence))
+    }
+}

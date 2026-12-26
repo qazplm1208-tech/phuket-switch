@@ -1,0 +1,248 @@
+//! 每个数据目录只对应一个原生窗口。重复启动只发送固定的“显示”指令，
+//! 不接收命令行、网址、凭据或文件，不借用用户的模型/管理端口。
+use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+const SHOW: &[u8; 4] = b"SHOW";
+
+/// 隐藏的窗口在某些平台不再接收绘制事件，仅向 egui 投递重绘无法重新打开。
+/// 先通知窗口所属线程显示本应用自己的窗口，下一帧再恢复视图状态。
+#[derive(Clone, Copy, Default)]
+pub(super) struct Window {
+    #[cfg(windows)]
+    hwnd: Option<isize>,
+}
+impl Window {
+    pub(super) fn capture(cc: &eframe::CreationContext<'_>) -> Self {
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = cc.window_handle()
+                && let RawWindowHandle::Win32(win) = handle.as_raw()
+            {
+                return Self {
+                    hwnd: Some(win.hwnd.get()),
+                };
+            }
+        }
+        let _ = cc;
+        Self::default()
+    }
+    pub(super) fn show(self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        if let Some(hwnd) = self.hwnd {
+            use windows_sys::Win32::UI::WindowsAndMessaging::*;
+            let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
+            let mut pid = 0;
+            // 句柄来自 eframe 创建的主窗口，退出时可能已经销毁；先校验所属进程。
+            unsafe {
+                if GetWindowThreadProcessId(hwnd, &mut pid) != 0 && pid == std::process::id() {
+                    if IsIconic(hwnd) != 0 {
+                        ShowWindowAsync(hwnd, SW_RESTORE);
+                    } else if IsWindowVisible(hwnd) == 0 {
+                        ShowWindowAsync(hwnd, SW_SHOW);
+                    }
+                }
+            }
+        }
+        #[cfg(all(target_os = "macos", not(test)))]
+        dispatch2::DispatchQueue::main().exec_async(|| {
+            let Some(main) = objc2::MainThreadMarker::new() else {
+                return;
+            };
+            let app = objc2_app_kit::NSApplication::sharedApplication(main);
+            for window in &app.windows() {
+                if window.title().to_string() == "Phuket Switch · 原生工作台" {
+                    if window.isMiniaturized() {
+                        window.deminiaturize(None);
+                    }
+                    window.makeKeyAndOrderFront(None);
+                    app.activate();
+                    break;
+                }
+            }
+        });
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.request_repaint();
+    }
+}
+
+pub(super) fn listen(
+    ctx: &egui::Context,
+    window: Window,
+    data: &Path,
+    cancel: CancellationToken,
+) -> Arc<AtomicBool> {
+    let signal = Arc::new(AtomicBool::new(false));
+    let flag = signal.clone();
+    let ctx = ctx.clone();
+    let path = data.to_owned();
+    tokio::spawn(async move {
+        let open = || {
+            flag.store(true, Ordering::Release);
+            window.show(&ctx);
+        };
+        let _ = platform::serve(&path, open, cancel).await;
+    });
+    signal
+}
+
+pub async fn wake(data: &Path) -> bool {
+    if !data.is_dir() {
+        return false;
+    }
+    for i in 0..6 {
+        if i != 0 {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        let result = tokio::time::timeout(Duration::from_millis(300), platform::send(data)).await;
+        match result {
+            Ok(Ok(())) => return true,
+            Err(_) => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::windows::named_pipe::{ClientOptions, ServerOptions},
+    };
+
+    fn name(data: &Path) -> std::io::Result<String> {
+        use std::os::windows::ffi::OsStrExt;
+        let key: Vec<_> = data
+            .canonicalize()?
+            .as_os_str()
+            .encode_wide()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        Ok(format!(
+            r"\\.\pipe\PhuketSwitch.Native.{}",
+            hex::encode(&Sha256::digest(&key)[..20])
+        ))
+    }
+    pub async fn serve(
+        data: &Path,
+        open: impl Fn(),
+        cancel: CancellationToken,
+    ) -> std::io::Result<()> {
+        let mut pipe = ServerOptions::new()
+            .reject_remote_clients(true)
+            .first_pipe_instance(true)
+            .max_instances(1)
+            .create(name(data)?)?;
+        loop {
+            tokio::select! {_=cancel.cancelled()=>return Ok(()),result=pipe.connect()=>result?}
+            let mut buf = [0; 4];
+            let command =
+                tokio::time::timeout(Duration::from_millis(500), pipe.read_exact(&mut buf)).await;
+            if matches!(command, Ok(Ok(_))) && &buf == SHOW {
+                open();
+                let _ = pipe.write_all(b"1").await;
+                // 等对端确认已读，不在 DisconnectNamedPipe 时抛弃尚未到达的回执。
+                let _ = tokio::time::timeout(Duration::from_millis(250), pipe.read_u8()).await;
+            }
+            let _ = pipe.disconnect();
+        }
+    }
+    pub async fn send(data: &Path) -> std::io::Result<()> {
+        let mut pipe = ClientOptions::new().open(name(data)?)?;
+        pipe.write_all(SHOW).await?;
+        if pipe.read_u8().await? != b'1' {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        let _ = pipe.write_all(b".").await;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+mod platform {
+    use super::*;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{UnixListener, UnixStream};
+
+    pub async fn serve(
+        data: &Path,
+        open: impl Fn(),
+        cancel: CancellationToken,
+    ) -> std::io::Result<()> {
+        let path = data.join("native-window.sock");
+        // 调用方已经持有目录独占锁，只清理本应用留下的本地套接字。
+        if let Ok(st) = path.symlink_metadata()
+            && st.file_type().is_socket()
+        {
+            std::fs::remove_file(&path)?;
+        }
+        let listener = UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        loop {
+            let (mut stream, _) =
+                tokio::select! {_=cancel.cancelled()=>break,v=listener.accept()=>v?};
+            let mut buf = [0; 4];
+            if matches!(
+                tokio::time::timeout(Duration::from_millis(300), stream.read_exact(&mut buf)).await,
+                Ok(Ok(_))
+            ) && &buf == SHOW
+            {
+                open();
+                let _ = stream.write_all(b"1").await;
+            }
+        }
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+    pub async fn send(data: &Path) -> std::io::Result<()> {
+        let mut stream = UnixStream::connect(data.join("native-window.sock")).await?;
+        stream.write_all(SHOW).await?;
+        if stream.read_u8().await? != b'1' {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn window_signal_is_scoped_to_its_profile() {
+        #[cfg(not(unix))]
+        let root =
+            tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+        // Darwin 的套接字路径有长度上限，不将 Cargo 的长目标目录用作该项测试前缀。
+        #[cfg(unix)]
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(unix)]
+        let separate = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let separate =
+            tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+        let cancel = CancellationToken::new();
+        let flag = listen(
+            &egui::Context::default(),
+            Window::default(),
+            root.path(),
+            cancel.clone(),
+        );
+        assert!(wake(root.path()).await);
+        assert!(flag.swap(false, Ordering::AcqRel));
+        assert!(platform::send(separate.path()).await.is_err());
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(wake(root.path()).await);
+        assert!(flag.load(Ordering::Acquire));
+        cancel.cancel();
+    }
+}

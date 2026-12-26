@@ -1,0 +1,348 @@
+use super::*;
+
+pub(super) fn load(app: &mut Studio) {
+    let today = chrono::Local::now().date_naive();
+    let start = today - chrono::Days::new(6);
+    app.load_with(
+        SUMMARY,
+        "/api/phuket/usage",
+        json!({"from":start.to_string(),"to":today.to_string()}),
+    );
+}
+
+fn daily(dashboard: &Value) -> Option<f64> {
+    number(&dashboard["stats"]["today_actual_cost"]).or_else(|| {
+        arr(&dashboard["keyUsageFallback"])
+            .iter()
+            .filter_map(|key| number(&key["today_actual_cost"]))
+            .reduce(|a, b| a + b)
+    })
+}
+
+fn strip(ui: &mut Ui, account: &Value, dashboard: &Value) {
+    let cells = [
+        ("可用余额", credits(&account["balance"])),
+        ("累计充值", credits(&account["total_recharged"])),
+        ("今日消耗", credits(&json!(daily(dashboard)))),
+        ("今日请求", display(&dashboard["stats"]["today_requests"])),
+    ];
+    let p = palette(ui);
+    card(ui, |ui| {
+        ui.columns(4, |columns| {
+            for (i, (column, (label, value))) in columns.iter_mut().zip(cells).enumerate() {
+                let top = column.cursor().top();
+                if i > 0 {
+                    let left = column.cursor().left() - 5.;
+                    column
+                        .painter()
+                        .vline(left, top..=top + 42., Stroke::new(1.0_f32, p.border));
+                }
+                column.horizontal(|ui| {
+                    if i > 0 {
+                        ui.add_space(6.);
+                    }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.;
+                        hint(ui, label);
+                        ui.label(
+                            RichText::new(&value)
+                                .strong()
+                                .monospace()
+                                .size(if value.chars().count() > 12 { 14. } else { 17. })
+                                .color(p.text),
+                        );
+                    });
+                });
+            }
+        });
+    });
+    if dashboard["stats"].is_null() && daily(dashboard).is_some() {
+        hint(ui, "汇总暂不可用，今日消耗来自密钥费用汇总。");
+    }
+}
+
+fn series(
+    ui: &Ui,
+    rect: Rect,
+    points: &[&Value],
+    field: &str,
+    max: f64,
+    style: (Color32, bool),
+    hover: Option<usize>,
+) {
+    let (colour, area) = style;
+    let width = rect.width() / points.len().saturating_sub(1).max(1) as f32;
+    let at = |i: usize, n: f64| {
+        let x = if points.len() == 1 {
+            rect.center().x
+        } else {
+            rect.left() + i as f32 * width
+        };
+        let share = if max > 0. {
+            (n / max).clamp(0., 1.)
+        } else {
+            0.
+        };
+        pos2(x, rect.bottom() - share as f32 * rect.height())
+    };
+    let painter = ui.painter();
+    let mut before: Option<Pos2> = None;
+    for (i, point) in points.iter().enumerate() {
+        let Some(value) = number(&point[field]) else {
+            before = None;
+            continue;
+        };
+        let current = at(i, value);
+        if let Some(last) = before {
+            // 每段只在相邻实测值之间平滑，不跨越缺项或制造额外峰值。
+            let line: Vec<_> = (0..=12)
+                .map(|step| {
+                    let t = step as f32 / 12.;
+                    pos2(
+                        last.x + (current.x - last.x) * t,
+                        last.y + (current.y - last.y) * (t * t * (3. - 2. * t)),
+                    )
+                })
+                .collect();
+            if area {
+                let mut fill = egui::Mesh::default();
+                for (index, p) in line.iter().copied().enumerate() {
+                    fill.colored_vertex(p, colour.gamma_multiply(0.18));
+                    fill.colored_vertex(pos2(p.x, rect.bottom()), colour.gamma_multiply(0.04));
+                    let top = (index * 2) as u32;
+                    if index > 0 {
+                        fill.add_triangle(top - 2, top - 1, top);
+                        fill.add_triangle(top, top - 1, top + 1);
+                    }
+                }
+                painter.add(egui::Shape::mesh(fill));
+                painter.add(egui::Shape::line(line, Stroke::new(2.0_f32, colour)));
+            } else {
+                painter.extend(egui::Shape::dashed_line(
+                    &line,
+                    Stroke::new(1.7_f32, colour),
+                    4.,
+                    3.,
+                ));
+            }
+        }
+        if hover == Some(i) || points.len() == 1 || before.is_none() {
+            painter.circle_filled(current, if hover == Some(i) { 4. } else { 2.4 }, colour);
+        }
+        before = Some(current);
+    }
+}
+
+fn chart(ui: &mut Ui, points: &[&Value]) {
+    let p = palette(ui);
+    ui.horizontal(|ui| {
+        for (text, color) in [("消耗", p.accent), ("请求", p.muted)] {
+            let (r, _) = ui.allocate_exact_size(vec2(9., 12.), Sense::hover());
+            ui.painter().circle_filled(r.center(), 3.5, color);
+            hint(ui, text);
+        }
+    });
+    let (bounds, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 160.), Sense::hover());
+    if !ui.is_rect_visible(bounds) {
+        return;
+    }
+    let plot = Rect::from_min_max(
+        bounds.left_top() + vec2(42., 9.),
+        bounds.right_bottom() - vec2(17., 24.),
+    );
+    if plot.width() <= 0. {
+        return;
+    }
+    let font = FontId::proportional(11.);
+    let max = |field: &str| {
+        points
+            .iter()
+            .filter_map(|v| number(&v[field]))
+            .fold(0.0_f64, f64::max)
+    };
+    let cost = max("actual_cost");
+    let requests = max("requests");
+    let dx = plot.width() / points.len().saturating_sub(1).max(1) as f32;
+    let x = |i: usize| {
+        if points.len() == 1 {
+            plot.center().x
+        } else {
+            plot.left() + dx * i as f32
+        }
+    };
+    let painter = ui.painter();
+    for level in 0..=4 {
+        let y = plot.bottom() - plot.height() * level as f32 / 4.;
+        painter.extend(egui::Shape::dashed_line(
+            &[pos2(plot.left(), y), pos2(plot.right(), y)],
+            Stroke::new(1.0_f32, p.border),
+            2.,
+            4.,
+        ));
+        if level == 0 || cost > 0. {
+            let value = cost * level as f64 / 4.;
+            let tick = if value >= 1000. {
+                format!("{}千", decimal(value / 1000., 1))
+            } else {
+                decimal(value, if cost < 1.0 { 4 } else { 2 })
+            };
+            painter.text(
+                pos2(plot.left() - 6., y),
+                Align2::RIGHT_CENTER,
+                tick,
+                font.clone(),
+                p.muted,
+            );
+        }
+    }
+    for (i, point) in points.iter().enumerate() {
+        if dx < 38. && i % 2 == 1 && i + 1 != points.len() {
+            continue;
+        }
+        let date = s(point, "date");
+        painter.text(
+            pos2(x(i), plot.bottom() + 8.),
+            Align2::CENTER_TOP,
+            date.get(5..10).unwrap_or(date),
+            font.clone(),
+            p.muted,
+        );
+    }
+    let hovered = response
+        .hover_pos()
+        .map(|pos| (((pos.x - plot.left()) / dx).round().max(0.) as usize).min(points.len() - 1));
+    if let Some(index) = hovered {
+        painter.vline(x(index), plot.y_range(), Stroke::new(1.0_f32, p.border));
+    }
+    series(
+        ui,
+        plot,
+        points,
+        "actual_cost",
+        cost,
+        (p.accent, true),
+        hovered,
+    );
+    series(
+        ui,
+        plot,
+        points,
+        "requests",
+        requests,
+        (p.muted, false),
+        hovered,
+    );
+    if let Some(index) = hovered {
+        let v = points[index];
+        response.on_hover_text(format!(
+            "{}\n消耗：{}\n请求：{} 次",
+            s(v, "date"),
+            credits(&v["actual_cost"]),
+            display(&v["requests"])
+        ));
+    }
+}
+
+fn trend(ui: &mut Ui, points: &[Value]) {
+    section(ui, "近 7 天趋势");
+    if points.is_empty() {
+        empty(ui, "暂无趋势数据", "网站未返回每日明细。");
+        return;
+    }
+    let mut recent = points.iter().collect::<Vec<_>>();
+    recent.sort_by(|a, b| s(a, "date").cmp(s(b, "date")));
+    let range = &recent[recent.len().saturating_sub(7)..];
+    card(ui, |ui| chart(ui, range));
+}
+
+fn model_list(ui: &mut Ui, models: &[Value]) {
+    section(ui, "模型消耗");
+    if models.is_empty() {
+        empty(ui, "暂无模型明细", "到账单产生后可查看各模型消耗。");
+        return;
+    }
+    let mut sorted = models.iter().collect::<Vec<_>>();
+    let cost = |row: &Value| number(&row["actual_cost"]).unwrap_or_default();
+    sorted.sort_by(|a, b| cost(b).total_cmp(&cost(a)));
+    let highest = cost(sorted[0]);
+    card(ui, |ui| {
+        let p = palette(ui);
+        ScrollArea::vertical()
+            .auto_shrink([false, true])
+            .max_height(186.)
+            .id_salt("分组.模型消耗")
+            .show_rows(ui, 42., sorted.len(), |ui, range| {
+                for i in range {
+                    let item = sorted[i];
+                    let label = s(item, "model");
+                    let consumed = credits(&item["actual_cost"]);
+                    let width = ui.available_width();
+                    let max = ((width - consumed.chars().count() as f32 * 9. - 18.) / 8.).max(8.)
+                        as usize;
+                    ui.horizontal(|ui| {
+                        ui.monospace(short(label, max)).on_hover_text(label);
+                        right(ui, |ui| {
+                            ui.label(RichText::new(consumed).strong().size(12.5));
+                        });
+                    });
+                    let share = if highest > 0. {
+                        (cost(item) / highest).clamp(0., 1.)
+                    } else {
+                        0.
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(share as f32)
+                            .desired_height(6.)
+                            .fill(p.accent),
+                    );
+                }
+            });
+    });
+}
+
+pub(super) fn show(app: &mut Studio, ui: &mut Ui, account: &Value) {
+    load(app);
+    let data = app.data(SUMMARY);
+    let dashboard = &data["dashboard"];
+    feedback(app, ui, SUMMARY);
+    strip(ui, account, dashboard);
+    if dashboard.is_null() {
+        return;
+    }
+    let points = arr(&dashboard["trend"]);
+    let models = arr(&dashboard["models"]);
+    let width = ui.available_width();
+    if width >= 690. {
+        let left = (width - 16.) * 7. / 12.;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.;
+            ui.allocate_ui_with_layout(vec2(left, 0.), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(left);
+                trend(ui, points);
+            });
+            let right = (width - left - 16.).max(150.);
+            ui.allocate_ui_with_layout(vec2(right, 0.), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(right);
+                model_list(ui, models);
+            });
+        });
+    } else {
+        trend(ui, points);
+        model_list(ui, models);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn daily_spending_prefers_stats_and_never_invents_usage() {
+        assert_eq!(daily(&json!({})), None);
+        let mut dashboard =
+            json!({"keyUsageFallback":[{"today_actual_cost":1.25},{"today_actual_cost":2.0}]});
+        assert_eq!(daily(&dashboard), Some(3.25));
+        dashboard["stats"] = json!({"today_actual_cost":0});
+        assert_eq!(daily(&dashboard), Some(0.));
+    }
+}

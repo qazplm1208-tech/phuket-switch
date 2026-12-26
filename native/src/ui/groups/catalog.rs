@@ -1,0 +1,698 @@
+use super::*;
+use crate::cloud;
+use std::collections::HashMap;
+
+const CATEGORIES: [(&str, &str); 8] = [
+    ("all", "全部可用"),
+    ("claude", "Claude"),
+    ("gpt", "GPT"),
+    ("gemini", "Gemini"),
+    ("antigravity", "反重力 CLI"),
+    ("domestic", "国产模型"),
+    ("grok", "Grok"),
+    ("image_prompt", "生图适配"),
+];
+
+#[derive(Default)]
+pub(super) struct Catalog {
+    category: String,
+    query: String,
+    page: usize,
+    model_pages: HashMap<i64, usize>,
+}
+
+pub(super) struct Binding {
+    group_id: i64,
+    key_id: Option<i64>,
+    name: String,
+    client: String,
+    model: String,
+    source: String,
+    manual: String,
+}
+
+pub(in crate::ui) fn endpoint(group: &Value, protocol: &str) -> String {
+    let suffix = if protocol == "openai-responses" {
+        "/v1"
+    } else if s(group, "adapterCategory") == "antigravity" {
+        "/antigravity"
+    } else {
+        ""
+    };
+    format!("{}{suffix}", crate::BASE_URL)
+}
+
+pub(in crate::ui) fn protocol<'a>(group: &'a Value, client: &str) -> &'a str {
+    if client == "deepseek-harness" {
+        s(group, "protocol")
+    } else {
+        protocol_for(client)
+    }
+}
+
+fn allowed(group: &Value) -> bool {
+    group["protocol"].is_string() && !arr(&group["supportedAppTypes"]).is_empty()
+}
+
+pub(super) fn bind(app: &mut Studio, group: &Value, key: Option<&Value>) {
+    if app.busy(PROVIDER) {
+        app.warn("正在保存供应商，请等待本次操作完成。");
+        return;
+    }
+    let Some(id) = group["id"].as_i64().filter(|n| *n > 0) else {
+        return;
+    };
+    let key_id = key.and_then(|k| k["id"].as_i64()).filter(|n| *n > 0);
+    if !allowed(group) || (key.is_some() && key_id.is_none()) {
+        return;
+    }
+    let preferred = if app.tab == 0 && app.groups.catalog.category == "antigravity" {
+        "antigravity"
+    } else {
+        &app.client
+    };
+    let client = if group_supports(group, preferred) {
+        preferred
+    } else {
+        group["supportedAppTypes"][0].as_str().unwrap_or("codex")
+    };
+    let model = cloud::recommended(&cloud::allowed_models(group), protocol(group, client))
+        .unwrap_or_default();
+    let name = key
+        .map(|k| s(k, "name"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| s(group, "name"));
+    app.groups.binding = Some(Binding {
+        group_id: id,
+        key_id,
+        name: name.to_owned(),
+        client: client.to_owned(),
+        model,
+        source: String::new(),
+        manual: String::new(),
+    });
+    app.invalidate(PROVIDER);
+}
+
+pub(super) fn binding(app: &mut Studio, ui: &mut Ui, auth: &Value) {
+    let Some(mut draft) = app.groups.binding.take() else {
+        return;
+    };
+    let data = app.data("groups");
+    let group = arr(&data["groups"])
+        .iter()
+        .find(|g| g["id"] == draft.group_id);
+    let Some(group) = group else {
+        feedback(app, ui, "groups");
+        if data.is_null() {
+            app.groups.binding = Some(draft);
+        } else {
+            app.warn("分组目录已变更，请重新选择。");
+        }
+        return;
+    };
+    if group_blocked(group, auth) || !allowed(group) || !group_supports(group, &draft.client) {
+        app.warn("该分组已不可用，请重新选择。");
+        return;
+    }
+    let logged = auth["authenticated"] == true;
+    let importing = draft.key_id.is_some();
+    if logged && !importing {
+        app.load_with("keys", KEYS, json!({"page":1,"pageSize":50}));
+    }
+    let keys = app.data("keys");
+    let models = cloud::allowed_models(group);
+    let busy = app.busy(PROVIDER);
+    let mut submit = false;
+    let mut cancel = false;
+    let sources: Vec<_> = arr(&keys["items"])
+        .iter()
+        .filter(|item| {
+            logged
+                && item["group_id"] == draft.group_id
+                && item["status"] == "active"
+                && item["id"].as_i64().is_some_and(|n| n > 0)
+        })
+        .map(|item| {
+            (
+                item["id"].to_string(),
+                format!(
+                    "{}  ·  {}",
+                    short(s(item, "name"), 26),
+                    s(item, "key_display")
+                ),
+            )
+        })
+        .collect();
+    let mut options = sources;
+    options.push(("manual".to_owned(), "手动填写密钥".to_owned()));
+    if logged && group["status"] == "active" {
+        options.push(("new".to_owned(), "新建并绑定分组密钥".to_owned()));
+    }
+    if draft.source.is_empty() && (!logged || !keys.is_null() || app.error("keys").is_some()) {
+        draft.source = options[0].0.clone();
+    }
+    if !draft.source.is_empty() && !options.iter().any(|(id, _)| id == &draft.source) {
+        draft.source = "manual".to_owned();
+    }
+    let clients = arr(&group["supportedAppTypes"])
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|c| (c.to_owned(), app_name(c).to_owned()))
+        .collect::<Vec<_>>();
+    let choices = models
+        .iter()
+        .map(|s| (s.clone(), s.clone()))
+        .collect::<Vec<_>>();
+    card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            section(
+                ui,
+                if importing {
+                    "导入到供应商"
+                } else {
+                    "添加为供应商"
+                },
+            );
+            chip(ui, s(group, "name"), palette(ui).accent);
+        });
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.set_max_width(ui.available_width().min(620.0));
+            ui.label("客户端");
+            if select(
+                ui,
+                "分组绑定客户端",
+                &mut draft.client,
+                &clients,
+                "选择客户端",
+            ) {
+                draft.model =
+                    cloud::recommended(&models, protocol(group, &draft.client)).unwrap_or_default();
+            }
+            let wire = protocol(group, &draft.client);
+            hint(
+                ui,
+                &format!("{}  ·  {}", protocol_name(wire), endpoint(group, wire)),
+            );
+            ui.label("供应商名称");
+            input(ui, &mut draft.name, "输入名称");
+            if let Some(id) = draft.key_id {
+                hint(
+                    ui,
+                    &format!("使用已选的分组密钥 #{id}。无需复制或填写密钥原文。"),
+                );
+            } else {
+                ui.label("密钥来源");
+                if select(
+                    ui,
+                    "分组绑定来源",
+                    &mut draft.source,
+                    &options,
+                    "请选择密钥来源",
+                ) {
+                    draft.manual = String::new();
+                }
+                if draft.source == "manual" {
+                    private_input(ui, &mut draft.manual, "填写该分组的 API 密钥");
+                } else if draft.source == "new" {
+                    hint(
+                        ui,
+                        "确认时会在当前分组新建一把同名密钥，并保存在本地供应商中。",
+                    );
+                } else if logged {
+                    hint(
+                        ui,
+                        "这里列出最近 50 把中的同组可用密钥。较早的密钥可在「我的密钥」分页导入。",
+                    );
+                }
+            }
+            ui.label("默认模型");
+            if !choices.is_empty() {
+                select(ui, "分组绑定模型", &mut draft.model, &choices, "选择模型");
+            }
+            input(ui, &mut draft.model, "可手动输入模型名称，也可留空");
+            hint(
+                ui,
+                &format!(
+                    "同时导入 {} 个分组可用模型。保存后不会切换当前供应商。",
+                    models.len()
+                ),
+            );
+            let ready = !draft.name.trim().is_empty()
+                && (importing
+                    || (!draft.source.is_empty()
+                        && (draft.source != "manual" || !draft.manual.trim().is_empty())));
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(ready, |ui| {
+                    submit = primary(
+                        ui,
+                        if importing {
+                            "确认导入"
+                        } else if draft.source == "new" {
+                            "新建密钥并添加"
+                        } else {
+                            "保存供应商"
+                        },
+                    )
+                    .clicked();
+                });
+                cancel = button(ui, "返回").clicked();
+            });
+        });
+    });
+    if logged && !importing {
+        feedback(app, ui, "keys");
+    }
+    app.feedback(ui, PROVIDER);
+    if cancel {
+        app.invalidate(PROVIDER);
+        return;
+    }
+    if submit && !busy {
+        let mut body = json!({"appType":draft.client,"name":draft.name.trim()});
+        if !draft.model.trim().is_empty() {
+            body["model"] = json!(draft.model.trim());
+        }
+        if let Some(id) = draft.key_id {
+            app.request(
+                PROVIDER,
+                "POST",
+                &format!("/api/phuket/keys/{id}/import-provider"),
+                body,
+            );
+        } else {
+            let wire = protocol(group, &draft.client);
+            body["protocol"] = json!(wire);
+            body["baseUrl"] = json!(endpoint(group, wire));
+            body["phuketGroupId"] = json!(draft.group_id);
+            body["phuketGroupName"] = group["name"].clone();
+            if !s(group, "platform").is_empty() {
+                body["phuketPlatform"] = group["platform"].clone();
+            }
+            if let Some(rate) = number(&group["rate_multiplier"]) {
+                body["rateMultiplier"] = json!(rate);
+            }
+            body["availableModels"] = json!(models);
+            if wire == "anthropic-messages" {
+                body["claudeModelMap"] = cloud::claude_map(&models);
+            }
+            if draft.source == "new" {
+                body["autoCreatePhuketKey"] = json!(true);
+                app.confirm(
+                    "新建分组密钥并绑定？",
+                    &format!(
+                        "在「{}」新建密钥并保存为本地供应商「{}」。",
+                        s(group, "name"),
+                        draft.name.trim()
+                    ),
+                    PROVIDER,
+                    "POST",
+                    "/api/providers",
+                    body,
+                    "",
+                    &[],
+                );
+            } else if draft.source == "manual" {
+                body["apiKey"] = json!(std::mem::take(&mut draft.manual).trim());
+                app.request(PROVIDER, "POST", "/api/providers", body);
+            } else if let Ok(key) = draft.source.parse::<i64>() {
+                body["phuketKeyId"] = json!(key);
+                app.request(PROVIDER, "POST", "/api/providers", body);
+            }
+        }
+    }
+    app.groups.binding = Some(draft);
+}
+
+pub(in crate::ui) fn sale_rate(group: &Value) -> Option<f64> {
+    let offer = &group["pricing_offer"];
+    if offer["enabled"] != true {
+        return None;
+    }
+    let date = |key| {
+        chrono::DateTime::parse_from_rfc3339(s(offer, key))
+            .ok()
+            .map(|d| d.timestamp())
+    };
+    let at = date("server_time").unwrap_or_else(|| chrono::Utc::now().timestamp());
+    if (!offer["starts_at"].is_null() && date("starts_at").is_none_or(|v| at < v))
+        || (!offer["ends_at"].is_null() && date("ends_at").is_none_or(|v| at >= v))
+    {
+        return None;
+    }
+    number(&offer["sale_rate"])
+}
+
+fn price(pricing: &Value, tier: &Value, field: &str) -> String {
+    let million = |n: f64| format!("¥{}", decimal(n * 1_000_000., 6));
+    let per = number(&tier["per_request_price"]).or_else(|| number(&pricing["per_request_price"]));
+    let image = pricing["billing_mode"] == "image"
+        || !pricing["image_output_price"].is_null()
+        || per.is_some();
+    if image {
+        if field != "cache_read_price"
+            && let Some(n) = number(&pricing[format!("image_{field}")])
+        {
+            return format!("{}（图）", million(n));
+        }
+        return per
+            .map(|n| format!("¥{}/次", decimal(n, 6)))
+            .unwrap_or_else(|| "按图计费".to_owned());
+    }
+    number(&tier[field])
+        .or_else(|| number(&pricing[field]))
+        .map(million)
+        .unwrap_or_else(|| "—".to_owned())
+}
+
+fn prices(ui: &mut Ui, group: &Value, page: &mut usize) {
+    let models = arr(&group["models"]);
+    if models.is_empty() {
+        hint(ui, "暂无模型价格。");
+        return;
+    }
+    hint(ui, "人民币 / 百万词元；按次或按图片计费的模型单独标示。");
+    let count = models.len().div_ceil(10);
+    *page = (*page).clamp(1, count);
+    for m in models.iter().skip((*page - 1) * 10).take(10) {
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(short(s(m, "name"), 48)).monospace().strong())
+                .on_hover_text(s(m, "name"));
+            if m["operating_access"]["allowed"] == false {
+                chip(ui, "受限", palette(ui).warn);
+            }
+        });
+        let row = |ui: &mut Ui, tier: &Value| {
+            let p = &m["pricing"];
+            ui.horizontal_wrapped(|ui| {
+                for (title, field) in [
+                    ("输入", "input_price"),
+                    ("输出", "output_price"),
+                    ("缓存读取", "cache_read_price"),
+                ] {
+                    hint(ui, &format!("{title}  {}", price(p, tier, field)));
+                }
+            });
+        };
+        row(ui, &Value::Null);
+        for tier in arr(&m["pricing"]["intervals"]) {
+            let label = s(tier, "tier_label");
+            let range = if label.is_empty() {
+                format!(
+                    "{} – {} 词元",
+                    display(&tier["min_tokens"]),
+                    if tier["max_tokens"].is_null() {
+                        "∞".to_owned()
+                    } else {
+                        display(&tier["max_tokens"])
+                    }
+                )
+            } else {
+                label.to_owned()
+            };
+            ui.label(RichText::new(range).small().color(palette(ui).accent));
+            row(ui, tier);
+        }
+    }
+    pager(ui, page, count, false);
+}
+
+fn in_category(group: &Value, category: &str) -> bool {
+    let kind = s(group, "adapterCategory");
+    match category {
+        "all" | "" => true,
+        "gemini" => matches!(kind, "gemini" | "antigravity"),
+        "antigravity" => kind == "antigravity" || group_supports(group, "antigravity"),
+        _ => kind == category,
+    }
+}
+
+pub(super) fn image_settings(app: &mut Studio) {
+    app.extensions.tab = 4;
+    app.go_tab(Page::Settings, 1);
+}
+
+fn group_card(app: &mut Studio, ui: &mut Ui, g: &Value, auth: &Value) {
+    let Some(id) = g["id"].as_i64() else {
+        return;
+    };
+    let logged = auth["authenticated"] == true;
+    let blocked = group_blocked(g, auth);
+    let image = g["adapterCategory"] == "image_prompt";
+    let p = palette(ui);
+    let name = s(g, "name");
+    let lower = name.to_ascii_lowercase().replace(['-', '_', ' '], "");
+    let sale = sale_rate(g);
+    ui.push_id(("广场", id), |ui| {
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(short(name, 36)).strong().size(16.))
+                    .on_hover_text(name);
+                hint(ui, &format!("#{id}"));
+                if let Some(rate) = sale.or_else(|| number(&g["rate_multiplier"])) {
+                    if sale.is_some()
+                        && let Some(old) = number(&g["pricing_offer"]["standard_rate"])
+                    {
+                        ui.label(
+                            RichText::new(format!("{}×", decimal(old, 4)))
+                                .strikethrough()
+                                .color(p.muted),
+                        );
+                    }
+                    chip(
+                        ui,
+                        &format!("{}×", decimal(rate, 4)),
+                        if sale.is_some() { p.warn } else { p.accent },
+                    );
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let adapter = match s(g, "adapterCategory") {
+                    "image_prompt" => "原生生图",
+                    "antigravity" => "反重力 · 多协议",
+                    "gemini" => "Gemini · 多协议",
+                    _ => protocol_name(s(g, "protocol")),
+                };
+                chip(ui, adapter, p.accent);
+                if g["is_exclusive"] == true {
+                    chip(ui, "专属", p.accent);
+                }
+                if sale.is_some() {
+                    chip(ui, "限时优惠", p.warn);
+                }
+                if matches!(id, 153 | 154) || lower.contains("ultrafast") {
+                    chip(ui, "UltraFast 专属", p.warn);
+                }
+                if id == 155 || lower.contains("onlyastra") || lower.contains("仅astra") {
+                    chip(ui, "仅 Astra", p.accent);
+                }
+                if blocked {
+                    chip(ui, "账号受限", p.warn);
+                }
+            });
+            let apps = arr(&g["supportedAppTypes"])
+                .iter()
+                .filter_map(Value::as_str)
+                .map(app_name)
+                .collect::<Vec<_>>();
+            if !apps.is_empty() {
+                hint(ui, &apps.join("  ·  "));
+            }
+            if image {
+                hint(ui, "生图和编辑通过独立密钥调用，不用于对话。");
+            } else if !s(g, "description").trim().is_empty() {
+                hint(ui, &short(s(g, "description"), 112));
+            }
+            if blocked && !s(&g["operating_access"], "reason").is_empty() {
+                hint(ui, s(&g["operating_access"], "reason"));
+            }
+            egui::CollapsingHeader::new(format!("模型与价格  ·  {} 个", arr(&g["models"]).len()))
+                .id_salt(("价格", id))
+                .show(ui, |ui| {
+                    let page = app.groups.catalog.model_pages.entry(id).or_insert(1);
+                    prices(ui, g, page);
+                });
+            ui.add_enabled_ui(!blocked, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if image {
+                        if primary(ui, "配置原生生图").clicked() {
+                            image_settings(app);
+                        }
+                    } else if primary(ui, "添加为供应商").clicked() {
+                        bind(app, g, None);
+                    }
+                    if logged {
+                        ui.add_enabled_ui(g["status"] == "active", |ui| {
+                            if button(ui, "新建分组密钥").clicked() {
+                                keys::create(app, id);
+                            }
+                        });
+                    }
+                });
+            });
+        });
+    });
+}
+
+pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
+    let data = app.data("groups");
+    let all = arr(&data["groups"]);
+    let offline = !all.is_empty()
+        && all
+            .iter()
+            .all(|g| g["status"] == "unknown" && arr(&g["models"]).is_empty());
+    let logged = auth["authenticated"] == true;
+    if app.groups.catalog.category.is_empty() {
+        app.groups.catalog.category = "all".to_owned();
+    }
+    ui.horizontal_wrapped(|ui| {
+        section(ui, "分组目录");
+        let p = palette(ui);
+        chip(
+            ui,
+            if offline {
+                "离线目录"
+            } else if data["authenticated"] == true {
+                "账户目录"
+            } else {
+                "公开目录"
+            },
+            if offline { p.warn } else { p.accent },
+        );
+        if filter(ui, &mut app.groups.catalog.query, "查找分组、编号或模型").changed() {
+            app.groups.catalog.page = 1;
+        }
+        if !logged && button(ui, "登录 PhuketAI").clicked() {
+            app.groups.login.return_tab = Some(0);
+            app.go_tab(Page::Groups, 2);
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.;
+        for (id, label) in CATEGORIES {
+            let active = app.groups.catalog.category == id;
+            let p = palette(ui);
+            let style =
+                RichText::new(label)
+                    .size(13.)
+                    .color(if active { p.accent } else { p.muted });
+            if ui
+                .add(
+                    Button::new(style)
+                        .fill(if active { p.soft } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(7.)
+                        .min_size(vec2(38., 30.)),
+                )
+                .clicked()
+            {
+                app.groups.catalog.category = id.to_owned();
+                app.groups.catalog.page = 1;
+            }
+        }
+    });
+    feedback(app, ui, "groups");
+    if data.is_null() {
+        return;
+    }
+    let search = app.groups.catalog.query.trim().to_lowercase();
+    let shown = all
+        .iter()
+        .filter(|g| allowed(g) || g["adapterCategory"] == "image_prompt")
+        .filter(|g| in_category(g, &app.groups.catalog.category))
+        .filter(|g| {
+            search.is_empty()
+                || s(g, "name").to_lowercase().contains(&search)
+                || s(g, "platform").to_lowercase().contains(&search)
+                || g["id"]
+                    .as_i64()
+                    .is_some_and(|id| search.parse::<i64>() == Ok(id))
+                || arr(&g["models"])
+                    .iter()
+                    .any(|m| s(m, "name").to_lowercase().contains(&search))
+        })
+        .collect::<Vec<_>>();
+    if offline {
+        hint(ui, "当前为离线参考目录，倍率与权限以账户实时数据为准。");
+    } else if !search.is_empty() || app.groups.catalog.category != "all" {
+        hint(ui, &format!("匹配 {} 个分组", shown.len()));
+    }
+    ui.add_space(8.);
+    let columns = if ui.available_width() >= 1180.0 {
+        3
+    } else if ui.available_width() >= 700.0 {
+        2
+    } else {
+        1
+    };
+    let per_page = columns * 8;
+    let total = shown.len().div_ceil(per_page).max(1);
+    app.groups.catalog.page = app.groups.catalog.page.clamp(1, total);
+    let offset = (app.groups.catalog.page - 1) * per_page;
+    if shown.is_empty() {
+        empty(ui, "没有匹配的分组", "换个关键词或类别试试。");
+    } else {
+        for row in shown[offset..shown.len().min(offset + per_page)].chunks(columns) {
+            if columns == 1 {
+                group_card(app, ui, row[0], auth);
+            } else {
+                ui.columns(columns, |cols| {
+                    for (col, group) in cols.iter_mut().zip(row) {
+                        group_card(app, col, group, auth);
+                    }
+                });
+            }
+        }
+        pager(ui, &mut app.groups.catalog.page, total, false);
+    }
+    let media = all
+        .iter()
+        .filter(|g| g["adapterCategory"] == "media_coming_soon")
+        .map(|g| s(g, "name"))
+        .collect::<Vec<_>>();
+    if !media.is_empty() {
+        hint(ui, &format!("视频分组暂未适配：{}", media.join("、")));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discounts_price_units_and_protocol_specific_group_urls() {
+        let mut g = json!({"adapterCategory":"antigravity","pricing_offer":{
+            "enabled":true,"sale_rate":0.25,"server_time":"2026-02-10T00:00:00Z",
+            "starts_at":"2026-02-01T00:00:00Z","ends_at":"2026-03-01T00:00:00Z"}});
+        assert_eq!(sale_rate(&g), Some(0.25));
+        g["pricing_offer"]["server_time"] = json!("2026-03-01T00:00:00Z");
+        assert_eq!(sale_rate(&g), None);
+        assert!(in_category(&g, "gemini") && in_category(&g, "antigravity"));
+        assert_eq!(
+            endpoint(&g, "gemini-native"),
+            format!("{}/antigravity", crate::BASE_URL)
+        );
+        assert_eq!(
+            endpoint(&g, "openai-responses"),
+            format!("{}/v1", crate::BASE_URL)
+        );
+        assert_eq!(
+            price(
+                &json!({"input_price":0.000001}),
+                &Value::Null,
+                "input_price"
+            ),
+            "¥1"
+        );
+        assert_eq!(
+            price(
+                &json!({"per_request_price":0.5}),
+                &Value::Null,
+                "output_price"
+            ),
+            "¥0.5/次"
+        );
+        assert_eq!(price(&Value::Null, &Value::Null, "output_price"), "—");
+    }
+}

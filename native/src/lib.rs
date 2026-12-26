@@ -1,0 +1,147 @@
+//! Phuket Switch 原生内核：桌面直接调用本地业务，无需为界面启动网页服务。
+pub mod db;
+pub mod download;
+mod error;
+pub mod torrent;
+pub use error::{Error, Result, mask, redact};
+pub mod accounts;
+pub mod api;
+pub mod assistant;
+pub mod cloud;
+pub mod configs;
+pub mod diagnostics;
+pub mod extensions;
+pub mod media;
+pub mod network;
+pub mod protocol;
+pub mod proxy;
+pub mod runtime;
+#[cfg(feature = "desktop")]
+pub mod ui;
+pub mod updates;
+
+use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const BASE_URL: &str = "https://ai.pukitcore.com";
+pub const APPS: [&str; 6] = [
+    "claude",
+    "codex",
+    "gpt-native",
+    "gemini",
+    "antigravity",
+    "deepseek-harness",
+];
+pub fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+pub fn id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+pub fn canonical(app: &str) -> &str {
+    if app == "claude-desktop" {
+        "claude"
+    } else {
+        app
+    }
+}
+pub fn protocol_for(app: &str) -> &'static str {
+    match canonical(app) {
+        "claude" => "anthropic-messages",
+        "gemini" | "antigravity" => "gemini-native",
+        _ => "openai-responses",
+    }
+}
+
+#[derive(Clone)]
+pub struct Core {
+    pub db: db::Db,
+    pub home: PathBuf,
+    pub data: PathBuf,
+    pub resources: PathBuf,
+    pub client: reqwest::Client,
+    pub base_url: String,
+    pub shutdown: CancellationToken,
+    pub proxy: proxy::Proxy,
+    pub cloud: cloud::Cloud,
+    pub network: network::Network,
+    pub assistant: assistant::Assistant,
+    pub configs: configs::Configs,
+    pub accounts: accounts::Accounts,
+    pub updates: updates::Updates,
+    pub(crate) changes: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) events: runtime::Events,
+}
+impl Core {
+    pub fn new(home: PathBuf, data: PathBuf, resources: PathBuf) -> Result<Self> {
+        if !home.is_absolute() || !data.is_absolute() {
+            return Err(Error::bad("主目录与数据目录必须是绝对路径。"));
+        }
+        let db = db::Db::open(&data)?;
+        let client = reqwest::Client::builder()
+            .user_agent(concat!("PhuketSwitch/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .connect_timeout(Duration::from_secs(20))
+            .build()?;
+        Ok(Self {
+            db,
+            home,
+            data,
+            resources,
+            client,
+            base_url: BASE_URL.to_owned(),
+            shutdown: CancellationToken::new(),
+            proxy: Default::default(),
+            cloud: Default::default(),
+            network: Default::default(),
+            assistant: Default::default(),
+            configs: Default::default(),
+            accounts: Default::default(),
+            updates: Default::default(),
+            changes: Default::default(),
+            events: Default::default(),
+        })
+    }
+    pub fn isolated(root: &Path) -> Result<Self> {
+        let root = std::path::absolute(root)?;
+        std::fs::create_dir_all(root.join("home"))?;
+        Self::new(root.join("home"), root.join("data"), root.join("resources"))
+    }
+    pub async fn http(&self, url: &str) -> reqwest::Client {
+        network::client(self, url).await
+    }
+    pub fn proxy_status(&self) -> Result<Value> {
+        proxy::status(self)
+    }
+    pub fn proxy_root(&self, app: &str) -> Option<String> {
+        if self.db.get("proxyTakeover").ok()?[canonical(app)] != true {
+            return None;
+        }
+        let port = self.db.get("proxySettings").ok()?["port"].as_u64()?;
+        Some(format!("http://127.0.0.1:{port}"))
+    }
+    // 调用方包含 AI 助手的受限工具，显式装箱避免异步递归构造过大的 future。
+    pub fn call<'a>(
+        &'a self,
+        method: &'a str,
+        path: &'a str,
+        params: Value,
+    ) -> futures_util::future::BoxFuture<'a, Result<Value>> {
+        Box::pin(api::handle(self, method, path, params))
+    }
+    pub async fn close(&self) {
+        self.shutdown.cancel();
+        let _ = proxy::stop(self).await;
+        self.accounts.close().await;
+        network::close(self).await;
+    }
+}

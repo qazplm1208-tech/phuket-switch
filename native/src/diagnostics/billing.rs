@@ -1,0 +1,587 @@
+//! 只将当前账号的本地请求和官网账单做双向唯一匹配。绝不按最接近的时间猜费用。
+use super::{MAX_ID, number, official, s, timestamp};
+use crate::{Core, Error, Result, cloud, now};
+use chrono::{DateTime, TimeDelta, Utc};
+use parking_lot::Mutex;
+use regex::Regex;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, LazyLock, Weak},
+    time::Duration,
+};
+use tokio::time::{Instant, timeout_at};
+use url::Url;
+
+const SKEW: i64 = 1_500;
+const POST_DELAY: i64 = 5_000;
+const PAGES: usize = 10;
+const PAGE_SIZE: usize = 100;
+
+fn nonnegative(value: &Value) -> Option<f64> {
+    static DECIMAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$").expect("账单数字格式")
+    });
+    if value.as_str().is_some_and(|v| !DECIMAL.is_match(v)) {
+        return None;
+    }
+    number(value).filter(|&v| v >= 0.0)
+}
+
+fn count(value: &Value) -> Option<u64> {
+    nonnegative(value)
+        .filter(|v| v.fract() == 0.0 && *v <= MAX_ID as f64)
+        .map(|v| v as u64)
+}
+
+fn first<'a>(values: &[&'a Value]) -> &'a Value {
+    values
+        .iter()
+        .copied()
+        .find(|v| !v.is_null())
+        .unwrap_or(&Value::Null)
+}
+
+fn charge(row: &Value) -> Option<Value> {
+    let actual = nonnegative(&row["actual_cost"])?;
+    let mut result = json!({"actualCost":actual});
+    if matches!(
+        s(row, "service_tier"),
+        "standard" | "default" | "auto" | "fast" | "priority" | "ultrafast" | "flex"
+    ) {
+        result["billedTier"] = row["service_tier"].clone();
+    }
+    let cache_cost = |cost: &Value, tokens: &Value| {
+        nonnegative(cost).or_else(|| (count(tokens) == Some(0)).then_some(0.0))
+    };
+    let read = cache_cost(&row["cache_read_cost"], &row["cache_read_tokens"]);
+    let write = cache_cost(
+        first(&[&row["cache_creation_cost"], &row["cache_write_cost"]]),
+        first(&[&row["cache_creation_tokens"], &row["cache_write_tokens"]]),
+    );
+    if let (Some(read), Some(write)) = (read, write) {
+        if read == 0.0 && write == 0.0 {
+            result["cacheReadCost"] = json!(0);
+            result["cacheWriteCost"] = json!(0);
+        } else if let (Some(input), Some(output)) = (
+            nonnegative(&row["input_cost"]),
+            nonnegative(&row["output_cost"]),
+        ) {
+            let total = input + output + read + write;
+            // 账单明细有倍率前、倍率后两种版本；只有能核对到实扣时才展示缓存分项。
+            if let Some(factor) = nonnegative(&row["rate_multiplier"])
+                .into_iter()
+                .chain([1.0])
+                .find(|m| (total * m - actual).abs() <= 5e-8)
+            {
+                result["cacheReadCost"] = json!((read * factor * 1e8).round() / 1e8);
+                result["cacheWriteCost"] = json!((write * factor * 1e8).round() / 1e8);
+            }
+        }
+    }
+    Some(result)
+}
+
+struct Candidate<'a> {
+    id: &'a str,
+    start: i64,
+    end: i64,
+    cached: Option<u64>,
+}
+
+impl Candidate<'_> {
+    fn accepts(&self, at: i64, read: u64, duration: Option<u64>) -> bool {
+        if self.cached.is_some_and(|v| v != read)
+            || at < self.start - SKEW
+            || at > self.end + POST_DELAY
+        {
+            return false;
+        }
+        if at <= self.end + SKEW {
+            return true;
+        }
+        // 较晚入账时，服务端给出的请求起点必须落在本地请求区间内。
+        duration
+            .is_some_and(|ms| ms > 0 && (self.start - SKEW..=self.end).contains(&(at - ms as i64)))
+    }
+}
+
+type MatchKey<'a> = (u64, &'a str, u64, u64);
+
+#[derive(Default)]
+struct Index<'a> {
+    candidates: HashMap<MatchKey<'a>, Vec<Candidate<'a>>>,
+    eligible: Vec<&'a str>,
+    start: Option<i64>,
+    end: Option<i64>,
+    seen: HashSet<String>,
+    matched: HashSet<&'a str>,
+    items: Vec<(&'a str, Value)>,
+    uncertain: HashSet<&'a str>,
+    ambiguous: Vec<&'a str>,
+}
+
+impl<'a> Index<'a> {
+    fn new(rows: &'a [Value], legacy: &HashMap<&str, u64>) -> Self {
+        let mut index = Self::default();
+        for row in rows {
+            if row["attempts"] == 0 {
+                continue;
+            }
+            // 新版只认日志快照。没有快照的旧记录仅允许仍指向官网的原供应商。
+            let group = if row["phuketGroupId"].is_null() && row["attempts"].is_null() {
+                legacy.get(s(row, "providerId")).copied()
+            } else {
+                count(&row["phuketGroupId"])
+            };
+            let (Some(group), Some(input), Some(output), Some(time), Some(latency)) = (
+                group.filter(|&x| x > 0),
+                count(&row["inputTokens"]),
+                count(&row["outputTokens"]),
+                timestamp(&row["createdAt"]),
+                count(&row["latencyMs"]),
+            ) else {
+                continue;
+            };
+            let id = s(row, "id");
+            let model = row["effectiveModel"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .unwrap_or(s(row, "model"));
+            let cached = count(&row["cachedTokens"]);
+            if model.is_empty()
+                || id.is_empty()
+                || (!row["cachedTokens"].is_null() && cached.is_none_or(|n| n > input))
+            {
+                continue;
+            }
+            let start = time.timestamp_millis();
+            let end = start + latency as i64;
+            index.start = Some(index.start.map_or(start, |v| v.min(start)));
+            index.end = Some(index.end.map_or(end, |v| v.max(end)));
+            index.eligible.push(id);
+            index
+                .candidates
+                .entry((group, model, input, output))
+                .or_default()
+                .push(Candidate {
+                    id,
+                    start,
+                    end,
+                    cached,
+                });
+        }
+        index
+    }
+
+    fn observe(&mut self, row: &Value) {
+        let identity = match &row["id"] {
+            Value::String(id) if !id.is_empty() => Some(id.clone()),
+            Value::Number(id) => {
+                Some(count(&row["id"]).map_or_else(|| id.to_string(), |n| n.to_string()))
+            }
+            _ => None,
+        };
+        if identity.is_some_and(|id| !self.seen.insert(id)) {
+            return;
+        }
+        let group = first(&[
+            &row["group_id"],
+            &row["group"]["id"],
+            &row["api_key"]["group_id"],
+        ]);
+        let write = first(&[&row["cache_creation_tokens"], &row["cache_write_tokens"]]);
+        let optional = |v: &Value| if v.is_null() { Some(0) } else { count(v) };
+        let (Some(group), Some(input), Some(output), Some(read), Some(write), Some(time)) = (
+            count(group),
+            count(&row["input_tokens"]),
+            count(&row["output_tokens"]),
+            optional(&row["cache_read_tokens"]),
+            optional(write),
+            timestamp(&row["created_at"]),
+        ) else {
+            return;
+        };
+        let key = (group, s(row, "model"), input + read + write, output);
+        let Some(candidates) = self.candidates.get(&key) else {
+            return;
+        };
+        let duration = count(&row["duration_ms"]);
+        let possible: Vec<_> = candidates
+            .iter()
+            .filter(|log| log.accepts(time.timestamp_millis(), read, duration))
+            .map(|log| log.id)
+            .collect();
+        if possible.is_empty() {
+            return;
+        }
+        let mut cost = charge(row);
+        for &id in &possible {
+            if possible.len() == 1
+                && let Some(mut item) = cost.take()
+                && self.matched.insert(id)
+            {
+                item["logId"] = json!(id);
+                self.items.push((id, item));
+            } else if self.uncertain.insert(id) {
+                self.ambiguous.push(id);
+            }
+        }
+    }
+
+    fn finish(self, partial: bool) -> Value {
+        let items: Vec<_> = self
+            .items
+            .into_iter()
+            .filter(|(id, _)| !self.uncertain.contains(id))
+            .map(|(_, v)| v)
+            .collect();
+        json!({"items":items,"eligible":self.eligible,"ambiguous":self.ambiguous,"partial":partial,"checkedAt":now()})
+    }
+}
+
+fn date(ms: i64) -> Result<String> {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .and_then(|v| v.checked_add_signed(TimeDelta::hours(8)))
+        .map(|v| v.format("%Y-%m-%d").to_string())
+        .ok_or_else(|| Error::bad("请求记录时间无效。"))
+}
+
+fn owner(core: &Core) -> Result<Option<i64>> {
+    let session = core.db.get("phuketSession")?;
+    Ok(session["account"]["id"]
+        .as_i64()
+        .filter(|&id| id > 0 && !s(&session, "token").is_empty()))
+}
+
+fn check_owner(core: &Core, expected: i64) -> Result<()> {
+    if owner(core)? != Some(expected) {
+        return Err(Error::new(
+            409,
+            "ACCOUNT_CHANGED",
+            "账号已切换，请刷新账单。",
+        ));
+    }
+    Ok(())
+}
+
+fn page_rows(data: &Value) -> Option<&[Value]> {
+    data.as_array()
+        .or_else(|| {
+            ["logs", "items", "list", "data"]
+                .iter()
+                .find_map(|&key| data[key].as_array())
+        })
+        .map(Vec::as_slice)
+}
+
+async fn fetch<F, Fut>(core: &Core, account: i64, mut load_page: F) -> Result<Value>
+where
+    F: FnMut(Value) -> Fut,
+    Fut: Future<Output = Result<Value>>,
+{
+    check_owner(core, account)?;
+    let logs = core.db.billing_logs(account)?;
+    let mut index = {
+        let providers = core.db.snapshot()?;
+        let legacy = providers
+            .iter()
+            .filter(|p| Url::parse(s(p, "baseUrl")).is_ok_and(|url| official(&url)))
+            .filter_map(|p| Some((s(p, "id"), count(&p["phuketGroupId"])?)))
+            .collect();
+        Index::new(&logs, &legacy)
+    };
+    let (Some(start), Some(end)) = (index.start, index.end) else {
+        return Ok(index.finish(false));
+    };
+    let (from, to) = (date(start - SKEW)?, date(end + POST_DELAY)?);
+    let deadline = Instant::now() + Duration::from_secs(35);
+    let mut fetched = 0;
+    let mut partial = false;
+    for page in 1..=PAGES {
+        check_owner(core, account)?;
+        let query = json!({"start_date":from,"end_date":to,"page":page,"page_size":PAGE_SIZE});
+        let data = timeout_at(deadline, load_page(query))
+            .await
+            .ok()
+            .and_then(Result::ok);
+        check_owner(core, account)?;
+        let Some(rows) = data.as_ref().and_then(page_rows) else {
+            if fetched == 0 {
+                return Err(Error::new(
+                    502,
+                    "BILLING_UNAVAILABLE",
+                    "网站账单暂时无法读取，请检查登录状态后重试。本地用量仍可查看。",
+                ));
+            }
+            partial = true;
+            break;
+        };
+        for row in rows {
+            index.observe(row);
+        }
+        fetched += rows.len();
+        let total = data.as_ref().and_then(|v| count(&v["total"]));
+        if total.map_or(rows.len() < PAGE_SIZE, |n| fetched as u64 >= n) {
+            break;
+        }
+        if rows.is_empty() || page == PAGES {
+            partial = true;
+            break;
+        }
+    }
+    check_owner(core, account)?;
+    Ok(index.finish(partial))
+}
+
+type Bill = tokio::sync::OnceCell<Result<Value>>;
+type Flights = HashMap<(PathBuf, i64), Weak<Bill>>;
+
+/// 只合并同一数据库、同一账号正在进行的查询。最后一个等待者离开后不缓存账单。
+pub(super) async fn load(core: &Core) -> Result<Value> {
+    static RUNNING: LazyLock<Mutex<Flights>> = LazyLock::new(Mutex::default);
+    let account = owner(core)?
+        .ok_or_else(|| Error::new(401, "LOGIN_REQUIRED", "请先登录 PhuketAI 账户以核对账单。"))?;
+    let key = (core.data.clone(), account);
+    let flight = {
+        let mut running = RUNNING.lock();
+        running.retain(|_, task| task.strong_count() > 0);
+        if let Some(task) = running.get(&key).and_then(Weak::upgrade) {
+            task
+        } else {
+            let task = Arc::new(Bill::new());
+            running.insert(key, Arc::downgrade(&task));
+            task
+        }
+    };
+    let result = flight
+        .get_or_init(|| {
+            fetch(core, account, |params| async move {
+                cloud::remote(core, "GET", "usage", &params).await
+            })
+        })
+        .await;
+    check_owner(core, account)?;
+    result.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        conversation_costs,
+        tests::{isolated, patch, row},
+    };
+    use super::*;
+
+    fn bill() -> Value {
+        json!({"id":1201,"model":"gpt-test","group_id":37,"created_at":"2026-12-19T02:01:05.500Z",
+            "service_tier":"priority","input_tokens":75,"cache_creation_tokens":25,"cache_read_tokens":900,"output_tokens":11,
+            "input_cost":0.0005,"cache_creation_cost":0.0001,"cache_read_cost":0.0012,"output_cost":0.0002,
+            "rate_multiplier":0.5,"actual_cost":0.001,"api_key":{"key":"不能返回的字段"}})
+    }
+
+    fn reconcile(rows: &[Value], ledger: &[Value]) -> Value {
+        let mut index = Index::new(rows, &HashMap::new());
+        for receipt in ledger {
+            index.observe(receipt);
+        }
+        index.finish(false)
+    }
+
+    #[test]
+    fn unique_matching_cache_multiplier_duplicate_pages_and_missing_details() {
+        let rows = [
+            row("a"),
+            patch(
+                row("b"),
+                json!({"outputTokens":22,"conversationTag":"另一轮"}),
+            ),
+            patch(row("c"), json!({"attempts":0})),
+        ];
+        let mut charges = vec![bill(), bill()];
+        for (i, change) in [
+            json!({"model":"other"}),
+            json!({"created_at":"2026-12-19T02:01:07Z"}),
+            json!({"group_id":1}),
+            json!({"output_tokens":10}),
+            json!({"cache_read_tokens":899,"input_tokens":76}),
+            json!({"input_tokens":77}),
+            json!({"created_at":"无效时间"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            charges.push(patch(patch(bill(), change), json!({"id":i})));
+        }
+        charges.push(patch(
+            bill(),
+            json!({"id":1202,"output_tokens":"22","actual_cost":"0.0007","service_tier":"未知值"}),
+        ));
+        let result = reconcile(&rows, &charges);
+        assert_eq!(result["eligible"], json!(["a", "b"]));
+        assert_eq!(
+            result["items"],
+            json!([
+                {"logId":"a","billedTier":"priority","actualCost":0.001,"cacheReadCost":0.0006,"cacheWriteCost":0.00005},
+                {"logId":"b","actualCost":0.0007}
+            ])
+        );
+        assert!(!result.to_string().contains("不能返回"));
+        let cost = conversation_costs(&rows, &result);
+        assert_eq!(cost["actual"], 0.0017);
+        assert!(cost["read"].is_null());
+        assert_eq!(cost["groups"][0]["tiers"], "Fast");
+        assert_eq!(cost["groups"][0]["read"], 0.0006);
+        assert_eq!(cost["groups"][1]["actual"], 0.0007);
+    }
+
+    #[test]
+    fn ambiguous_matches_are_discarded_in_both_directions() {
+        for conflict in [
+            reconcile(&[row("a")], &[bill(), patch(bill(), json!({"id":1203}))]),
+            reconcile(&[row("a"), row("b")], &[bill()]),
+            reconcile(&[row("a")], &[patch(bill(), json!({"actual_cost":null}))]),
+        ] {
+            assert_eq!(conflict["items"], json!([]));
+            assert_eq!(conflict["ambiguous"][0], "a");
+            let costs = conversation_costs(&[row("a")], &conflict);
+            assert!(costs["actual"].is_null());
+            assert_eq!(costs["pending"], 1);
+            assert_eq!(costs["uncertain"], 1);
+        }
+        let free = reconcile(
+            &[row("a")],
+            &[patch(bill(), json!({"actual_cost":0,"rate_multiplier":0}))],
+        );
+        assert_eq!(free["items"][0]["actualCost"].as_f64(), Some(0.0));
+        let delayed = patch(bill(), json!({"created_at":"2026-12-19T02:01:09Z"}));
+        for (duration, hits) in [(0, 0), (800, 0), (5000, 1), (45000, 0)] {
+            let result = reconcile(
+                &[row("a")],
+                &[patch(delayed.clone(), json!({"duration_ms":duration}))],
+            );
+            assert_eq!(result["items"].as_array().unwrap().len(), hits);
+        }
+    }
+
+    #[test]
+    fn decimal_syntax_and_legacy_snapshot_rules() {
+        for v in [
+            json!("-1"),
+            json!("1x"),
+            json!("+1"),
+            json!(" 1"),
+            json!("1e999"),
+            json!(false),
+            json!(null),
+        ] {
+            assert!(nonnegative(&v).is_none());
+        }
+        assert_eq!(nonnegative(&json!("1e-7")), Some(0.0000001));
+        let rows = [
+            patch(row("old"), json!({"phuketGroupId":null})),
+            patch(row("new"), json!({"phuketGroupId":null,"attempts":1})),
+            patch(
+                row("wrong"),
+                json!({"phuketGroupId":null,"providerId":"第三方"}),
+            ),
+        ];
+        let mut index = Index::new(&rows, &HashMap::from([("供应商甲", 37)]));
+        index.observe(&bill());
+        assert_eq!(index.finish(false)["eligible"], json!(["old"]));
+    }
+
+    #[tokio::test]
+    async fn pages_scoped_to_owner_and_shanghai_date_interval() {
+        let (_dir, core) = isolated();
+        core.db
+            .add_log(
+                &patch(
+                    row("local"),
+                    json!({"createdAt":"2026-12-19T16:00:01.000Z"}),
+                ),
+                Some(38),
+            )
+            .unwrap();
+        core.db.add_log(&row("other"), Some(40)).unwrap();
+        assert_eq!(load(&core).await.unwrap_err().status, 401);
+        core.db
+            .set(
+                "phuketSession",
+                &json!({"account":{"id":38},"token":"fixture-session"}),
+            )
+            .unwrap();
+        let mut calls = 0;
+        let result=fetch(&core,38,|query|{
+            calls+=1;
+            assert_eq!(query,json!({"start_date":"2026-12-19","end_date":"2026-12-20","page":calls,"page_size":100}));
+            let item=patch(bill(),json!({"id":calls,"model":if calls==1 {"other"}else{"gpt-test"},"created_at":"2026-12-19T16:00:02Z"}));
+            std::future::ready(Ok(json!({"items":[item],"total":2})))
+        }).await.unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(result["items"][0]["logId"], "local");
+        assert_eq!(result["eligible"], json!(["local"]));
+        assert_eq!(result["partial"], false);
+        let err = fetch(&core, 38, |_| {
+            core.db
+                .set(
+                    "phuketSession",
+                    &json!({"account":{"id":99},"token":"fixture-other"}),
+                )
+                .unwrap();
+            std::future::ready(Ok(json!({"items":[bill()]})))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "ACCOUNT_CHANGED");
+        let empty = fetch(&core, 99, |_| {
+            std::future::ready(Err(Error::bad("不应读取账单")))
+        })
+        .await
+        .unwrap();
+        assert_eq!(empty["items"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn first_page_failure_is_safe_later_failure_marks_partial() {
+        let (_dir, core) = isolated();
+        core.db.add_log(&row("local"), Some(38)).unwrap();
+        core.db
+            .set(
+                "phuketSession",
+                &json!({"account":{"id":38},"token":"fixture-session"}),
+            )
+            .unwrap();
+        let err = fetch(&core, 38, |_| {
+            std::future::ready(Err(Error::bad("私密错误")))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, 502);
+        assert!(!err.message.contains("私密错误"));
+        let result = fetch(&core, 38, |q| {
+            std::future::ready(if q["page"] == 1 {
+                Ok(json!({"logs":[bill()],"total":2}))
+            } else {
+                Err(Error::bad("私密错误"))
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(result["partial"], true);
+        assert_eq!(result["items"][0]["logId"], "local");
+        assert_eq!(core.db.logs(None, 100).unwrap()["total"], 1);
+        let mut n = 0;
+        let limited = fetch(&core, 38, |_| {
+            n += 1;
+            std::future::ready(Ok(json!({"items":[bill()],"total":100000})))
+        })
+        .await
+        .unwrap();
+        assert_eq!(n, 10);
+        assert_eq!(limited["partial"], true);
+        assert_eq!(limited["items"].as_array().unwrap().len(), 1);
+    }
+}

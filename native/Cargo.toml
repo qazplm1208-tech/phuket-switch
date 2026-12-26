@@ -1,0 +1,94 @@
+[package]
+name = "phuket-switch"
+version = "2.0.0-preview.1"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+description = "Phuket Switch 原生桌面工作台"
+default-run = "phuket-switch"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:eframe", "dep:egui", "dep:tray-icon", "dep:image", "dep:webbrowser","dep:memmap2", "dep:raw-window-handle", "dep:objc2", "dep:objc2-app-kit", "dep:dispatch2"]
+
+[dependencies]
+memmap2 = { version = "0.9", optional = true }
+axum = { version = "=0.8.8", features = ["ws", "multipart"] }
+tokio = { version = "1.52", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+tokio-stream = "0.1"
+tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
+native-tls = "0.2"
+tokio-native-tls = "0.3"
+futures-util = "0.3"
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+reqwest = { version = "=0.12.28", features = ["native-tls","json","stream","multipart","gzip","socks"] }
+rusqlite = { version = "=0.41.0", features = ["bundled","backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml = "0.9"
+serde_urlencoded = "0.7"
+toml_edit = { version = "0.23", features = ["serde"] }
+url = "2"
+base64 = "0.22"
+sha2 = "0.10"
+sha1 = "0.10"
+unicode-normalization = "0.1"
+md-5 = "0.10"
+tar = "0.4"
+bzip2 = "0.6"
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std","xz"] }
+zip = { version = "4", default-features = false, features = ["deflate"] }
+socket2 = { version = "0.6", features = ["all"] }
+libc = "0.2"
+hmac = "0.12"
+hex = "0.4"
+httpdate = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+regex = "1"
+parking_lot = "0.12"
+dirs = "6"
+tempfile = "3"
+walkdir = "2"
+flate2 = "1"
+semver = "1"
+percent-encoding = "2"
+rand = "0.9"
+eframe = { version = "=0.33.3", optional = true, default-features = false, features = ["default_fonts","glow","x11"] }
+egui = { version = "=0.33.3", optional = true }
+tray-icon = { version = "0.21", optional = true, default-features = false }
+image = { version = "0.25", optional = true, default-features = false, features = ["png","ico"] }
+webbrowser = { version = "1", optional = true }
+
+[dev-dependencies]
+chacha20poly1305 = "0.10.1"
+zeroize = "1.9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+security-framework-sys = "2.17"
+chacha20poly1305 = "0.10.1"
+zeroize = "1.9"
+objc2 = { version = "0.6", optional = true }
+objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = ["std", "NSApplication", "NSWindow"] }
+dispatch2 = { version = "0.3", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = { version = "0.6", optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_System_DataExchange","Win32_System_Memory","Win32_System_Threading","Win32_System_Console","Win32_UI_WindowsAndMessaging","Win32_UI_Shell","Win32_Security_Cryptography","Win32_System_Registry","Win32_Storage_FileSystem","Win32_Graphics_Gdi","Win32_Security","Win32_System_LibraryLoader","Win32_Networking_WinSock","Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 8
+opt-level = 3

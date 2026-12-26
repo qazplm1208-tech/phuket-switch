@@ -1,0 +1,981 @@
+use super::*;
+impl Page {
+    pub(super) fn info(self) -> (&'static str, Icon) {
+        let row = PAGES[self as usize];
+        (row.1, row.3)
+    }
+    pub(super) fn section(self) -> &'static str {
+        [
+            "Providers",
+            "AI Assistant",
+            "Credentials",
+            "Usage",
+            "Channels",
+            "Local proxy",
+            "Speed lab",
+            "Preferences",
+        ][self as usize]
+    }
+}
+
+fn nav(ui: &mut Ui, icon: Icon, text: &str, selected: bool, detail: &str) -> bool {
+    let p = palette(ui);
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 35.), Sense::click());
+    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(
+            rect.translate(vec2(0., 1.)),
+            6.,
+            Color32::from_black_alpha(7),
+        );
+        painter.rect(
+            rect,
+            6.,
+            p.panel,
+            Stroke::new(1_f32, p.strong_border()),
+            egui::StrokeKind::Inside,
+        );
+    } else if r.hovered() || r.has_focus() {
+        painter.rect_filled(rect, 6., p.border);
+    }
+    let c = if selected || r.hovered() {
+        p.text
+    } else {
+        p.secondary()
+    };
+    draw_icon(ui, rect.left_center() + vec2(19., 0.), 16., icon, c);
+    painter.text(
+        rect.left_center() + vec2(37., 0.),
+        Align2::LEFT_CENTER,
+        text,
+        if selected {
+            heading(13.)
+        } else {
+            FontId::proportional(13.)
+        },
+        c,
+    );
+    if !detail.is_empty() {
+        painter.text(
+            rect.right_center() - vec2(11., 0.),
+            Align2::RIGHT_CENTER,
+            detail,
+            heading(11.),
+            p.text,
+        );
+    }
+    r.clicked()
+}
+
+pub(super) fn logo(ui: &mut Ui, center: Pos2, size: f32) {
+    let p = palette(ui);
+    let painter = ui.painter();
+    painter.rect_filled(
+        Rect::from_center_size(center, Vec2::splat(size)),
+        size * 0.26,
+        p.primary,
+    );
+    let unit = size / 30.;
+    let at = |x: f32, y: f32| center + vec2(x, y) * unit;
+    for s in [-1., 1.] {
+        painter.add(egui::Shape::line(
+            vec![
+                at(-7. * s, -3.5 * s),
+                at(7. * s, -3.5 * s),
+                at(4. * s, -6.6 * s),
+            ],
+            Stroke::new(2. * unit, p.contrast()),
+        ));
+        painter.line_segment(
+            [at(-6.5 * s, 0.), at(-3. * s, 0.)],
+            Stroke::new(1.4 * unit, p.contrast().gamma_multiply(0.63)),
+        );
+    }
+}
+fn pill(
+    ui: &mut Ui,
+    icon: Option<Icon>,
+    dot: Option<Color32>,
+    text: &str,
+    strong: &str,
+    tail: &str,
+    flash: bool,
+) -> Response {
+    let p = palette(ui);
+    let painter = ui.painter().clone();
+    let muted = p.secondary();
+    let title = painter.layout_no_wrap(text.to_owned(), FontId::proportional(12.), muted);
+    let value = painter.layout_no_wrap(strong.to_owned(), heading(12.), p.text);
+    let after = painter.layout_no_wrap(tail.to_owned(), FontId::proportional(12.), muted);
+    let pad = if icon.is_some() {
+        30.
+    } else if dot.is_some() {
+        22.
+    } else {
+        10.
+    };
+    let space = if flash {
+        21.
+    } else if !strong.is_empty() {
+        5.
+    } else {
+        0.
+    };
+    let before = pad + title.size().x;
+    let width = before
+        + space
+        + value.size().x
+        + if tail.is_empty() {
+            10.
+        } else {
+            15. + after.size().x
+        };
+    let (rect, r) = ui.allocate_exact_size(vec2(width, 28.), Sense::click());
+    painter.rect(
+        rect,
+        14.,
+        p.panel,
+        Stroke::new(
+            1_f32,
+            if r.hovered() {
+                p.strong_border()
+            } else {
+                p.border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let left = rect.left_center();
+    if let Some(icon) = icon {
+        draw_icon(ui, left + vec2(17., 0.), 14., icon, muted)
+    }
+    if let Some(c) = dot {
+        painter.circle_filled(left + vec2(14., 0.), 3.1, c);
+    }
+    painter.galley(left + vec2(pad, -title.size().y * 0.5), title, muted);
+    if flash {
+        let pivot = left + vec2(before + 10.5, 0.);
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                pivot + vec2(1., -6.),
+                pivot + vec2(-3., 0.),
+                pivot + vec2(0., 1.),
+                pivot + vec2(-1., 6.),
+                pivot + vec2(3., -1.),
+                pivot + vec2(0., -1.),
+            ],
+            Color32::from_rgb(249, 115, 22),
+            Stroke::NONE,
+        ));
+    }
+    if !tail.is_empty() {
+        painter.galley(
+            left + vec2(before + space + value.size().x + 5., -after.size().y / 2.),
+            after,
+            muted,
+        );
+    }
+    if !strong.is_empty() {
+        painter.galley(
+            left + vec2(before + space, -value.size().y / 2.),
+            value,
+            p.text,
+        );
+    }
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+const CUSTOM_FRAME: bool = cfg!(target_os = "windows");
+fn maximize(ctx: &egui::Context) {
+    let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+}
+fn drag_area(ui: &Ui, rect: Rect, id: &str) {
+    if !(CUSTOM_FRAME || cfg!(target_os = "macos")) || rect.width() <= 1. {
+        return;
+    }
+    let r = ui.interact(rect, ui.id().with(id), Sense::click_and_drag());
+    if r.double_clicked() {
+        maximize(ui.ctx())
+    } else if r.drag_started_by(egui::PointerButton::Primary) {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+}
+fn window_controls(ui: &mut Ui) {
+    if !CUSTOM_FRAME {
+        return;
+    }
+    let p = palette(ui);
+    let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.;
+        for (idx, title) in ["关闭", if maximized { "还原" } else { "最大化" }, "最小化"]
+            .iter()
+            .enumerate()
+        {
+            let (rect, r) = ui.allocate_exact_size(vec2(36., 47.), Sense::click());
+            let center = rect.center();
+            let painter = ui.painter();
+            if r.hovered() {
+                painter.rect_filled(
+                    rect,
+                    0.,
+                    if idx == 0 {
+                        Color32::from_rgb(213, 22, 43)
+                    } else {
+                        p.border
+                    },
+                );
+            }
+            let ink = Stroke::new(
+                1_f32,
+                if r.hovered() && idx == 0 {
+                    Color32::WHITE
+                } else {
+                    p.secondary()
+                },
+            );
+            match idx {
+                0 => {
+                    for s in [-1., 1.] {
+                        painter.line_segment(
+                            [center + vec2(-4., s * 4.), center + vec2(4., -s * 4.)],
+                            ink,
+                        );
+                    }
+                }
+                1 => {
+                    if maximized {
+                        painter.rect_stroke(
+                            Rect::from_center_size(center + vec2(1., -1.), Vec2::splat(8.)),
+                            1.,
+                            ink,
+                            egui::StrokeKind::Middle,
+                        );
+                    }
+                    painter.rect(
+                        Rect::from_center_size(
+                            center + if maximized { vec2(-1., 1.) } else { Vec2::ZERO },
+                            Vec2::splat(if maximized { 8. } else { 9. }),
+                        ),
+                        1.,
+                        if r.hovered() { p.border } else { p.bg },
+                        ink,
+                        egui::StrokeKind::Middle,
+                    );
+                }
+                _ => {
+                    painter.line_segment([center - vec2(4.5, 0.), center + vec2(4.5, 0.)], ink);
+                }
+            }
+            if r.on_hover_text(*title).clicked() {
+                use egui::ViewportCommand as Cmd;
+                match idx {
+                    0 => ui.ctx().send_viewport_cmd(Cmd::Close),
+                    1 => maximize(ui.ctx()),
+                    _ => ui.ctx().send_viewport_cmd(Cmd::Minimized(true)),
+                }
+            }
+        }
+        let x = ui.cursor().right();
+        ui.painter()
+            .vline(x, ui.max_rect().y_range(), Stroke::new(1_f32, p.border));
+    });
+}
+// 无边框窗口交还系统处理尺寸拖动，使用系统原生吸附、跨屏和最大化行为。
+pub(super) fn resize_border(ctx: &egui::Context) {
+    if !CUSTOM_FRAME || ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+        return;
+    }
+    let Some(pos) = ctx.pointer_hover_pos() else {
+        return;
+    };
+    let frame = ctx.viewport_rect();
+    let x = if pos.x - frame.left() <= 4. {
+        -1
+    } else if frame.right() - pos.x <= 4. {
+        1
+    } else {
+        0
+    };
+    let y = if pos.y - frame.top() <= 4. {
+        -1
+    } else if frame.bottom() - pos.y <= 4. {
+        1
+    } else {
+        0
+    };
+    use egui::{CursorIcon as C, ResizeDirection as R};
+    let (dir, icon) = match (x, y) {
+        (-1, -1) => (R::NorthWest, C::ResizeNwSe),
+        (1, 1) => (R::SouthEast, C::ResizeNwSe),
+        (-1, 1) => (R::SouthWest, C::ResizeNeSw),
+        (1, -1) => (R::NorthEast, C::ResizeNeSw),
+        (-1, 0) => (R::West, C::ResizeHorizontal),
+        (1, 0) => (R::East, C::ResizeHorizontal),
+        (0, -1) => (R::North, C::ResizeVertical),
+        (0, 1) => (R::South, C::ResizeVertical),
+        _ => return,
+    };
+    ctx.set_cursor_icon(icon);
+    if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary)) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+    }
+}
+
+impl Studio {
+    pub(super) fn sidebar(&mut self, ctx: &egui::Context) {
+        let p = colors(self.dark);
+        let width = if ctx.content_rect().width() >= 1040. {
+            204.
+        } else {
+            184.
+        };
+        egui::SidePanel::left("导航")
+            .resizable(false)
+            .exact_width(width)
+            .show_separator_line(false)
+            .frame(Frame::new().fill(p.rail).inner_margin(Margin {
+                left: 12,
+                right: 11,
+                top: 0,
+                bottom: 0,
+            }))
+            .show(ctx, |ui| {
+                ui.painter().vline(
+                    ui.max_rect().right() + 10.5,
+                    ui.max_rect().y_range(),
+                    Stroke::new(1_f32, p.border),
+                );
+                ui.spacing_mut().item_spacing.y = 3.;
+                if cfg!(target_os = "macos") {
+                    ui.add_space(21.);
+                }
+                let (brand, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 68.), Sense::hover());
+                drag_area(ui, brand, "品牌拖动");
+                logo(ui, brand.left_center() + vec2(21., 0.), 30.);
+                ui.painter().text(
+                    brand.left_center() + vec2(46., -7.),
+                    Align2::LEFT_CENTER,
+                    "Phuket Switch",
+                    heading(15.),
+                    p.text,
+                );
+                ui.painter().text(
+                    brand.left_center() + vec2(46., 9.),
+                    Align2::LEFT_CENTER,
+                    "Provider Workbench",
+                    FontId::proportional(11.3),
+                    p.muted,
+                );
+                let (cap, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 29.), Sense::hover());
+                ui.painter().text(
+                    cap.left_center() + vec2(10., 2.),
+                    Align2::LEFT_CENTER,
+                    if self.launch.preview {
+                        "工作台 · 隔离体验"
+                    } else {
+                        "工作台"
+                    },
+                    heading(11.5),
+                    p.muted,
+                );
+                let updates = self.data("updates");
+                let available = matches!(s(&updates, "status"), "downloaded" | "available");
+                for (page, label, _, icon) in PAGES {
+                    let badge = if page == Page::Settings && available {
+                        "新"
+                    } else {
+                        ""
+                    };
+                    if nav(ui, icon, label, self.page == page, badge) {
+                        self.goto(page)
+                    }
+                }
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    let label = if updates["status"] == "downloaded" {
+                        "更新已就绪".into()
+                    } else {
+                        format!("v{VERSION}")
+                    };
+                    let (foot, r) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 39.), Sense::click());
+                    let c = if r.hovered() { p.text } else { p.muted };
+                    draw_icon(
+                        ui,
+                        foot.left_center() + vec2(12., 0.),
+                        13.,
+                        if available { Icon::Update } else { Icon::Tag },
+                        c,
+                    );
+                    ui.painter().text(
+                        foot.left_center() + vec2(23., 0.),
+                        Align2::LEFT_CENTER,
+                        &label,
+                        FontId::monospace(10.8),
+                        c,
+                    );
+                    if self.launch.demo {
+                        ui.painter().text(
+                            foot.right_center() - vec2(4., 0.),
+                            Align2::RIGHT_CENTER,
+                            "演示",
+                            heading(11.),
+                            p.warn,
+                        );
+                    }
+                    if r.on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("版本与更新")
+                        .clicked()
+                    {
+                        self.go_tab(Page::Settings, 2);
+                    }
+                    ui.painter().hline(
+                        foot.x_range(),
+                        foot.top(),
+                        Stroke::new(1_f32, p.strong_border()),
+                    );
+                    ui.add_space(5.);
+                    if nav(ui, Icon::Book, "使用教程", false, "") {
+                        self.tutorial = true;
+                        self.guide = 0;
+                    }
+                });
+            });
+    }
+    pub(super) fn header(&mut self, ctx: &egui::Context) {
+        let p = colors(self.dark);
+        egui::TopBottomPanel::top("全局")
+            .exact_height(48.)
+            .show_separator_line(false)
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin {
+                left: 20,
+                right: if CUSTOM_FRAME { 3 } else { 12 },
+                top: 0,
+                bottom: 0,
+            }))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let compact = rect.width() < 785.;
+                ui.painter().hline(
+                    (rect.left() - 20.)..=(rect.right() + 12.),
+                    rect.bottom() - 0.5,
+                    Stroke::new(1_f32, p.border),
+                );
+                ui.horizontal_centered(|ui| {
+                    let status = self.data("status");
+                    let running = status["running"] == true;
+                    let port = display(&status["settings"]["port"]);
+                    let label = if self.error("status").is_some() {
+                        "未知"
+                    } else if running {
+                        "运行中"
+                    } else {
+                        "已停止"
+                    };
+                    if pill(
+                        ui,
+                        None,
+                        Some(if running { p.live() } else { p.idle() }),
+                        "本地代理",
+                        &format!(":{port}"),
+                        label,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        self.goto(Page::Proxy)
+                    }
+                    let fast = self.data("fast");
+                    let official = arr(&self.data("overview")["liveCliStates"])
+                        .iter()
+                        .any(|v| v["codexOfficial"] == true);
+                    if official {
+                        if pill(ui, Some(Icon::Users), None, "Codex", "官方额度", "", false)
+                            .clicked()
+                        {
+                            self.go_tab(Page::Usage, 1)
+                        }
+                    } else {
+                        let speed = match s(&fast, "speedMode") {
+                            "ultrafast" => "UltraFast",
+                            "fast" => "Fast",
+                            _ => "标准",
+                        };
+                        if pill(
+                            ui,
+                            Some(Icon::Speed),
+                            None,
+                            "极速模式",
+                            speed,
+                            "",
+                            speed != "标准",
+                        )
+                        .clicked()
+                        {
+                            self.go_tab(Page::Proxy, 1)
+                        }
+                    }
+                    let auth = self.data("auth");
+                    let account = &auth["account"];
+                    let user = [
+                        s(account, "username"),
+                        s(account, "name"),
+                        s(account, "email"),
+                    ]
+                    .into_iter()
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("账号")
+                    .split('@')
+                    .next()
+                    .unwrap_or("账号");
+                    let (text, balance) = if auth["authenticated"] == true {
+                        (
+                            short(user, if compact { 5 } else { 10 }),
+                            format!("{} credits", short(&display(&account["balance"]), 10)),
+                        )
+                    } else {
+                        ("登录 PhuketAI".into(), String::new())
+                    };
+                    if pill(ui, Some(Icon::Person), None, &text, &balance, "", false).clicked() {
+                        self.go_tab(Page::Groups, 2)
+                    }
+                    let start = ui.cursor().left();
+                    right(ui, |ui| {
+                        window_controls(ui);
+                        if icon_button(
+                            ui,
+                            if self.dark { Icon::Sun } else { Icon::Moon },
+                            "切换深浅主题",
+                        )
+                        .clicked()
+                        {
+                            let theme = if self.dark { "light" } else { "dark" };
+                            self.apply_theme(theme);
+                            if !self.launch.demo {
+                                self.action(
+                                    "主题切换",
+                                    "PUT",
+                                    "/api/settings",
+                                    json!({"theme":theme}),
+                                    "",
+                                    &["settings"],
+                                );
+                            }
+                        }
+                        let (r, b) = ui.allocate_exact_size(
+                            vec2(if compact { 32. } else { 85. }, 28.),
+                            Sense::click(),
+                        );
+                        ui.painter().rect(
+                            r,
+                            6.,
+                            p.panel,
+                            Stroke::new(
+                                1_f32,
+                                if b.hovered() {
+                                    p.strong_border()
+                                } else {
+                                    p.border
+                                },
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        draw_icon(
+                            ui,
+                            r.left_center() + vec2(16., 0.),
+                            14.,
+                            Icon::Search,
+                            p.muted,
+                        );
+                        if !compact {
+                            let key = Rect::from_center_size(
+                                r.right_center() - vec2(33., 0.),
+                                vec2(47., 18.),
+                            );
+                            ui.painter().rect(
+                                key,
+                                3.,
+                                p.soft,
+                                Stroke::new(1_f32, p.border),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                key.center(),
+                                Align2::CENTER_CENTER,
+                                if cfg!(target_os = "macos") {
+                                    "⌘+K"
+                                } else {
+                                    "Ctrl+K"
+                                },
+                                FontId::monospace(10.5),
+                                p.secondary(),
+                            );
+                        }
+                        if b.on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("快速跳转")
+                            .clicked()
+                        {
+                            self.search = Some(String::new());
+                        }
+                        drag_area(
+                            ui,
+                            Rect::from_min_max(
+                                pos2(start, rect.top()),
+                                pos2(r.left() - 4., rect.bottom()),
+                            ),
+                            "标题拖动",
+                        );
+                    });
+                });
+            });
+    }
+    pub(super) fn content(&mut self, ctx: &egui::Context) {
+        let p = colors(self.dark);
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(p.bg))
+            .show(ctx, |ui| {
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .id_salt((
+                        "主区",
+                        self.page,
+                        self.tab,
+                        if self.page == Page::Settings && self.tab == 1 {
+                            self.extensions.tab
+                        } else {
+                            0
+                        },
+                    ))
+                    .show(ui, |ui| {
+                        let margin = if ui.available_width() < 760. { 18 } else { 26 };
+                        Frame::new()
+                            .inner_margin(Margin::symmetric(margin, 24))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                let (name, icon) = self.page.info();
+                                let (rect, _) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), 42.),
+                                    Sense::hover(),
+                                );
+                                let mark = Rect::from_min_size(rect.min, Vec2::splat(42.));
+                                ui.painter().rect_filled(
+                                    mark.translate(vec2(0., 1.)),
+                                    9.,
+                                    Color32::from_black_alpha(9),
+                                );
+                                ui.painter().rect(
+                                    mark,
+                                    9.,
+                                    p.faint,
+                                    Stroke::new(1_f32, p.strong_border()),
+                                    egui::StrokeKind::Inside,
+                                );
+                                draw_icon(ui, mark.center(), 22., icon, p.text);
+                                ui.painter().text(
+                                    mark.left_top() + vec2(54., 6.),
+                                    Align2::LEFT_CENTER,
+                                    self.page.section(),
+                                    FontId::monospace(10.8),
+                                    p.muted,
+                                );
+                                ui.painter().text(
+                                    mark.left_top() + vec2(54., 28.),
+                                    Align2::LEFT_CENTER,
+                                    name,
+                                    heading(22.),
+                                    p.text,
+                                );
+                                ui.add_space(14.);
+                                ui.push_id(self.page, |ui| match self.page {
+                                    Page::Providers => providers::show(self, ui),
+                                    Page::Assistant => assistant::show(self, ui),
+                                    Page::Groups => groups::show(self, ui),
+                                    Page::Usage => usage::show(self, ui),
+                                    Page::Monitor => lab::monitor(self, ui),
+                                    Page::Proxy => proxy::show(self, ui),
+                                    Page::Lab => lab::show(self, ui),
+                                    Page::Settings => settings::show(self, ui),
+                                });
+                            });
+                    });
+            });
+    }
+    pub(super) fn request_quit(&mut self) {
+        if self.data("status")["running"] == true || self.busy_any() {
+            self.exit_confirm = true;
+        } else {
+            self.quit = true;
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+    pub(super) fn overlay(&mut self, ctx: &egui::Context) {
+        let p = colors(self.dark);
+        if let Some(mut search) = self.search.take() {
+            let mut keep = true;
+            let modal = egui::Modal::new(Id::new("快速切换")).show(ctx, |ui| {
+                ui.set_width(440.);
+                let field = input(ui, &mut search, "搜索页面、客户端、模型或通道");
+                field.request_focus();
+                let q = search.trim().to_lowercase();
+                let mut targets = vec![];
+                for (page, title, id, ico) in PAGES {
+                    if title.contains(&q) || id.contains(&q) {
+                        targets.push((page, title.to_owned(), ico, None))
+                    }
+                }
+                for client in APPS {
+                    if app_name(client).to_lowercase().contains(&q) {
+                        targets.push((
+                            Page::Providers,
+                            app_name(client).to_owned(),
+                            Icon::Stack,
+                            Some(client.to_owned()),
+                        ))
+                    }
+                }
+                let rows = self.data("providers");
+                for pr in arr(&rows) {
+                    if !q.is_empty()
+                        && [s(pr, "name"), s(pr, "model")]
+                            .iter()
+                            .any(|v| v.to_lowercase().contains(&q))
+                    {
+                        targets.push((
+                            Page::Providers,
+                            format!("{} · {}", s(pr, "name"), s(pr, "model")),
+                            Icon::Link,
+                            Some(s(pr, "appType").into()),
+                        ));
+                    }
+                }
+                ScrollArea::vertical().max_height(360.).show(ui, |ui| {
+                    for (i, (target, label, icon, client)) in targets.into_iter().enumerate() {
+                        if nav(ui, icon, &short(&label, 40), i == 0, "")
+                            || i == 0 && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            if let Some(client) = client {
+                                self.client = client
+                            }
+                            self.goto(target);
+                            keep = false;
+                        }
+                    }
+                });
+            });
+            if keep && !modal.should_close() {
+                self.search = Some(search);
+            }
+        }
+        if self.tutorial {
+            self.tutorial_window(ctx);
+        }
+        if let Some(confirm) = self.modal.take() {
+            let mut keep = true;
+            let modal = egui::Modal::new(Id::new("确认操作")).show(ctx, |ui| {
+                ui.set_width(420.);
+                section(ui, &confirm.title);
+                ui.label(&confirm.body);
+                ui.add_space(6.);
+                ui.horizontal(|ui| {
+                    right(ui, |ui| {
+                        if primary(ui, "确认").clicked() {
+                            keep = false;
+                            self.send(Query {
+                                key: confirm.query.key.clone(),
+                                method: confirm.query.method.clone(),
+                                path: confirm.query.path.clone(),
+                                params: confirm.query.params.clone(),
+                                success: confirm.query.success.clone(),
+                                refresh: confirm.query.refresh.clone(),
+                                generation: 0,
+                            });
+                        }
+                        if button(ui, "取消").clicked() {
+                            keep = false;
+                        }
+                    })
+                });
+            });
+            if keep && !modal.should_close() {
+                self.modal = Some(confirm);
+            }
+        }
+        if self.exit_confirm {
+            let modal = egui::Modal::new(Id::new("退出确认")).show(ctx, |ui| {
+                ui.set_width(400.);
+                section(ui, "退出 Phuket Switch？");
+                ui.label("本机代理和未完成的后台任务将停止。接管设置保留，重新启动后自动恢复。");
+                ui.horizontal(|ui| {
+                    right(ui, |ui| {
+                        if danger(ui, "退出程序").clicked() {
+                            self.quit = true;
+                            self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if button(ui, "取消").clicked() {
+                            self.exit_confirm = false
+                        }
+                    })
+                });
+            });
+            if modal.should_close() {
+                self.exit_confirm = false;
+            }
+        }
+        if let Some((text, failed, start)) = self.message.clone() {
+            let duration = Duration::from_secs(if failed { 6 } else { 3 });
+            if start.elapsed() >= duration {
+                self.message = None;
+            } else {
+                let mut close = false;
+                egui::Area::new(Id::new("通知"))
+                    .order(egui::Order::Tooltip)
+                    .anchor(Align2::RIGHT_BOTTOM, [-24., -24.])
+                    .show(ctx, |ui| {
+                        Frame::new()
+                            .corner_radius(11.)
+                            .fill(p.panel)
+                            .stroke(Stroke::new(1_f32, p.border))
+                            .inner_margin(13.)
+                            .shadow(egui::epaint::Shadow {
+                                offset: [0, 5],
+                                blur: 22,
+                                spread: 0,
+                                color: Color32::from_black_alpha(30),
+                            })
+                            .show(ui, |ui| {
+                                ui.set_max_width(390.);
+                                ui.horizontal(|ui| {
+                                    chip(
+                                        ui,
+                                        if failed { "未完成" } else { "提示" },
+                                        if failed { p.bad } else { p.accent },
+                                    );
+                                    if ui
+                                        .add(Label::new(&text).wrap().sense(Sense::click()))
+                                        .clicked()
+                                    {
+                                        close = true
+                                    }
+                                });
+                            });
+                    });
+                if close {
+                    self.message = None
+                }
+                ctx.request_repaint_after(duration.saturating_sub(start.elapsed()));
+            }
+        }
+    }
+    fn tutorial_window(&mut self, ctx: &egui::Context) {
+        let p = colors(self.dark);
+        let steps = [
+            (
+                "添加第一条线路",
+                "在供应商页选择你要配置的客户端。已有 PhuketAI 账号可以登录并选择分组；自定义服务只需填写兼容地址和密钥。保存后先预览，再切换。",
+                Page::Providers,
+                0,
+            ),
+            (
+                "切换与恢复",
+                "切换时默认先备份受影响的文件。可在扩展与设置中恢复快照。管理 Claude Code 时会检测命令行和桌面端，两个都安装就同步配置。",
+                Page::Settings,
+                1,
+            ),
+            (
+                "本地代理",
+                "普通 Fast 使用当前分组，UltraFast 使用已绑定的专属通道。切换代理端口前需解除接管。客户端重复提交会原样转发，可能重复计费。",
+                Page::Proxy,
+                0,
+            ),
+            (
+                "用量与额度",
+                "PhuketAI 账单、Codex 官方订阅和本地请求分别展示。本地缓存按输入词元加权，只有账单唯一匹配时才计算实付。旧版加密的备用登录不会自动解密，请在原生版重新添加。",
+                Page::Usage,
+                1,
+            ),
+            (
+                "排查连接",
+                "可先运行网络诊断和离线体检。只有主动发起的模型测试会提交样本，可能计费。可复制不含密钥和正文的脱敏报告。",
+                Page::Lab,
+                0,
+            ),
+            (
+                "后台与更新",
+                "关闭窗口默认收起到托盘，退出程序才停止代理。原生版与旧版分开检查更新。可在设置中查看下载进度、校验状态及安装确认。",
+                Page::Settings,
+                2,
+            ),
+        ];
+        let mut closed = false;
+        let modal = egui::Modal::new(Id::new("使用教程")).show(ctx, |ui| {
+            ui.set_width(492.);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(48., 48.), Sense::hover());
+                logo(ui, r.center(), 43.);
+                ui.vertical(|ui| {
+                    section(ui, "欢迎使用 Phuket Switch");
+                    hint(ui, "原生工作台使用指南");
+                });
+                right(ui, |ui| {
+                    if button(ui, "跳过").clicked() {
+                        closed = true;
+                    }
+                });
+            });
+            ui.add_space(5.);
+            for (i, (title, desc, page, tab)) in steps.iter().enumerate() {
+                if i == self.guide {
+                    Frame::new()
+                        .fill(p.soft)
+                        .corner_radius(10.)
+                        .inner_margin(14.)
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(
+                                RichText::new(format!("{:02}   {title}", i + 1))
+                                    .strong()
+                                    .color(p.accent),
+                            );
+                            ui.label(*desc);
+                            if button(ui, "前往页面").clicked() {
+                                self.go_tab(*page, *tab);
+                                closed = true;
+                            }
+                        });
+                } else if ui
+                    .add(Button::new(format!("  {:02}    {title}", i + 1)).frame(false))
+                    .clicked()
+                {
+                    self.guide = i;
+                }
+            }
+            ui.horizontal(|ui| {
+                right(ui, |ui| {
+                    let last = self.guide + 1 == steps.len();
+                    if primary(ui, if last { "开始使用" } else { "下一步" }).clicked() {
+                        if last {
+                            closed = true
+                        } else {
+                            self.guide += 1;
+                        }
+                    }
+                    if self.guide > 0 && button(ui, "上一步").clicked() {
+                        self.guide -= 1;
+                    }
+                })
+            });
+        });
+        if closed || modal.should_close() {
+            self.tutorial = false;
+            if !self.launch.isolated
+                && let Err(err) = self.core.db.set("nativeTutorial", &json!(VERSION))
+            {
+                self.warn(err.to_string())
+            }
+        }
+    }
+}

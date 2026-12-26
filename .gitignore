@@ -18,3 +18,4 @@ web/.qa/
 *.db
 *.db-*
 *.tsbuildinfo
+native/target/

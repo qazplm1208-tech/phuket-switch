@@ -1,0 +1,1013 @@
+//! 原生界面。视图只持有可展示结果，不在绘制回调里做网络或磁盘 I/O。
+mod instance;
+mod providers;
+mod proxy;
+mod settings;
+mod shell;
+#[cfg(test)]
+mod tests;
+mod theme;
+mod tray;
+mod usage;
+pub use instance::wake;
+
+mod assistant;
+mod extensions;
+mod groups;
+mod lab;
+mod network;
+mod routes;
+
+use crate::{APPS, Core, VERSION, protocol_for};
+use eframe::egui::{
+    self, Align, Align2, Button, Color32, ComboBox, CornerRadius, FontId, Frame, Grid, Id, Label,
+    Layout, Margin, Pos2, Rect, Response, RichText, ScrollArea, Sense, Slider, Stroke, TextEdit,
+    Ui, Vec2, pos2, vec2,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+use theme::*;
+
+#[derive(Default)]
+pub struct Launch {
+    pub demo: bool,
+    pub dark: bool,
+    pub page: Option<String>,
+    pub capture: Option<PathBuf>,
+    pub ready: Option<PathBuf>,
+    pub quit_after: Option<u64>,
+    pub isolated: bool,
+    pub preview: bool,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum Page {
+    #[default]
+    Providers,
+    Assistant,
+    Groups,
+    Usage,
+    Monitor,
+    Proxy,
+    Lab,
+    Settings,
+}
+const PAGES: [(Page, &str, &str, Icon); 8] = [
+    (Page::Providers, "供应商", "providers", Icon::Stack),
+    (Page::Assistant, "AI 配置助手", "assistant", Icon::Wand),
+    (Page::Groups, "分组与密钥", "groups", Icon::Key),
+    (Page::Usage, "用量", "usage", Icon::Chart),
+    (Page::Monitor, "通道监控", "monitor", Icon::Pulse),
+    (Page::Proxy, "本地代理", "proxy", Icon::Plug),
+    (Page::Lab, "测速实验", "lab", Icon::Speed),
+    (Page::Settings, "扩展与设置", "settings", Icon::Settings),
+];
+fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or_default()
+}
+fn arr(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+fn display(v: &Value) -> String {
+    match v {
+        Value::String(t) if !t.trim().is_empty() => t.to_owned(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => {
+            if *b {
+                "是".into()
+            } else {
+                "否".into()
+            }
+        }
+        _ => "—".into(),
+    }
+}
+fn app_name(slug: &str) -> &'static str {
+    match slug {
+        "claude" | "claude-desktop" => "Claude Code",
+        "codex" => "Codex",
+        "gemini" => "Gemini CLI",
+        "gpt-native" => "GPT Native",
+        "antigravity" => "Antigravity CLI",
+        "deepseek-harness" => "DeepSeek Harness",
+        _ => "未指定",
+    }
+}
+fn protocol_name(slug: &str) -> &'static str {
+    match slug {
+        "openai-responses" => "OpenAI Responses",
+        "anthropic-messages" => "Claude Messages",
+        "gemini-native" => "Gemini 原生",
+        "openai-completions" => "Chat Completions",
+        _ => "未指定",
+    }
+}
+fn short(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.into()
+    } else {
+        let mut t: String = text.chars().take(max.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    }
+}
+fn time_label(t: &str) -> String {
+    if t.is_empty() {
+        return "—".into();
+    }
+    chrono::DateTime::parse_from_rfc3339(t)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|_| short(t, 24))
+}
+
+struct Query {
+    key: String,
+    method: String,
+    path: String,
+    params: Value,
+    success: String,
+    refresh: Vec<String>,
+    generation: u64,
+}
+struct Reply {
+    key: String,
+    path: String,
+    generation: u64,
+    success: String,
+    refresh: Vec<String>,
+    done: crate::Result<Value>,
+}
+#[derive(Default)]
+struct Cache {
+    value: Option<Arc<Value>>,
+    failure: Option<crate::Error>,
+    busy: bool,
+    received: bool,
+    generation: u64,
+}
+struct Confirm {
+    title: String,
+    body: String,
+    query: Query,
+}
+struct Studio {
+    core: Core,
+    launch: Launch,
+    cache: HashMap<String, Cache>,
+    rx: mpsc::Receiver<Reply>,
+    tx: mpsc::Sender<Reply>,
+    ctx: egui::Context,
+    page: Page,
+    tab: usize,
+    client: String,
+    modal: Option<Confirm>,
+    message: Option<(String, bool, Instant)>,
+    tutorial: bool,
+    guide: usize,
+    search: Option<String>,
+    exit_confirm: bool,
+    providers: providers::State,
+    assistant: assistant::State,
+    groups: groups::State,
+    usage: usage::State,
+    lab: lab::State,
+    proxy: proxy::State,
+    routes: routes::State,
+    settings: settings::State,
+    network: network::State,
+    extensions: extensions::State,
+    wake: Arc<std::sync::atomic::AtomicBool>,
+    tray: Option<tray::NativeTray>,
+    quit: bool,
+    hidden: bool,
+    ready: bool,
+    data_epoch: u64,
+    started: Instant,
+    frame_count: u64,
+    requested_capture: bool,
+    last_poll: Instant,
+    update_tick: Instant,
+    account_tick: Instant,
+    account_owner: Option<i64>,
+    dark: bool,
+    theme: String,
+}
+
+impl Studio {
+    fn new(cc: &eframe::CreationContext<'_>, core: Core, mut launch: Launch) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        load_fonts(&ctx);
+        core.events.listen(&ctx);
+        let settings = core.db.get("settings").unwrap_or_default();
+        let theme = if launch.dark {
+            "dark"
+        } else {
+            s(&settings, "theme")
+        }
+        .to_owned();
+        let dark = match theme.as_str() {
+            "light" => false,
+            "dark" => true,
+            _ => ctx.system_theme() == Some(egui::Theme::Dark),
+        };
+        set_style(&ctx, dark);
+        let (tx, rx) = mpsc::channel();
+        let page_arg = launch.page.take().unwrap_or_default();
+        let (slug, tab) = page_arg
+            .split_once(':')
+            .map(|(a, b)| (a, b.parse::<usize>().unwrap_or(0)))
+            .unwrap_or((&page_arg, 0));
+        let page = PAGES
+            .iter()
+            .find(|(_, _, id, _)| *id == slug)
+            .map(|(p, _, _, _)| *p)
+            .unwrap_or_default();
+        let tutorial = slug == "guide"
+            || (!launch.isolated
+                && core
+                    .db
+                    .get("nativeTutorial")
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .as_deref()
+                    != Some(VERSION));
+        let window = instance::Window::capture(cc);
+        let tray = if launch.isolated
+            && (launch.demo
+                || launch.capture.is_some()
+                || std::env::var_os("PHUKET_QA_TRAY").is_none())
+        {
+            None
+        } else {
+            tray::NativeTray::new(&ctx, window)
+        };
+        let wake = instance::listen(&ctx, window, &core.data, core.shutdown.clone());
+        let mut result = Self {
+            wake,
+            core,
+            launch,
+            ctx,
+            tx,
+            rx,
+            cache: Default::default(),
+            page,
+            tab,
+            client: "codex".into(),
+            modal: None,
+            message: None,
+            tutorial,
+            guide: 0,
+            search: None,
+            exit_confirm: false,
+            providers: Default::default(),
+            assistant: Default::default(),
+            groups: Default::default(),
+            usage: Default::default(),
+            lab: Default::default(),
+            proxy: Default::default(),
+            routes: Default::default(),
+            settings: Default::default(),
+            network: Default::default(),
+            extensions: Default::default(),
+            tray,
+            quit: false,
+            hidden: false,
+            ready: false,
+            data_epoch: 0,
+            started: Instant::now(),
+            frame_count: 0,
+            requested_capture: false,
+            last_poll: Instant::now(),
+            update_tick: Instant::now(),
+            account_tick: Instant::now(),
+            account_owner: None,
+            dark,
+            theme,
+        };
+        result.put("settings", settings);
+        if let Ok(value) = result.core.db.get("fastMode") {
+            result.put("fast", value)
+        }
+        if let Ok(value) = result.core.proxy_status() {
+            result.put("status", value)
+        }
+        if result.launch.demo {
+            result.demo();
+            match slug {
+                "quota" => {
+                    result.page = Page::Usage;
+                    result.tab = 1;
+                }
+                "editor" => result.edit_provider(None),
+                "search" => result.search = Some(String::new()),
+                "edit-existing" => {
+                    let examples = result.data("providers");
+                    result.edit_provider(arr(&examples).first());
+                }
+                _ => {}
+            }
+        }
+        if result.page == Page::Settings && !page_arg.contains(':') {
+            result.tab = 1;
+        }
+        if result.page == Page::Settings && result.tab >= 3 {
+            result.extensions.tab = (result.tab - 3).min(6);
+            result.tab = 1;
+        }
+        result
+    }
+    fn put(&mut self, key: &str, value: Value) {
+        self.cache.insert(
+            key.into(),
+            Cache {
+                value: Some(Arc::new(value)),
+                ..Default::default()
+            },
+        );
+    }
+    fn data(&self, key: &str) -> Arc<Value> {
+        static EMPTY: std::sync::LazyLock<Arc<Value>> =
+            std::sync::LazyLock::new(|| Arc::new(Value::Null));
+        self.cache
+            .get(key)
+            .and_then(|entry| entry.value.clone())
+            .unwrap_or_else(|| EMPTY.clone())
+    }
+    fn error(&self, key: &str) -> Option<String> {
+        self.cache
+            .get(key)
+            .and_then(|v| v.failure.as_ref().map(|e| e.message.clone()))
+    }
+    fn busy(&self, key: &str) -> bool {
+        self.cache.get(key).is_some_and(|v| v.busy)
+    }
+    fn take_result(&mut self, key: &str) -> Option<crate::Result<Value>> {
+        let entry = self.cache.get_mut(key)?;
+        if !entry.received {
+            return None;
+        }
+        entry.received = false;
+        Some(if let Some(e) = &entry.failure {
+            Err(e.clone())
+        } else {
+            Ok(entry.value.as_deref().cloned().unwrap_or_default())
+        })
+    }
+    fn invalidate(&mut self, key: &str) {
+        self.cache.remove(key);
+        self.ctx.request_repaint();
+    }
+    fn show_notice(&mut self, text: String, err: bool) {
+        self.message = Some((short(&crate::redact(&text), 210), err, Instant::now()));
+        self.ctx.request_repaint();
+    }
+    fn notice(&mut self, text: impl Into<String>) {
+        self.show_notice(text.into(), false)
+    }
+    fn warn(&mut self, text: impl Into<String>) {
+        self.show_notice(text.into(), true)
+    }
+    fn feedback(&self, ui: &mut Ui, key: &str) {
+        if self.busy(key) {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.));
+                hint(ui, "正在处理…");
+            });
+        } else if let Some(e) = self.error(key) {
+            ui.colored_label(palette(ui).bad, e);
+        }
+    }
+    fn goto(&mut self, page: Page) {
+        if page == Page::Settings {
+            self.extensions.tab = 0;
+            self.go_tab(page, 1);
+        } else {
+            self.go_tab(page, 0)
+        }
+    }
+    fn go_tab(&mut self, page: Page, tab: usize) {
+        if page == Page::Settings && tab == 2 {
+            self.settings.reveal_update();
+        }
+        if self.page != page {
+            if self.page == Page::Groups {
+                self.groups.clear_sensitive();
+            }
+            if self.page == Page::Providers {
+                self.providers.clear_sensitive();
+            }
+            if self.page == Page::Settings {
+                self.extensions.clear_sensitive();
+            }
+            if self.page == Page::Assistant {
+                self.assistant.clear_sensitive();
+            }
+            if self.page == Page::Lab {
+                self.lab.clear_sensitive();
+            }
+            if self.page == Page::Proxy {
+                self.proxy.clear_sensitive();
+            }
+            if !self.launch.demo && page == Page::Providers {
+                self.invalidate("overview");
+                self.invalidate("providers");
+            }
+            if !self.launch.demo && page == Page::Proxy {
+                self.invalidate("status");
+            }
+            if !self.launch.demo && matches!(page, Page::Usage | Page::Monitor | Page::Proxy) {
+                self.invalidate("logs");
+            }
+        }
+        self.search = None;
+        self.page = page;
+        self.tab = tab;
+        self.ctx.request_repaint();
+    }
+    fn open_url(&mut self, raw: &str) {
+        let Ok(u) = url::Url::parse(raw) else {
+            self.warn("链接无效。");
+            return;
+        };
+        if !matches!(u.scheme(), "http" | "https")
+            || !u.username().is_empty()
+            || u.password().is_some()
+        {
+            self.warn("不支持此链接。");
+            return;
+        }
+        if self.launch.demo {
+            self.notice("演示模式不打开外部链接。");
+            return;
+        }
+        if webbrowser::open(u.as_str()).is_err() {
+            self.warn("无法打开系统浏览器。");
+        }
+    }
+    fn load(&mut self, key: &str, path: &str) {
+        self.load_with(key, path, json!({}))
+    }
+    fn load_with(&mut self, key: &str, path: &str, params: Value) {
+        if !self.cache.contains_key(key) {
+            self.request(key, "GET", path, params)
+        }
+    }
+    fn reload(&mut self, key: &str, path: &str) {
+        self.request(key, "GET", path, json!({}))
+    }
+    fn request(&mut self, key: &str, method: &str, path: &str, params: Value) {
+        self.action(key, method, path, params, "", &[])
+    }
+    fn query(
+        key: &str,
+        method: &str,
+        path: &str,
+        params: Value,
+        ok: &str,
+        refresh: &[&str],
+    ) -> Query {
+        Query {
+            key: key.to_owned(),
+            method: method.into(),
+            path: path.into(),
+            params,
+            success: ok.into(),
+            refresh: refresh.iter().map(|v| (*v).to_owned()).collect(),
+            generation: 0,
+        }
+    }
+    fn action(
+        &mut self,
+        key: &str,
+        method: &str,
+        path: &str,
+        params: Value,
+        ok: &str,
+        refresh: &[&str],
+    ) {
+        self.send(Self::query(key, method, path, params, ok, refresh))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn confirm(
+        &mut self,
+        title: &str,
+        description: &str,
+        key: &str,
+        method: &str,
+        path: &str,
+        params: Value,
+        ok: &str,
+        refresh: &[&str],
+    ) {
+        if !self.busy(key) && self.modal.is_none() {
+            self.modal = Some(Confirm {
+                title: title.to_owned(),
+                body: description.to_owned(),
+                query: Self::query(key, method, path, params, ok, refresh),
+            });
+        }
+    }
+    fn send(&mut self, mut job: Query) {
+        if self.busy(&job.key) {
+            return;
+        }
+        self.data_epoch += 1;
+        job.generation = self.data_epoch;
+        let cache = self.cache.entry(job.key.clone()).or_default();
+        cache.generation = job.generation;
+        cache.failure = None;
+        cache.busy = true;
+        cache.received = false;
+        let core = self.core.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let demo = self.launch.demo;
+        // 任务完成由消息唤醒静止窗口；视图不会阻塞等待网络或向自身 HTTP 端口轮询。
+        tokio::spawn(async move {
+            let Query {
+                key,
+                method,
+                path,
+                params,
+                success,
+                refresh,
+                generation,
+            } = job;
+            let task = async {
+                if demo
+                    && (method != "GET"
+                        || path.starts_with("/api/phuket/")
+                        || path.starts_with("/api/monitors")
+                        || path.starts_with("/api/desktop/accounts")
+                        || path.starts_with("/api/diagnostics/"))
+                {
+                    return Err(crate::Error::bad("演示模式不执行真实配置或外部请求。"));
+                }
+                core.call(&method, &path, params).await
+            };
+            let result = tokio::select! {_=core.shutdown.cancelled()=>return,r=task=>r};
+            let _ = tx.send(Reply {
+                key,
+                path,
+                done: result,
+                generation,
+                success,
+                refresh,
+            });
+            ctx.request_repaint();
+        });
+    }
+    fn drain(&mut self) {
+        for result in self.rx.try_iter().take(64).collect::<Vec<_>>() {
+            let Reply {
+                key,
+                path,
+                done,
+                generation,
+                success,
+                refresh,
+            } = result;
+            let Some(cache) = self
+                .cache
+                .get_mut(&key)
+                .filter(|v| v.generation == generation)
+            else {
+                continue;
+            };
+            cache.busy = false;
+            cache.received = true;
+            match done {
+                Ok(value) => {
+                    cache.value = Some(Arc::new(value));
+                    cache.failure = None;
+                    if key == "auth" || path == "/api/phuket/login" || path == "/api/phuket/logout"
+                    {
+                        let auth = self.data(&key);
+                        let owner = auth["account"]["id"].as_i64();
+                        if owner != self.account_owner
+                            && (path != "/api/phuket/login" || auth["authenticated"] == true)
+                        {
+                            self.account_owner = owner;
+                            for id in [
+                                "account",
+                                "groups",
+                                "keys",
+                                "usage",
+                                "billing",
+                                "logs-health",
+                                "accounts",
+                                "channels",
+                                "charge",
+                            ] {
+                                self.invalidate(id)
+                            }
+                        }
+                        if key != "auth" {
+                            self.invalidate("auth");
+                            self.invalidate("overview");
+                        }
+                    }
+                    for name in refresh {
+                        self.invalidate(&name)
+                    }
+                    if key == "account" {
+                        let account = self.data("account");
+                        let auth = self.data("auth");
+                        if auth["authenticated"] == true
+                            && account["id"] == auth["account"]["id"]
+                            && !account.is_null()
+                        {
+                            let mut status = (*auth).clone();
+                            status["account"] = (*account).clone();
+                            self.put("auth", status);
+                        }
+                    }
+                    if key == "启动诊断" {
+                        let result = self.data(&key);
+                        let rec = &result["recommendation"];
+                        if rec["needsAttention"] == true {
+                            self.show_notice(
+                                format!("{}：{}", s(rec, "title"), s(rec, "summary")),
+                                rec["kind"] == "all_failed",
+                            );
+                        }
+                        if !self.busy("network") {
+                            self.invalidate("network");
+                        }
+                        self.invalidate("启动诊断");
+                    }
+                    if !success.is_empty() {
+                        self.notice(success)
+                    }
+                    if key == "应用更新" {
+                        self.quit = true;
+                        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if key == "settings" {
+                        let prefs = self.data("settings");
+                        let value = s(&prefs, "theme");
+                        if !value.is_empty() && self.theme != value {
+                            self.apply_theme(value);
+                        }
+                    }
+                    if key == "主题切换" {
+                        self.invalidate("settings");
+                    }
+                }
+                Err(err) => {
+                    let msg = crate::redact(&err.message);
+                    let cancelled = err.code == "CODEX_ACCOUNT_CANCELLED";
+                    cache.failure = Some(crate::Error {
+                        message: msg.clone(),
+                        ..err
+                    });
+                    if key == "主题切换" {
+                        self.invalidate("settings");
+                    }
+                    if !cancelled && (!success.is_empty() || key == "应用更新") {
+                        self.warn(msg)
+                    }
+                }
+            }
+        }
+    }
+    fn apply_theme(&mut self, value: &str) {
+        self.theme = value.into();
+        self.dark = match value {
+            "dark" => true,
+            "light" => false,
+            _ => self.ctx.system_theme() == Some(egui::Theme::Dark),
+        };
+        set_style(&self.ctx, self.dark);
+    }
+    fn save_pref(&mut self, key: &str, value: Value) {
+        let mut p = json!({});
+        p[key] = value;
+        self.action(
+            "写入偏好",
+            "PUT",
+            "/api/settings",
+            p,
+            "已保存偏好设置",
+            &["settings", "fast", "updates"],
+        )
+    }
+    fn busy_any(&self) -> bool {
+        self.cache.values().any(|c| c.busy)
+    }
+    fn refresh(&mut self) {
+        self.cache.retain(|key, c| {
+            c.busy || key == "settings" || key == "auth" || key == "fast" || key == "status"
+        });
+        if self.launch.demo {
+            self.demo();
+        } else {
+            self.reload("status", "/api/proxy/status");
+            self.reload("auth", "/api/phuket/status");
+            if self.data("auth")["authenticated"] == true && !self.launch.isolated {
+                self.reload("account", "/api/phuket/account");
+            }
+            self.reload("settings", "/api/settings");
+            self.reload("fast", "/api/fast-mode");
+        }
+    }
+    fn demo(&mut self) {
+        let p = json!([
+            {"id":"demo1","name":"Only Astra","model":"gpt-6.3-astra","protocol":"openai-responses","appType":"codex","isCurrent":true,"baseUrl":"https://ai.pukitcore.com/v1","availableModels":["gpt-6.3-astra","gpt-6.2-astra","gpt-6-astra"],"phuketGroupId":155,"phuketGroupName":"仅 Astra","lastTestOk":true,"lastLatencyMs":187},
+            {"id":"demo2","name":"Pro 500","model":"gpt-6.2-sol","protocol":"openai-responses","appType":"codex","baseUrl":"https://ai.pukitcore.com/v1","phuketGroupId":49,"phuketGroupName":"Pro 500","availableModels":["gpt-6.3-astra","gpt-6.2-sol"],"inFailoverQueue":true,"lastTestOk":true,"lastLatencyMs":249},
+            {"id":"demo3","name":"Claude · 工作区","model":"claude-sonnet-5-5","protocol":"anthropic-messages","appType":"claude","isCurrent":true,"baseUrl":"https://ai.pukitcore.com"},
+            {"id":"demo4","name":"Gemini","model":"gemini-pro","protocol":"gemini-native","appType":"gemini","isCurrent":true,"baseUrl":"https://ai.pukitcore.com"}
+        ]);
+        self.put("providers", p);
+        self.put("overview",json!({"liveCliStates":APPS.map(|client|json!({"appType":client,"detected":false,"warnings":[]})),"providerCounts":{"claude":1,"codex":2,"gemini":1},"currentProviders":[]}));
+        self.put("auth", json!({"authenticated":false}));
+        self.put("groups",json!({"groups":[{"id":155,"name":"Only Astra","status":"active","platform":"openai","protocol":"openai-responses","supportedAppTypes":["codex","gpt-native"],"adapterCategory":"gpt","models":[{"name":"gpt-6.3-astra"}],"rate_multiplier":0.08},{"id":49,"name":"Pro 500","status":"active","platform":"openai","protocol":"openai-responses","adapterCategory":"gpt","supportedAppTypes":["codex","gpt-native"],"models":[{"name":"gpt-6.2-sol"}],"rate_multiplier":0.18}]}));
+        self.put(
+            "accounts",
+            json!({"accounts":[{"id":"48ef9c000000000000000000","label":"demo@example.invalid","current":true,"plan":"promax",
+                "quota":{"checkedAt":chrono::Local::now().timestamp_millis(),"credits":"0",
+                "buckets":[{"name":"Codex","windows":[{"minutes":10080,"usedPercent":22,"resetsAt":chrono::Local::now().timestamp_millis()+3*86400000}]}]}}],
+                "official":true,"signingIn":false}),
+        );
+        let mut status = self.core.proxy_status().unwrap_or_default();
+        status["running"] = false.into();
+        status["requestCount"] = json!(0);
+        self.put("fast", crate::db::fast_defaults());
+        status["baseUrl"] = json!("http://127.0.0.1:15722");
+        self.put("status", status);
+        let logs=(0..22).map(|i|json!({"id":i.to_string(),"createdAt":crate::now(),"model":"gpt-6.3-astra","effectiveModel":"gpt-6.3-astra","appType":"codex","providerName":"Only Astra","providerId":"demo1",
+            "phuketGroupName":"仅 Astra","statusCode":200,"latencyMs":1620+i*84,"outcome":"completed","inputTokens":16384+i*64,"cachedTokens":13568+i*6,"outputTokens":142,"attempts":1,"transport":"http","upstreamTransport":"http","firstTokenMs":421+i*7,"actualServiceTier":"priority"})).collect::<Vec<_>>();
+        self.put("logs", json!({"items":logs,"total":22}));
+        self.put(
+            "updates",
+            json!({"status":"idle","mode":"portable","currentVersion":crate::VERSION}),
+        );
+        self.put("keys", json!({"items":[],"total":0}));
+    }
+}
+
+fn icon() -> Option<egui::IconData> {
+    let image = image::load_from_memory(include_bytes!("../../assets/icon.png"))
+        .ok()?
+        .into_rgba8();
+    Some(egui::IconData {
+        width: image.width(),
+        height: image.height(),
+        rgba: image.into_raw(),
+    })
+}
+pub fn run(core: Core, launch: Launch) -> crate::Result<()> {
+    let size = if launch.isolated {
+        let w = std::env::var("PHUKET_QA_WIDTH")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(1140.);
+        let h = std::env::var("PHUKET_QA_HEIGHT")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(760.);
+        vec2(w.clamp(920., 2000.), h.clamp(620., 1600.))
+    } else {
+        vec2(1140., 760.)
+    };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Phuket Switch · 原生工作台")
+        .with_decorations(!cfg!(target_os = "windows"))
+        .with_app_id("com.phuketcore.switch.native")
+        .with_inner_size(size)
+        .with_min_inner_size([920., 620.]);
+    #[cfg(target_os = "macos")]
+    {
+        viewport = viewport
+            .with_titlebar_shown(false)
+            .with_title_shown(false)
+            .with_fullsize_content_view(true);
+    }
+    if let Some(icon) = icon() {
+        viewport = viewport.with_icon(icon)
+    }
+    if launch.capture.is_some() {
+        viewport = viewport.with_active(false).with_taskbar(false);
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        centered: true,
+        persist_window: false,
+        vsync: true,
+        dithering: false,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Phuket Switch",
+        options,
+        Box::new(move |ctx| Ok(Box::new(Studio::new(ctx, core, launch)))),
+    )
+    .map_err(|_| crate::Error::internal("无法初始化原生窗口，请检查显示驱动和 OpenGL 支持。"))
+}
+impl eframe::App for Studio {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.frame_count += 1;
+        self.drain();
+        self.tray_events();
+        if self.wake.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            self.hidden = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if let Some(result) = self.take_result("复制报告") {
+            match result {
+                Ok(v) if v.is_string() => {
+                    ctx.copy_text(v.as_str().unwrap_or_default().into());
+                    self.notice("已复制脱敏报告。");
+                }
+                Err(e) => self.warn(e.message),
+                _ => self.warn("暂时无法生成报告。"),
+            }
+            self.invalidate("复制报告");
+        }
+        if self.core.shutdown.is_cancelled()
+            || self
+                .launch
+                .quit_after
+                .is_some_and(|s| self.started.elapsed().as_secs() >= s)
+        {
+            self.quit = true;
+        }
+        if self.quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.tray.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.hidden = true;
+            } else if self.data("status")["running"] == true && !self.launch.isolated {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.exit_confirm = true;
+            }
+        }
+        groups::privacy_tick(self);
+        if let Some(stop) = self.launch.quit_after {
+            ctx.request_repaint_after(
+                Duration::from_secs(stop).saturating_sub(self.started.elapsed()),
+            );
+        }
+        if self.hidden {
+            return;
+        }
+        if self.theme == "system"
+            && ctx
+                .system_theme()
+                .is_some_and(|t| (t == egui::Theme::Dark) != self.dark)
+        {
+            self.apply_theme("system");
+        }
+        if !self.tutorial && self.modal.is_none() && !self.exit_confirm {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+                self.search = Some(String::new());
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::R)) {
+                self.refresh();
+            }
+        }
+        for change in self.core.events.take() {
+            use crate::runtime::Change;
+            match change {
+                Change::Network => self.reload("启动诊断", "/api/network/startup-check"),
+                Change::Models(count) => {
+                    self.invalidate("overview");
+                    self.invalidate("providers");
+                    if count > 0 {
+                        self.notice(format!("已自动刷新模型列表，新增 {count} 个模型。"));
+                    }
+                }
+                Change::FailedProxy => {
+                    self.warn("本地代理未能恢复接管。请到「本地代理」检查端口或重试。")
+                }
+                Change::Prompt => {
+                    self.warn("未能迁移旧版生图规则，请在「扩展与设置」检查生图适配。")
+                }
+            }
+        }
+        self.load("overview", "/api/overview");
+        self.load("status", "/api/proxy/status");
+        self.load("auth", "/api/phuket/status");
+        self.load("settings", "/api/settings");
+        self.load("providers", "/api/providers");
+        self.load("fast", "/api/fast-mode");
+        self.load("updates", "/api/desktop/updates/state");
+        if !self.launch.demo {
+            let interval = Duration::from_secs(if self.page == Page::Proxy {
+                if self.tab == 5 && self.proxy.auto_logs {
+                    3
+                } else {
+                    6
+                }
+            } else {
+                30
+            });
+            if self.last_poll.elapsed() >= interval {
+                self.last_poll = Instant::now();
+                self.reload("status", "/api/proxy/status");
+                if self.page == Page::Proxy && self.tab == 5 && self.proxy.auto_logs {
+                    self.request("logs", "GET", "/api/proxy/logs", json!({"limit":100}));
+                }
+                if self.page == Page::Providers || self.page == Page::Usage {
+                    self.reload("overview", "/api/overview");
+                    self.reload("providers", "/api/providers");
+                    self.reload("fast", "/api/fast-mode");
+                }
+            }
+            ctx.request_repaint_after(interval.saturating_sub(self.last_poll.elapsed()));
+            if !self.launch.isolated
+                && self.data("auth")["authenticated"] == true
+                && self.account_tick.elapsed() >= Duration::from_secs(60)
+            {
+                self.account_tick = Instant::now();
+                self.reload("auth", "/api/phuket/status");
+                self.reload("account", "/api/phuket/account");
+            }
+            let rapid = self.page == Page::Settings && self.tab != 1;
+            let duration = if rapid {
+                Duration::from_millis(if self.data("updates")["status"] == "downloading" {
+                    450
+                } else {
+                    2500
+                })
+            } else {
+                Duration::from_secs(45)
+            };
+            if self.update_tick.elapsed() >= duration {
+                self.update_tick = Instant::now();
+                self.reload("updates", "/api/desktop/updates/state");
+            }
+            if rapid {
+                ctx.request_repaint_after(duration.saturating_sub(self.update_tick.elapsed()));
+            }
+        }
+        self.sidebar(ctx);
+        self.header(ctx);
+        self.content(ctx);
+        self.overlay(ctx);
+        shell::resize_border(ctx);
+        if !self.ready && self.frame_count >= 2 && !self.busy("overview") && !self.busy("providers")
+        {
+            self.ready = true;
+            if let Some(path) = self.launch.ready.take() {
+                let _ = std::fs::write(path, format!("{}", self.started.elapsed().as_millis()));
+            }
+        }
+        if !self.ready {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        if let Some(file) = &self.launch.capture {
+            if self.ready
+                && self.started.elapsed() > Duration::from_millis(560)
+                && !self.requested_capture
+            {
+                self.requested_capture = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            }
+            let picture = ctx.input(|input| {
+                input.events.iter().find_map(|event| match event {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(image) = picture {
+                let pixels = image
+                    .pixels
+                    .iter()
+                    .flat_map(|color| color.to_array())
+                    .collect::<Vec<_>>();
+                if image::save_buffer_with_format(
+                    file,
+                    &pixels,
+                    image.size[0] as u32,
+                    image.size[1] as u32,
+                    image::ColorType::Rgba8,
+                    image::ImageFormat::Png,
+                )
+                .is_err()
+                {
+                    eprintln!("无法写入隔离界面预览。")
+                }
+                self.quit = true;
+            }
+            if self.started.elapsed().as_secs() > 12 {
+                self.quit = true;
+            }
+            ctx.request_repaint_after(Duration::from_millis(20));
+        }
+    }
+}

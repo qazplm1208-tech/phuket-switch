@@ -1,0 +1,543 @@
+//! 故障报告采用字段白名单。任何自由文本（包括上游错误、网址、模型名和用户标签）都不拼接到报告。
+use super::{
+    array,
+    insights::{cancelled, success, tier_trace},
+    s, timestamp,
+};
+use crate::{Core, Result, VERSION};
+use chrono::Utc;
+use futures_util::FutureExt;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+/// 仅读取最近的检测快照及一百条本地日志，绝不触发复测或查询网站账单。
+pub fn report(core: &Core) -> Result<String> {
+    let logs = core.db.logs(None, 100)?;
+    let proxy = core.proxy_status().unwrap_or_default();
+    // GET 分支同步返回缓存。这里不启动运行时，也不阻塞界面等网络。
+    let network = crate::network::handle(core, "GET", "/api/network/startup-check", json!({}))
+        .now_or_never()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    Ok(render(array(&logs["items"]), &network, &proxy))
+}
+
+fn numeric(value: &Value) -> String {
+    value
+        .as_f64()
+        .filter(|v| (0.0..1e9).contains(v))
+        .map(|v| (v.round() as u64).to_string())
+        .unwrap_or_else(|| "—".into())
+}
+
+fn stamp(value: &Value) -> String {
+    timestamp(value)
+        .map(|v| v.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|| "未记录".into())
+}
+
+fn transport(raw: &str) -> &'static str {
+    match raw {
+        "websocket" => "WS",
+        "http" => "HTTP",
+        _ => "未知",
+    }
+}
+
+fn route(raw: &str) -> &'static str {
+    match raw {
+        "direct" => "应用直连",
+        "proxy" => "已有代理",
+        "inherit" => "跟随原设置",
+        "blocked" => "无允许线路",
+        "auto" => "自动择优",
+        _ => "未知",
+    }
+}
+
+fn probe(lines: &mut Vec<String>, name: &str, result: &Value) {
+    if result["configured"] != true || result["skipped"] == true {
+        lines.push(format!("- {name}未测或未配置"));
+        return;
+    }
+    let state = if result["ok"] == true {
+        "可达"
+    } else {
+        "未通过"
+    };
+    lines.push(format!(
+        "- {name}{state}，状态 {}，耗时 {} ms",
+        numeric(&result["statusCode"]),
+        numeric(&result["latencyMs"])
+    ));
+    let api = array(&result["api"])
+        .iter()
+        .take(2)
+        .enumerate()
+        .map(|(i, m)| (format!("API {}", i + 1), m));
+    let web = result
+        .get("website")
+        .filter(|v| v.is_object())
+        .map(|m| ("网页".to_owned(), m));
+    for (label, step) in api.chain(web) {
+        let reuse = if step["reused"] == true {
+            "复用连接"
+        } else {
+            "新连接"
+        };
+        let mut line = format!(
+            "  - {label} {reuse}，状态 {}，建连 {}，TLS {}，等待 {} ms",
+            numeric(&step["statusCode"]),
+            numeric(&step["connectMs"]),
+            numeric(&step["tlsMs"]),
+            numeric(&step["waitMs"])
+        );
+        if step["ok"] != true {
+            line.push_str("，失败阶段 ");
+            line.push_str(match s(step, "failedAt") {
+                "dns" => "DNS",
+                "connect" => "建连",
+                "tunnel" => "隧道",
+                "tls" => "TLS",
+                "response" => "等待响应",
+                "read" => "读取",
+                _ => "未知",
+            });
+        }
+        lines.push(line);
+    }
+}
+
+fn small(v: &Value) -> Option<u64> {
+    v.as_u64().filter(|&n| n <= 1_000_000)
+}
+
+fn resolver(id: &Value) -> &'static str {
+    match id.as_u64() {
+        Some(0) => "原有解析",
+        Some(1) => "阿里 DNS",
+        Some(2) => "腾讯 DNSPod",
+        Some(3) => "Cloudflare",
+        Some(4) => "Google",
+        _ if id.is_null() => "未选择",
+        _ => "未知",
+    }
+}
+
+fn path_info(lines: &mut Vec<String>, info: &Value) {
+    if !info.is_object() {
+        return;
+    }
+    let route = match s(info, "route") {
+        "proxy" => "代理",
+        "physical" => "物理网卡",
+        _ => "直连",
+    };
+    let endpoints = array(&info["endpoints"]);
+    let sources = array(&info["resolvers"]);
+    let selected = &info["selectedResolver"];
+    let summary = match s(info, "state") {
+        "ready" if small(&info["winner"]).is_some() => {
+            let mut line = format!(
+                "{route}已缓存 {} 的入口 {}",
+                resolver(selected),
+                numeric(&info["winner"])
+            );
+            let latency = endpoints
+                .iter()
+                .find(|v| v["id"] == info["winner"])
+                .and_then(|p| small(&p["latencyMs"]));
+            let dns = sources
+                .iter()
+                .find(|v| &v["resolver"] == selected)
+                .and_then(|p| small(&p["dnsMs"]))
+                .unwrap_or_default();
+            if let Some(ms) = latency {
+                line.push_str(&format!("，首次响应合计 {} ms", ms + dns))
+            }
+            line + "。"
+        }
+        "checking" => format!("正在预选{route}入口，当前请求无需等待。"),
+        "expired" => format!("{route}缓存已失效，下一次使用时重新检测。"),
+        _ => match s(info, "reason") {
+            "policy" => format!("当前出口策略不使用{route}缓存。"),
+            "tunnel" => "发现隧道或虚拟地址，跳过系统直连预选。".into(),
+            "dns" => "当前解析无法确认是公网入口，未缓存。".into(),
+            _ => format!("暂未验证可用的{route}入口，保留原连接方式。"),
+        },
+    };
+    lines.push(format!("- {summary}"));
+    for source in sources.iter().take(5) {
+        let proxy_dns = info["route"] == "proxy" && source["resolver"] == 0;
+        let label = if proxy_dns {
+            "代理原有解析"
+        } else {
+            resolver(&source["resolver"])
+        };
+        let dns = small(&source["dnsMs"]);
+        let dns_text = match dns {
+            Some(ms) => format!("{ms} ms"),
+            None if proxy_dns => "含在隧道内".into(),
+            None => "未知".into(),
+        };
+        let entries = array(&source["entries"]);
+        let mut candidates = endpoints.iter().filter(|p| entries.contains(&p["id"]));
+        let best = candidates
+            .clone()
+            .filter(|p| p["ok"] == true && small(&p["latencyMs"]).is_some())
+            .min_by_key(|p| small(&p["latencyMs"]));
+        let entry = if let Some(p) = best
+            && let Some(id) = small(&p["id"])
+        {
+            let family = match p["family"].as_u64() {
+                Some(4) => " · IPv4",
+                Some(6) => " · IPv6",
+                _ => "",
+            };
+            format!("入口 {id}{family}")
+        } else {
+            match s(source, "result") {
+                "timeout" => "超时",
+                "unsafe" => "非公网，跳过",
+                _ if candidates.any(|p| p["cutoff"] == true) => "超出等待时间",
+                "ok" => "未确认",
+                _ => "无记录",
+            }
+            .to_owned()
+        };
+        let api = best.and_then(|p| small(&p["latencyMs"])).map_or_else(
+            || "—".to_owned(),
+            |ms| format!("{ms} ms · 合计 {} ms", ms + dns.unwrap_or_default()),
+        );
+        let hops = if let Some(n) = best
+            .and_then(|p| small(&p["hops"]))
+            .filter(|n| (1..=30).contains(n))
+        {
+            format!("{n} 跳")
+        } else if let Some(n) = best
+            .and_then(|p| small(&p["upperBound"]))
+            .filter(|n| (1..=30).contains(n))
+        {
+            format!("≤ {n} 跳")
+        } else if info["measuringHops"] == true && best.is_some() {
+            "检测中".into()
+        } else {
+            "未知".into()
+        };
+        let mark = if info["state"] == "ready" && &source["resolver"] == selected {
+            " · 已选"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "  - {label} · 解析 {dns_text} · {entry} · API {api} · {hops}{mark}"
+        ));
+    }
+}
+
+fn network_info(lines: &mut Vec<String>, network: &Value) {
+    if !network.is_object() {
+        lines.push("尚未取得网络检测结果。".into());
+        return;
+    }
+    let routing = &network["routing"];
+    let required = if routing["proxyRequired"] == true {
+        "，强制代理"
+    } else {
+        ""
+    };
+    lines.push(format!(
+        "选路模式 {}，当前出口 {}{required}。应用直连可能仍经过系统隧道。",
+        route(s(&routing["config"], "mode")),
+        route(s(routing, "active"))
+    ));
+    let dns = &network["dns"];
+    let kind = match s(dns, "kind") {
+        "public" => "公网记录",
+        "virtual" => "虚拟地址",
+        "nonpublic" => "非公网地址",
+        "mixed" => "混合地址",
+        "no-record" => "无记录",
+        "timeout" => "超时",
+        "failed" => "解析失败",
+        "skipped" => "未检测",
+        _ => "未测",
+    };
+    let tunnel = if dns["tunnelHint"] == true {
+        "，存在隧道迹象"
+    } else {
+        ""
+    };
+    lines.push(format!(
+        "\n完成时间 {}，DNS {kind}{tunnel}\n",
+        stamp(&network["finishedAt"])
+    ));
+    probe(lines, "应用直连", &network["direct"]);
+    probe(lines, "已有代理", &network["proxy"]);
+    path_info(lines, &routing["directPath"]);
+    path_info(lines, &routing["proxyPath"]);
+}
+
+fn retry_trace(row: &Value) -> String {
+    let mut events = Vec::new();
+    for event in array(&row["retryEvents"]).iter().take(32) {
+        let label = match s(event, "reason") {
+            "fast" => "Fast 回退",
+            "failover" => "切换供应商",
+            "retry" => "同供应商重试",
+            "cache" => "缓存参数回退",
+            "media" => "媒体兼容回退",
+            "continuation" => "补全续接历史",
+            "ws" => "WS 转 HTTP",
+            _ => "未知",
+        };
+        events.push(if event["status"].as_u64().is_some_and(|v| v > 0) {
+            format!("{} {label}", numeric(&event["status"]))
+        } else {
+            label.to_owned()
+        });
+    }
+    if events.is_empty() && row["retryCount"].as_u64().is_some_and(|v| v > 0) {
+        events.push(format!("重试 {} 次", numeric(&row["retryCount"])));
+    }
+    if let Some(reason) = row["fallbackReason"].as_str() {
+        events.push(
+            match reason {
+                "ws_no_account" => "WS 无可用账号",
+                "ws_unavailable" => "WS 握手未成功",
+                "ws_interrupted" => "WS 中断后临时回退",
+                "protocol" => "协议转换",
+                "disabled" => "WS 已关闭",
+                _ => "未知",
+            }
+            .into(),
+        );
+    }
+    if let Some(reason) = row["retryBlocked"].as_str() {
+        events.push(
+            match reason {
+                "result" => "已有输出或用量，或已触发工具调用，不自动重发",
+                "uncertain" => "结果不确定，不自动重发",
+                _ => "未知",
+            }
+            .into(),
+        );
+    }
+    if !row["retryAfterMs"].is_null() {
+        events.push(format!("限流等待 {} ms", numeric(&row["retryAfterMs"])));
+    }
+    if matches!(row["statusCode"].as_u64(), Some(400 | 422)) && row["nativeCache"].is_object() {
+        let cache = &row["nativeCache"];
+        let diagnostic = match s(cache, "diagnostic") {
+            "sent" => Some("自动对照"),
+            "client" => Some("客户端对照"),
+            "rejected" => Some("对照被拒"),
+            _ => None,
+        };
+        let point = match s(cache, "breakpoint") {
+            "added" => Some("自动断点"),
+            "client" => Some("客户端断点"),
+            "rejected" => Some("断点被拒"),
+            _ => None,
+        };
+        let extensions = [diagnostic, point]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("、");
+        events.push(if extensions.is_empty() {
+            "未附加缓存扩展".into()
+        } else {
+            extensions
+        });
+    }
+    if events.is_empty() {
+        "—".into()
+    } else {
+        events.join(" → ")
+    }
+}
+
+fn outcome(row: &Value) -> String {
+    let status = numeric(&row["statusCode"]);
+    let reason = match status.as_str() {
+        _ if row["outcome"] == "not_sent" => "未发送",
+        "400" => "参数被拒",
+        "401" => "认证失败",
+        "402" => "余额或额度",
+        "403" => "无权访问",
+        "408" => "请求超时",
+        "409" => "冲突",
+        "429" => "限流",
+        "499" => "客户端断开",
+        "500" => "服务内部错误",
+        "502" => "网关或响应异常",
+        "503" => "暂不可用",
+        "504" => "网关超时",
+        "529" => "服务繁忙",
+        _ => "",
+    };
+    let label = match s(row, "outcome") {
+        "completed" => "完成",
+        "incomplete" => "未完成",
+        "failed" => "失败",
+        "cancelled" => "已取消",
+        "truncated" => "流中断",
+        "not_sent" => "旧版未发送",
+        _ if success(row) => "成功",
+        _ => "",
+    };
+    format!("{status} {label} {reason}").trim_end().to_owned()
+}
+
+fn log_table(lines: &mut Vec<String>, rows: &[Value]) {
+    let mut aliases = HashMap::<char, HashMap<String, usize>>::new();
+    let mut alias = |prefix: char, v: &Value| {
+        let value = match v {
+            Value::String(raw) if !raw.is_empty() => raw.to_owned(),
+            Value::Number(n) if n.as_u64().is_some_and(|v| v > 0) => n.to_string(),
+            _ => return "—".to_owned(),
+        };
+        let group = aliases.entry(prefix).or_default();
+        let next = group.len() + 1;
+        format!("{prefix}{}", group.entry(value).or_insert(next))
+    };
+    for row in rows {
+        let client = match s(row, "appType") {
+            "codex" => "Codex",
+            "claude" => "Claude Code",
+            "claude-desktop" => "Claude 桌面端",
+            "gpt-native" => "OpenAI",
+            "gemini" => "Gemini",
+            "antigravity" => "Antigravity",
+            "deepseek-harness" => "DeepSeek Harness",
+            _ => "未知",
+        };
+        let model = if s(row, "effectiveModel").is_empty() {
+            &row["model"]
+        } else {
+            &row["effectiveModel"]
+        };
+        let upstream = if row["attempts"] == 0 {
+            "未发送"
+        } else {
+            transport(s(row, "upstreamTransport"))
+        };
+        let tier = if ["clientServiceTier", "serviceTier", "actualServiceTier"]
+            .iter()
+            .any(|&k| !s(row, k).is_empty())
+        {
+            tier_trace(row)
+        } else {
+            "未记录".to_owned()
+        };
+        lines.push(format!(
+            "| {} | {client} {} {} | {} / {} | {} → {upstream} | {tier} | {} | {} | {} | {} / {} |",
+            stamp(&row["createdAt"]),
+            alias('P', &row["providerId"]),
+            alias('G', &row["phuketGroupId"]),
+            alias('C', &row["conversationTag"]),
+            alias('M', model),
+            transport(s(row, "transport")),
+            outcome(row),
+            numeric(&row["attempts"]),
+            retry_trace(row),
+            numeric(&row["latencyMs"]),
+            numeric(&row["firstTokenMs"])
+        ));
+    }
+}
+
+pub(super) fn render(rows: &[Value], network: &Value, proxy: &Value) -> String {
+    let rows = &rows[..rows.len().min(100)];
+    let failed: Vec<_> = rows
+        .iter()
+        .filter(|r| !success(r) && !cancelled(r) && r["outcome"] != "not_sent")
+        .collect();
+    let unsent = rows.iter().filter(|r| r["outcome"] == "not_sent").count();
+    let extra = if unsent > 0 {
+        format!("，旧版未发送 {unsent}")
+    } else {
+        String::new()
+    };
+    let status = if proxy.is_object() {
+        let indicator = if proxy["running"] == true {
+            "运行中"
+        } else {
+            "未启动"
+        };
+        let settings = &proxy["settings"];
+        let ws = if settings["openaiWebSocket"] == true {
+            "已开启"
+        } else {
+            "已关闭"
+        };
+        let retries = if settings["autoRetryCount"].is_null() {
+            "2".to_string()
+        } else {
+            numeric(&settings["autoRetryCount"])
+        };
+        format!("{indicator}，WS {ws}，同供应商重试上限 {retries}")
+    } else {
+        "未取得代理状态".into()
+    };
+    let mut lines = vec![
+        "# Phuket Switch 故障报告\n".into(),
+        format!("生成于 {} UTC，版本 {VERSION}\n",Utc::now().format("%Y-%m-%d %H:%M:%S")),
+        "仅含本机最近的请求概要，所有时间为 UTC。代号只在本报告内有效。未包含账号、地址、密钥、对话正文及原始错误文本。\n".into(),
+        "## 本地代理\n".into(),status,
+        format!("\n共 {} 条，成功 {}，异常或未完成 {}，取消 {}{extra}\n",rows.len(),
+            rows.iter().filter(|r|success(r)).count(),failed.len(),rows.iter().filter(|r|cancelled(r)).count()),
+        "## 最近网络检测\n".into(),
+    ];
+    network_info(&mut lines, network);
+    lines.extend([
+        "\n入口可达不代表模型推理成功。导出期间没有执行新测试。\n".into(),
+        "## 请求记录\n".into(),
+        "| 时间 | 客户端与通道 | 会话 / 模型 | 连接 | 档位 | 结果 | 发送次数 | 重试与回退 | 总耗时 / 首字（ms） |".into(),
+        "| --- | --- | --- | --- | --- | --- | ---: | --- | ---: |".into(),
+    ]);
+    log_table(&mut lines, rows);
+    lines.push("\n## 排查建议\n".into());
+    let before = lines.len();
+    if rows
+        .iter()
+        .any(|r| s(r, "fallbackReason").starts_with("ws_"))
+        || failed.iter().any(|r| r["upstreamTransport"] == "websocket")
+    {
+        lines.push(
+            "- 临时切换到 HTTP 后，请用同一分组及模型后续的 WS → WS 完成记录确认恢复。".into(),
+        );
+    }
+    if rows.iter().any(|r| r["retryBlocked"].is_string()) {
+        lines.push("- 先核对上次请求和实扣明细，避免重复提交。".into());
+    }
+    if failed
+        .iter()
+        .any(|r| matches!(r["statusCode"].as_u64(), Some(402 | 403)))
+    {
+        lines.push("- 核查账户余额、分组权限及密钥状态。".into());
+    }
+    if failed
+        .iter()
+        .any(|r| matches!(r["statusCode"].as_u64(), Some(400 | 422)))
+    {
+        lines.push("- 核对分组、模型和请求参数。如果只有续聊失败，请注明是否刚压缩上下文、切换模型或添加附件。缓存字段记录仅说明发送情况。".into());
+    }
+    if rows
+        .iter()
+        .any(|r| r["outcome"] != "not_sent" && r["statusCode"] == 429)
+    {
+        lines.push("- 等待限流窗口结束，检查并发请求。".into());
+    }
+    if rows
+        .iter()
+        .any(|r| matches!(r["statusCode"].as_u64(), Some(502..=504)))
+    {
+        lines.push("- 对照通道健康度与网络检测，确认失败集中在哪个分组或连接方式。".into());
+    }
+    if lines.len() == before {
+        lines.push("- 当前记录未指向特定故障。请保留故障时的时间和操作步骤。".into());
+    }
+    lines.join("\n") + "\n"
+}
