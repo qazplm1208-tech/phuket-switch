@@ -6,6 +6,11 @@ name: 原生版构建与预发布
     branches: ['refactor/rust-native']
     tags: ['v2.*-preview.*']
   workflow_dispatch:
+    inputs:
+      arm_native:
+        description: 在 Apple Silicon 节点执行 ARM64 用例和启动测试
+        type: boolean
+        default: true
 
 concurrency:
   group: native-preview-${{ github.ref }}
@@ -29,9 +34,10 @@ jobs:
             platform: win-x64
             machine: windows-latest
             target: x86_64-pc-windows-msvc
+          # 托管 ARM 节点可能在排队时被服务端取消。默认使用 Intel Xcode 构建独立 ARM64 包。
           - name: macOS Apple Silicon
             platform: mac-arm64
-            machine: macos-26
+            machine: ${{ inputs.arm_native && 'macos-15' || 'macos-15-intel' }}
             target: aarch64-apple-darwin
           - name: macOS Intel
             platform: mac-x64
@@ -80,6 +86,13 @@ jobs:
             python -X utf8 -c 'import pathlib; print("::error title=静态检查失败::"+pathlib.Path("lint.log").read_text(errors="replace")[-2500:].replace("%","%25").replace("\n","%0A").replace("\r","%0D"))'
             exit 1
           fi
+          if [[ "${{ matrix.platform }}" == mac-arm64 && "$(uname -m)" != arm64 ]]; then
+            # 交叉目标也链接全部测试程序；在同一提交的 Intel 作业实际执行 macOS 回归。
+            cargo test "${args[@]}" --all-targets --no-run
+            cargo test "${args[@]}" --all-targets --no-default-features --no-run
+            echo '已完成 ARM64 编译和测试链接。当前机器非 ARM64，不计为原生执行通过。' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           cargo build "${args[@]}" --bin phuket-dl
           for mode in desktop headless; do
             flags=(--all-targets)
@@ -115,6 +128,15 @@ jobs:
           fi
           tools="native-out/${{ matrix.platform == 'mac-arm64' && 'arm64' || 'x64' }}/Phuket Switch Native.app/Contents"
           version=$(python3 -B native/packaging/artifacts.py version)
+          test "$(plutil -extract PhuketNativeVersion raw "$tools/Info.plist")" = "$version"
+          codesign --verify --deep --strict --verbose=2 "$(dirname "$tools")"
+          if [[ "${{ matrix.platform }}" == mac-arm64 && "$(uname -m)" != arm64 ]]; then
+            for exe in "$tools/MacOS/phuket-switch" "$tools/Resources/bin/"{phuket-dl,ffmpeg,ffprobe}; do
+              lipo "$exe" -verify_arch arm64
+              codesign --verify --strict "$exe"
+            done
+            exit 0
+          fi
           test "$("$tools/MacOS/phuket-switch" --version)" = "Phuket Switch Native $version"
           "$tools/Resources/bin/phuket-dl" --self-check --json | python3 -c 'import sys, json; sys.exit(0 if json.load(sys.stdin)["ok"] is True else 1)'
           "$tools/Resources/bin/ffmpeg" -version

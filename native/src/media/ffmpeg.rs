@@ -177,7 +177,7 @@ pub(super) fn parse_probe(data: &Value) -> Probe {
 
 pub(super) async fn probe(core: &Core, path: &Path) -> Result<Probe> {
     let mut cmd = command(core, "ffprobe")?;
-    // 随 Mac arm64 分发的 FFprobe 5.0.1 只有流级列表名，5.1 才支持 stream_side_data。
+    // Mac arm64 的 FFprobe 安装包 5.0.1 只支持流级列表名，不识别 stream_side_data。
     // 不用通用的 side_data=rotation；它会让 FFprobe 额外读取整片的帧和数据包。
     cmd.args([
         "-print_format",
