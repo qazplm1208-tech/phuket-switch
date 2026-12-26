@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   package:
-    if: github.ref_type == 'branch'
+    if: github.ref_type == 'branch' && !startsWith(github.event.head_commit.message, '续发原生预览 v2.')
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.machine }}
     timeout-minutes: 80
@@ -193,7 +193,12 @@ jobs:
 
   release:
     name: 仅发布同一提交的原生预览版
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: >-
+      github.event_name == 'push' &&
+      (github.ref_type == 'tag' ||
+       (github.ref == 'refs/heads/refactor/rust-native' && startsWith(github.event.head_commit.message, '续发原生预览 v2.')))
+    env:
+      PREVIEW_RESUME: ${{ github.ref_type == 'branch' && '1' || '0' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -203,6 +208,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: 确认版本标签和通过验收的分支构建
         id: source
         env:

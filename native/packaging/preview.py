@@ -55,14 +55,33 @@ def api(path, *args):
     return json.loads(gh("api", f"repos/{REPOSITORY}/{path}", *args))
 
 
+def resuming():
+    return os.environ.get("PREVIEW_RESUME") == "1"
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+
 def context():
     tag = validate_version()
     env = os.environ
+    resume = resuming()
+    ref = "refs/heads/" + BRANCH if resume else "refs/tags/" + tag
     a.require(env.get("GITHUB_REPOSITORY") == REPOSITORY and env.get("GITHUB_EVENT_NAME") == "push"
-              and env.get("GITHUB_REF") == "refs/tags/" + tag, "仓库、事件或发布标签不符。")
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    a.require(env.get("GITHUB_SHA") == commit and api("commits/" + tag)["sha"] == commit,
-              "版本标签与当前提交不同，停止发布。")
+              and env.get("GITHUB_REF") == ref, "仓库、事件或发布引用不符。")
+    head = git("rev-parse", "HEAD")
+    a.require(env.get("GITHUB_SHA") == head, "工作区提交不是触发发布的提交。")
+    commit = api("commits/" + tag)["sha"]
+    if resume:
+        # 仅在发布脚本本身出错时续发。应用、包清单、说明、校验器和版本必须与标签完全一致。
+        a.require(git("show", "-s", "--format=%s", head) == "续发原生预览 " + tag, "续发指令与版本不符。")
+        a.require(git("rev-parse", "refs/tags/" + tag + "^{}") == commit, "本地及线上标签不一致。")
+        git("merge-base", "--is-ancestor", commit, head)
+        changed = set(git("diff", "--name-only", "--no-renames", commit, head).splitlines())
+        a.require(changed <= {WORKFLOW, "native/packaging/preview.py"}, "续发只允许修改工作流和发布助手。")
+    else:
+        a.require(head == commit, "发布标签与当前提交不同。")
     return tag, commit
 
 
@@ -91,21 +110,44 @@ def match_assets(release, expected):
             and {item["name"]: (item["size"], item.get("digest")) for item in assets} == expected)
 
 
+def resolve_release(tag, commit, title):
+    # 通过标签查询待发布草稿。刚创建的草稿可能尚未出现在 REST 列表，切勿重复创建。
+    owner, project = REPOSITORY.split("/")
+    query = """query($owner:String!,$project:String!,$tag:String!){
+      repository(owner:$owner,name:$project){release(tagName:$tag){databaseId isDraft}}
+    }"""
+    result = json.loads(gh("api", "graphql", "-f", "query=" + query, "-f", "owner=" + owner,
+                           "-f", "project=" + project, "-f", "tag=" + tag))
+    target = result["data"]["repository"]["release"]
+    if target:
+        return api("releases/" + str(int(target["databaseId"])))
+    # 列表仅用于恢复旧草稿，且必须能唯一识别；续发绝不偷偷创建第二份。
+    matches = [r for r in api("releases?per_page=100") if r["tag_name"] == tag
+               or (r["draft"] and r["name"] == title)]
+    if matches:
+        a.require(len(matches) == 1, "存在多个候选草稿，暂停上传。")
+        return matches[0]
+    a.require(not resuming(), "未找到可续发的草稿，未新建预发布。")
+    # 直接使用创建响应的数据库编号，不再依赖刚被读取过的列表。
+    return api("releases", "--method", "POST", "-f", "tag_name=" + tag, "-f", "target_commitish=" + commit,
+               "-f", "name=" + title, "-F", "body=@" + str(NOTES), "-F", "draft=true",
+               "-F", "prerelease=true", "-f", "make_latest=false")
+
+
 def publish(directory):
     expected = check(directory)
     tag, commit = context()
     title = f"Phuket Switch {tag} · Rust 原生预览版"
-    current = [r for r in api("releases?per_page=100") if r["tag_name"] == tag]
-    a.require(len(current) <= 1, "发现多个同名发布，停止操作。")
-    if not current:
-        gh("release", "create", tag, "--repo", REPOSITORY, "--draft", "--verify-tag",
-           "--prerelease", "--target", commit, "--title", title, "--notes-file", str(NOTES))
-        current = [r for r in api("releases?per_page=100") if r["tag_name"] == tag]
-    a.require(len(current) == 1 and current[0]["prerelease"], "未找到唯一的目标预发布。")
-    release = current[0]
+    release = resolve_release(tag, commit, title)
     endpoint = "releases/" + str(int(release["id"]))
+    a.require(release["tag_name"] == tag, "草稿标签不符，停止操作。")
     if release["draft"]:
-        a.require(release["name"] == title and release["body"].replace("\r\n", "\n").strip() == NOTES.read_text(encoding="utf-8").strip(), "草稿不属于本次构建。")
+        a.require(release["name"] == title and release["body"].replace("\r\n", "\n").strip()
+                  == NOTES.read_text(encoding="utf-8").strip(), "草稿不属于本次构建。")
+        if not release["prerelease"]:
+            release = api(endpoint, "--method", "PATCH", "-F", "draft=true", "-F", "prerelease=true",
+                          "-f", "make_latest=false")
+        a.require(release["draft"] and release["prerelease"], "草稿未被标为预发布。")
         present = {item["name"]: item for item in release["assets"]}
         a.require(set(present) <= expected.keys(), "草稿存在不属于预览版的附件，未修改。")
         for name, pair in expected.items():
@@ -119,12 +161,12 @@ def publish(directory):
             if match_assets(release, expected):
                 break
             time.sleep(3)
-        a.require(release["draft"] and release["prerelease"] and match_assets(release, expected),
+        a.require(release["tag_name"] == tag and release["draft"] and release["prerelease"] and match_assets(release, expected),
                   "GitHub 附件大小或摘要与验收结果不符，保留草稿。")
         a.require(context() == (tag, commit), "上传期间标签发生了变化。")
-        api(endpoint, "--method", "PATCH", "-F", "draft=false", "-F", "prerelease=true", "-f", "make_latest=false")
-    result = api("releases/tags/" + tag)
-    a.require(not result["draft"] and result["prerelease"] and match_assets(result, expected),
+        release = api(endpoint, "--method", "PATCH", "-F", "draft=false", "-F", "prerelease=true", "-f", "make_latest=false")
+    result = release
+    a.require(not result["draft"] and result["tag_name"] == tag and result["prerelease"] and match_assets(result, expected),
               "公开预发布状态或附件校验失败。")
     latest = api("releases/latest")
     a.require(latest["tag_name"] != tag, "预览版不应进入正式升级通道。")
