@@ -155,12 +155,20 @@ async fn bind(core: &Core, cfg: &Value) -> Result<TcpListener> {
     if core.shutdown.is_cancelled() {
         return Err(Error::conflict("程序正在退出。"));
     }
-    TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port(cfg)?))
+    let target = port(cfg)?;
+    TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, target))
         .await
-        .map_err(|_| {
-            let msg = "无法绑定本地代理端口，请检查端口是否被占用。";
-            *core.proxy.0.last_error.lock() = Some(msg.to_owned());
-            Error::conflict(msg)
+        .map_err(|error| {
+            let reason = if error.kind() == std::io::ErrorKind::AddrInUse {
+                "端口已被占用"
+            } else {
+                "无法绑定，请检查占用或权限"
+            };
+            Error::new(
+                409,
+                "PROXY_PORT_UNAVAILABLE",
+                format!("本地代理端口 :{target} {reason}。"),
+            )
         })
 }
 #[derive(Clone)]
@@ -212,6 +220,10 @@ async fn close(core: &Core) {
         }
     }
 }
+// 还原快照期间保持本实例监听状态稳定，外部更换端口及启停操作等待文件提交完成。
+pub(crate) async fn lifecycle(core: &Core) -> tokio::sync::MutexGuard<'_, ()> {
+    core.proxy.0.lifecycle.lock().await
+}
 pub async fn start(core: &Core) -> Result<Value> {
     let _gate = core.proxy.0.lifecycle.lock().await;
     let current = status(core)?;
@@ -219,7 +231,9 @@ pub async fn start(core: &Core) -> Result<Value> {
         return Ok(current);
     }
     let cfg = &current["settings"];
-    let tcp = bind(core, cfg).await?;
+    let tcp = bind(core, cfg).await.inspect_err(|e| {
+        *core.proxy.0.last_error.lock() = Some(e.message.clone());
+    })?;
     listen(core, tcp, port(cfg)?);
     status(core)
 }
@@ -316,7 +330,14 @@ async fn update(core: &Core, params: Value) -> Result<Value> {
     }
     // 先占用新端口再切换；绑定或保存失败均保留原服务和原有设置。
     let new = if rebind && current["running"] == true {
-        Some(bind(core, &cfg).await?)
+        Some(bind(core, &cfg).await.map_err(|e| {
+            // 换端口失败属于这次修改，不能把正常工作的旧监听标记为异常。
+            Error::new(
+                e.status,
+                "PROXY_REBIND_FAILED",
+                format!("{}未切换，原代理仍在 :{} 运行。", e.message, old["port"]),
+            )
+        })?)
     } else {
         None
     };
@@ -346,6 +367,8 @@ async fn update(core: &Core, params: Value) -> Result<Value> {
     if let Some(tcp) = new {
         close(core).await;
         listen(core, tcp, port(&cfg)?);
+    } else if rebind {
+        *core.proxy.0.last_error.lock() = None;
     }
     if old["logRequests"] != cfg["logRequests"] {
         clear_cache_monitor(core);

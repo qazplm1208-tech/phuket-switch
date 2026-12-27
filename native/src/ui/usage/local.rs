@@ -500,7 +500,11 @@ fn model_summary(ui: &mut Ui, report: &Report, page: &mut usize) {
 }
 
 pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
-    app.load_with("logs", "/api/proxy/logs", json!({"limit":1000}));
+    app.load_with(
+        "logs",
+        "/api/proxy/logs",
+        json!({"limit":crate::db::LOG_CAPACITY}),
+    );
     let log = app.data("logs");
     let history = arr(&log["items"]);
     ui.horizontal_wrapped(|ui| {
@@ -512,11 +516,13 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
                 app.invalidate("billing");
             }
             if button(ui, "查看请求日志").clicked() {
+                app.proxy.all_logs();
                 app.go_tab(Page::Proxy, 5);
             }
         });
     });
     app.feedback(ui, "logs");
+    proxy::log_save_status(ui, &log);
     if history.is_empty() {
         app.usage.local.cache = Default::default();
         if !app.busy("logs") && app.error("logs").is_none() {
@@ -527,6 +533,16 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
             );
         }
         return;
+    }
+    let files = history
+        .iter()
+        .filter(|v| v["fileAction"].is_string() || s(v, "model").starts_with("files:"))
+        .count();
+    if files > 0 {
+        hint(
+            ui,
+            &format!("{files} 条文件操作仅计入请求日志，不计入模型成功率、缓存和词元。"),
+        );
     }
     let logged = app.data("auth")["authenticated"] == true;
     if logged {

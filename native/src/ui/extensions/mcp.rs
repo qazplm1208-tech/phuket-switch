@@ -86,8 +86,7 @@ impl Editor {
         )
     }
 
-    fn form(&mut self, app: &mut Studio, ui: &mut Ui) -> bool {
-        let mut close = false;
+    fn form(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             section(
                 ui,
@@ -222,20 +221,26 @@ impl Editor {
                 ui,
                 "掩码保留原有密钥。变更服务地址或命令时，请重新填写敏感项。",
             );
-            ui.horizontal_wrapped(|ui|{
-                toggle(ui,&mut self.enabled,"已启用");
-                if button(ui,"取消").clicked(){close=true;}
-                if primary(ui,"保存配置").clicked() {
-                    match self.request() {
-                        Ok(request)=>{
-                            app.confirm("保存 MCP 服务器",&format!("将配置写入 {}，保留其他服务并创建备份。客户端下次加载配置时会使用这些参数。",app_name(&self.client)),
-                                SAVE,"POST",ROOT,request,"MCP 配置已保存。",&[MCP,BACKUPS,"overview"]);
-                            close=true;
-                        }
-                        Err(msg)=>app.warn(msg),
+        });
+    }
+
+    fn controls(&mut self, app: &mut Studio, ui: &mut Ui) -> bool {
+        let mut close = false;
+        ui.horizontal_wrapped(|ui| {
+            let state = if self.enabled {"已启用"} else {"已停用"};
+            toggle(ui,&mut self.enabled,state);
+            if button(ui,"取消").clicked(){close=true;}
+            if primary(ui,"保存配置").clicked(){
+                match self.request(){
+                    Ok(request)=>{
+                        let message = format!("将配置写入 {}，保留其他服务并创建备份。客户端下次加载配置时会使用这些参数。",app_name(&self.client));
+                        app.confirm("保存 MCP 服务器",&message,SAVE,"POST",ROOT,request,
+                            "MCP 配置已保存。",&[MCP,BACKUPS,"overview"]);
+                        close=true;
                     }
+                    Err(msg)=>app.warn(msg),
                 }
-            });
+            }
         });
         close
     }
@@ -279,10 +284,12 @@ impl Servers {
             let modal = egui::Modal::new(Id::new("扩展.MCP编辑器")).show(&ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 70.).clamp(300., 590.));
                 ScrollArea::vertical()
-                    .max_height((ctx.content_rect().height() - 100.).max(250.))
+                    .max_height((ctx.content_rect().height() - 156.).max(88.))
+                    .min_scrolled_height(56.)
                     .id_salt("MCP表单滚动")
-                    .show(ui, |ui| editor.form(app, ui))
-                    .inner
+                    .show(ui, |ui| editor.form(ui));
+                ui.separator();
+                editor.controls(app, ui)
             });
             if modal.inner || modal.should_close() {
                 self.editor = None;

@@ -24,7 +24,7 @@ pub(super) fn colors(dark: bool) -> Palette {
     if dark {
         Palette {
             text: rgb(0xfafafa),
-            muted: rgb(0xa1a1aa),
+            muted: rgb(0xc2c2cb),
             accent: rgb(0xfafafa),
             soft: rgb(0x1f1f24),
             border: rgb(0x2a2a2e),
@@ -40,10 +40,10 @@ pub(super) fn colors(dark: bool) -> Palette {
     } else {
         Palette {
             text: rgb(0x09090b),
-            muted: rgb(0x62626c),
+            muted: rgb(0x4c4c57),
             accent: rgb(0x09090b),
             soft: rgb(0xf4f4f5),
-            border: rgb(0xe8e8ea),
+            border: rgb(0xdcdce1),
             panel: Color32::WHITE,
             bg: rgb(0xfafafa),
             good: rgb(0x168345),
@@ -64,10 +64,10 @@ impl Palette {
         }
     }
     pub(super) fn strong_border(self) -> Color32 {
-        self.panel.lerp_to_gamma(self.text, 0.16)
+        self.panel.lerp_to_gamma(self.text, 0.21)
     }
     pub(super) fn secondary(self) -> Color32 {
-        self.panel.lerp_to_gamma(self.text, 0.69)
+        self.panel.lerp_to_gamma(self.text, 0.73)
     }
     pub(super) fn live(self) -> Color32 {
         rgb(0x22c55e)
@@ -143,8 +143,8 @@ pub(super) fn set_style(ctx: &egui::Context, dark: bool) {
         style.visuals.resize_corner_size = 8.;
         style.animation_time = 0.09;
         for (kind, size) in [
-            (egui::TextStyle::Small, 11.5),
-            (egui::TextStyle::Body, 13.),
+            (egui::TextStyle::Small, 12.),
+            (egui::TextStyle::Body, 13.5),
             (egui::TextStyle::Button, 13.),
             (egui::TextStyle::Heading, 20.),
         ] {
@@ -298,7 +298,7 @@ pub(super) fn section(ui: &mut Ui, title: &str) {
     );
 }
 pub(super) fn hint(ui: &mut Ui, body: &str) {
-    ui.label(RichText::new(body).size(12.5).color(palette(ui).muted));
+    ui.label(RichText::new(body).size(13.).color(palette(ui).muted));
 }
 pub(super) fn empty(ui: &mut Ui, title: &str, description: &str) {
     let p = palette(ui);

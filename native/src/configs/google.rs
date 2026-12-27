@@ -256,23 +256,32 @@ pub(super) fn plan(
 pub(super) fn read(core: &Core, f: &Paths, app: &str, providers: &[Value]) -> Result<Observed> {
     if app == "gemini" {
         let source = files::text(core, &f.env)?.unwrap_or_default();
-        let mut env: HashMap<_, _> = fields(&source)?
-            .into_iter()
-            .map(|f| (f.key, f.value))
-            .collect();
         let doc = files::parse_json(files::text(core, &f.gemini)?.as_deref())?;
-        let mode = str_field(&doc["security"]["auth"], "selectedType");
-        let warning = (!mode.is_empty() && mode != "gemini-api-key")
-            .then_some("Gemini CLI 未选择 API 密钥认证，请同步写入配置。");
-        return Ok(Observed {
-            base: env.remove(BASE).unwrap_or_default(),
-            model: env.remove(MODEL).unwrap_or_default(),
-            key: env.remove(KEY).unwrap_or_default(),
-            warning,
-            ..Observed::default()
-        });
+        return gemini_observed(&source, &doc);
     }
-    let mut doc = files::parse_json(files::text(core, &f.agy)?.as_deref())?;
+    let doc = files::parse_json(files::text(core, &f.agy)?.as_deref())?;
+    agy_observed(doc, &agy::read(core)?.unwrap_or_default(), providers)
+}
+
+pub(super) fn gemini_observed(source: &str, doc: &Value) -> Result<Observed> {
+    let mut env: HashMap<_, _> = fields(source)?
+        .into_iter()
+        .map(|f| (f.key, f.value))
+        .collect();
+    let mode = str_field(&doc["security"]["auth"], "selectedType");
+    let warning = (!mode.is_empty() && mode != "gemini-api-key")
+        .then_some("Gemini CLI 未选择 API 密钥认证，请同步写入配置。");
+    Ok(Observed {
+        base: env.remove(BASE).unwrap_or_default(),
+        model: env.remove(MODEL).unwrap_or_default(),
+        key: env.remove(KEY).unwrap_or_default(),
+        warning,
+        ..Observed::default()
+    })
+}
+
+pub(super) fn agy_observed(mut doc: Value, env: &Value, providers: &[Value]) -> Result<Observed> {
+    let app = "antigravity";
     if doc["modelProvider"] != "gemini" {
         return Ok(Observed::default());
     }
@@ -293,8 +302,7 @@ pub(super) fn read(core: &Core, f: &Paths, app: &str, providers: &[Value]) -> Re
         .and_then(|uri| uri.rsplit_once("/v1beta/models/"))
         .filter(|(h, m)| !h.is_empty() && !m.is_empty() && !m.contains('/'))
         .map(|(h, _)| h);
-    let env = agy::read(core)?.unwrap_or_default();
-    let mut base = str_field(&env, BASE).to_owned();
+    let mut base = str_field(env, BASE).to_owned();
     if base.is_empty()
         && let Some(host) = host
     {
@@ -320,7 +328,7 @@ pub(super) fn read(core: &Core, f: &Paths, app: &str, providers: &[Value]) -> Re
         } else {
             String::new()
         },
-        key: str_field(&env, KEY).to_owned(),
+        key: str_field(env, KEY).to_owned(),
         ..Observed::default()
     })
 }

@@ -530,8 +530,15 @@ async fn preset_crud_preserves_download_and_image_flags_and_returns_undo() {
             download::BLOCK.read(&before).unwrap()
         );
         assert_eq!(get(&c, "/api/extensions/prompts").await[0]["enabled"], true);
-        configs::restore(&c, field(&result, "backupId")).unwrap();
+        let undo = configs::restore(&c, field(&result, "backupId")).unwrap();
         assert_eq!(read(file), before);
+        assert_eq!(
+            get(&c, "/api/extensions/prompts").await[0]["enabled"],
+            false
+        );
+        configs::restore(&c, field(&undo, "backupId")).unwrap();
+        assert_eq!(get(&c, "/api/extensions/prompts").await[0]["enabled"], true);
+        assert_eq!(read(file), text);
         handle(&c, "DELETE", &route, json!({})).await.unwrap();
         assert!(array(&get(&c, "/api/extensions/prompts").await).is_empty());
     }
@@ -1154,4 +1161,87 @@ async fn real_native_image_flow_reuses_key_and_resumes_loopback_proxy() {
     assert_eq!(read(&f.auth), login);
     c.close().await;
     service.abort();
+}
+
+#[tokio::test]
+async fn preset_restore_tracks_both_clients_and_does_not_reenable_modified_text() {
+    let (_root, c) = fixture();
+    let f = Paths::new(&c);
+    let endpoint = "/api/extensions/prompts";
+    let active = |app: &str| {
+        c.db.prompts()
+            .unwrap()
+            .into_iter()
+            .filter(|v| v["appType"] == app && v["enabled"] == true)
+            .map(|v| v["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    let apply = |v: &Value| format!("{endpoint}/{}/apply", field(v, "id"));
+    let other = post(
+        &c,
+        endpoint,
+        json!({"appType":"claude","name":"独立","content":"保持启用"}),
+    )
+    .await;
+    post(&c, &apply(&other), json!({})).await;
+    let a = post(
+        &c,
+        endpoint,
+        json!({"appType":"codex","name":"甲","content":"甲正文"}),
+    )
+    .await;
+    let b = post(
+        &c,
+        endpoint,
+        json!({"appType":"codex","name":"乙","content":"乙正文"}),
+    )
+    .await;
+    let first = post(&c, &apply(&a), json!({})).await;
+    let second = post(&c, &apply(&b), json!({})).await;
+    let original = field(&second, "backupId");
+    let entry = c.db.backups(Some(original)).unwrap().remove(0);
+    assert!(entry["reason"].as_str().unwrap().ends_with("前 · 甲"));
+    assert!(!entry.to_string().contains("正文"));
+    assert_eq!(active("codex"), vec![b["id"].clone()]);
+    let undo = configs::restore(&c, original).unwrap();
+    assert_eq!(read(&f.codex_prompt), "甲正文");
+    assert_eq!(active("codex"), vec![a["id"].clone()]);
+    assert_eq!(active("claude"), vec![other["id"].clone()]);
+    assert!(
+        !configs::restore_preview(&c, original)
+            .unwrap()
+            .to_string()
+            .contains("甲正文")
+    );
+    configs::restore(&c, field(&undo, "backupId")).unwrap();
+    assert_eq!(active("codex"), vec![b["id"].clone()]);
+    assert_eq!(read(&f.codex_prompt), "乙正文");
+    let sidecar = c.data.join("backups").join(original).join("workbench.json");
+    assert!(!read(&sidecar).contains("甲正文"));
+    let duplicate = post(
+        &c,
+        endpoint,
+        json!({"appType":"codex","name":"同文稿","content":"甲正文"}),
+    )
+    .await;
+    configs::restore(&c, original).unwrap();
+    assert_eq!(active("codex"), vec![a["id"].clone()]);
+    // 旧格式没有预设编号。同文稿有歧义时取消勾选，唯一匹配则恢复勾选。
+    fs::remove_file(sidecar).unwrap();
+    configs::restore(&c, original).unwrap();
+    assert!(active("codex").is_empty());
+    c.db.delete_prompt(field(&duplicate, "id")).unwrap();
+    configs::restore(&c, original).unwrap();
+    assert_eq!(active("codex"), vec![a["id"].clone()]);
+    c.db.update_prompt(field(&a, "id"), &json!({"content":"已改稿"}))
+        .unwrap();
+    post(&c, &apply(&b), json!({})).await;
+    configs::restore(&c, original).unwrap();
+    assert_eq!(read(&f.codex_prompt), "甲正文");
+    assert!(active("codex").is_empty());
+    assert_eq!(c.db.prompt(field(&a, "id")).unwrap()["content"], "已改稿");
+    configs::restore(&c, field(&first, "backupId")).unwrap();
+    assert!(!f.codex_prompt.exists());
+    assert!(active("codex").is_empty());
+    assert_eq!(active("claude"), vec![other["id"].clone()]);
 }

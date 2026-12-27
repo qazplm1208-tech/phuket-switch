@@ -218,8 +218,15 @@ fn object<'a>(parent: &'a Yaml, key: &str) -> Result<&'a Yaml> {
 }
 
 pub(super) fn read(core: &Core, f: &Paths) -> Result<Observed> {
-    let patch = load(files::text(core, &f.patch)?.as_deref(), false)?;
-    let credentials = load(files::text(core, &f.credentials)?.as_deref(), true)?;
+    observe(
+        files::text(core, &f.patch)?.as_deref(),
+        files::text(core, &f.credentials)?.as_deref(),
+    )
+}
+
+pub(super) fn observe(patch: Option<&str>, credentials: Option<&str>) -> Result<Observed> {
+    let patch = load(patch, false)?;
+    let credentials = load(credentials, true)?;
     let items = patch.as_sequence().ok_or_else(invalid)?;
     let plugin = |name: &str| {
         items
@@ -246,6 +253,10 @@ pub(super) fn read(core: &Core, f: &Paths) -> Result<Observed> {
     Ok(Observed {
         base: base.to_owned(),
         key: key.to_owned(),
+        provider_label: provider["displayName"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
         model: selection["model"].as_str().unwrap_or_default().to_owned(),
         api: provider["api"].as_str().map(str::to_owned),
         ..Observed::default()

@@ -635,7 +635,7 @@ impl Trace {
         } else {
             None
         };
-        let _ = self.core.db.add_log(&self.log, owner);
+        self.core.db.record_response(&self.log, owner);
     }
 }
 impl Drop for Trace {

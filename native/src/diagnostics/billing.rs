@@ -126,7 +126,7 @@ impl<'a> Index<'a> {
     fn new(rows: &'a [Value], legacy: &HashMap<&str, u64>) -> Self {
         let mut index = Self::default();
         for row in rows {
-            if row["attempts"] == 0 {
+            if row["inference"] == false || row["attempts"] == 0 {
                 continue;
             }
             // 新版只认日志快照。没有快照的旧记录仅允许仍指向官网的原供应商。

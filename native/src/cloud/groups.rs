@@ -3,7 +3,7 @@ use crate::{Core, Result};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-pub(super) fn classify(mut group: Value) -> Value {
+pub(crate) fn classify(mut group: Value) -> Value {
     let identity = format!(
         "{} {}",
         group["platform"].as_str().unwrap_or_default(),

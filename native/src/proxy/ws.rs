@@ -128,6 +128,8 @@ enum Incoming {
     Cancel(Bytes),
     Bad(Error),
     Ignore,
+    PeerClose,
+    Disconnected,
     Close(u16),
 }
 fn incoming(message: Option<std::result::Result<Message, axum::Error>>) -> Incoming {
@@ -167,7 +169,8 @@ fn incoming(message: Option<std::result::Result<Message, axum::Error>>) -> Incom
         }
         Some(Ok(Message::Ping(_) | Message::Pong(_))) => Incoming::Ignore,
         Some(Ok(Message::Binary(_))) => Incoming::Close(1003),
-        _ => Incoming::Close(1000),
+        Some(Ok(Message::Close(_))) => Incoming::PeerClose,
+        None | Some(Err(_)) => Incoming::Disconnected,
     }
 }
 async fn send(sink: &mut Sink, bytes: Bytes) -> Result<()> {
@@ -229,6 +232,7 @@ impl Session {
         let mut queue = VecDeque::<std::result::Result<RequestFrame, Error>>::new();
         let mut bytes = 0;
         let mut closing = 1000u16;
+        let mut peer_closed = false;
         'session: loop {
             if queue.is_empty() {
                 let msg = tokio::select! {
@@ -242,6 +246,10 @@ impl Session {
                         queue.push_back(Ok(req));
                     }
                     Incoming::Bad(e) => queue.push_back(Err(e)),
+                    Incoming::PeerClose | Incoming::Disconnected => {
+                        peer_closed = true;
+                        break;
+                    }
                     Incoming::Close(code) => {
                         closing = code;
                         break;
@@ -284,6 +292,7 @@ impl Session {
                             cancelling=Some(tokio::time::Instant::now()+Duration::from_millis(100));
                         }
                         Incoming::Bad(e)=>{if queue.len()>=7{closing=1009;break 'session;}queue.push_back(Err(e));}
+                        Incoming::PeerClose | Incoming::Disconnected=>{peer_closed=true;break 'session;}
                         Incoming::Close(code)=>{closing=code;break 'session;}
                         _=>()
                     }
@@ -309,13 +318,31 @@ impl Session {
             1001 => "本地代理已关闭。",
             _ => "",
         };
-        let _ = timeout(
-            Duration::from_millis(250),
-            sink.send(Message::Close(Some(CloseFrame {
-                code: closing,
-                reason: reason.into(),
-            }))),
-        )
+        let _ = timeout(Duration::from_millis(500), async {
+            if peer_closed {
+                // 收到对端关闭帧时，底层已排好原样应答。不能再写一个 Close；
+                // 重新合并读写半部，丢弃尚未交给协议层的业务帧，再将应答刷出。
+                if let Ok(mut socket) = sink.reunite(reader) {
+                    let _ = socket.flush().await;
+                }
+                return;
+            }
+            if sink
+                .send(Message::Close(Some(CloseFrame {
+                    code: closing,
+                    reason: reason.into(),
+                })))
+                .await
+                .is_ok()
+            {
+                // 服务端主动结束时，在有界时间内等客户端确认，不阻塞代理退出。
+                while let Some(Ok(frame)) = reader.next().await {
+                    if matches!(frame, Message::Close(_)) {
+                        break;
+                    }
+                }
+            }
+        })
         .await;
         if let Some(socket) = &mut self.socket {
             socket.close().await;

@@ -307,8 +307,13 @@ pub(super) struct Audit {
 impl Drop for Audit {
     fn drop(&mut self) {
         if self.enabled {
+            self.data["outcome"] = json!(match self.data["statusCode"].as_u64() {
+                Some(200..=299) => "completed",
+                Some(499) => "cancelled",
+                _ => "failed",
+            });
             self.data["latencyMs"] = json!(self.started.elapsed().as_millis());
-            let _ = self.core.db.add_log(&self.data, None);
+            self.core.db.record_response(&self.data, None);
         }
     }
 }
@@ -361,6 +366,8 @@ pub async fn forward(core: &Core, req: Request) -> Result<Response> {
                 .await
                 .map(Delivery::Complete)
         } else {
+            // Files 的列表、上传、下载和删除保留独立日志，不参与模型成功率和计费归属。
+            audit.data["inference"] = json!(false);
             files::send(core, &settings, req, &mut audit).await
         }
     };
@@ -384,15 +391,40 @@ pub async fn forward(core: &Core, req: Request) -> Result<Response> {
                 audit.data["statusCode"] = json!(status.as_u16());
                 return Ok((status, headers, Body::empty()).into_response());
             }
-            let chunks =
-                stream::try_unfold((upstream, audit), |(mut upstream, mut log)| async move {
+            // 只采用实际透传给下游的长度，压缩解码或分块传输仍以 EOF 为准。
+            let remaining = headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+            let chunks = stream::try_unfold(
+                (upstream, audit, remaining),
+                move |(mut upstream, mut log, mut left)| async move {
+                    if left == Some(0) {
+                        return Ok(None);
+                    }
                     let chunk = tokio::select! {
                         _ = log.core.shutdown.cancelled() => Err(cancelled()),
                         r = upstream.chunk() => r.map_err(network_error)
                     };
                     match chunk {
                         Ok(Some(part)) => {
-                            Ok::<Option<(Bytes, _)>, Error>(Some((part, (upstream, log))))
+                            // Hyper 发送满足 Content-Length 的最后一个帧后可直接丢弃流，不会再轮询 EOF。
+                            if let Some(n) = left {
+                                let Some(rest) = n.checked_sub(part.len() as u64) else {
+                                    log.data["statusCode"] = json!(502);
+                                    log.data["error"] = json!("FILE_LENGTH_MISMATCH");
+                                    return Err(Error::upstream("上游文件内容超过声明长度。"));
+                                };
+                                left = Some(rest);
+                                if rest == 0 {
+                                    log.data["statusCode"] = json!(status.as_u16());
+                                }
+                            }
+                            Ok::<Option<(Bytes, _)>, Error>(Some((part, (upstream, log, left))))
+                        }
+                        Ok(None) if left.is_some_and(|n| n != 0) => {
+                            log.data["statusCode"] = json!(502);
+                            log.data["error"] = json!("FILE_LENGTH_MISMATCH");
+                            Err(Error::upstream("上游文件传输提前中断。"))
                         }
                         Ok(None) => {
                             log.data["statusCode"] = json!(upstream.status().as_u16());
@@ -404,7 +436,8 @@ pub async fn forward(core: &Core, req: Request) -> Result<Response> {
                             Err(e)
                         }
                     }
-                });
+                },
+            );
             Ok((status, headers, Body::from_stream(chunks)).into_response())
         }
     }

@@ -16,6 +16,7 @@ pub(super) struct Observed {
     pub model: String,
     pub key: String,
     pub api: Option<String>,
+    pub provider_label: String,
     pub warning: Option<&'static str>,
     pub official: bool,
 }
@@ -77,7 +78,7 @@ fn identify(
             && o.base.trim_end_matches('/') == base.trim_end_matches('/')
     };
     let at = at_proxy(client, &o.base, &proxy["settings"]);
-    if at && proxy["takeover"][app] == true && (proxy["running"] == true || app == "codex") {
+    if at && proxy["takeover"][app] == true && proxy["running"] == true {
         let Some(p) = selected else {
             return Value::Null;
         };
@@ -107,20 +108,23 @@ fn identify(
                 }
         })
         .min_by_key(|p| p["isCurrent"] != true);
-    if app != "codex"
-        && let Ok(url) = Url::parse(&o.base)
+    if let Ok(url) = Url::parse(&o.base)
         && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-        && (at || matching.is_none())
+        && (at || o.key == super::LOCAL_KEY || (app != "codex" && matching.is_none()))
     {
         let name = match client {
             "claude-desktop" => "Claude Desktop",
             "claude" => "Claude Code CLI",
             "deepseek-harness" => "DeepSeek Harness",
             "gemini" => "Gemini CLI",
+            "codex" => "Codex",
             _ => "Antigravity CLI",
         };
         let endpoint = &url[url::Position::BeforeHost..url::Position::AfterPort];
         warnings.push(format!("{name} 指向未接管或已停止的本地代理（{endpoint}）。请关闭接管后在「供应商」点击「同步写入」使用直连，或在「本地代理」启用 {name} 接管并启动代理，然后重启 {name}。"));
+        if at && app == "codex" && proxy["takeover"][app] == true {
+            return selected.map_or(Value::Null, |p| p["id"].clone());
+        }
         return Value::Null;
     }
     matching.map_or(Value::Null, |p| p["id"].clone())
@@ -129,23 +133,33 @@ fn identify(
 fn read_codex(core: &Core, f: &Paths, selected: Option<&Value>) -> Result<Observed> {
     let doc = toml::parse(&files::text(core, &f.codex)?.unwrap_or_default())?;
     let auth = files::parse_json(files::text(core, &f.auth)?.as_deref())?;
+    Ok(codex_observed(core, &doc, &auth, selected))
+}
+
+pub(super) fn codex_observed(
+    core: &Core,
+    doc: &Value,
+    auth: &Value,
+    selected: Option<&Value>,
+) -> Observed {
     let mut observed = Observed {
-        model: str_field(&doc, "model").to_owned(),
+        model: str_field(doc, "model").to_owned(),
         ..Observed::default()
     };
-    if official::official(core, &doc)
+    if official::official(core, doc)
         && auth["auth_mode"] == "chatgpt"
         && !str_field(&auth["tokens"], "access_token").is_empty()
     {
         observed.official = true;
-        return Ok(observed);
+        return observed;
     }
     let provider = doc["model_provider"].as_str().unwrap_or("openai");
     let custom = &doc["model_providers"][provider];
+    observed.provider_label = str_field(custom, "name").to_owned();
     observed.base = str_field(custom, "base_url").to_owned();
     observed.key = str_field(custom, "experimental_bearer_token").to_owned();
     if observed.key.is_empty() {
-        observed.key = str_field(&auth, "OPENAI_API_KEY").to_owned();
+        observed.key = str_field(auth, "OPENAI_API_KEY").to_owned();
     }
     if let Some(config) = selected
         .map(|p| &p["codexFastConfig"])
@@ -154,10 +168,10 @@ fn read_codex(core: &Core, f: &Paths, selected: Option<&Value>) -> Result<Observ
     {
         observed.warning = Some("当前配置的服务档位与供应商偏好不同。");
     }
-    Ok(observed)
+    observed
 }
 
-fn paths<'a>(f: &'a Paths, app: &str) -> Vec<&'a Path> {
+pub(super) fn paths<'a>(f: &'a Paths, app: &str) -> Vec<&'a Path> {
     match app {
         "claude" => vec![&f.claude, &f.meta, &f.profile],
         "codex" => vec![&f.codex, &f.auth],
@@ -187,6 +201,33 @@ fn expose(state: &mut Value, o: &Observed) {
     }
 }
 
+// 判断同步动作会写入的默认模型，不将 Fast 模型映射、官方订阅或虚拟入口误报为“未同步”。
+pub(super) fn expected_model(
+    core: &Core,
+    p: &Value,
+    providers: &[Value],
+    proxied: bool,
+    fast: Option<&Value>,
+) -> Option<String> {
+    let app = str_field(p, "appType");
+    let name = match app {
+        "codex" => {
+            if str_field(p, "model").is_empty() {
+                return None;
+            }
+            let pref = catalog::fast_for(core, p, fast.unwrap_or(&Value::Null)).ok()?;
+            catalog::Selection::new(providers, p, &pref, proxied, false)
+                .ok()?
+                .model(p, "")
+        }
+        "deepseek-harness" => super::names(p).first()?.to_string(),
+        "gemini" | "antigravity" => str_field(p, "model").to_owned(),
+        "claude" => str_field(&p["claudeModelMap"], "defaultModel").to_owned(),
+        _ => return None,
+    };
+    (!name.is_empty()).then_some(name)
+}
+
 pub(super) fn state(
     core: &Core,
     f: &Paths,
@@ -201,10 +242,13 @@ pub(super) fn state(
     let mut state = json!({"appType":app,"detected":detected,"configPaths":files,"providerId":null,
         "baseUrl":null,"model":null,"checkedAt":now(),"warnings":[]});
     let mut warnings = Vec::new();
+    let mut compare_model = true;
     match app {
         "gpt-native" => {
             let active = proxy["running"] == true;
-            state["detected"] = json!(active || selected.is_some());
+            state["detected"] = json!(selected.is_some());
+            state["routeReady"] = json!(active && selected.is_some());
+            state["proxyRunning"] = json!(active);
             let mut o = Observed::default();
             if let Some(p) = selected {
                 state["providerId"] = p["id"].clone();
@@ -220,6 +264,8 @@ pub(super) fn state(
         "claude" => {
             let configs = claude::read(core, f);
             let first = &configs[0].observed;
+            // 桌面端的第一个可选模型不等于 CLI 默认模型。
+            compare_model = configs[0].client == "claude";
             state["detected"] = json!(configs.iter().any(|c| c.detected));
             state["configPaths"] = json!(configs.iter().flat_map(|c| &c.files).collect::<Vec<_>>());
             expose(&mut state, first);
@@ -262,6 +308,24 @@ pub(super) fn state(
                 }
                 Err(_) => warnings.push(READ_ERROR.into()),
             }
+        }
+    }
+    if compare_model
+        && let Some(provider) = selected
+        && state["providerId"] == provider["id"]
+        && !str_field(&state, "model").is_empty()
+        && let Some(next) = expected_model(
+            core,
+            provider,
+            providers,
+            proxy["takeover"][app] == true,
+            None,
+        )
+        && state["model"] != next
+    {
+        state["modelPending"] = json!(true);
+        if crate::api::model_slug(&next) && !next.contains(str_field(provider, "apiKey")) {
+            state["modelOnSync"] = json!(super::recognizable(&next));
         }
     }
     state["warnings"] = json!(warnings);

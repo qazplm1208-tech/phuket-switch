@@ -152,9 +152,6 @@ fn complete(app: &mut Studio) {
             app.warn(msg.to_owned());
         }
     }
-    if let Some(Ok(_)) = app.take_result(TEST) {
-        app.network.url.clear();
-    }
 }
 fn poll(app: &mut Studio, ui: &Ui, check: &Value) {
     let routing = &check["routing"];
@@ -213,7 +210,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
 }
 fn render(app: &mut Studio, ui: &mut Ui, detailed: bool) {
     let frame = ui.ctx().cumulative_frame_nr();
-    if frame > app.network.last_frame.saturating_add(1) {
+    if frame > app.network.last_frame.saturating_add(1) && !safe_url(app.network.url.trim()) {
         app.network.url.clear();
     }
     app.network.last_frame = frame;
@@ -1231,7 +1228,18 @@ fn test_card(app: &mut Studio, ui: &mut Ui, check: &Value, waiting: bool) {
     }
     feedback(app, ui, TEST);
     let result = app.data(TEST);
-    if result["ok"].is_boolean() && !app.busy(TEST) {
+    if result["ok"].is_boolean() && !app.busy(TEST) && app.error(TEST).is_none() {
+        let tested = s(&result, "targetOrigin");
+        if !tested.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("实测目标");
+                ui.add(
+                    Label::new(RichText::new(tested).monospace())
+                        .wrap()
+                        .selectable(true),
+                );
+            });
+        }
         ui.horizontal_wrapped(|ui| {
             if result["ok"] == true {
                 chip(ui, "可达", p.good);

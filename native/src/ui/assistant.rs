@@ -8,8 +8,8 @@ const STATUS: &str = "助手.状态";
 const STATUS_PATH: &str = "/api/assistant/status";
 const CHAT: &str = "助手.会话";
 const SAVE: &str = "助手.保存";
-const RESCUE: &str = "助手.救急";
-const BACKUPS: &str = "助手.备份";
+pub(super) const RESCUE: &str = "助手.救急";
+pub(super) const BACKUPS: &str = "助手.备份";
 const DIRECT: &str = "助手.直连";
 const REPORT: &str = "助手.报告";
 
@@ -27,7 +27,7 @@ const PROMPTS: [(&str, &str, &str); 6] = [
     (
         "配置 Claude + 跨协议路由",
         "configure",
-        "帮我检查并配置好 Claude Code，同时把跨协议模型路由自动补齐并同步到 Codex。",
+        "帮我检查并配置好 Claude Code，只补齐来源为 Claude 的跨协议路由，保留已有规则。仅改动 Claude，不同步其他客户端目录。",
     ),
     (
         "连不上 / 504 故障救急",
@@ -40,7 +40,7 @@ const PROMPTS: [(&str, &str, &str); 6] = [
         "帮我开启 Codex 原生生图功能，顺便测一下直连和代理哪个更稳。",
     ),
     (
-        "推荐最划算分组并配置",
+        "推荐最划算的分组",
         "auto",
         "帮我看看现在账号下有哪些可用分组、倍率最划算的是哪个，给我推荐一下。",
     ),
@@ -138,13 +138,26 @@ fn refresh(app: &mut Studio, result: &Value) {
             "directBypass" => &[DIRECT, "network"],
             "startupNetwork" => &["network"],
             "routes" => &["路由.列表", "overview"],
-            "backups" => &[BACKUPS, "扩展.备份", "overview"],
+            "backups" => &[
+                BACKUPS,
+                extensions::BACKUPS,
+                extensions::PROMPTS,
+                "overview",
+            ],
             "imagePrompt" => &["扩展.生图", "overview", "status"],
             "overview" => &["overview"],
             _ => &[],
         };
         for key in keys {
             app.invalidate(key);
+        }
+    }
+    if result["changed"] == true {
+        app.invalidate(extensions::BACKUPS);
+        app.invalidate(BACKUPS);
+        if arr(&result["refreshTopics"]).iter().any(|v| v == "fast") {
+            app.providers.reset_context();
+            app.proxy.reset_speed();
         }
     }
     if result["changed"] == true || !arr(&result["refreshTopics"]).is_empty() {
@@ -215,10 +228,10 @@ fn receive(app: &mut Studio) {
             Ok(result) => {
                 app.assistant.highlight_rescue = false;
                 refresh(app, &result);
-                if result["ok"] == true {
-                    app.notice(s(&result, "summary").to_owned());
-                } else {
+                if result["ok"] != true {
                     app.warn(s(&result, "summary").to_owned());
+                } else if result["action"] != "restore_latest_backup" {
+                    app.notice(s(&result, "summary").to_owned());
                 }
             }
             Err(e) => app.warn(e.message),

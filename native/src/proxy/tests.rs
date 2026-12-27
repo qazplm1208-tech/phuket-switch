@@ -330,7 +330,12 @@ async fn lifecycle_settings_bind_guard_and_origin() {
     let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let mut next = cfg.clone();
     next["port"] = json!(other.local_addr().unwrap().port());
-    assert!(update(core, next.clone()).await.is_err());
+    let collision = update(core, next.clone()).await.unwrap_err();
+    assert_eq!(collision.code, "PROXY_REBIND_FAILED");
+    assert!(collision.message.contains(&format!(":{}", next["port"])));
+    assert!(collision.message.contains(&format!(":{}", cfg["port"])));
+    assert!(collision.message.contains("仍在"));
+    assert!(status(core).unwrap()["lastError"].is_null());
     assert_eq!(status(core).unwrap()["baseUrl"], root);
     assert_eq!(core.db.get("proxySettings").unwrap(), cfg);
     for (key, value) in [
@@ -1751,6 +1756,115 @@ fn claude_stream() -> String {
 }
 
 #[tokio::test]
+async fn auto_populate_prefers_current_targets_and_forwards_only_to_selected_groups() {
+    let t = Sandbox::new();
+    let alternate = Mock::default();
+    let selected = Mock::default();
+    let old = alternate.start().await;
+    let url = selected.start().await;
+    // 旧供应商建得更早，优先级也更高。模型名不能决定实际要去哪个分组。
+    let spare = t.provider(
+        "codex",
+        OPENAI,
+        &old,
+        TOKEN,
+        json!({"priority":1,"availableModels":["old-only","manual-off"]}),
+        false,
+    );
+    t.provider(
+        "claude",
+        CLAUDE,
+        &old,
+        TOKEN,
+        json!({"priority":1,"model":"claude-test"}),
+        false,
+    );
+    t.provider(
+        "gpt-native",
+        OPENAI,
+        &old,
+        TOKEN,
+        json!({"priority":2}),
+        true,
+    );
+    t.provider(
+        "deepseek-harness",
+        CLAUDE,
+        &old,
+        TOKEN,
+        json!({"priority":2,"model":"claude-test"}),
+        true,
+    );
+    let gpt = t.provider(
+        "codex",
+        OPENAI,
+        &url,
+        TOKEN,
+        json!({"model":"another","availableModels":[MODEL,"manual-off"]}),
+        true,
+    );
+    let claude = t.provider(
+        "claude",
+        CLAUDE,
+        &url,
+        TOKEN,
+        json!({"model":"claude-test"}),
+        true,
+    );
+    let disabled = json!({"id":"hold","sourceClient":"claude","enabled":false,"sourceModel":"manual-off","targetProviderId":spare["id"],"targetModel":MODEL});
+    t.core.db.set("modelRoutes", &json!([disabled])).unwrap();
+    let populate = || t.core.call("POST", "/api/routes/auto-populate", json!({}));
+    let result = populate().await.unwrap();
+    let root = t.start(false).await;
+    selected.push(Reply::success("selected"));
+    alternate.push(Reply::success("wrong"));
+    for mock in [&selected, &alternate] {
+        mock.push(Reply::sse(claude_stream()));
+    }
+    let first = t.core.client.post(format!("{root}/v1/messages"))
+        .json(&json!({"model":MODEL,"max_tokens":128,"messages":[{"role":"user","content":"模拟消息"}]}))
+        .send().await.unwrap();
+    assert!(first.status().is_success());
+    assert_eq!(first.json::<Value>().await.unwrap()["type"], "message");
+    let second = t
+        .post(
+            &root,
+            json!({"model":"claude-test","input":"测试消息","stream":true}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(second.contains("response.completed"));
+    stop(&t.core).await.unwrap();
+    assert_eq!(
+        alternate.seen.lock().len(),
+        0,
+        "同名模型被发往了非当前的目标分组"
+    );
+    {
+        let seen = selected.seen.lock();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].path, "/v1/responses");
+        assert_eq!(seen[1].path, "/v1/messages");
+    }
+    let rules = result["rules"].as_array().unwrap();
+    let target =
+        |name: &str| &rules.iter().find(|r| r["sourceModel"] == name).unwrap()["targetProviderId"];
+    assert_eq!(target(MODEL), &gpt["id"]);
+    assert_eq!(target("claude-test"), &claude["id"]);
+    assert_eq!(target("old-only"), &spare["id"]);
+    assert_eq!(rules[0], disabled);
+    // 已保存的规则保持固定；后续切换、再次填充都不能改掉显式目标。
+    t.core.db.set_current("codex", s(&spare, "id")).unwrap();
+    let again = populate().await.unwrap();
+    assert_eq!(again["addedCount"], 0);
+    assert_eq!(again["rules"], result["rules"]);
+}
+
+#[tokio::test]
 async fn cross_protocol_real_http_json_sse_and_websocket() {
     let t = Sandbox::new();
     let mock = Mock::default();
@@ -2243,4 +2357,317 @@ async fn http_models_native_and_harness_real_wire() {
     assert_eq!(rows[0]["appType"], DSH);
     assert_eq!(rows[0]["inputTokens"], 5);
     stop(&t.core).await.unwrap();
+}
+
+// 通过真正的 HTTP/1.1 连接收完最后一块。已知长度时，下游不必再轮询一次 EOF。
+#[tokio::test]
+async fn preview_files_complete_on_last_frame_and_stay_out_of_model_usage() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    t.main(&mock.start().await);
+    let root = t.start(false).await;
+    let mut count = 0;
+    for path in ["/v1/files", "/v1/files/file_trial/content"] {
+        for fixed in [true, false] {
+            for size in [0usize, 66, 16_384] {
+                let expected = vec![b'a'; size];
+                let payload = if fixed {
+                    Body::from(expected.clone())
+                } else {
+                    let data = expected.clone();
+                    Body::from_stream(stream::iter(
+                        data.chunks(32)
+                            .map(|c| Ok::<_, std::io::Error>(Bytes::copy_from_slice(c)))
+                            .collect::<Vec<_>>(),
+                    ))
+                };
+                mock.push(Reply::raw(200, "application/octet-stream", payload));
+                let result = t
+                    .core
+                    .client
+                    .get(format!("{root}{path}"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(result.status(), 200);
+                if fixed {
+                    assert_eq!(result.content_length(), Some(size as u64));
+                }
+                assert_eq!(result.bytes().await.unwrap().as_ref(), expected);
+                count += 1;
+                let logs = t.wait_logs(count).await;
+                assert_eq!(logs[0]["statusCode"], 200, "定长={fixed}，字节={size}");
+            }
+        }
+    }
+    assert_eq!(mock.seen.lock().len(), count);
+    assert!(
+        list(&t.logs())
+            .iter()
+            .all(|log| log["inference"] == false && log["outcome"] == "completed")
+    );
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn preview_ws_client_close_acknowledged_once_even_without_code() {
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    t.main(&mock.start().await);
+    let root = t.start(true).await;
+    for frame in [
+        Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: "已完成".into(),
+        }),
+        None,
+        Some(CloseFrame {
+            code: CloseCode::Away,
+            reason: "结束本轮".into(),
+        }),
+    ] {
+        mock.ws(WsReply::Events(vec![complete_event("结束")]));
+        let mut ws = ws_client(&root, ROUTE).await;
+        let events = ws_turn(&mut ws, json!({"model":MODEL,"input":"结束测试"})).await;
+        assert_eq!(events.last().unwrap()["type"], "response.completed");
+        ws.close(frame.clone()).await.unwrap();
+        let close = timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(close, ClientMessage::Close(frame));
+        assert!(
+            timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(mock.frames.lock().len(), 3);
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn preview_ws_close_during_generation_cancels_instead_of_replaying() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    t.main(&mock.start().await);
+    let root = t.start(true).await;
+    mock.ws(WsReply::Silent);
+    let mut client = ws_client(&root, ROUTE).await;
+    ws_write(
+        &mut client,
+        json!({"type":"response.create","model":MODEL,"input":"关闭测试"}),
+    )
+    .await;
+    timeout(Duration::from_secs(2), async {
+        while mock.frames.lock().is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client.close(None).await.unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        ClientMessage::Close(None)
+    );
+    assert_eq!(t.wait_logs(1).await[0]["statusCode"], 499);
+    assert_eq!(mock.frames.lock().len(), 1);
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn preview_restoring_provider_updates_forwarding_even_for_identical_model_names() {
+    let t = Sandbox::new();
+    let first = Mock::default();
+    let second = Mock::default();
+    let a = t.main(&first.start().await);
+    let b = t.provider(
+        "codex",
+        OPENAI,
+        &second.start().await,
+        TOKEN,
+        json!({"name":"二号"}),
+        false,
+    );
+    let root = t.start(false).await;
+    let activate =
+        |p: &Value| async_call(&t.core, format!("/api/providers/{}/activate", s(p, "id")));
+    async fn async_call(c: &Core, url: String) -> Value {
+        c.call("POST", &url, json!({})).await.unwrap()
+    }
+    activate(&a).await;
+    let before = activate(&b).await;
+    second.push(Reply::success("B"));
+    first.push(Reply::success("A"));
+    for expected in ["B", "A"] {
+        if expected == "A" {
+            let backup = s(&before["system"], "backupId");
+            async_call(&t.core, format!("/api/backups/{backup}/restore")).await;
+        }
+        let data = t
+            .post(&root, json!({"model":MODEL,"input":"同名模型选路"}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(data["id"], expected);
+    }
+    assert_eq!(first.seen.lock().len(), 1);
+    assert_eq!(second.seen.lock().len(), 1);
+    assert_eq!(t.core.db.current("codex").unwrap().unwrap()["id"], a["id"]);
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn review_route_conflict_before_writing_or_syncing_and_reject_stale_decisions() {
+    let t = Sandbox::new();
+    let old = t.provider(
+        "codex",
+        OPENAI,
+        "http://127.0.0.1:10501/v1",
+        TOKEN,
+        json!({"name":"优先级靠前","priority":1}),
+        false,
+    );
+    let new = t.provider(
+        "codex",
+        OPENAI,
+        "http://127.0.0.1:10502/v1",
+        TOKEN,
+        json!({"name":"当前分组","priority":100}),
+        true,
+    );
+    let claude = t.provider(
+        "claude",
+        CLAUDE,
+        "http://127.0.0.1:10503",
+        TOKEN,
+        json!({"model":"claude-review"}),
+        true,
+    );
+    let db = &t.core.db;
+    let draft = || {
+        let source = db.snapshot().unwrap();
+        let views = source
+            .iter()
+            .map(crate::db::provider_view)
+            .collect::<Vec<_>>();
+        let plan = crate::api::fill_plan(&views, &[], "all").unwrap();
+        let choices = plan
+            .items
+            .iter()
+            .map(|r| views[r.targets[0]]["id"].clone())
+            .collect::<Vec<_>>();
+        json!({"version":plan.version,"choices":choices})
+    };
+    let apply = |data| t.core.call("POST", "/api/desktop/routes/apply", data);
+    let mut data = draft();
+    let ordered = data["choices"].as_array().unwrap();
+    let gpt_i = ordered.iter().position(|id| *id == new["id"]).unwrap();
+    let reverse_i = ordered.iter().position(|id| *id == claude["id"]).unwrap();
+    assert_eq!(ordered.len(), 2);
+    data["choices"][gpt_i] = claude["id"].clone();
+    assert_eq!(apply(data.clone()).await.unwrap_err().status, 409);
+    assert_eq!(db.get("modelRoutes").unwrap(), json!([]));
+    data["choices"][gpt_i] = old["id"].clone();
+    db.set_current("codex", s(&old, "id")).unwrap();
+    assert_eq!(apply(data.clone()).await.unwrap_err().status, 409);
+    assert_eq!(db.get("modelRoutes").unwrap(), json!([]));
+    db.set_current("codex", s(&new, "id")).unwrap();
+    let mut data = draft();
+    data["choices"][gpt_i] = old["id"].clone();
+    data["choices"][reverse_i] = json!("");
+    assert_eq!(apply(data).await.unwrap()["addedCount"], 1);
+    let saved = db.get("modelRoutes").unwrap();
+    assert_eq!(saved[0]["targetProviderId"], old["id"]);
+    assert_eq!(saved[0]["sourceClient"], "claude");
+    db.set("modelRoutes", &json!([])).unwrap();
+    db.set("proxyTakeover", &json!({"codex":true})).unwrap();
+    let catalog = t.core.home.join(".codex/phuket-switch-model-catalog.json");
+    std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+    std::fs::write(&catalog, "{").unwrap();
+    let mut with_sync = draft();
+    with_sync["syncCodexCatalog"] = json!(true);
+    assert!(apply(with_sync.clone()).await.is_err());
+    assert_eq!(db.get("modelRoutes").unwrap(), json!([]));
+    assert_eq!(std::fs::read_to_string(&catalog).unwrap(), "{");
+    std::fs::write(&catalog, r#"{"models":[]}"#).unwrap();
+    let done = apply(with_sync).await.unwrap();
+    assert_eq!(done["addedCount"], 2);
+    assert!(
+        std::fs::read_to_string(catalog)
+            .unwrap()
+            .contains("claude-review")
+    );
+    assert_eq!(db.get("modelRoutes").unwrap(), done["rules"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_and_inference_finish_while_an_external_writer_holds_sqlite() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    t.main(&mock.start().await);
+    let root = t.start(false).await;
+    let hold = rusqlite::Connection::open(t.core.data.join("phuket-switch.db")).unwrap();
+    hold.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    // SQLite 锁由独立连接持有；收到完整响应之后才会主动解除，不能在响应路径上等写锁。
+    let result = timeout(Duration::from_secs(2), async {
+        for fixed in [true, false] {
+            let payload = if fixed {
+                Body::from("文件内容")
+            } else {
+                Body::from_stream(stream::iter([Ok::<_, std::io::Error>("文件"), Ok("内容")]))
+            };
+            mock.push(Reply::raw(200, "application/octet-stream", payload));
+            let response = t
+                .core
+                .client
+                .get(format!("{root}/v1/files/file_local/content"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                response.bytes().await.unwrap().as_ref(),
+                "文件内容".as_bytes()
+            );
+        }
+        mock.push(Reply::success("response"));
+        let reply = t
+            .post(
+                &root,
+                json!({"model":MODEL,"input":"本机模拟锁等待","stream":false}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.json::<Value>().await.unwrap()["id"], "response");
+        assert_eq!(t.core.proxy_status().unwrap()["running"], true);
+        let logs = t.wait_logs(3).await;
+        assert_eq!(logs[0]["model"], MODEL);
+        assert_eq!(logs[1]["fileAction"], "content");
+        assert_eq!(logs[2]["fileAction"], "content");
+        assert!(!logs.to_string().contains("本机模拟锁等待"));
+    })
+    .await;
+    hold.execute_batch("ROLLBACK;").unwrap();
+    result.expect("文件、推理响应或读日志被 SQLite 写锁阻塞");
+    t.core.close().await;
+    assert_eq!(mock.seen.lock().len(), 3);
+    assert_eq!(
+        hold.query_row::<i64, _, _>("SELECT COUNT(*) FROM proxy_logs", [], |row| row.get(0))
+            .unwrap(),
+        3
+    );
 }

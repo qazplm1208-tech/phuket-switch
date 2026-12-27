@@ -174,12 +174,16 @@ impl Flow {
             secrets.add(s(&item.args, "apiKey"));
             let before = self.progress.mutations;
             let result = match spec {
-                Some(tool) => match tool.validate(&item.args) {
-                    Ok(()) => {
-                        tools::execute(core, &item.name, &item.args, &mut self.progress).await
-                    }
-                    Err(e) => Err(e),
-                },
+                Some(_) => {
+                    tools::execute(
+                        core,
+                        &item.name,
+                        &item.args,
+                        item.review.as_ref(),
+                        &mut self.progress,
+                    )
+                    .await
+                }
                 None => Err(Error::bad("不能调用未公开的工具。")),
             };
             let fresh = Secrets::collect(core)?;
@@ -245,7 +249,7 @@ impl Flow {
                 _=core.shutdown.cancelled()=>Err(Error::new(499,"CANCELLED","助手操作已取消。")),
                 result=tokio::time::timeout(remaining,session.turn(core,&target,self.round==0))=>result.unwrap_or_else(|_|Err(time_error()))
             };
-            let turn = match result {
+            let mut turn = match result {
                 Ok(turn) => turn,
                 Err(e) => return self.failed(core, &target, e),
             };
@@ -264,12 +268,42 @@ impl Flow {
                 secrets.add(s(&c.args, "apiKey"));
             }
             let mut changes = Vec::new();
-            for c in &turn.calls {
+            for c in &mut turn.calls {
                 let Some(spec) = catalog::tool(&c.name) else {
                     continue;
                 };
                 if spec.read_only || spec.validate(&c.args).is_err() {
                     continue;
+                }
+                if c.name == "configure_cross_protocol_routes"
+                    && let Some(source) = c.args["autoPopulate"].as_str()
+                {
+                    let (review, summary) = tools::review_routes(core, source)?;
+                    c.review = review;
+                    if !summary.is_empty() {
+                        changes.push(secrets.text(&summary));
+                    }
+                }
+                if c.name == "restore_config_backup" {
+                    let params =
+                        json!({"id":s(&c.args,"backupId"),"appType":s(&c.args,"latestForApp")});
+                    let info = match core
+                        .call("GET", "/api/desktop/backups/preview", params)
+                        .await
+                    {
+                        Ok(view) => view,
+                        Err(e) => return self.failed(core, &target, e),
+                    };
+                    // 批准期间若生成更新快照，也只能使用用户已看过的编号。
+                    c.args = json!({"backupId":info["id"]});
+                    c.review = Some(info["review"].clone());
+                    changes.push(format!(
+                        "{} · {} · {} 个文件\n{}",
+                        spec.label,
+                        s(&info, "createdAt"),
+                        info["fileCount"],
+                        secrets.text(s(&info, "summary"))
+                    ));
                 }
                 let hint = match c.name.as_str() {
                     "configure_client_provider"

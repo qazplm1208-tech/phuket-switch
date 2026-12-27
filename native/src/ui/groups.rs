@@ -424,6 +424,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         if let Some(client) = provider["appType"].as_str().filter(|a| APPS.contains(a)) {
             app.client = client.to_owned();
         }
+        app.providers.saved(&provider);
         clear(app, &["providers", "overview", "keys", KEY_PAGE]);
         app.notice("已添加到供应商，当前使用的线路未改变。");
         app.go_tab(Page::Providers, 0);

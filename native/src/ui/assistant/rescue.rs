@@ -39,15 +39,8 @@ pub(super) fn trigger(app: &mut Studio, action: &str, target: &str, backup: &str
             format!("将解除 {client} 的代理接管并恢复直连上游的配置。请先等待相关任务结束。")
         }
         "restore_latest_backup"=>{
-            if !target.is_empty(){data["appType"]=json!(target);}
-            let selection=if backup.is_empty(){"最近一份备份".into()}else{
-                data["backupId"]=json!(backup);
-                let backups=app.data(BACKUPS);
-                let Some(row)=arr(&backups).iter().find(|row|row["id"]==backup) else{app.warn("备份列表已更新，请重新选择。");return;};
-                format!("{} · {} · {}",app_name(s(row,"appType")),time_label(s(row,"createdAt")),short(s(row,"reason"),80))
-            };
-            let scope=if target.is_empty(){"全部客户端范围内"}else{client};
-            format!("将用{scope}的{selection}覆盖对应配置文件。请先确认没有未保存的修改。")
+            extensions::check_restore(app,backup,target,true);
+            return;
         }
         _=>return
     };
@@ -150,6 +143,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
     let direct = app.data(DIRECT);
     let result = app.data(RESCUE);
     let busy = app.busy(RESCUE)
+        || app.busy(extensions::RESCUE_PREVIEW)
         || app.busy(SAVE)
         || app.assistant.approval.is_some()
         || app.assistant.form.is_some();
@@ -200,6 +194,11 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         }
         if !result.is_null() && app.error(RESCUE).is_none(){
             ui.separator();ui.strong(s(&result,"summary"));
+            if result["action"]=="restore_latest_backup"{
+                if let Some(detail)=result["findings"][0]["detail"].as_str().filter(|v|*v!=s(&result,"summary")){
+                    ui.collapsing("查看恢复详情",|ui|{ui.add(Label::new(detail).selectable(true).wrap());});
+                }
+            }else{
             for (index,item) in arr(&result["findings"]).iter().enumerate(){
                 ui.push_id((s(item,"id"),index),|ui|{
                     let color=match s(item,"severity"){"error"=>p.bad,"warn"=>p.warn,_=>p.good};
@@ -217,6 +216,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
                 });
             }
             steps(ui,arr(&result["steps"]));
+            }
         }
         ui.collapsing("指定客户端、备份与连接方式",|ui|{
             ui.add_enabled_ui(!busy&&!app.busy(CHAT),|ui|advanced(app,ui,&proxy));
@@ -264,16 +264,17 @@ fn advanced(app: &mut Studio, ui: &mut Ui, proxy: &Value) {
     options.extend(
         arr(&backups)
             .iter()
-            .filter(|b| target.is_empty() || b["appType"] == target)
+            .filter(|b| target.is_empty() || crate::canonical(s(b, "appType")) == target)
             .take(80)
             .map(|b| {
                 (
                     s(b, "id").to_owned(),
                     format!(
-                        "{} · {} · {}",
+                        "{} · {} · {} · {}",
+                        extensions::backup_tag(s(b, "id")),
                         time_label(s(b, "createdAt")),
-                        app_name(s(b, "appType")),
-                        short(s(b, "reason"), 26)
+                        app_name(crate::canonical(s(b, "appType"))),
+                        short(&extensions::backup_title(b), 36)
                     ),
                 )
             }),

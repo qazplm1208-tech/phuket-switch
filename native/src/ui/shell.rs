@@ -18,6 +18,112 @@ impl Page {
     }
 }
 
+// 快捷入口和教程共用同一个目标描述。扩展页内部编号与显示顺序不同，不能当成外层标签。
+#[derive(Clone, Copy)]
+struct Destination {
+    page: Page,
+    tab: usize,
+    extension: Option<usize>,
+}
+impl Destination {
+    const fn tab(page: Page, tab: usize) -> Self {
+        Self {
+            page,
+            tab,
+            extension: None,
+        }
+    }
+    const fn extension(tab: usize) -> Self {
+        Self {
+            page: Page::Settings,
+            tab: 1,
+            extension: Some(tab),
+        }
+    }
+    fn open(self, app: &mut Studio) {
+        if let Some(index) = self.extension {
+            app.extensions.tab = index;
+        }
+        if self.page == Page::Proxy && self.tab == 5 {
+            app.proxy.all_logs();
+        }
+        app.go_tab(self.page, self.tab);
+    }
+}
+
+const BACKUP_PAGE: Destination = Destination::extension(5);
+const SHORTCUTS: &[(&str, &str, Destination)] = &[
+    (
+        "配置备份",
+        "恢复 还原 回滚 快照 backup restore",
+        BACKUP_PAGE,
+    ),
+    (
+        "跨协议路由",
+        "路由 映射 routes",
+        Destination::tab(Page::Proxy, 2),
+    ),
+    (
+        "请求日志",
+        "错误 报错 日志 log 断流",
+        Destination::tab(Page::Proxy, 5),
+    ),
+    (
+        "极速模式",
+        "fast ultrafast 速度 加速",
+        Destination::tab(Page::Proxy, 1),
+    ),
+    (
+        "网络优化",
+        "路径 代理 dns 网络检测 直连 测网",
+        Destination::tab(Page::Settings, 0),
+    ),
+    (
+        "Codex 官方账号与额度",
+        "订阅 换号 官方 余量",
+        Destination::tab(Page::Usage, 1),
+    ),
+    (
+        "本地代理用量",
+        "缓存 统计 词元 tokens",
+        Destination::tab(Page::Usage, 2),
+    ),
+    ("我的密钥", "api key", Destination::tab(Page::Groups, 1)),
+    (
+        "账户与用量",
+        "登录 账号 余额",
+        Destination::tab(Page::Groups, 2),
+    ),
+    ("余额充值", "订单 兑换", Destination::tab(Page::Groups, 3)),
+    ("MCP 服务器", "mcp", Destination::extension(0)),
+    (
+        "系统提示词",
+        "提示词 预设 prompt",
+        Destination::extension(1),
+    ),
+    ("生图适配", "图片 绘图 image", Destination::extension(4)),
+    (
+        "AI 直连下载",
+        "下载器 下载 download",
+        Destination::extension(3),
+    ),
+    ("Skills", "技能 插件", Destination::extension(2)),
+    ("CC-Switch 导入", "ccs 迁移", Destination::extension(6)),
+    ("偏好设置", "外观 主题", Destination::tab(Page::Settings, 0)),
+    (
+        "版本与更新",
+        "关于 升级 更新",
+        Destination::tab(Page::Settings, 2),
+    ),
+    ("连接检测", "诊断", Destination::tab(Page::Lab, 0)),
+    (
+        "Fast 速度对比",
+        "测试 速度 对比",
+        Destination::tab(Page::Lab, 1),
+    ),
+    ("协议对话测试", "对话 聊天", Destination::tab(Page::Lab, 2)),
+];
+
 fn nav(ui: &mut Ui, icon: Icon, text: &str, selected: bool, detail: &str) -> bool {
     let p = palette(ui);
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 35.), Sense::click());
@@ -352,8 +458,11 @@ impl Studio {
                 if cfg!(target_os = "macos") {
                     ui.add_space(21.);
                 }
-                let (brand, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 68.), Sense::hover());
+                let low = ui.available_height() < 518.;
+                let (brand, _) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), if low { 45. } else { 68. }),
+                    Sense::hover(),
+                );
                 drag_area(ui, brand, "品牌拖动");
                 logo(ui, brand.left_center() + vec2(21., 0.), 30.);
                 ui.painter().text(
@@ -370,31 +479,39 @@ impl Studio {
                     FontId::proportional(11.3),
                     p.muted,
                 );
-                let (cap, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 29.), Sense::hover());
-                ui.painter().text(
-                    cap.left_center() + vec2(10., 2.),
-                    Align2::LEFT_CENTER,
-                    if self.launch.preview {
-                        "工作台 · 隔离体验"
-                    } else {
-                        "工作台"
-                    },
-                    heading(11.5),
-                    p.muted,
-                );
+                if !low {
+                    let (cap, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 29.), Sense::hover());
+                    ui.painter().text(
+                        cap.left_center() + vec2(10., 2.),
+                        Align2::LEFT_CENTER,
+                        if self.launch.preview {
+                            "工作台 · 隔离体验"
+                        } else {
+                            "工作台"
+                        },
+                        heading(11.5),
+                        p.muted,
+                    );
+                }
                 let updates = self.data("updates");
                 let available = matches!(s(&updates, "status"), "downloaded" | "available");
-                for (page, label, _, icon) in PAGES {
-                    let badge = if page == Page::Settings && available {
-                        "新"
-                    } else {
-                        ""
-                    };
-                    if nav(ui, icon, label, self.page == page, badge) {
-                        self.goto(page)
-                    }
-                }
+                ScrollArea::vertical()
+                    .id_salt("侧栏滚动")
+                    .max_height((ui.available_height() - 90.).max(38.))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (page, label, _, icon) in PAGES {
+                            let badge = if page == Page::Settings && available {
+                                "新"
+                            } else {
+                                ""
+                            };
+                            if nav(ui, icon, label, self.page == page, badge) {
+                                self.goto(page)
+                            }
+                        }
+                    });
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     let label = if updates["status"] == "downloaded" {
                         "更新已就绪".into()
@@ -415,7 +532,11 @@ impl Studio {
                         foot.left_center() + vec2(23., 0.),
                         Align2::LEFT_CENTER,
                         &label,
-                        FontId::monospace(10.8),
+                        FontId::monospace(if self.launch.demo && width < 190. {
+                            10.
+                        } else {
+                            10.8
+                        }),
                         c,
                     );
                     if self.launch.demo {
@@ -459,13 +580,22 @@ impl Studio {
             }))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
-                let compact = rect.width() < 785.;
+                // 优先给窗口按钮、主题和搜索预留宽度。根据剩余宽度分级简化状态栏。
+                let compact = rect.width() < 860.;
+                let room = rect.width()
+                    - if CUSTOM_FRAME { 108. } else { 0. }
+                    - if compact { 101. } else { 154. };
+                let tight = room < 445.;
+                let tiny = room < 308.;
                 ui.painter().hline(
                     (rect.left() - 20.)..=(rect.right() + 12.),
                     rect.bottom() - 0.5,
                     Stroke::new(1_f32, p.border),
                 );
                 ui.horizontal_centered(|ui| {
+                    if tight {
+                        ui.spacing_mut().item_spacing.x = 4.;
+                    }
                     let status = self.data("status");
                     let running = status["running"] == true;
                     let port = display(&status["settings"]["port"]);
@@ -476,17 +606,21 @@ impl Studio {
                     } else {
                         "已停止"
                     };
-                    if pill(
-                        ui,
-                        None,
-                        Some(if running { p.live() } else { p.idle() }),
-                        "本地代理",
-                        &format!(":{port}"),
-                        label,
-                        false,
-                    )
-                    .clicked()
-                    {
+                    let port_label = format!(":{port}");
+                    let proxy_button = if tiny {
+                        icon_button(ui, Icon::Plug, &format!("本地代理 {port_label} · {label}"))
+                    } else {
+                        pill(
+                            ui,
+                            None,
+                            Some(if running { p.live() } else { p.idle() }),
+                            if tight { "" } else { "本地代理" },
+                            &port_label,
+                            label,
+                            false,
+                        )
+                    };
+                    if proxy_button.clicked() {
                         self.goto(Page::Proxy)
                     }
                     let fast = self.data("fast");
@@ -494,8 +628,20 @@ impl Studio {
                         .iter()
                         .any(|v| v["codexOfficial"] == true);
                     if official {
-                        if pill(ui, Some(Icon::Users), None, "Codex", "官方额度", "", false)
-                            .clicked()
+                        if (if tiny {
+                            icon_button(ui, Icon::Users, "Codex 官方额度")
+                        } else {
+                            pill(
+                                ui,
+                                Some(Icon::Users),
+                                None,
+                                if tight { "" } else { "Codex" },
+                                "官方额度",
+                                "",
+                                false,
+                            )
+                        })
+                        .clicked()
                         {
                             self.go_tab(Page::Usage, 1)
                         }
@@ -505,17 +651,20 @@ impl Studio {
                             "fast" => "Fast",
                             _ => "标准",
                         };
-                        if pill(
-                            ui,
-                            Some(Icon::Speed),
-                            None,
-                            "极速模式",
-                            speed,
-                            "",
-                            speed != "标准",
-                        )
-                        .clicked()
-                        {
+                        let speed_button = if tiny {
+                            icon_button(ui, Icon::Speed, &format!("极速模式 · {speed}"))
+                        } else {
+                            pill(
+                                ui,
+                                Some(Icon::Speed),
+                                None,
+                                if tight { "" } else { "极速模式" },
+                                speed,
+                                "",
+                                !tight && speed != "标准",
+                            )
+                        };
+                        if speed_button.clicked() {
                             self.go_tab(Page::Proxy, 1)
                         }
                     }
@@ -540,7 +689,41 @@ impl Studio {
                     } else {
                         ("登录 PhuketAI".into(), String::new())
                     };
-                    if pill(ui, Some(Icon::Person), None, &text, &balance, "", false).clicked() {
+                    let full_label = format!("{text}  {balance}");
+                    let account_room = ui.available_width()
+                        - if CUSTOM_FRAME { 108. } else { 0. }
+                        - if compact { 95. } else { 148. };
+                    let needed = ui
+                        .painter()
+                        .layout_no_wrap(text.clone(), FontId::proportional(12.), p.text)
+                        .size()
+                        .x
+                        + ui.painter()
+                            .layout_no_wrap(balance.clone(), heading(12.), p.text)
+                            .size()
+                            .x
+                        + 51.;
+                    let account_button = if account_room < 83. || tiny {
+                        icon_button(ui, Icon::Person, &full_label)
+                    } else if needed > account_room {
+                        pill(
+                            ui,
+                            Some(Icon::Person),
+                            None,
+                            if balance.is_empty() {
+                                "登录"
+                            } else {
+                                "账号"
+                            },
+                            "",
+                            "",
+                            false,
+                        )
+                        .on_hover_text(&full_label)
+                    } else {
+                        pill(ui, Some(Icon::Person), None, &text, &balance, "", false)
+                    };
+                    if account_button.clicked() {
                         self.go_tab(Page::Groups, 2)
                     }
                     let start = ui.cursor().left();
@@ -717,20 +900,41 @@ impl Studio {
         if let Some(mut search) = self.search.take() {
             let mut keep = true;
             let modal = egui::Modal::new(Id::new("快速切换")).show(ctx, |ui| {
-                ui.set_width(440.);
+                ui.set_width((ctx.content_rect().width() - 68.).clamp(200., 440.));
                 let field = input(ui, &mut search, "搜索页面、客户端、模型或通道");
                 field.request_focus();
                 let q = search.trim().to_lowercase();
                 let mut targets = vec![];
+                if !q.is_empty() {
+                    for &(label, aliases, where_to) in SHORTCUTS {
+                        if label.to_lowercase().contains(&q) || aliases.contains(&q) {
+                            targets.push((
+                                where_to,
+                                label.to_owned(),
+                                where_to.page.info().1,
+                                None,
+                            ));
+                        }
+                    }
+                }
                 for (page, title, id, ico) in PAGES {
-                    if title.contains(&q) || id.contains(&q) {
-                        targets.push((page, title.to_owned(), ico, None))
+                    if title.to_lowercase().contains(&q) || id.contains(&q) {
+                        targets.push((
+                            if page == Page::Settings {
+                                Destination::extension(0)
+                            } else {
+                                Destination::tab(page, 0)
+                            },
+                            title.to_owned(),
+                            ico,
+                            None,
+                        ))
                     }
                 }
                 for client in APPS {
                     if app_name(client).to_lowercase().contains(&q) {
                         targets.push((
-                            Page::Providers,
+                            Destination::tab(Page::Providers, 0),
                             app_name(client).to_owned(),
                             Icon::Stack,
                             Some(client.to_owned()),
@@ -745,26 +949,32 @@ impl Studio {
                             .any(|v| v.to_lowercase().contains(&q))
                     {
                         targets.push((
-                            Page::Providers,
+                            Destination::tab(Page::Providers, 0),
                             format!("{} · {}", s(pr, "name"), s(pr, "model")),
                             Icon::Link,
                             Some(s(pr, "appType").into()),
                         ));
                     }
                 }
-                ScrollArea::vertical().max_height(360.).show(ui, |ui| {
-                    for (i, (target, label, icon, client)) in targets.into_iter().enumerate() {
-                        if nav(ui, icon, &short(&label, 40), i == 0, "")
-                            || i == 0 && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                        {
-                            if let Some(client) = client {
-                                self.client = client
+                if targets.is_empty() {
+                    hint(ui, "没有找到匹配项。可搜索「备份」「日志」或客户端名称。");
+                }
+                ScrollArea::vertical()
+                    .max_height(360_f32.min((ctx.content_rect().height() - 154.).max(105.)))
+                    .show(ui, |ui| {
+                        for (i, (target, label, icon, client)) in targets.into_iter().enumerate() {
+                            if nav(ui, icon, &short(&label, 40), i == 0, "")
+                                || i == 0 && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                if let Some(client) = client {
+                                    self.client = client;
+                                    self.providers.select_client();
+                                }
+                                target.open(self);
+                                keep = false;
                             }
-                            self.goto(target);
-                            keep = false;
                         }
-                    }
-                });
+                    });
             });
             if keep && !modal.should_close() {
                 self.search = Some(search);
@@ -776,9 +986,13 @@ impl Studio {
         if let Some(confirm) = self.modal.take() {
             let mut keep = true;
             let modal = egui::Modal::new(Id::new("确认操作")).show(ctx, |ui| {
-                ui.set_width(420.);
+                ui.set_width(435_f32.min((ctx.content_rect().width() - 64.).max(220.)));
                 section(ui, &confirm.title);
-                ui.label(&confirm.body);
+                ScrollArea::vertical()
+                    .max_height((ctx.content_rect().height() - 204.).max(96.))
+                    .show(ui, |ui| {
+                        ui.label(&confirm.body);
+                    });
                 ui.add_space(6.);
                 ui.horizontal(|ui| {
                     right(ui, |ui| {
@@ -881,7 +1095,7 @@ impl Studio {
             ),
             (
                 "切换与恢复",
-                "切换时默认先备份受影响的文件。可在扩展与设置中恢复快照。管理 Claude Code 时会检测命令行和桌面端，两个都安装就同步配置。",
+                "切换默认保存操作前的配置。到「扩展与设置 → 配置备份」可预览恢复后的线路、接管和上下文。依赖代理的快照需要代理在原端口运行。",
                 Page::Settings,
                 1,
             ),
@@ -912,7 +1126,7 @@ impl Studio {
         ];
         let mut closed = false;
         let modal = egui::Modal::new(Id::new("使用教程")).show(ctx, |ui| {
-            ui.set_width(492.);
+            ui.set_width((ctx.content_rect().width() - 68.).clamp(220., 492.));
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(48., 48.), Sense::hover());
                 logo(ui, r.center(), 43.);
@@ -942,7 +1156,11 @@ impl Studio {
                             );
                             ui.label(*desc);
                             if button(ui, "前往页面").clicked() {
-                                self.go_tab(*page, *tab);
+                                if *page == Page::Settings && *tab == 1 {
+                                    BACKUP_PAGE.open(self);
+                                } else {
+                                    self.go_tab(*page, *tab);
+                                }
                                 closed = true;
                             }
                         });

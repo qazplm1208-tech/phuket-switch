@@ -22,6 +22,8 @@ pub(super) struct Call {
     pub id: String,
     pub name: String,
     pub args: Value,
+    // 仅由本地审批阶段填写，不从模型参数读取，也不作为工具结果回传。
+    pub review: Option<Value>,
 }
 
 pub(super) struct Turn {
@@ -270,6 +272,7 @@ fn tool_call(id_value: &str, name: &str, raw: &Value) -> Result<Call> {
         },
         name: name.to_owned(),
         args,
+        review: None,
     })
 }
 

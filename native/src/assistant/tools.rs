@@ -384,19 +384,71 @@ async fn proxy(core: &Core, args: &Value, progress: &mut Progress) -> Output {
     Ok((json!({"status":status}), note))
 }
 
-async fn routes(core: &Core, args: &Value, progress: &mut Progress) -> Output {
+// 让助手的审批卡也显示同名模型实际去向，不把模型或代理提供的任意 ID 当成已批准的计划。
+pub(super) fn review_routes(core: &Core, source: &str) -> Result<(Option<Value>, String)> {
+    let rows = core.db.snapshot()?;
+    let plan = crate::api::fill_plan(&rows, list(&core.db.get("modelRoutes")?), source)?;
+    let mut conflicts = 0;
+    let mut summary = Vec::new();
+    let mut choices = Vec::new();
+    for item in &plan.items {
+        let target = &rows[item.targets[0]];
+        choices.push(&target["id"]);
+        if item.targets.len() > 1 {
+            conflicts += 1;
+            if conflicts <= 10 {
+                let name = s(target, "name")
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(36)
+                    .collect::<String>();
+                let model = item.model.chars().take(52).collect::<String>();
+                summary.push(format!(
+                    "{} / {model} → {name}（{} 条候选）",
+                    item.client,
+                    item.targets.len()
+                ));
+            }
+        }
+    }
+    if conflicts == 0 {
+        return Ok((
+            Some(json!({"sourceClient":source,"version":plan.version,"choices":choices})),
+            String::new(),
+        ));
+    }
+    let remaining = if conflicts > summary.len() {
+        format!("，仅列出前 {} 条", summary.len())
+    } else {
+        String::new()
+    };
+    let note = format!(
+        "共 {conflicts} 个同名模型{remaining}。优先使用目标客户端当前线路，其次按其他当前线路和优先级选择。可取消并在「跨协议路由」逐项选择。\n{}",
+        summary.join("\n")
+    );
+    Ok((
+        Some(json!({"sourceClient":source,"version":plan.version,"choices":choices})),
+        note,
+    ))
+}
+
+pub(super) async fn routes(
+    core: &Core,
+    args: &Value,
+    progress: &mut Progress,
+    review: Option<&Value>,
+) -> Output {
     let mut notes = vec![];
     let mut added = 0;
     if let Some(source) = args.get("autoPopulate") {
-        let result = write(
-            core,
-            progress,
-            "POST",
-            "/api/routes/auto-populate",
-            json!({"sourceClient":source,"syncCodexCatalog":false}),
-            ROUTES,
-        )
-        .await?;
+        let (path, params) = match review {
+            Some(v) => ("/api/desktop/routes/apply", v.clone()),
+            None => (
+                "/api/routes/auto-populate",
+                json!({"sourceClient":source,"syncCodexCatalog":false}),
+            ),
+        };
+        let result = write(core, progress, "POST", path, params, ROUTES).await?;
         added = result["addedCount"].as_u64().unwrap_or_default();
         notes.push(format!("自动补充 {added} 条跨协议路由"));
     }
@@ -481,23 +533,31 @@ pub(super) async fn restore(
     core: &Core,
     backup_id: Option<&str>,
     app: Option<&str>,
+    review: Option<&str>,
     progress: &mut Progress,
 ) -> Result<Option<(Value, usize)>> {
     let backups = core.db.backups(backup_id)?;
     let Some(chosen) = backups
         .into_iter()
-        .find(|b| app.is_none_or(|a| b["appType"] == canonical(a)))
+        .find(|b| app.is_none_or(|a| canonical(s(b, "appType")) == canonical(a)))
     else {
         return Ok(None);
     };
     let id = component(s(&chosen, "id"))?;
+    let (path, body) = match review {
+        Some(stamp) => (
+            "/api/desktop/backups/restore".to_owned(),
+            json!({"backupId":id,"review":stamp}),
+        ),
+        None => (format!("/api/backups/{id}/restore"), json!({})),
+    };
     let result = write(
         core,
         progress,
         "POST",
-        &format!("/api/backups/{id}/restore"),
-        json!({}),
-        &["backups", "overview"],
+        &path,
+        body,
+        &["backups", "overview", "providers", "fast", "proxy"],
     )
     .await?;
     Ok(Some((
@@ -552,6 +612,7 @@ pub(super) async fn execute(
     core: &Core,
     name: &str,
     args: &Value,
+    review: Option<&Value>,
     progress: &mut Progress,
 ) -> Output {
     let spec = catalog::tool(name).ok_or_else(|| Error::bad("未知的工作台工具。"))?;
@@ -584,7 +645,7 @@ pub(super) async fn execute(
             };
             Ok((inspect::direct_view(&value), note.to_owned()))
         }
-        "configure_cross_protocol_routes" => routes(core, args, progress).await,
+        "configure_cross_protocol_routes" => routes(core, args, progress, review).await,
         "configure_codex_image_gen" => {
             let mut input = pick(args, &["defaultModel"]);
             input["codexNative"] = json!(args["codexNative"] != false);
@@ -658,6 +719,7 @@ pub(super) async fn execute(
                 core,
                 args["backupId"].as_str(),
                 args["latestForApp"].as_str(),
+                review.map(|v| v.as_str().unwrap_or_default()),
                 progress,
             )
             .await?

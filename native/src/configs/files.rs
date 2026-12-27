@@ -1,4 +1,4 @@
-use super::{APPS, agy, download, live, prompt, str_field};
+use super::{APPS, agy, download, live, prompt, recovery, str_field};
 use crate::{Core, Error, Result, id, now};
 use serde_json::{Value, json};
 use std::{
@@ -353,6 +353,20 @@ fn replace(core: &Core, file: &Path, expected: Option<&[u8]>, next: Option<&[u8]
     Ok(())
 }
 
+// 只有正常退出时数据库仍被其他程序锁定，才使用这个受保护的暂存文件。
+pub(crate) fn pending_logs(core: &Core) -> Result<Option<Vec<u8>>> {
+    read_bytes(core, &core.data.join("native-pending-logs.jsonl"))
+}
+pub(crate) fn replace_pending_logs(
+    core: &Core,
+    old: Option<&[u8]>,
+    new: Option<&[u8]>,
+) -> Result<()> {
+    let path = core.data.join("native-pending-logs.jsonl");
+    check_path(core, &path)?;
+    replace(core, &path, old, new)
+}
+
 pub(crate) struct Entry {
     pub file: PathBuf,
     pub before: Option<Vec<u8>>,
@@ -385,6 +399,9 @@ pub(crate) struct Plan {
     pub state: Vec<(&'static str, Value)>,
     pub toggle: Option<(String, Option<String>)>,
     pub restored: Option<String>,
+    pub snapshot_together: bool,
+    pub restored_provider: Option<crate::db::RestoredProvider>,
+    pub prompts: Vec<crate::db::PromptSelection>,
     pub warnings: Vec<&'static str>,
     #[cfg(test)]
     pub fail_at: Option<usize>,
@@ -419,6 +436,16 @@ impl Plan {
             next: None,
         });
         Ok(self.entries.last_mut().unwrap())
+    }
+    // 预检使用还原后的完整视图：快照中的目标值加上本次不会覆盖的原文件。
+    // 同时把后者纳入提交时的并发变更校验。
+    pub(super) fn projected(&mut self, core: &Core, file: &Path) -> Result<Option<&str>> {
+        let e = self.entry(core, file)?;
+        if e.next.is_some() {
+            e.after_text()
+        } else {
+            e.before_text()
+        }
     }
     pub fn read(&mut self, core: &Core, file: &Path) -> Result<Option<&str>> {
         self.entry(core, file)?.before_text()
@@ -500,9 +527,12 @@ impl Plan {
             .as_ref()
             .zip(previous_download.as_ref())
             .is_some_and(|(next, old)| next != &old["config"]);
+        // 仅在有实际变更时连同本次写入计划中的关联文件一起快照。否则先切换同密钥
+        // 的 A→B，再切换不同密钥的 C 后恢复 A，可能把 A 的地址与 C 的认证文件拼在一起。
+        let whole = self.snapshot_together && self.targets().any(Entry::differs);
         let originals: Vec<_> = self
             .targets()
-            .filter(|e| e.differs() || policy.force || env_changed)
+            .filter(|e| e.differs() || whole || policy.force || env_changed)
             .collect();
         let applied = !originals.is_empty() || env_changed || download_changed;
         let saved: Vec<_> = originals
@@ -567,9 +597,13 @@ impl Plan {
                 self.state.push(("proxyOriginalConfigs", originals));
                 self.state.push(("proxyTakeover", flags));
             }
-            if !self.state.is_empty() {
+            if !self.state.is_empty()
+                || self.restored_provider.is_some()
+                || !self.prompts.is_empty()
+            {
                 let items: Vec<_> = self.state.iter().map(|(k, v)| (*k, v)).collect();
-                core.db.set_many(&items)?;
+                core.db
+                    .commit_config(&items, self.restored_provider.as_ref(), &self.prompts)?;
             }
             Ok(())
         })();
@@ -638,7 +672,9 @@ fn snapshot(
             }
             manifest.push(json!({"path":entry.file,"existed":entry.before.is_some()}));
         }
+        let route = recovery::snapshot(core, app, &paths, entries)?;
         for (name, value) in [
+            ("workbench.json", route.as_ref()),
             ("antigravity.json", agy),
             ("direct-download.json", download),
         ] {
@@ -727,8 +763,10 @@ pub(crate) fn backup_plan(core: &Core, uid: &str) -> Result<(String, Plan)> {
         };
         let field = plan.entry(core, path)?;
         if path == paths.auth
-            && let Ok(current) = parse_json(field.before_text()?)
-            && super::official::interactive(&current)
+            && (super::official::interactive(&parse_json(field.before_text()?)?)
+                || super::official::interactive(&parse_json(
+                    value.as_deref().map(utf8).transpose()?,
+                )?))
         {
             return Err(Error::conflict(
                 "备份包含 auth.json。为保留当前 Codex 登录状态，未恢复此备份。",

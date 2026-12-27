@@ -570,6 +570,12 @@ impl Image {
         let groups = app.data("groups");
         let rows = arr(&groups["groups"]);
         let keys = app.data("keys");
+        if app.launch.demo {
+            hint(
+                ui,
+                "演示模式 · 当前展示示例对话线路，只能预览生图配置，不能生成图片或写入客户端。",
+            );
+        }
         self.status(app, ui, &status, chat);
         self.credentials(app, ui, cfg, logged, rows, &keys);
         self.models(ui, rows, cfg);

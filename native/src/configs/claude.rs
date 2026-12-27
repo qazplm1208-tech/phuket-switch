@@ -14,7 +14,7 @@ fn detect(core: &Core, f: &Paths) -> (bool, bool) {
     (cli, desktop)
 }
 
-fn active(f: &Paths, meta: &Value) -> PathBuf {
+pub(super) fn active(f: &Paths, meta: &Value) -> PathBuf {
     let name = str_field(meta, "appliedId");
     if !files::valid_id(name) {
         return f.profile.clone();
@@ -138,6 +138,36 @@ pub(super) struct Installation {
     pub observed: Observed,
 }
 
+pub(super) fn observe_cli(doc: &Value) -> Observed {
+    let env = &doc["env"];
+    let mut observed = Observed::from_fields(
+        env,
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_AUTH_TOKEN",
+    );
+    if observed.key.is_empty() {
+        observed.key = str_field(env, "ANTHROPIC_API_KEY").to_owned();
+    }
+    observed
+}
+
+pub(super) fn observe_desktop(doc: &Value) -> Observed {
+    let first = &doc["inferenceModels"][0];
+    let mut observed = Observed::from_fields(
+        doc,
+        "inferenceGatewayBaseUrl",
+        "unused",
+        "inferenceGatewayApiKey",
+    );
+    observed.model = first["labelOverride"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| str_field(first, "name"))
+        .to_owned();
+    observed
+}
+
 pub(super) fn read(core: &Core, f: &Paths) -> Vec<Installation> {
     let (cli, desktop) = detect(core, f);
     let mut result = Vec::new();
@@ -145,16 +175,7 @@ pub(super) fn read(core: &Core, f: &Paths) -> Vec<Installation> {
         let doc = files::text(core, &f.claude).and_then(|s| files::parse_json(s.as_deref()));
         let failed = doc.is_err();
         let doc = doc.unwrap_or_default();
-        let env = &doc["env"];
-        let mut observed = Observed::from_fields(
-            env,
-            "ANTHROPIC_BASE_URL",
-            "ANTHROPIC_MODEL",
-            "ANTHROPIC_AUTH_TOKEN",
-        );
-        if observed.key.is_empty() {
-            observed.key = str_field(env, "ANTHROPIC_API_KEY").to_owned();
-        }
+        let observed = observe_cli(&doc);
         result.push(Installation {
             client: "claude",
             files: vec![f.claude.clone()],
@@ -172,18 +193,7 @@ pub(super) fn read(core: &Core, f: &Paths) -> Vec<Installation> {
         })();
         let failed = doc.is_err();
         let doc = doc.unwrap_or_default();
-        let first = &doc["inferenceModels"][0];
-        let mut observed = Observed::from_fields(
-            &doc,
-            "inferenceGatewayBaseUrl",
-            "unused",
-            "inferenceGatewayApiKey",
-        );
-        observed.model = first["labelOverride"]
-            .as_str()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| str_field(first, "name"))
-            .to_owned();
+        let observed = observe_desktop(&doc);
         result.push(Installation {
             client: "claude-desktop",
             files: vec![f.meta.clone(), profile],

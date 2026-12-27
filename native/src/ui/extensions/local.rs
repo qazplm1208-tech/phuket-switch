@@ -154,26 +154,29 @@ fn filename(app: &str) -> &'static str {
     }
 }
 
-fn reason(raw: &str) -> &str {
-    match raw {
-        "Apply provider configuration" => "写入供应商配置",
-        "Enable proxy takeover" => "启用代理接管",
-        "Disable proxy takeover" => "解除代理接管",
-        "Apply direct downloader" => "应用直连下载器",
-        "Remove direct downloader" => "移除直连下载器",
-        "Apply prompt preset" => "应用系统提示词预设",
-        "Apply image generation prompt" => "应用生图提示词",
-        "Remove image generation prompt" => "移除生图提示词",
-        "Save MCP server" => "保存 MCP 服务器",
-        "Remove MCP server" => "移除 MCP 服务器",
-        "Sync routed models to Codex catalog" => "同步路由模型到 Codex",
-        "Remove routed models from Codex catalog" => "从 Codex 目录移除路由模型",
-        s if s.starts_with("Restore ") => "还原配置前的快照",
-        _ => raw,
+fn backup_matches(v: &Value, q: &str) -> bool {
+    if let Some(tag) = q.strip_prefix('#') {
+        return !tag.is_empty() && backup_tag(s(v, "id")).to_lowercase().ends_with(tag);
     }
+    q.is_empty()
+        || backup_title(v).to_lowercase().contains(q)
+        || (!s(v, "reason").starts_with("还原备份 ")
+            && !s(v, "reason").starts_with("Restore ")
+            && s(v, "reason").to_lowercase().contains(q))
+        || s(v, "id").to_lowercase().contains(q)
+        || app_name(crate::canonical(s(v, "appType")))
+            .to_lowercase()
+            .contains(q)
+        || arr(&v["files"])
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|p| p.to_lowercase().contains(q))
 }
 
 impl Local {
+    pub(super) fn reset_backup_page(&mut self) {
+        self.backup_search.page = 0;
+    }
     fn choose(&mut self, next: Preset) {
         if self.preset.as_ref().is_some_and(|v| v.dirty) {
             self.next_preset = Some(next);
@@ -205,13 +208,23 @@ impl Local {
         let range = self.preset_search.range(ui, found.len());
         ScrollArea::vertical()
             .id_salt("预设列表")
-            .max_height(470.)
+            .min_scrolled_height(160.)
+            .max_height(if ui.available_width() < 310. {
+                380.
+            } else {
+                216.
+            })
             .show(ui, |ui| {
                 for v in &found[range] {
                     let id = s(v, "id");
                     let selected = self.preset.as_ref().is_some_and(|row| row.id == id);
                     let name = s(v, "name");
                     let file = filename(s(v, "appType"));
+                    let subtitle = if v["enabled"] == true {
+                        format!("{file} · 已启用")
+                    } else {
+                        file.to_owned()
+                    };
                     ui.push_id(id, |ui| {
                         let width = ui.available_width().max(90.);
                         let (rect, response) =
@@ -237,8 +250,8 @@ impl Local {
                         painter.text(
                             rect.left_top() + vec2(10., 29.),
                             Align2::LEFT_TOP,
-                            file,
-                            FontId::proportional(12.),
+                            subtitle,
+                            FontId::proportional(12.5),
                             p.muted,
                         );
                         if v["enabled"] == true {
@@ -278,6 +291,25 @@ impl Local {
             app.feedback(ui, action);
         }
         let rows = arr(&data);
+        let clients = ["codex", "claude"]
+            .into_iter()
+            .filter(|&app| {
+                rows.iter().any(|v| v["appType"] == app)
+                    && !rows
+                        .iter()
+                        .any(|v| v["appType"] == app && v["enabled"] == true)
+            })
+            .map(app_name)
+            .collect::<Vec<_>>();
+        if !clients.is_empty() {
+            hint(
+                ui,
+                &format!(
+                    "{}：暂无已启用预设。仅选择或编辑预设不会改动本地文件。",
+                    clients.join("、")
+                ),
+            );
+        }
         if data.is_array()
             && self
                 .preset
@@ -313,7 +345,7 @@ impl Local {
         } else {
             let width = (ui.available_width() * 0.275).clamp(148., 295.);
             ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(vec2(width, 32.), Layout::top_down(Align::Min), |ui| {
+                ui.allocate_ui_with_layout(vec2(width, 380.), Layout::top_down(Align::Min), |ui| {
                     ui.set_max_width(width);
                     self.preset_list(ui, rows);
                 });
@@ -457,27 +489,47 @@ impl Local {
     pub(super) fn backups(&mut self, app: &mut Studio, ui: &mut Ui) {
         let data = header(app, ui, BACKUPS, "/api/backups", "配置备份");
         app.feedback(ui, RESTORE);
+        app.feedback(ui, PREVIEW);
+        if let Some(msg) = app.error(PREVIEW) {
+            if (msg.contains("供应商") || msg.contains("原分组"))
+                && button(ui, "前往供应商").clicked()
+            {
+                app.goto(Page::Providers);
+            } else if msg.contains("端口") && button(ui, "前往本地代理").clicked() {
+                app.goto(Page::Proxy);
+            }
+        }
         hint(
             ui,
-            "备份按创建时间从新到旧排列。还原前会先保存当前内容，便于撤销。",
+            "每份快照保存的是操作前的配置，最新的在前。恢复前会检查目标线路，并自动备份现状。",
         );
-        let q = ui
-            .horizontal_wrapped(|ui| {
-                let q = self.backup_search.input(ui, "搜索原因、编号或文件名");
-                let mut clients = vec![(String::new(), "全部客户端".to_string())];
-                clients.extend(APPS.iter().map(|a| (a.to_string(), app_name(a).to_owned())));
-                if select(
-                    ui,
-                    "备份目标",
-                    &mut self.backup_client,
-                    &clients,
-                    "全部客户端",
-                ) {
-                    self.backup_search.page = 0;
-                }
+        let filter_client = |ui: &mut Ui, state: &mut Self, width: f32| {
+            let mut clients = vec![(String::new(), "全部客户端".to_string())];
+            clients.extend(APPS.iter().map(|a| (a.to_string(), app_name(a).to_owned())));
+            if select_width(
+                ui,
+                "备份目标",
+                &mut state.backup_client,
+                &clients,
+                "全部客户端",
+                width,
+            ) {
+                state.backup_search.page = 0;
+            }
+        };
+        let width = ui.available_width();
+        let q = if width < 468. {
+            let q = self.backup_search.input(ui, "搜索名称、编号或文件名");
+            filter_client(ui, self, width.min(260.));
+            q
+        } else {
+            ui.horizontal(|ui| {
+                let q = self.backup_search.input(ui, "搜索名称、编号或文件名");
+                filter_client(ui, self, ui.available_width().clamp(132., 240.));
                 q
             })
-            .inner;
+            .inner
+        };
         if !data.is_array() {
             return;
         }
@@ -488,24 +540,26 @@ impl Local {
                 (self.backup_client.is_empty()
                     || self.backup_client == client
                     || self.backup_client == "claude" && client == "claude-desktop")
-                    && (q.is_empty()
-                        || reason(s(v, "reason")).to_lowercase().contains(&q)
-                        || s(v, "id").to_lowercase().contains(&q)
-                        || arr(&v["files"])
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .any(|p| p.to_lowercase().contains(&q)))
+                    && backup_matches(v, &q)
             })
             .collect();
         if rows.is_empty() {
-            empty(ui, "暂无配置备份", "写入配置时创建的快照会列在这里。");
+            if arr(&data).is_empty() {
+                empty(ui, "暂无配置备份", "写入配置时创建的快照会列在这里。");
+            } else {
+                empty(ui, "没有符合筛选的备份", "试试其他名称、编号或客户端。");
+                if button(ui, "清除筛选").clicked() {
+                    self.backup_search = Search::default();
+                    self.backup_client.clear();
+                }
+            }
             return;
         }
         let range = self.backup_search.range(ui, rows.len());
         let visible = &rows[range];
         let p = palette(ui);
         card(ui, |ui| {
-            let mut previous: Option<Pos2> = None;
+            ui.spacing_mut().item_spacing.y = 6.;
             for (index, v) in visible.iter().enumerate() {
                 if index > 0 {
                     ui.separator();
@@ -513,41 +567,92 @@ impl Local {
                 let id = s(v, "id");
                 let files = arr(&v["files"]);
                 let time = time_label(s(v, "createdAt"));
-                let why = reason(s(v, "reason"));
-                let label = if why.contains("直连下载") {
+                let title = backup_title(v);
+                let tag = backup_tag(id);
+                let label = if title.contains("直连下载") {
                     "AI 直连下载"
                 } else {
                     app_name(s(v, "appType"))
                 };
-                ui.push_id(id,|ui|ui.horizontal_top(|ui|{
-                    let (dot,_)=ui.allocate_exact_size(vec2(10.,18.),Sense::hover());
-                    if let Some(prev)=previous {
-                        ui.painter().line_segment([prev+vec2(0.,5.),dot.center()-vec2(0.,5.)],Stroke::new(1_f32,p.border));
-                    }
-                    ui.painter().circle_filled(dot.center(),3.5,p.muted);
-                    previous=Some(dot.center());
-                    let width=(ui.available_width()-85.).max(140.);
-                    ui.allocate_ui_with_layout(vec2(width,50.),Layout::top_down(Align::Min),|ui|{
-                        ui.set_max_width(width);
-                        hint(ui,&time);
-                        ui.horizontal_wrapped(|ui|{
-                            ui.strong(if why.is_empty(){"配置备份"}else{why});
-                            chip(ui,label,p.accent);
-                        });
-                        ui.collapsing(format!("{} 个文件",files.len()),|ui|{
-                            for path in files.iter().filter_map(Value::as_str){ui.add(Label::new(path).wrap().selectable(true));}
-                            hint(ui,id);
-                            copy(ui,"复制备份编号",id);
-                        });
-                    });
-                    right(ui,|ui|{
-                        if ui.add_enabled_ui(!app.busy(RESTORE),|ui|button(ui,"恢复")).inner.clicked(){
-                            let description=format!("将使用 {time} 的备份覆盖所列 {} 个配置文件。还原前会保存当前快照，备份时不存在的文件将被移除。不会覆盖当前 Codex 交互登录。",files.len());
-                            app.confirm("恢复此备份？",&description,RESTORE,"POST",&format!("/api/backups/{id}/restore"),json!({}),
-                                "已恢复备份。",&[BACKUPS,MCP,PROMPTS,IMAGES,DOWNLOAD,"overview","status","accounts","fast"]);
+                ui.push_id(id, |ui| {
+                    let state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        ui.make_persistent_id("快照明细"),
+                        false,
+                    );
+                    let header = state.show_header(ui, |ui| {
+                        let available = ui.available_width();
+                        let wide = available >= 650.;
+                        let details = |ui: &mut Ui| {
+                            ui.add(Label::new(RichText::new(&title).strong()).truncate())
+                                .on_hover_text(format!("{time} · {title} · {tag}"));
+                        };
+                        if available >= 515. {
+                            hint(ui, &time);
+                            chip(ui, label, p.accent);
+                            ui.label(RichText::new(&tag).monospace().size(12.5).color(p.muted));
+                            let w = (ui.available_width() - if wide { 158. } else { 85. }).max(52.);
+                            ui.allocate_ui_with_layout(
+                                vec2(w, 32.),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_width(w);
+                                    details(ui)
+                                },
+                            );
+                        } else {
+                            let w = (available - 84.).max(70.);
+                            ui.allocate_ui_with_layout(
+                                vec2(w, 46.),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(w);
+                                    ui.spacing_mut().item_spacing.y = 3.;
+                                    let stamp = if w < 235. {
+                                        time.rsplit_once(' ').map_or(time.as_str(), |(_, t)| t)
+                                    } else {
+                                        &time
+                                    };
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(format!("{tag} · {stamp} · {label}"))
+                                                .size(12.)
+                                                .color(p.muted),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(format!("{time} · {label} · {tag}"));
+                                    details(ui);
+                                },
+                            );
                         }
+                        right(ui, |ui| {
+                            if ui
+                                .add_enabled_ui(!app.busy(RESTORE) && !app.busy(PREVIEW), |ui| {
+                                    button(ui, "恢复")
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                super::check_restore(app, id, s(v, "appType"), false);
+                            }
+                            if wide {
+                                hint(ui, &format!("{} 个文件", files.len()));
+                            }
+                        });
                     });
-                }));
+                    header.body(|ui| {
+                        hint(
+                            ui,
+                            &format!("{time} · {title}的配置 · {} 个文件", files.len()),
+                        );
+                        for path in files.iter().filter_map(Value::as_str) {
+                            ui.add(Label::new(path).wrap().selectable(true));
+                        }
+                        hint(ui, id);
+                        copy(ui, "复制备份编号", id);
+                    });
+                });
             }
         });
     }
@@ -674,5 +779,21 @@ impl Local {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn searching_backup_number_does_not_match_undo_reason() {
+        let a = json!({"id":"first-abcdef","appType":"codex","reason":"Disable proxy takeover"});
+        let b = json!({"id":"undo-000001","appType":"codex","reason":"还原备份 first-abcdef"});
+        for needle in ["abcdef", "#abcdef", "解除代理接管前", "disable proxy"] {
+            assert!(backup_matches(&a, needle));
+            assert!(!backup_matches(&b, needle));
+        }
+        assert!(backup_matches(&b, "恢复配置前"));
+        assert!(!backup_matches(&a, "#"));
     }
 }

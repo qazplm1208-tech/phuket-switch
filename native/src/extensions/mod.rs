@@ -118,9 +118,41 @@ fn apply_prompt(core: &Core, id: &str) -> Result<Value> {
         ));
     }
     plan.put(core, file, content)?;
-    let result = configs::commit_plan(core, app, "应用系统提示词预设", plan)?;
-    core.db.enable_prompt(id)?;
-    Ok(result)
+    plan.prompts.push(crate::db::PromptSelection {
+        app: app.to_owned(),
+        id: Some(id.to_owned()),
+    });
+    let mut reason = "应用系统提示词预设".to_owned();
+    if let Some(prev) = core
+        .db
+        .prompts()?
+        .iter()
+        .find(|row| row["appType"] == app && row["enabled"] == true)
+        && let Some(old) = plan.read(core, file)?.and_then(preset_body)
+        && preset_body(field(prev, "content")).as_deref() == Some(&old)
+    {
+        let title = Secrets::collect(core, "")?
+            .clean(field(prev, "name"))
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(40)
+            .collect::<String>();
+        reason = format!("应用系统提示词预设前 · {title}");
+    }
+    configs::commit_plan(core, app, &reason, plan)
+}
+
+/// 对比预设正文，不把自动附加的生图和下载规则算进用户的文字。
+/// 标记损坏时不猜测，无法唯一匹配的快照只还原文件。
+pub(crate) fn preset_body(text: &str) -> Option<String> {
+    let mut body = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    for block in [&download::BLOCK, &image::BLOCK] {
+        if block.read(&body).ok()?.is_some() {
+            body = block.edit(&body, None).ok()?;
+        }
+    }
+    let clean = body.trim_end_matches('\n');
+    (!clean.is_empty()).then(|| clean.to_owned())
 }
 
 struct Markers {

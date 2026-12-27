@@ -1235,3 +1235,600 @@ fn stale_route_and_speed_slugs_are_not_reused_in_direct_mode() {
     }
     assert_eq!(c.db.get("codexCatalogRouteSlugs").unwrap(), json!([]));
 }
+
+fn test_port(c: &Core) -> u16 {
+    let tcp = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = tcp.local_addr().unwrap().port();
+    let mut settings = c.db.get("proxySettings").unwrap();
+    settings["port"] = json!(port);
+    c.db.set("proxySettings", &settings).unwrap();
+    port
+}
+
+#[tokio::test]
+async fn preview_recovery_never_reconnects_to_a_dead_or_reassigned_listener() {
+    let (_root, c) = fixture();
+    let f = Paths::new(&c);
+    let port = test_port(&c);
+    let p = provider(
+        &c,
+        "codex",
+        json!({"name":"一号","baseUrl":"http://127.0.0.1:31111/v1"}),
+    );
+    apply(&c, &p, &json!({})).unwrap();
+    let direct = read(&f.codex);
+    takeover(&c, "codex", true, None, None).await.unwrap();
+    let through = read(&f.codex);
+    assert!(through.contains(&format!(":{port}/v1")));
+    let off = takeover(&c, "codex", false, None, None).await.unwrap();
+    let id = backup(&off["system"]);
+    let protected = read(&c.data.join("backups").join(id).join("workbench.json"));
+    assert!(!protected.contains(KEY) && !protected.contains("http"));
+    assert_eq!(read(&f.codex), direct);
+    let preview = restore_preview(&c, id).unwrap();
+    assert!(preview["summary"].as_str().unwrap().contains("启用接管"));
+    assert!(!preview.to_string().contains(KEY));
+    crate::proxy::stop(&c).await.unwrap();
+    let count = c.db.backups(None).unwrap().len();
+    assert!(
+        restore_preview(&c, id)
+            .unwrap_err()
+            .message
+            .contains("已停止")
+    );
+    let err = c
+        .call("POST", &format!("/api/backups/{id}/restore"), json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 409);
+    assert!(err.message.contains(&port.to_string()));
+    assert_eq!(c.db.backups(None).unwrap().len(), count);
+    assert_eq!(read(&f.codex), direct);
+    assert_eq!(c.db.get("proxyTakeover").unwrap()["codex"], false);
+    let mut settings = c.db.get("proxySettings").unwrap();
+    settings["port"] = json!(if port == 20000 { 20001 } else { 20000 });
+    c.db.set("proxySettings", &settings).unwrap();
+    assert!(restore(&c, id).unwrap_err().message.contains("旧代理端口"));
+    settings["port"] = json!(port);
+    c.db.set("proxySettings", &settings).unwrap();
+    crate::proxy::start(&c).await.unwrap();
+    let redone = restore(&c, id).unwrap();
+    assert_eq!(read(&f.codex), through);
+    assert_eq!(c.proxy_status().unwrap()["takeover"]["codex"], true);
+    assert_eq!(
+        c.db.get("proxyOriginalConfigs").unwrap()["codex"]["backupId"],
+        redone["backupId"]
+    );
+    restore(&c, backup(&redone)).unwrap();
+    assert_eq!(read(&f.codex), direct);
+    assert_eq!(c.proxy_status().unwrap()["takeover"]["codex"], false);
+    crate::proxy::stop(&c).await.unwrap();
+    // 模拟旧版快照：不依赖新增的线路信息也不能写入死端口。
+    fs::remove_file(c.data.join("backups").join(id).join("workbench.json")).unwrap();
+    assert!(restore(&c, id).unwrap_err().message.contains("已停止"));
+    assert_eq!(read(&f.codex), direct);
+}
+
+#[tokio::test]
+async fn preview_recovery_context_global_and_private_preferences_round_trip() {
+    let (_root, c) = fixture();
+    let f = Paths::new(&c);
+    let mut pref = crate::db::fast_defaults();
+    pref["respectClientServiceTier"] = json!(true);
+    let p = provider(&c, "codex", json!({"codexFastConfig":pref}));
+    apply(&c, &p, &json!({})).unwrap();
+    let change = |window, mode| {
+        c.call(
+            "PUT",
+            "/api/fast-mode",
+            json!({"config":{
+        "codexContextWindow":window,"codexAutoCompactTokenLimit":window*9/10,
+        "speedMode":mode},"applyToCodex":true}),
+        )
+    };
+    let before = change(500000, "standard").await.unwrap();
+    let initial = read(&f.codex);
+    let changed = change(272000, "fast").await.unwrap();
+    let id = backup(&changed["system"]);
+    let diff = restore_preview(&c, id).unwrap();
+    let info = diff["summary"].as_str().unwrap();
+    assert!(info.contains("272000 → 500000") && info.contains("244800 → 450000"));
+    let undone = restore(&c, id).unwrap();
+    assert_eq!(read(&f.codex), initial);
+    let current = c.db.current("codex").unwrap().unwrap();
+    for actual in [
+        c.db.get("fastMode").unwrap(),
+        c.db.get("settings").unwrap()["defaultGptFastConfig"].clone(),
+        current["codexFastConfig"].clone(),
+    ] {
+        assert_eq!(actual["codexContextWindow"], 500000);
+        assert_eq!(actual["codexAutoCompactTokenLimit"], 450000);
+        assert_eq!(actual["speedMode"], "standard");
+    }
+    assert_eq!(current["codexFastConfig"]["respectClientServiceTier"], true);
+    apply(&c, &current, &json!({})).unwrap();
+    assert_eq!(read(&f.codex), initial);
+    restore(&c, backup(&undone)).unwrap();
+    assert_eq!(c.db.get("fastMode").unwrap()["codexContextWindow"], 272000);
+    restore(&c, backup(&before["system"])).unwrap();
+    assert!(c.db.get("fastMode").unwrap()["codexContextWindow"].is_null());
+    assert!(
+        c.db.current("codex").unwrap().unwrap()["codexFastConfig"]["codexAutoCompactTokenLimit"]
+            .is_null()
+    );
+}
+
+#[test]
+fn preview_route_failures_roll_back_state_and_files() {
+    let (_root, c) = fixture();
+    let f = Paths::new(&c);
+    let a = provider(&c, "codex", json!({"baseUrl":"https://a.invalid/v1"}));
+    apply(&c, &a, &json!({})).unwrap();
+    let b=c.db.create_provider(&json!({"appType":"codex","name":"二号","protocol":"openai-responses","baseUrl":"https://b.invalid/v1","apiKey":KEY,"model":"gpt-6-astra"})).unwrap();
+    let s = apply(&c, &b, &json!({})).unwrap();
+    c.db.set_current("codex", str_field(&b, "id")).unwrap();
+    let original = read(&f.codex);
+    let id = backup(&s);
+    let (app, mut plan) = files::backup_plan(&c, id).unwrap();
+    recovery::prepare(&c, id, &app, &mut plan).unwrap();
+    assert_eq!(
+        plan.restored_provider.as_ref().unwrap().id,
+        str_field(&a, "id")
+    );
+    c.db.delete_provider(str_field(&a, "id")).unwrap();
+    assert!(
+        plan.commit(
+            &c,
+            &app,
+            "模拟提交失败",
+            Policy {
+                skip_backup: true,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(read(&f.codex), original);
+    assert_eq!(c.db.current("codex").unwrap().unwrap()["id"], b["id"]);
+    assert!(restore(&c, id).is_err());
+    assert_eq!(read(&f.codex), original);
+}
+
+#[tokio::test]
+async fn preview_recovery_all_file_clients_and_old_direct_snapshots() {
+    for app in APPS.into_iter().filter(|s| *s != "gpt-native") {
+        let (_root, c) = fixture();
+        test_port(&c);
+        let f = Paths::new(&c);
+        if app == "claude" {
+            write(&f.meta, "{}");
+            write(&f.claude, "{}");
+        }
+        let a = provider(
+            &c,
+            app,
+            json!({"baseUrl":"https://one.invalid","name":"一号"}),
+        );
+        apply(&c, &a, &json!({})).unwrap();
+        let mut b = a.clone();
+        b["baseUrl"] = json!("https://two.invalid");
+        b["name"] = json!("二号");
+        let b = c.db.create_provider(&b).unwrap();
+        let change = apply(&c, &b, &json!({})).unwrap();
+        c.db.set_current(app, str_field(&b, "id")).unwrap();
+        let id = backup(&change);
+        fs::remove_file(c.data.join("backups").join(id).join("workbench.json")).unwrap();
+        let undo = restore(&c, id).unwrap();
+        assert_eq!(c.db.current(app).unwrap().unwrap()["id"], a["id"], "{app}");
+        assert_eq!(observed(&c, app)["providerId"], a["id"], "{app}");
+        restore(&c, backup(&undo)).unwrap();
+        assert_eq!(c.db.current(app).unwrap().unwrap()["id"], b["id"]);
+        takeover(&c, app, true, None, None).await.unwrap();
+        let off = takeover(&c, app, false, None, None).await.unwrap();
+        crate::proxy::stop(&c).await.unwrap();
+        let e = restore(&c, backup(&off["system"])).unwrap_err();
+        assert!(e.message.contains("已停止"), "{app} {}", e.message);
+        assert_eq!(observed(&c, app)["providerId"], b["id"]);
+        assert_eq!(c.proxy_status().unwrap()["takeover"][app], false);
+    }
+}
+
+#[tokio::test]
+async fn backup_round_trip_contains_related_credentials_and_keeps_earlier_settings() {
+    let (_dir, c) = fixture();
+    let f = Paths::new(&c);
+    let a = provider(
+        &c,
+        "codex",
+        json!({"name":"同名","baseUrl":"https://a.invalid"}),
+    );
+    apply(&c, &a, &json!({})).unwrap();
+    let original = read(&f.auth);
+    let mut spec = a.clone();
+    spec["baseUrl"] = json!("https://b.invalid");
+    let b = c.db.create_provider(&spec).unwrap();
+    let activate = |p: &Value| format!("/api/providers/{}/activate", str_field(p, "id"));
+    let backup_a = c.call("POST", &activate(&b), json!({})).await.unwrap();
+    let id = backup(&backup_a["system"]);
+    spec["apiKey"] = json!("different-isolated-value");
+    spec["baseUrl"] = json!("https://c.invalid");
+    let other = c.db.create_provider(&spec).unwrap();
+    c.call("POST", &activate(&other), json!({})).await.unwrap();
+    assert_ne!(read(&f.auth), original);
+    restore(&c, id).unwrap();
+    assert_eq!(read(&f.auth), original);
+    assert_eq!(observed(&c, "codex")["providerId"], a["id"]);
+
+    // 旧版会省略本次未变更的配套文件；此处只备份 TOML，还原时不得混用第三条线路。
+    let before = read(&f.codex);
+    let mut single = Plan::default();
+    single
+        .put(&c, &f.codex, before.replace("a.invalid", "b.invalid"))
+        .unwrap();
+    let partial = single
+        .commit(&c, "codex", "旧版线路", Policy::default())
+        .unwrap();
+    let old = backup(&partial);
+    fs::remove_file(c.data.join("backups").join(old).join("workbench.json")).unwrap();
+    c.call("POST", &activate(&other), json!({})).await.unwrap();
+    let diff = restore_preview(&c, old).unwrap();
+    assert!(diff["summary"].as_str().unwrap().contains("配套认证"));
+    assert_eq!(diff["fileCount"], 2);
+    assert!(!diff.to_string().contains(KEY));
+    let undo = restore(&c, old).unwrap();
+    assert_eq!(read(&f.auth), original);
+    assert_eq!(read(&f.codex), before);
+    restore(&c, backup(&undo)).unwrap();
+    assert_eq!(observed(&c, "codex")["providerId"], other["id"]);
+    let untouched = read(&f.codex);
+    write(&f.auth, r#"{"OPENAI_API_KEY":"foreign-key"}"#);
+    assert!(restore(&c, old).is_err());
+    assert_eq!(read(&f.codex), untouched);
+    write(&f.auth, LOGIN);
+    restore(&c, old).unwrap();
+    assert_eq!(read(&f.auth), LOGIN);
+    assert_eq!(read(&f.codex), before);
+    test_port(&c);
+    takeover(&c, "codex", true, None, None).await.unwrap();
+    let switched = c.call("POST", &activate(&b), json!({})).await.unwrap();
+    let id = backup(&switched["system"]);
+    assert_eq!(c.db.current("codex").unwrap().unwrap()["id"], b["id"]);
+    restore(&c, id).unwrap();
+    assert_eq!(c.db.current("codex").unwrap().unwrap()["id"], a["id"]);
+    assert_eq!(c.proxy_status().unwrap()["takeover"]["codex"], true);
+    takeover(&c, "codex", false, None, None).await.unwrap();
+    assert_eq!(observed(&c, "codex")["providerId"], a["id"]);
+    crate::proxy::stop(&c).await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_proxy_uses_the_original_name_and_model_instead_of_the_active_group() {
+    for app in ["codex", "deepseek-harness"] {
+        let (_tmp, c) = fixture();
+        test_port(&c);
+        let f = Paths::new(&c);
+        let file = if app == "codex" { &f.codex } else { &f.patch };
+        let a = provider(
+            &c,
+            app,
+            json!({"name":"甲线路","model":"lab-alpha","baseUrl":"https://first.invalid/v1"}),
+        );
+        apply(&c, &a, &json!({})).unwrap();
+        takeover(&c, app, true, None, None).await.unwrap();
+        let original = read(file);
+        let off = takeover(&c, app, false, None, None).await.unwrap();
+        let id = backup(&off["system"]);
+        let sidecar = c.data.join("backups").join(id).join("workbench.json");
+        let meta = read(&sidecar);
+        fs::remove_file(&sidecar).unwrap();
+        let mut b = a.clone();
+        b["name"] = json!("乙线路");
+        b["baseUrl"] = json!("https://second.invalid/v1");
+        b["model"] = json!("lab-beta");
+        let b = c.db.create_provider(&b).unwrap();
+        c.db.set_current(app, str_field(&b, "id")).unwrap();
+        takeover(&c, app, true, None, None).await.unwrap();
+        let current = read(file);
+        let preview = restore_preview(&c, id).unwrap();
+        let summary = preview["summary"].as_str().unwrap();
+        assert!(summary.contains("乙线路 → 甲线路"), "{app}: {summary}");
+        assert!(summary.contains("lab-alpha"));
+        let undo = restore(&c, id).unwrap();
+        assert_eq!(c.db.current(app).unwrap().unwrap()["id"], a["id"]);
+        assert_eq!(read(file), original);
+        assert_eq!(c.proxy_status().unwrap()["takeover"][app], true);
+        restore(&c, backup(&undo)).unwrap();
+        assert_eq!(c.db.current(app).unwrap().unwrap()["id"], b["id"]);
+        assert_eq!(read(file), current);
+        // 同名同模型仍然不能凭“当前”猜。即便能确定 ID，若后来换了地址也不能把请求送错。
+        let mut clone = a.clone();
+        clone["baseUrl"] = json!("https://third.invalid/v1");
+        c.db.create_provider(&clone).unwrap();
+        let n = c.db.backups(None).unwrap().len();
+        assert!(restore_preview(&c, id).is_err());
+        assert!(restore(&c, id).is_err());
+        write(&sidecar, &meta);
+        let view = restore_preview(&c, id).unwrap();
+        assert!(
+            view["summary"]
+                .as_str()
+                .unwrap()
+                .contains("https://first.invalid")
+        );
+        assert!(
+            view["summary"]
+                .as_str()
+                .unwrap()
+                .contains("lab-beta → lab-alpha")
+        );
+        assert!(!view.to_string().contains(KEY));
+        let aid = str_field(&a, "id");
+        c.db.update_provider(aid, &json!({"availableModels":["lab-alpha","extra"]}))
+            .unwrap();
+        let notice = restore_preview(&c, id).unwrap();
+        assert!(
+            notice["summary"]
+                .as_str()
+                .unwrap()
+                .contains("可用模型列表已变更")
+        );
+        c.db.update_provider(aid, &json!({"model":"lab-gamma"}))
+            .unwrap();
+        assert!(restore_preview(&c, id).is_err());
+        assert!(restore(&c, id).is_err());
+        c.db.update_provider(aid, &json!({"model":"lab-alpha"}))
+            .unwrap();
+        c.db.update_provider(
+            str_field(&a, "id"),
+            &json!({"baseUrl":"https://new.invalid/v1"}),
+        )
+        .unwrap();
+        assert!(restore_preview(&c, id).is_err());
+        assert!(restore(&c, id).is_err());
+        assert_eq!(read(file), current);
+        assert_eq!(c.db.backups(None).unwrap().len(), n);
+        assert_eq!(c.db.current(app).unwrap().unwrap()["id"], b["id"]);
+        crate::proxy::stop(&c).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn recovery_partial_metadata_must_not_override_the_snapshot_model_or_name() {
+    for app in ["codex", "deepseek-harness"] {
+        let (_dir, c) = fixture();
+        let port = test_port(&c);
+        let paths = Paths::new(&c);
+        let p = provider(
+            &c,
+            app,
+            json!({"baseUrl":"https://route.invalid/other-team/v1","name":"甲线路","model":"lab-alpha","availableModels":["lab-alpha"]}),
+        );
+        let aid = str_field(&p, "id");
+        apply(&c, &p, &json!({})).unwrap();
+        takeover(&c, app, true, None, None).await.unwrap();
+        let off = takeover(&c, app, false, None, None).await.unwrap();
+        let id = backup(&off["system"]);
+        let path = c.data.join("backups").join(id).join("workbench.json");
+        // R2 格式：带记录编号，不带模型或地址摘要。不在快照中伪造历史地址。
+        write(
+            &path,
+            &json!({"version":1,"app":app,"providerId":aid,"port":port}).to_string(),
+        );
+        let before = read(if app == "codex" {
+            &paths.codex
+        } else {
+            &paths.patch
+        });
+        let count = c.db.backups(None).unwrap().len();
+        c.db.update_provider(
+            aid,
+            &json!({"model":"lab-gamma","availableModels":["lab-gamma"]}),
+        )
+        .unwrap();
+        assert!(
+            restore_preview(&c, id).is_err(),
+            "{app} 不能只凭供应商编号放行不同模型"
+        );
+        let e = restore(&c, id).unwrap_err();
+        assert_eq!(e.status, 409);
+        assert!(e.message.contains("模型"));
+        c.db.update_provider(
+            aid,
+            &json!({"name":"已更名","model":"lab-alpha","availableModels":["lab-alpha"]}),
+        )
+        .unwrap();
+        assert!(restore(&c, id).is_err());
+        assert_eq!(c.db.backups(None).unwrap().len(), count);
+        assert_eq!(c.proxy_status().unwrap()["takeover"][app], false);
+        assert_eq!(
+            read(if app == "codex" {
+                &paths.codex
+            } else {
+                &paths.patch
+            }),
+            before
+        );
+        c.db.update_provider(aid, &json!({"name":"甲线路"}))
+            .unwrap();
+        let preview = restore_preview(&c, id).unwrap();
+        assert!(str_field(&preview, "summary").contains("旧接管快照"));
+        assert!(str_field(&preview, "summary").contains("https://route.invalid/other-team/v1"));
+        let undo = restore(&c, id).unwrap();
+        assert_eq!(c.proxy_status().unwrap()["takeover"][app], true);
+        restore(&c, backup(&undo)).unwrap();
+        assert_eq!(c.proxy_status().unwrap()["takeover"][app], false);
+        crate::proxy::stop(&c).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn recovery_preview_distinguishes_same_host_paths_and_hides_sensitive_parts() {
+    let (_dir, c) = fixture();
+    test_port(&c);
+    let a = provider(
+        &c,
+        "codex",
+        json!({"baseUrl":"https://route.invalid/v1","name":"原线路","model":"lab-alpha"}),
+    );
+    let aid = str_field(&a, "id");
+    apply(&c, &a, &json!({})).unwrap();
+    takeover(&c, "codex", true, None, None).await.unwrap();
+    let switched = takeover(&c, "codex", false, None, None).await.unwrap();
+    let id = backup(&switched["system"]);
+    fs::remove_file(c.data.join("backups").join(id).join("workbench.json")).unwrap();
+    let preview = || restore_preview(&c, id).unwrap();
+    let old = preview();
+    c.db.update_provider(
+        aid,
+        &json!({"baseUrl":"https://route.invalid/other-team/v1"}),
+    )
+    .unwrap();
+    let new = preview();
+    assert_ne!(
+        old["summary"], new["summary"],
+        "同主机不同服务路径不能显示为同一地址"
+    );
+    assert!(str_field(&new, "summary").contains("https://route.invalid/other-team/v1"));
+    for path in [
+        "token/abc-secret",
+        "sk-abcdef12345",
+        "%73%6b-abcdef12345",
+        "key/fixture-private-data",
+        KEY,
+        "a4f5c9d78eab42a1b8fa026cfe88ef08",
+        "other%2fteam",
+        "private%3Ftoken%3Dx",
+    ] {
+        let url = format!("https://route.invalid/{path}/v1");
+        c.db.update_provider(aid, &json!({"baseUrl":url})).unwrap();
+        let v = preview();
+        let summary = str_field(&v, "summary");
+        assert!(!v.to_string().contains(path));
+        assert!(summary.contains("隐藏"));
+        assert!(summary.contains("route.invalid"));
+    }
+    let info = preview();
+    for key in [
+        "token",
+        "private",
+        "fixture",
+        "abcdef",
+        "a4f5c9d78eab42a1",
+        "?",
+        "%3F",
+    ] {
+        assert!(!info.to_string().contains(key));
+    }
+    crate::proxy::stop(&c).await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_review_locks_hidden_route_and_rejects_change_before_confirmation() {
+    let (_tmp, c) = fixture();
+    test_port(&c);
+    let f = Paths::new(&c);
+    let a = provider(
+        &c,
+        "codex",
+        json!({"name":"示例","model":"lab-alpha","baseUrl":"https://route.invalid/token/part-a/v1"}),
+    );
+    let aid = str_field(&a, "id");
+    apply(&c, &a, &json!({})).unwrap();
+    takeover(&c, "codex", true, None, None).await.unwrap();
+    let off = takeover(&c, "codex", false, None, None).await.unwrap();
+    let id = backup(&off["system"]);
+    fs::remove_file(c.data.join("backups").join(id).join("workbench.json")).unwrap();
+    let preview = || c.call("GET", "/api/desktop/backups/preview", json!({"id":id}));
+    let first = preview().await.unwrap();
+    assert!(!first.to_string().contains("part-a"));
+    let n = c.db.backups(None).unwrap().len();
+    let before = read(&f.codex);
+    c.db.update_provider(
+        aid,
+        &json!({"baseUrl":"https://route.invalid/token/part-b/v1"}),
+    )
+    .unwrap();
+    let other = preview().await.unwrap();
+    assert!(!other.to_string().contains("part-b"));
+    assert_ne!(first["review"], other["review"]);
+    for kind in [
+        "/api/desktop/backups/restore",
+        "/api/desktop/backups/rescue",
+    ] {
+        let stale = c
+            .call(
+                "POST",
+                kind,
+                json!({"backupId":id,"review":first["review"]}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(stale.status, 409);
+        assert!(stale.message.contains("重新"));
+        assert_eq!(read(&f.codex), before);
+        assert_eq!(c.db.backups(None).unwrap().len(), n);
+        assert_eq!(c.proxy_status().unwrap()["takeover"]["codex"], false);
+        assert!(c.call("POST", kind, json!({"backupId":id})).await.is_err());
+    }
+    let done = c
+        .call(
+            "POST",
+            "/api/desktop/backups/rescue",
+            json!({"backupId":id,"review":other["review"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done["ok"], true);
+    assert!(done["changed"] == true);
+    assert_eq!(c.proxy_status().unwrap()["takeover"]["codex"], true);
+    assert_eq!(n + 1, c.db.backups(None).unwrap().len());
+    // 从恢复入口读取同一快照，确认语义仍会重新计算。
+    let view = preview().await.unwrap();
+    assert!(str_field(&view, "summary").contains("保持"));
+    assert_ne!(view["review"], other["review"]);
+    crate::proxy::stop(&c).await.unwrap();
+}
+
+#[tokio::test]
+async fn deferred_synchronization_preserves_file_and_explains_which_model_will_change() {
+    let (_tmp, c) = fixture();
+    let path = Paths::new(&c).codex;
+    test_port(&c);
+    let a = provider(
+        &c,
+        "codex",
+        json!({"name":"已保存","model":"lab-alpha","availableModels":["lab-alpha","lab-gamma"]}),
+    );
+    let aid = str_field(&a, "id");
+    apply(&c, &a, &json!({})).unwrap();
+    takeover(&c, "codex", true, None, None).await.unwrap();
+    let original = read(&path);
+    let saved =
+        c.db.update_provider(aid, &json!({"model":"lab-gamma"}))
+            .unwrap();
+    let mut b = saved.clone();
+    b["name"] = json!("下一条");
+    b["model"] = json!("lab-beta");
+    let b = c.db.create_provider(&b).unwrap();
+    let switch = |p: &Value| format!("/api/providers/{}/activate", str_field(p, "id"));
+    let change = c.call("POST", &switch(&b), json!({})).await.unwrap();
+    let id = backup(&change["system"]);
+    let info = restore_preview(&c, id).unwrap();
+    assert!(str_field(&info, "summary").contains("下次同步将改用 lab-gamma"));
+    c.call(
+        "POST",
+        "/api/desktop/backups/restore",
+        json!({"backupId":id,"review":info["review"]}),
+    )
+    .await
+    .unwrap();
+    let live = observed(&c, "codex");
+    assert_eq!(live["modelPending"], true);
+    assert_eq!(live["modelOnSync"], "lab-gamma");
+    assert_eq!(live["model"], "lab-alpha");
+    assert_eq!(read(&path), original);
+    c.call("POST", &switch(&saved), json!({})).await.unwrap();
+    assert_eq!(observed(&c, "codex")["model"], "lab-gamma");
+    assert_ne!(observed(&c, "codex")["modelPending"], true);
+    crate::proxy::stop(&c).await.unwrap();
+}

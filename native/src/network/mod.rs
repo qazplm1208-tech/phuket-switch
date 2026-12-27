@@ -798,7 +798,8 @@ async fn probe(core: &Core, url: Url) -> Result<Value> {
         return Err(Error::bad("不能对本程序监听端口发起直连探测。"));
     }
     let start = Instant::now();
-    let mut result = json!({"testedAt":now(),"mode":cfg.mode,"bypassUsed":false,"route":null,
+    // 仅在本次页面回执中标明实际目标来源，不保存路径、查询串或地址中的凭据。
+    let mut result = json!({"testedAt":now(),"targetOrigin":url.origin().ascii_serialization(),"mode":cfg.mode,"bypassUsed":false,"route":null,
         "ok":false,"statusCode":null,"error":null,"latencyMs":0});
     let work = async {
         let Ok(dispatch) = prepare(core, &url).await else {

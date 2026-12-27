@@ -693,6 +693,7 @@ async fn adapter_state_validation_and_probe_contract() {
             .unwrap();
         assert_eq!(result["bypassUsed"], true);
         assert_eq!(result["statusCode"], code);
+        assert_eq!(result["targetOrigin"], server.url());
         assert_eq!(result["ok"], code < 500);
     }
     assert_eq!(server.count("GET "), 3);

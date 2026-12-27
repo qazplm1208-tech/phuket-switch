@@ -32,8 +32,10 @@ mod live;
 mod official;
 mod preview;
 mod prompt;
+mod recovery;
+pub(crate) use recovery::restore_preview;
 pub(crate) mod toml;
-pub(crate) use catalog::sorted as sorted_models;
+pub(crate) use catalog::{catalog_with_routes, sorted as sorted_models};
 pub(crate) use google::parse_env;
 pub(crate) use preview::{Secrets, recognizable, secret};
 #[cfg(test)]
@@ -192,6 +194,26 @@ fn provider_plan(core: &Core, p: &Value, options: &Value) -> Result<Plan> {
     Ok(plan)
 }
 
+pub(crate) fn backup_reason(raw: &str) -> &str {
+    match raw {
+        "Apply provider configuration" => "写入供应商配置",
+        "Enable proxy takeover" => "启用代理接管",
+        "Disable proxy takeover" => "解除代理接管",
+        "Apply direct downloader" => "应用直连下载器",
+        "Remove direct downloader" => "移除直连下载器",
+        "Apply prompt preset" => "应用系统提示词预设",
+        "Apply image generation prompt" => "应用生图提示词",
+        "Remove image generation prompt" => "移除生图提示词",
+        "Save MCP server" => "保存 MCP 服务器",
+        "Remove MCP server" => "移除 MCP 服务器",
+        "Sync routed models to Codex catalog" => "同步路由模型到 Codex",
+        "Remove routed models from Codex catalog" => "从 Codex 目录移除路由模型",
+        s if s.starts_with("Restore ") || s.starts_with("还原备份 ") => "恢复配置",
+        "" => "更改配置",
+        _ => raw,
+    }
+}
+
 pub fn apply(core: &Core, provider: &Value, options: &Value) -> Result<Value> {
     let _lock = core.configs.0.lock();
     apply_locked(core, provider, options, false)
@@ -203,6 +225,13 @@ fn apply_locked(core: &Core, p: &Value, options: &Value, set_toggle: bool) -> Re
         return Err(Error::bad("本地代理地址无效。"));
     }
     let mut plan = provider_plan(core, p, options)?;
+    // 接管时切换两条同名、同模型线路，落盘内容可能完全一样，但代理的实际目标已改变。
+    let different_route = options["proxyRoot"].is_string()
+        && core
+            .db
+            .current(app)?
+            .is_some_and(|cur| cur["id"] != p["id"]);
+    plan.snapshot_together = true;
     let (reason, force) = match options["takeover"].as_str() {
         Some("enable") if options["proxyRoot"].is_string() => ("启用代理接管", true),
         Some("disable") if options["proxyRoot"].is_null() => ("解除代理接管", true),
@@ -219,7 +248,7 @@ fn apply_locked(core: &Core, p: &Value, options: &Value, set_toggle: bool) -> Re
         app,
         reason,
         Policy {
-            force,
+            force: force || (different_route && !skip_backup),
             skip_backup,
             ..Policy::default()
         },
@@ -230,8 +259,21 @@ fn apply_locked(core: &Core, p: &Value, options: &Value, set_toggle: bool) -> Re
     Ok(result)
 }
 
-fn restore_locked(core: &Core, uid: &str, disable: Option<&str>) -> Result<Value> {
+fn restore_locked(
+    core: &Core,
+    uid: &str,
+    disable: Option<&str>,
+    review: Option<&str>,
+) -> Result<Value> {
     let (app, mut plan) = files::backup_plan(core, uid)?;
+    let summary = recovery::prepare(core, uid, &app, &mut plan)?;
+    if let Some(expected) = review
+        && expected != recovery::review_id(core, uid, &plan, &summary)?
+    {
+        return Err(Error::conflict(
+            "预览后线路、模型或恢复内容已变化。未写入，请重新查看备份并确认。",
+        ));
+    }
     if let Some(name) = disable {
         if canonical(&app) != name {
             return Err(Error::conflict("接管备份所属客户端不一致。"));
@@ -251,7 +293,7 @@ fn restore_locked(core: &Core, uid: &str, disable: Option<&str>) -> Result<Value
 
 pub fn restore(core: &Core, uid: &str) -> Result<Value> {
     let _lock = core.configs.0.lock();
-    restore_locked(core, uid, None)
+    restore_locked(core, uid, None, None)
 }
 
 /// 首次接管、菜单强制刷新、从官方切回第三方使用同一个入口。启动代理时不持有文件锁。
@@ -301,7 +343,7 @@ pub async fn takeover(
     } else if let Some(p) = core.db.current(app)? {
         apply_locked(core, &p, &json!({"takeover":"disable"}), true)?
     } else if let Some(uid) = core.db.get("proxyOriginalConfigs")?[app]["backupId"].as_str() {
-        restore_locked(core, uid, Some(app))?
+        restore_locked(core, uid, Some(app), None)?
     } else {
         let plan = Plan {
             toggle: Some((app.to_owned(), None)),
@@ -435,6 +477,16 @@ pub async fn handle(core: &Core, method: &str, path: &str, params: Value) -> Res
             .await
         }
         ("GET", "/api/backups") => Ok(Value::Array(core.db.backups(None)?)),
+        ("POST", "/api/desktop/backups/restore") => {
+            let uid = str_field(&params, "backupId");
+            let review = str_field(&params, "review");
+            if !files::valid_id(uid) || review.is_empty() {
+                return Err(Error::bad("未取得有效的恢复预览。请重新选择备份。"));
+            }
+            let _gate = crate::proxy::lifecycle(core).await;
+            let _lock = core.configs.0.lock();
+            restore_locked(core, uid, None, Some(review))
+        }
         ("POST", "/api/routes/sync-codex-catalog") => catalog(core, true),
         ("POST", "/api/routes/clear-codex-catalog") => catalog(core, false),
         ("POST", path) if path.starts_with("/api/backups/") && path.ends_with("/restore") => {
@@ -443,6 +495,7 @@ pub async fn handle(core: &Core, method: &str, path: &str, params: Value) -> Res
                 .and_then(|p| p.strip_suffix("/restore"))
                 .filter(|id| files::valid_id(id))
                 .ok_or_else(|| Error::bad("无效的备份编号。"))?;
+            let _gate = crate::proxy::lifecycle(core).await;
             restore(core, uid)
         }
         _ => Err(Error::missing("没有这个客户端配置接口。")),

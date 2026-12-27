@@ -86,7 +86,7 @@ pub(super) fn plan(
     let updated = toml::subtree(&edited, &["model_providers", "custom"], Some(&custom))?;
     plan.put(core, &paths.codex, updated)?;
     let routed = proxy.is_some() && core.db.get("codexIncludeRoutedModels")? == true;
-    catalog::build(core, plan, &selection, routed, true)?;
+    catalog::build(core, plan, &selection, routed, true, None)?;
     let mut auth = plan.json(core, &paths.auth)?;
     // 供应商认证只依赖自定义路由，绝不覆盖桌面登录及个人访问令牌。
     if !official::interactive(&auth) {

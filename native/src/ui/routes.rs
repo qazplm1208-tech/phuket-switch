@@ -25,6 +25,7 @@ pub(super) struct State {
     search: String,
     page: usize,
     editing: Option<Draft>,
+    fill: Option<FillReview>,
     catalog: Option<CatalogSlot>,
     cache: CacheForm,
 }
@@ -52,7 +53,11 @@ impl Draft {
                 (
                     models.names(s(p, "id")).is_empty(),
                     conversion(client, p) == "直通",
-                    p["isCurrent"] != true,
+                    if client == DSH {
+                        u8::from(p["isCurrent"] != true)
+                    } else {
+                        crate::api::route_preference(p)
+                    },
                 )
             })
             .map(|p| s(p, "id"))
@@ -171,6 +176,15 @@ fn conversion(client: &str, p: &Value) -> &'static str {
         (DSH, ANTHROPIC) => "Messages",
         ("claude", ANTHROPIC) | ("codex", RESPONSES) => "直通",
         _ => "不可用",
+    }
+}
+fn route_name(p: &Value) -> String {
+    // 已存规则允许固定到非当前分组，避免让用户误以为会跟着供应商卡片切换。
+    let name = s(p, "name");
+    if p["isCurrent"] == true {
+        name.to_owned()
+    } else {
+        format!("非当前 · {name}")
     }
 }
 fn provider_label(p: &Value) -> String {
@@ -301,6 +315,9 @@ struct CatalogSlot {
     contents: Arc<Catalog>,
 }
 impl State {
+    pub(super) fn close_review(&mut self) {
+        self.fill = None;
+    }
     // 下拉框只在供应商、分组或路由快照发生变化时重建；仅保存模型和显示名。
     fn catalog(
         &mut self,
@@ -512,6 +529,118 @@ fn header_row(ui: &mut Ui, widths: &[f32], labels: &[&str]) {
         });
 }
 
+fn rule_actions(
+    ui: &mut Ui,
+    app: &mut Studio,
+    rules: &[Value],
+    index: usize,
+    draft: &Draft,
+    name: &str,
+) {
+    let rule = &rules[index];
+    ui.spacing_mut().item_spacing.x = 6.;
+    ui.spacing_mut().button_padding.x = 8.;
+    if button(ui, "编辑")
+        .on_hover_text(if draft.note.is_empty() {
+            "编辑规则或添加备注"
+        } else {
+            &draft.note
+        })
+        .clicked()
+    {
+        app.routes.editing = Some(Draft::edit(rule));
+    }
+    if danger(ui, "删除").clicked() {
+        let mut next = rules.to_vec();
+        next.remove(index);
+        app.confirm(
+            "删除路由？",
+            &format!(
+                "{} → {name} · {}",
+                s(rule, "sourceModel"),
+                s(rule, "targetModel")
+            ),
+            SAVE,
+            "PUT",
+            "/api/routes",
+            json!({"rules":next}),
+            "路由已删除",
+            &[ROUTES, "overview"],
+        );
+    }
+}
+
+fn store_rule(app: &mut Studio, rules: &[Value], providers: &[Value], draft: Draft) {
+    if let Err(reason) = draft.validate(rules, providers) {
+        app.warn(reason);
+    } else {
+        save_rules(app, draft.updated(rules));
+    }
+}
+
+// 展不开可编辑表格时改用双行布局，始终保留来源、目标和编辑入口。
+fn compact_route(
+    ui: &mut Ui,
+    app: &mut Studio,
+    rules: &[Value],
+    index: usize,
+    providers: &[Value],
+) {
+    let rule = &rules[index];
+    let mut draft = Draft::edit(rule);
+    let provider = providers.iter().find(|p| p["id"] == draft.provider);
+    let name = provider.map(|p| s(p, "name")).unwrap_or("供应商已删除");
+    let p = palette(ui);
+    let kind = provider
+        .map(|v| conversion(&draft.client, v))
+        .unwrap_or("不可用");
+    let width = ui.available_width();
+    let changed = ui
+        .horizontal(|ui| {
+            let changed = toggle(ui, &mut draft.enabled, "");
+            ui.strong(app_name(&draft.client));
+            if width >= 510. {
+                chip(ui, kind, if provider.is_some() { p.muted } else { p.bad });
+            }
+            right(ui, |ui| {
+                cell(ui, 108., |ui| {
+                    rule_actions(ui, app, rules, index, &draft, name)
+                })
+            });
+            changed
+        })
+        .inner;
+    let target = provider.map(route_name).unwrap_or_else(|| name.to_owned());
+    if width >= 520. {
+        let w = (width - 52.) * 0.5;
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [w, 23.],
+                Label::new(RichText::new(draft.source_model()).monospace()).truncate(),
+            )
+            .on_hover_text(draft.source_model());
+            ui.strong("→");
+            let dest = format!("{} · {}", target, draft.target);
+            ui.add_sized([w, 23.], Label::new(&dest).truncate())
+                .on_hover_text(dest);
+        });
+    } else {
+        ui.add(
+            Label::new(format!(
+                "{} → {} · {}",
+                draft.source_model(),
+                target,
+                draft.target
+            ))
+            .wrap(),
+        );
+        hint(ui, kind);
+    }
+    if changed {
+        store_rule(app, rules, providers, draft);
+    }
+}
+
 fn inline_row(
     ui: &mut Ui,
     app: &mut Studio,
@@ -555,7 +684,7 @@ fn inline_row(
             let targets = providers
                 .iter()
                 .filter(|p| compatible(&draft.client, p) && !catalog.names(s(p, "id")).is_empty())
-                .map(|p| (s(p, "id").to_owned(), s(p, "name").to_owned()))
+                .map(|p| (s(p, "id").to_owned(), route_name(p)))
                 .collect::<Vec<_>>();
             if select(
                 ui,
@@ -588,42 +717,11 @@ fn inline_row(
             );
         });
         cell(ui, widths[7], |ui| {
-            if button(ui, "编辑")
-                .on_hover_text(if draft.note.is_empty() {
-                    "编辑规则或添加备注"
-                } else {
-                    &draft.note
-                })
-                .clicked()
-            {
-                app.routes.editing = Some(Draft::edit(rule));
-            }
-            if danger(ui, "删除").clicked() {
-                let mut next = rules.to_vec();
-                next.remove(index);
-                app.confirm(
-                    "删除路由？",
-                    &format!(
-                        "{} → {name} · {}",
-                        s(rule, "sourceModel"),
-                        s(rule, "targetModel")
-                    ),
-                    SAVE,
-                    "PUT",
-                    "/api/routes",
-                    json!({"rules":next}),
-                    "路由已删除",
-                    &[ROUTES, "overview"],
-                );
-            }
+            rule_actions(ui, app, rules, index, &draft, name)
         });
     });
     if changed {
-        if let Err(reason) = draft.validate(rules, providers) {
-            app.warn(reason);
-        } else {
-            save_rules(app, draft.updated(rules));
-        }
+        store_rule(app, rules, providers, draft);
     }
 }
 
@@ -679,6 +777,129 @@ fn page_bar(ui: &mut Ui, page: &mut usize, total: usize) {
     });
 }
 
+struct FillReview {
+    plan: crate::api::FillPlan,
+    choices: Vec<String>,
+    conflicts: Vec<usize>,
+    providers: Arc<Value>,
+    sync: bool,
+    page: usize,
+}
+
+impl FillReview {
+    fn new(providers: Arc<Value>, rules: &[Value], sync: bool) -> crate::Result<Self> {
+        let rows = arr(&providers);
+        let plan = crate::api::fill_plan(rows, rules, "all")?;
+        let choices = plan
+            .items
+            .iter()
+            .map(|row| s(&rows[row.targets[0]], "id").to_owned())
+            .collect();
+        let conflicts = plan
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.targets.len() > 1)
+            .map(|(i, _)| i)
+            .collect();
+        Ok(Self {
+            plan,
+            providers,
+            choices,
+            conflicts,
+            sync,
+            page: 0,
+        })
+    }
+    fn apply(&self, app: &mut Studio) {
+        let params = json!({"sourceClient":"all","syncCodexCatalog":self.sync,"version":self.plan.version,"choices":self.choices});
+        app.action(
+            POPULATE,
+            "POST",
+            "/api/desktop/routes/apply",
+            params,
+            "",
+            &[ROUTES, "overview", extensions::BACKUPS],
+        );
+    }
+    fn provider_names(rows: &[Value], targets: &[usize]) -> Vec<(String, String)> {
+        let mut options = targets
+            .iter()
+            .map(|&i| {
+                let row = &rows[i];
+                let group = row["phuketGroupId"]
+                    .as_u64()
+                    .map(|n| format!("分组 #{n}"))
+                    .unwrap_or_else(|| {
+                        let key = s(row, "id");
+                        format!("线路 {}", key.chars().take(6).collect::<String>())
+                    });
+                let label = format!(
+                    "{} · {} · 优先级 {}",
+                    provider_label(row),
+                    group,
+                    row["priority"].as_i64().unwrap_or(100)
+                );
+                (s(row, "id").to_owned(), label)
+            })
+            .collect::<Vec<_>>();
+        options.push((String::new(), "跳过此模型".to_owned()));
+        options
+    }
+    fn modal(&mut self, app: &mut Studio, ui: &mut Ui, ready: bool) -> bool {
+        let ctx = ui.ctx().clone();
+        let mut close = false;
+        let rows = arr(&self.providers);
+        let mut submit = false;
+        let modal=egui::Modal::new(Id::new("路由.填充前确认")).show(&ctx,|ui|{
+            ui.set_width((ctx.content_rect().width()-74.).clamp(270.,612.));
+            section(ui,"确认同名模型的目标线路");
+            hint(ui,&format!("{} 个同名模型可改选或跳过。优先选对应客户端当前线路，其次是其他当前线路，再按优先级和创建顺序。",self.conflicts.len()));
+            ui.separator();
+            ScrollArea::vertical().id_salt(("填充候选",self.page))
+                .max_height((ctx.content_rect().height()-283.).max(88.)).min_scrolled_height(60.)
+                .auto_shrink([false,true]).show(ui,|ui|{
+                let start=self.page*PER_PAGE;
+                for &i in self.conflicts.iter().skip(start).take(PER_PAGE){
+                    let rule=&self.plan.items[i];
+                    ui.push_id(i,|ui|{
+                        ui.horizontal_wrapped(|ui|{
+                            chip(ui,app_name(rule.client),palette(ui).muted);
+                            ui.strong(&rule.model);
+                            hint(ui,&format!("{} 条候选",rule.targets.len()));
+                        });
+                        let options=Self::provider_names(rows,&rule.targets);
+                        let w=ui.available_width().max(80.);
+                        select_width(ui,"选择线路",&mut self.choices[i],&options,"跳过此模型",w);
+                        let source=&rows[rule.targets[0]];
+                        let why=match crate::api::route_preference(source) {
+                            0=>"目标客户端的当前线路",
+                            1=>"兼容客户端的当前线路",
+                            _=>"按优先级和创建顺序",
+                        };
+                        hint(ui,&format!("推荐：{}（{}）",short(s(source,"name"),30),why));
+                        ui.separator();
+                    });
+                }
+            });
+            page_bar(ui,&mut self.page,self.conflicts.len());
+            let total = self.choices.iter().filter(|s| !s.is_empty()).count();
+            hint(ui,&format!("共新增 {total} 条路由{}。已保存或已停用的规则不变。",if self.sync{"，并同步 Codex 目录"}else{""}));
+            ui.horizontal_wrapped(|ui|{
+                if button(ui,"取消").clicked(){close=true;}
+                if ui.add_enabled_ui(ready && total>0,|ui|primary(ui,"确认填充")).inner.clicked(){
+                    submit=true;
+                    close=true;
+                }
+            });
+        });
+        if submit {
+            self.apply(app);
+        }
+        close || modal.should_close()
+    }
+}
+
 fn route_results(app: &mut Studio) {
     if let Some(Ok(_)) = app.take_result(SAVE)
         && let Some(draft) = app.routes.editing.take()
@@ -695,7 +916,11 @@ fn route_results(app: &mut Studio) {
                 app.routes.search.clear();
                 app.notice(format!("新增 {} 条路由", display(&v["addedCount"])));
             }
-            Err(_) => app.invalidate(ROUTES),
+            Err(_) => {
+                app.invalidate(ROUTES);
+                app.invalidate("providers");
+                app.invalidate("status");
+            }
         }
     }
 }
@@ -750,7 +975,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         });
         hint(
             ui,
-            "Claude 与 Codex 支持跨协议转换；DeepSeek Harness 也支持 Gemini 原生路由。",
+            "同名模型优先填入目标客户端的当前线路。已有规则绑定具体供应商，切换线路不会改写。",
         );
         ui.add_space(6.);
         ui.separator();
@@ -769,7 +994,20 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
                     app.routes.page = 0;
                 }
             }
-            if filter(ui, &mut app.routes.search, "搜索模型、供应商或备注").changed() {
+            // 换行布局中的 available_width 是整行宽度，不是筛选标签右侧还剩的宽度。
+            if ui.available_size_before_wrap().x < 280. {
+                ui.end_row();
+            }
+            let width = (ui.available_size_before_wrap().x - 104.).clamp(95., 250.);
+            if ui
+                .add(
+                    TextEdit::singleline(&mut app.routes.search)
+                        .hint_text("搜索模型、供应商或备注")
+                        .margin(Margin::symmetric(9, 6))
+                        .desired_width(width),
+                )
+                .changed()
+            {
                 app.routes.page = 0;
             }
             ui.add_enabled_ui(!busy, |ui| {
@@ -783,13 +1021,15 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui|{
             ui.add_enabled_ui(ready&&!providers.is_empty()&&status.is_object(),|ui|{
                 if primary(ui,"一键填充全部跨协议路由")
-                    .on_hover_text("自动填充 Claude 和 Codex 路由；DeepSeek Harness 路由请单独添加").clicked(){
-                    let params=json!({"sourceClient":"all","syncCodexCatalog":takeover});
-                    if takeover{
-                        app.confirm("填充路由并同步 Codex 目录","补齐 Claude 和 Codex 的跨协议映射，保留已有规则，并同步已接管的 Codex 模型目录。",
-                            POPULATE,"POST","/api/routes/auto-populate",params,"",&[ROUTES,"overview"]);
-                    }else{
-                        app.action(POPULATE,"POST","/api/routes/auto-populate",params,"",&[ROUTES]);
+                    .on_hover_text("自动补齐 Claude 和 Codex 路由，保留已有规则（包括已停用项）。DeepSeek Harness 支持手动添加 Gemini 原生路由。").clicked(){
+                    match FillReview::new(providers_data.clone(),rules,takeover) {
+                        Err(e)=>app.warn(e.message),
+                        Ok(view) if !view.conflicts.is_empty()=>app.routes.fill=Some(view),
+                        Ok(view) if takeover=>{
+                            app.confirm("填充路由并同步 Codex 目录","补齐 Claude 和 Codex 的跨协议映射，并同步已接管的 Codex 模型目录。保留已有规则。",
+                                POPULATE,"POST","/api/desktop/routes/apply",json!({"sourceClient":"all","syncCodexCatalog":true,"version":view.plan.version,"choices":view.choices}),"",&[ROUTES,"overview",extensions::BACKUPS]);
+                        }
+                        Ok(view)=>view.apply(app)
                     }
                 }
             });
@@ -887,43 +1127,68 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
             let total = widths.iter().sum::<f32>() + 7. * gap;
             let pages = filtered.len().div_ceil(PER_PAGE);
             app.routes.page = app.routes.page.min(pages.saturating_sub(1));
-            ScrollArea::horizontal()
-                .id_salt("路由.规则表")
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.set_min_width(total);
-                    ui.spacing_mut().item_spacing.x = gap;
-                    header_row(
-                        ui,
-                        &widths,
-                        &[
-                            "启用",
-                            "来源客户端",
-                            "请求模型",
-                            "",
-                            "目标供应商",
-                            "目标模型",
-                            "协议",
-                            "操作",
-                        ],
-                    );
-                    for &index in filtered
-                        .iter()
-                        .skip(app.routes.page * PER_PAGE)
-                        .take(PER_PAGE)
-                    {
+            if total > ui.available_width() + 0.5 {
+                ui.spacing_mut().item_spacing.y = 5.;
+                for (n, &index) in filtered
+                    .iter()
+                    .skip(app.routes.page * PER_PAGE)
+                    .take(PER_PAGE)
+                    .enumerate()
+                {
+                    if n > 0 {
                         ui.separator();
-                        ui.push_id(("路由", s(&rules[index], "id"), index), |ui| {
-                            ui.add_enabled_ui(ready && !app.busy(SAVE), |ui| {
-                                inline_row(ui, app, rules, index, providers, &catalog, &widths);
-                            });
-                        });
                     }
-                });
+                    ui.push_id(("路由", s(&rules[index], "id"), index), |ui| {
+                        ui.add_enabled_ui(ready && !app.busy(SAVE), |ui| {
+                            compact_route(ui, app, rules, index, providers)
+                        });
+                    });
+                }
+            } else {
+                ScrollArea::horizontal()
+                    .id_salt("路由.规则表")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_min_width(total);
+                        ui.spacing_mut().item_spacing.x = gap;
+                        header_row(
+                            ui,
+                            &widths,
+                            &[
+                                "启用",
+                                "来源客户端",
+                                "请求模型",
+                                "",
+                                "目标供应商",
+                                "目标模型",
+                                "协议",
+                                "操作",
+                            ],
+                        );
+                        for &index in filtered
+                            .iter()
+                            .skip(app.routes.page * PER_PAGE)
+                            .take(PER_PAGE)
+                        {
+                            ui.separator();
+                            ui.push_id(("路由", s(&rules[index], "id"), index), |ui| {
+                                ui.add_enabled_ui(ready && !app.busy(SAVE), |ui| {
+                                    inline_row(ui, app, rules, index, providers, &catalog, &widths);
+                                });
+                            });
+                        }
+                    });
+            }
             page_bar(ui, &mut app.routes.page, filtered.len());
         });
     }
-    rule_modal(app, ui, rules, providers, &catalog, ready);
+    if let Some(mut review) = app.routes.fill.take() {
+        if !review.modal(app, ui, ready) {
+            app.routes.fill = Some(review);
+        }
+    } else {
+        rule_modal(app, ui, rules, providers, &catalog, ready);
+    }
 }
 
 #[derive(Default, Copy, Clone, PartialEq)]
@@ -1409,6 +1674,34 @@ pub(super) fn cache(app: &mut Studio, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn route_editor_and_automatic_targeting_choose_the_same_current_provider() {
+        let providers = vec![
+            json!({"id":"old","appType":"codex","protocol":RESPONSES,"model":"gpt-same"}),
+            json!({"id":"virtual","appType":"gpt-native","protocol":RESPONSES,"model":"gpt-same","isCurrent":true}),
+            json!({"id":"selected","appType":"codex","protocol":RESPONSES,"model":"gpt-same","isCurrent":true}),
+            json!({"id":"other","appType":"deepseek-harness","protocol":ANTHROPIC,"model":"claude-same","isCurrent":true}),
+            json!({"id":"chosen","appType":"claude","protocol":ANTHROPIC,"model":"claude-same","isCurrent":true}),
+        ];
+        let models = Catalog::new(&providers, &[], &[]);
+        assert_eq!(
+            Draft::create("claude", &providers, &models).provider,
+            "selected"
+        );
+        assert_eq!(
+            Draft::create("codex", &providers, &models).provider,
+            "chosen"
+        );
+        assert_eq!(
+            Draft::create("claude", &providers[..2], &models).provider,
+            "virtual"
+        );
+        assert_eq!(
+            Draft::create("claude", &providers[..1], &models).provider,
+            "old"
+        );
+    }
+
     #[test]
     fn preserves_rule_identity_and_checks_compatibility() {
         let providers = vec![

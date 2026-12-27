@@ -131,6 +131,19 @@ impl Progress {
     }
 }
 
+pub(crate) async fn reviewed_rescue(core: &Core, params: &Value) -> Result<Value> {
+    let review = params["review"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| Error::bad("缺少有效的恢复预览。"))?;
+    rescue::run(
+        core,
+        &json!({"action":"restore_latest_backup","backupId":params["backupId"]}),
+        Some(review),
+    )
+    .await
+}
+
 pub async fn handle(core: &Core, method: &str, path: &str, params: Value) -> Result<Value> {
     match (method, path) {
         ("GET", "/api/assistant/status") => {
@@ -140,7 +153,7 @@ pub async fn handle(core: &Core, method: &str, path: &str, params: Value) -> Res
         ("PUT", "/api/assistant/config") => config::update(core, &params).await,
         ("POST", "/api/assistant/chat") => flow::chat(core, params).await,
         ("POST", "/api/assistant/decision") => flow::decide(core, &params).await,
-        ("POST", "/api/assistant/rescue") => rescue::run(core, &params).await,
+        ("POST", "/api/assistant/rescue") => rescue::run(core, &params, None).await,
         _ => Err(Error::missing("没有此助手操作。")),
     }
 }

@@ -551,7 +551,9 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
         let p = palette(ui);
         chip(
             ui,
-            if offline {
+            if app.launch.demo {
+                "示例目录"
+            } else if offline {
                 "离线目录"
             } else if data["authenticated"] == true {
                 "账户目录"

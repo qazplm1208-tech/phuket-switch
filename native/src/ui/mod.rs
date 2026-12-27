@@ -414,11 +414,15 @@ impl Studio {
                 self.lab.clear_sensitive();
             }
             if self.page == Page::Proxy {
+                self.routes.close_review();
                 self.proxy.clear_sensitive();
             }
             if !self.launch.demo && page == Page::Providers {
                 self.invalidate("overview");
                 self.invalidate("providers");
+            }
+            if !self.launch.demo && page == Page::Assistant {
+                self.invalidate(assistant::BACKUPS);
             }
             if !self.launch.demo && page == Page::Proxy {
                 self.invalidate("status");
@@ -519,6 +523,25 @@ impl Studio {
         if self.busy(&job.key) {
             return;
         }
+        // 演示数据是只读视图，刷新时不能被空白临时库覆盖。
+        if self.launch.demo
+            && job.method == "GET"
+            && matches!(
+                job.key.as_str(),
+                "providers"
+                    | "overview"
+                    | "logs"
+                    | "fast"
+                    | "status"
+                    | "auth"
+                    | "accounts"
+                    | "keys"
+                    | "groups"
+            )
+        {
+            self.demo();
+            return;
+        }
         self.data_epoch += 1;
         job.generation = self.data_epoch;
         let cache = self.cache.entry(job.key.clone()).or_default();
@@ -530,6 +553,19 @@ impl Studio {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         let demo = self.launch.demo;
+        let sample = if demo && job.method == "GET" {
+            job.path
+                .strip_prefix("/api/providers/")
+                .and_then(|tail| tail.strip_suffix("/preview-diff"))
+                .and_then(|id| {
+                    arr(&self.data("providers"))
+                        .iter()
+                        .find(|v| v["id"] == id)
+                        .cloned()
+                })
+        } else {
+            None
+        };
         // 任务完成由消息唤醒静止窗口；视图不会阻塞等待网络或向自身 HTTP 端口轮询。
         tokio::spawn(async move {
             let Query {
@@ -542,6 +578,13 @@ impl Studio {
                 generation,
             } = job;
             let task = async {
+                if let Some(mut sample) = sample {
+                    // 只构造预览，不把示例供应商或占位凭据存入临时库。
+                    sample["apiKey"] = json!("demo-preview-placeholder");
+                    let mut diff = crate::configs::preview(&core, &sample)?;
+                    diff["warnings"] = json!(["以下内容来自演示供应商，不会写入任何客户端。"]);
+                    return Ok(diff);
+                }
                 if demo
                     && (method != "GET"
                         || path.starts_with("/api/phuket/")
@@ -613,6 +656,35 @@ impl Studio {
                         if key != "auth" {
                             self.invalidate("auth");
                             self.invalidate("overview");
+                        }
+                    }
+                    let restored = path == "/api/desktop/backups/restore"
+                        || path.starts_with("/api/backups/") && path.ends_with("/restore")
+                        || (self.data(&key)["action"] == "restore_latest_backup"
+                            && self.data(&key)["ok"] == true);
+                    let updated = self.data(&key);
+                    if restored
+                        || updated["backupId"].is_string()
+                        || updated["system"]["backupId"].is_string()
+                        || refresh.iter().any(|name| name == extensions::BACKUPS)
+                    {
+                        self.invalidate(extensions::BACKUPS);
+                        self.invalidate(assistant::BACKUPS);
+                    }
+                    if restored {
+                        self.invalidate(extensions::PROMPTS);
+                        self.providers.reset_context();
+                        self.proxy.reset_speed();
+                        for name in [
+                            "providers",
+                            "overview",
+                            "settings",
+                            "accounts",
+                            "fast",
+                            "status",
+                            "路由.列表",
+                        ] {
+                            self.invalidate(name);
                         }
                     }
                     for name in refresh {
@@ -726,16 +798,33 @@ impl Studio {
             {"id":"demo3","name":"Claude · 工作区","model":"claude-sonnet-5-5","protocol":"anthropic-messages","appType":"claude","isCurrent":true,"baseUrl":"https://ai.pukitcore.com"},
             {"id":"demo4","name":"Gemini","model":"gemini-pro","protocol":"gemini-native","appType":"gemini","isCurrent":true,"baseUrl":"https://ai.pukitcore.com"}
         ]);
+        let current: Vec<_> = arr(&p)
+            .iter()
+            .filter(|row| row["isCurrent"] == true)
+            .cloned()
+            .collect();
         self.put("providers", p);
-        self.put("overview",json!({"liveCliStates":APPS.map(|client|json!({"appType":client,"detected":false,"warnings":[]})),"providerCounts":{"claude":1,"codex":2,"gemini":1},"currentProviders":[]}));
+        self.put("overview",json!({"liveCliStates":APPS.map(|client|json!({"appType":client,"detected":false,"warnings":[]})),"providerCounts":{"claude":1,"codex":2,"gemini":1},"currentProviders":current}));
         self.put("auth", json!({"authenticated":false}));
-        self.put("groups",json!({"groups":[{"id":155,"name":"Only Astra","status":"active","platform":"openai","protocol":"openai-responses","supportedAppTypes":["codex","gpt-native"],"adapterCategory":"gpt","models":[{"name":"gpt-6.3-astra"}],"rate_multiplier":0.08},{"id":49,"name":"Pro 500","status":"active","platform":"openai","protocol":"openai-responses","adapterCategory":"gpt","supportedAppTypes":["codex","gpt-native"],"models":[{"name":"gpt-6.2-sol"}],"rate_multiplier":0.18}]}));
+        // 演示目录与实际分组走同一套分类，避免生图设置可选、广场却为空。
+        let examples = [
+            (155,"Only Astra","openai","gpt-6.3-astra",0.08),
+            (49,"Pro 500","openai","gpt-6.2-sol",0.18),
+            (32,"生图-image","openai","gpt-image-2",1.0),
+            (107,"Claude · 示例","anthropic","claude-sonnet-5-5",1.1),
+            (132,"Gemini · 示例","gemini","gemini-pro",0.6),
+            (127,"DeepSeek · 示例","deepseek","deepseek-v4.1-flash",0.6),
+            (1001,"Grok · 示例","xai","grok-example",1.0),
+        ].map(|(id,name,platform,model,rate)|crate::cloud::example_group(json!({
+            "id":id,"name":name,"status":"active","platform":platform,"models":[{"name":model}],"rate_multiplier":rate
+        })));
+        self.put("groups", json!({"groups":examples}));
         self.put(
             "accounts",
-            json!({"accounts":[{"id":"48ef9c000000000000000000","label":"demo@example.invalid","current":true,"plan":"promax",
+            json!({"accounts":[{"id":"48ef9c000000000000000000","label":"demo@example.invalid","current":false,"plan":"promax",
                 "quota":{"checkedAt":chrono::Local::now().timestamp_millis(),"credits":"0",
                 "buckets":[{"name":"Codex","windows":[{"minutes":10080,"usedPercent":22,"resetsAt":chrono::Local::now().timestamp_millis()+3*86400000}]}]}}],
-                "official":true,"signingIn":false}),
+                "official":false,"signingIn":false}),
         );
         let mut status = self.core.proxy_status().unwrap_or_default();
         status["running"] = false.into();
@@ -816,6 +905,7 @@ impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.frame_count += 1;
         self.drain();
+        extensions::handle_restore(self);
         self.tray_events();
         if self.wake.swap(false, std::sync::atomic::Ordering::AcqRel) {
             self.hidden = false;
@@ -920,7 +1010,12 @@ impl eframe::App for Studio {
                 self.last_poll = Instant::now();
                 self.reload("status", "/api/proxy/status");
                 if self.page == Page::Proxy && self.tab == 5 && self.proxy.auto_logs {
-                    self.request("logs", "GET", "/api/proxy/logs", json!({"limit":100}));
+                    self.request(
+                        "logs",
+                        "GET",
+                        "/api/proxy/logs",
+                        json!({"limit":crate::db::LOG_CAPACITY}),
+                    );
                 }
                 if self.page == Page::Providers || self.page == Page::Usage {
                     self.reload("overview", "/api/overview");

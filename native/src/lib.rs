@@ -92,7 +92,7 @@ impl Core {
             .pool_idle_timeout(Duration::from_secs(90))
             .connect_timeout(Duration::from_secs(20))
             .build()?;
-        Ok(Self {
+        let instance = Self {
             db,
             home,
             data,
@@ -109,7 +109,11 @@ impl Core {
             updates: Default::default(),
             changes: Default::default(),
             events: Default::default(),
-        })
+        };
+        if instance.db.recover_logs(&instance).is_err() {
+            instance.db.note_log_error();
+        }
+        Ok(instance)
     }
     pub fn isolated(root: &Path) -> Result<Self> {
         let root = std::path::absolute(root)?;
@@ -143,5 +147,8 @@ impl Core {
         let _ = proxy::stop(self).await;
         self.accounts.close().await;
         network::close(self).await;
+        if self.db.close_logs(self).await.is_err() {
+            eprintln!("未能暂存待写请求日志，请检查应用数据目录是否可写。");
+        }
     }
 }

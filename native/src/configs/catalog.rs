@@ -406,6 +406,7 @@ pub(super) fn build(
     selection: &Selection<'_>,
     include_routes: bool,
     track_routes: bool,
+    proposed: Option<&Value>,
 ) -> Result<()> {
     let file = Paths::new(core).catalog;
     let mut docs = Vec::new();
@@ -423,7 +424,10 @@ pub(super) fn build(
         }
         docs.push(doc);
     }
-    let routes = core.db.get("modelRoutes")?;
+    let routes = match proposed {
+        Some(v) => v.clone(),
+        None => core.db.get("modelRoutes")?,
+    };
     let previous = core.db.get("codexCatalogRouteSlugs")?;
     let routed = route_slugs(&routes);
     let routed_set: HashSet<_> = routed.iter().copied().collect();
@@ -558,6 +562,15 @@ pub(super) fn build(
 }
 
 pub fn catalog(core: &Core, sync: bool) -> Result<Value> {
+    catalog_with_routes(core, sync, None)
+}
+
+// 用待生效规则计算模型目录，文件与路由一次提交。目录校验未通过时不能先启用路由。
+pub(crate) fn catalog_with_routes(
+    core: &Core,
+    sync: bool,
+    proposed: Option<&Value>,
+) -> Result<Value> {
     let _lock = core.configs.0.lock();
     let proxy = core.db.get("proxyTakeover")?["codex"] == true;
     if sync && !proxy {
@@ -570,7 +583,10 @@ pub fn catalog(core: &Core, sync: bool) -> Result<Value> {
         let fast = fast_for(core, &p, &Value::Null)?;
         let all = core.db.snapshot()?;
         let selection = Selection::new(&all, &p, &fast, proxy, false)?;
-        build(core, &mut plan, &selection, sync, true)?;
+        build(core, &mut plan, &selection, sync, true, proposed)?;
+        if let Some(rules) = proposed {
+            plan.state.push(("modelRoutes", rules.clone()));
+        }
     } else if sync {
         return Err(Error::conflict("同步模型目录前请先选择 Codex 供应商。"));
     } else {
@@ -618,7 +634,7 @@ pub fn refresh_catalog(core: &Core, updated_ids: &[String]) -> Result<Value> {
         return Ok(no_change());
     }
     let routed = proxy && core.db.get("codexIncludeRoutedModels")? == true;
-    build(core, &mut plan, &selection, routed, false)?;
+    build(core, &mut plan, &selection, routed, false, None)?;
     plan.commit(
         core,
         "codex",

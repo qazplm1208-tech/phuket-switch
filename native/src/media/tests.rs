@@ -1346,3 +1346,21 @@ async fn disabling_logs_and_cancellation_preserve_no_data() {
     assert_eq!(old, body);
     assert_eq!(mock.hits.lock().len(), 1);
 }
+
+#[tokio::test]
+async fn files_real_cancellation_is_not_success_or_a_model_request() {
+    let (_dir, core) = isolated();
+    let mock = server(|_, _, _| vec![b'x'; 512 * 1024].into_response()).await;
+    activate(&core, provider(&mock.base));
+    let res = forward(&core, request("GET", "/v1/files/file_x/content", "", ""))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    // 拿到响应头就放弃读取，与交付最后一块不同。
+    drop(res);
+    let log = &core.db.logs(None, 1).unwrap()["items"][0];
+    assert_eq!(log["statusCode"], 499);
+    assert_eq!(log["outcome"], "cancelled");
+    assert_eq!(log["inference"], false);
+    assert_eq!(log["fileAction"], "content");
+}

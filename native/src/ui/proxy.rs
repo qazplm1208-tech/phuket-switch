@@ -35,6 +35,14 @@ impl Default for State {
     }
 }
 impl State {
+    pub(super) fn all_logs(&mut self) {
+        self.log_filter = 0;
+        self.log_page = 0;
+        self.search.clear();
+    }
+    pub(super) fn reset_speed(&mut self) {
+        self.fast = None;
+    }
     pub(super) fn clear_sensitive(&mut self) {
         self.bind_secret = String::new();
         self.bind_key.clear();
@@ -153,6 +161,9 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         }
     }
     if let Some(Ok(_)) = app.take_result("保存代理") {
+        if !app.busy("切换代理") {
+            app.invalidate("切换代理");
+        }
         app.proxy.draft = None;
         app.proxy.roots.clear();
     }
@@ -337,9 +348,14 @@ fn overview(app: &mut Studio, ui: &mut Ui) {
             })
         });
     });
-    if cancel {
-        app.proxy.roots.clear();
-    } else if draft != *saved {
+    if cancel || draft == *saved {
+        if !app.busy("保存代理") && app.error("保存代理").is_some() {
+            app.invalidate("保存代理");
+        }
+        if cancel {
+            app.proxy.roots.clear();
+        }
+    } else {
         if save {
             if draft["videoBridgeMode"] == "server" && saved["videoBridgeMode"] != "server" {
                 app.confirm(
@@ -743,7 +759,12 @@ fn fast(app: &mut Studio, ui: &mut Ui) {
             }
         }
         if cfg != *data {
-            ui.colored_label(p.warn, "有未保存的修改。请点击上方「保存并应用」。");
+            let action = if auto_sync {
+                "保存并同步"
+            } else {
+                "保存偏好"
+            };
+            ui.colored_label(p.warn, format!("有未保存的修改。请点击上方「{action}」。"));
         }
     });
     if cfg != *data {
@@ -787,7 +808,11 @@ pub(super) fn status(row: &Value) -> (&'static str, bool) {
             .is_some_and(|c| (200..300).contains(&c))
             && s(row, "error").is_empty() =>
         {
-            ("完成", true)
+            if row["fileAction"].is_string() || s(row, "model").starts_with("files:") {
+                ("代理已读完", true)
+            } else {
+                ("完成", true)
+            }
         }
         _ => ("失败", false),
     }
@@ -830,6 +855,18 @@ pub(super) fn log_item(ui: &mut Ui, row: &Value) {
             short(if actual.is_empty() { requested } else { actual }, 38)
         };
         ui.label(model);
+        if row["inference"] == false {
+            let kind = match s(row, "fileAction") {
+                "upload" => "文件上传",
+                "content" => "文件下载",
+                "delete" => "文件删除",
+                "list" => "文件列表",
+                "get" => "文件信息",
+                _ if s(row, "model").starts_with("files:") => "文件操作",
+                _ => "非推理",
+            };
+            chip(ui, kind, p.muted);
+        }
         chip(ui, &format!("{code} · {label}"), color);
         right(ui, |ui| {
             ui.strong(elapsed(&row["latencyMs"]));
@@ -852,15 +889,19 @@ pub(super) fn log_item(ui: &mut Ui, row: &Value) {
         ui.separator();
         hint(ui, &route);
         ui.separator();
-        hint(
-            ui,
-            &format!(
-                "客户端 {}  /  发出 {}  /  上游 {}",
-                tier(s(row, "clientServiceTier")),
-                tier(s(row, "serviceTier")),
-                tier(s(row, "actualServiceTier"))
-            ),
-        );
+        if row["inference"] == false {
+            hint(ui, "不计入模型成功率和用量");
+        } else {
+            hint(
+                ui,
+                &format!(
+                    "客户端 {}  /  发出 {}  /  上游 {}",
+                    tier(s(row, "clientServiceTier")),
+                    tier(s(row, "serviceTier")),
+                    tier(s(row, "actualServiceTier"))
+                ),
+            );
+        }
         if row["attempts"].is_number() {
             hint(ui, &format!("发送 {} 次", display(&row["attempts"])));
         }
@@ -872,18 +913,26 @@ pub(super) fn log_item(ui: &mut Ui, row: &Value) {
         ui.colored_label(p.bad, short(e, 195));
     }
     ui.collapsing("用量与转发详情", |ui| {
-        ui.label(format!(
-            "请求模型  {}　实际模型  {}",
-            display(&row["model"]),
-            display(&row["effectiveModel"])
-        ));
-        ui.label(format!(
-            "输入 {}　缓存读取 {}　输出 {}　总计 {} 词元",
-            display(&row["inputTokens"]),
-            display(&row["cachedTokens"]),
-            display(&row["outputTokens"]),
-            display(&row["totalTokens"])
-        ));
+        if row["fileAction"].is_string() || s(row, "model").starts_with("files:") {
+            hint(
+                ui,
+                "文件状态和耗时统计到代理读取上游结束。无法确认客户端是否收齐或已保存文件。",
+            );
+        }
+        if row["inference"] != false {
+            ui.label(format!(
+                "请求模型  {}　实际模型  {}",
+                display(&row["model"]),
+                display(&row["effectiveModel"])
+            ));
+            ui.label(format!(
+                "输入 {}　缓存读取 {}　输出 {}　总计 {} 词元",
+                display(&row["inputTokens"]),
+                display(&row["cachedTokens"]),
+                display(&row["outputTokens"]),
+                display(&row["totalTokens"])
+            ));
+        }
         if !s(row, "conversationTag").is_empty() {
             hint(
                 ui,
@@ -928,12 +977,64 @@ pub(super) fn log_item(ui: &mut Ui, row: &Value) {
         }
     });
 }
+fn log_matches(v: &Value, filter: usize, q: &str) -> bool {
+    let (state, ok) = status(v);
+    let active = match filter {
+        1 => ok,
+        2 => !ok && !matches!(state, "已取消" | "旧版未发送"),
+        3 => state == "已取消",
+        4 => v["cachedTokens"].as_u64().unwrap_or(0) > 0,
+        5 => v["fileAction"].is_string() || s(v, "model").starts_with("files:"),
+        _ => true,
+    };
+    active
+        && (q.is_empty()
+            || [
+                "model",
+                "effectiveModel",
+                "phuketGroupName",
+                "providerName",
+                "appType",
+                "statusCode",
+                "conversationTag",
+            ]
+            .iter()
+            .any(|k| display(&v[*k]).to_lowercase().contains(q)))
+}
+
+pub(super) fn log_save_status(ui: &mut Ui, data: &Value) {
+    if data["pendingRecoveryError"] == true {
+        ui.colored_label(
+            palette(ui).warn,
+            "上次退出的暂存日志未能完整恢复，已保留原文件。请检查数据目录和写入权限。",
+        );
+    }
+    if let Some(count) = data["pendingLogWrites"].as_u64() {
+        hint(
+            ui,
+            &format!("数据库暂时忙，{count} 条记录仍可查询，解锁后自动保存。"),
+        );
+    }
+    if let Some(n) = data["logWriteFailures"].as_u64().filter(|n| *n > 0) {
+        ui.colored_label(
+            palette(ui).warn,
+            format!("本次运行有 {n} 条日志未能保存。请检查数据目录是否可写或正被其他程序占用。"),
+        );
+    }
+}
 fn logs(app: &mut Studio, ui: &mut Ui) {
-    app.load_with("logs", "/api/proxy/logs", json!({"limit":100}));
+    app.load_with(
+        "logs",
+        "/api/proxy/logs",
+        json!({"limit":crate::db::LOG_CAPACITY}),
+    );
     let data = app.data("logs");
     let items = arr(&data["items"]);
+    log_save_status(ui, &data);
     ui.horizontal_wrapped(|ui| {
-        filter(ui, &mut app.proxy.search, "搜索模型、分组或状态码");
+        if filter(ui, &mut app.proxy.search, "搜索模型、分组或状态码").changed() {
+            app.proxy.log_page = 0;
+        }
         toggle(ui, &mut app.proxy.auto_logs, "自动刷新");
         right(ui, |ui| {
             if danger(ui, "清空").clicked() {
@@ -948,7 +1049,10 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
                     &["logs", "billing", "logs-health"],
                 );
             }
-            if button(ui, "复制脱敏报告").clicked() {
+            if button(ui, "复制脱敏报告")
+                .on_hover_text("导出最近 100 条请求摘要及网络诊断，不含正文和密钥。")
+                .clicked()
+            {
                 app.copy_report()
             }
             if icon_button(ui, Icon::Refresh, "立即刷新").clicked() {
@@ -957,7 +1061,7 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
         });
     });
     ui.horizontal_wrapped(|ui| {
-        for (i, t) in ["全部", "完成", "失败或断流", "取消", "命中缓存"]
+        for (i, t) in ["全部", "完成", "失败或断流", "取消", "命中缓存", "文件"]
             .iter()
             .enumerate()
         {
@@ -972,32 +1076,25 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
     let q = app.proxy.search.trim().to_lowercase();
     let rows = items
         .iter()
-        .filter(|v| {
-            let (state, ok) = status(v);
-            let active = match app.proxy.log_filter {
-                1 => ok,
-                2 => !ok && state != "已取消",
-                3 => state == "已取消",
-                4 => v["cachedTokens"].as_u64().unwrap_or(0) > 0,
-                _ => true,
-            };
-            active
-                && (q.is_empty()
-                    || [
-                        "model",
-                        "effectiveModel",
-                        "phuketGroupName",
-                        "providerName",
-                        "appType",
-                        "statusCode",
-                        "conversationTag",
-                    ]
-                    .iter()
-                    .any(|k| display(&v[*k]).to_lowercase().contains(&q)))
-        })
+        .filter(|v| log_matches(v, app.proxy.log_filter, &q))
         .collect::<Vec<_>>();
-    if rows.is_empty() {
+    if !data.is_null() {
+        hint(
+            ui,
+            &format!(
+                "本地保留最近 {} 条（上限 {} 条），在全部保留记录中筛选。",
+                items.len(),
+                crate::db::LOG_CAPACITY
+            ),
+        );
+    }
+    if app.error("logs").is_some() || (app.busy("logs") && data.is_null()) {
         app.feedback(ui, "logs");
+        if items.is_empty() {
+            return;
+        }
+    }
+    if rows.is_empty() {
         empty(
             ui,
             "没有符合条件的请求",

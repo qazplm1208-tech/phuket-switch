@@ -169,7 +169,7 @@ async fn diagnose(core: &Core, items: &mut Vec<Value>, p: &mut Progress) -> Resu
             &format!(
                 "最近一次备份：{} · {}（{}）",
                 s(latest, "appType"),
-                s(latest, "reason"),
+                crate::configs::backup_reason(s(latest, "reason")),
                 s(latest, "createdAt")
             ),
             None,
@@ -186,7 +186,7 @@ async fn diagnose(core: &Core, items: &mut Vec<Value>, p: &mut Progress) -> Resu
     })
 }
 
-pub(super) async fn run(core: &Core, params: &Value) -> Result<Value> {
+pub(super) async fn run(core: &Core, params: &Value, review: Option<&str>) -> Result<Value> {
     only(params, &["action", "appType", "backupId"])?;
     let action = s(params, "action");
     if !ACTIONS.contains(&action)
@@ -335,6 +335,7 @@ pub(super) async fn run(core: &Core, params: &Value) -> Result<Value> {
                 core,
                 params["backupId"].as_str(),
                 params["appType"].as_str(),
+                review,
                 &mut p,
             )
             .await?;
@@ -342,13 +343,13 @@ pub(super) async fn run(core: &Core, params: &Value) -> Result<Value> {
                 let msg = format!(
                     "已恢复 {} 备份（{}），共还原 {count} 个配置文件。",
                     s(&item, "appType"),
-                    s(&item, "reason")
+                    crate::configs::backup_reason(s(&item, "reason"))
                 );
                 findings.push(finding(
                     "backup-restored",
                     "ok",
                     "配置备份已恢复",
-                    &msg,
+                    &format!("备份编号：{}", s(&item, "id")),
                     None,
                 ));
                 msg

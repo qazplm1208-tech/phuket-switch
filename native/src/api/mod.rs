@@ -10,6 +10,9 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+#[cfg(feature = "desktop")]
+pub(crate) use routes::FillPlan;
+pub(crate) use routes::fill_plan;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -194,6 +197,18 @@ pub fn model_slug(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._:/@-".contains(&b))
 }
+// 同名跨协议模型先选目标客户端当前线路，再选其他客户端的当前线路。
+// 同一档按供应商列表既有的优先级、创建顺序决定；绝不改写已保存的路由。
+pub(crate) fn route_preference(p: &Value) -> u8 {
+    if p["isCurrent"] != true {
+        return 2;
+    }
+    match (field(p, "appType"), field(p, "protocol")) {
+        ("codex", "openai-responses") | ("claude", "anthropic-messages") => 0,
+        _ => 1,
+    }
+}
+
 pub fn model_names(p: &Value) -> Vec<String> {
     let mut set = HashSet::new();
     std::iter::once(&p["model"])
@@ -220,6 +235,39 @@ pub async fn handle(core: &Core, method: &str, path: &str, mut params: Value) ->
     }
     if path.starts_with("/api/desktop/updates/") {
         return crate::updates::handle(core, method, path, params).await;
+    }
+    if path == "/api/desktop/routes/apply" && method == "POST" {
+        return routes::handle(core, method, path, params).await;
+    }
+    if method == "POST"
+        && matches!(
+            path,
+            "/api/desktop/backups/restore" | "/api/desktop/backups/rescue"
+        )
+    {
+        only(&params, &["backupId", "review"])?;
+        if path.ends_with("/rescue") {
+            return crate::assistant::reviewed_rescue(core, &params).await;
+        }
+        return configs::handle(core, method, path, params).await;
+    }
+    if path == "/api/desktop/backups/preview" && method == "GET" {
+        let core = core.clone();
+        return tokio::task::spawn_blocking(move || {
+            let id = field(&params, "id");
+            let app = crate::canonical(field(&params, "appType"));
+            let backup = core
+                .db
+                .backups((!id.is_empty()).then_some(id))?
+                .into_iter()
+                .find(|row| app.is_empty() || crate::canonical(field(row, "appType")) == app)
+                .ok_or_else(|| Error::missing("没有可恢复的配置备份，请刷新备份列表。"))?;
+            let mut info = configs::restore_preview(&core, field(&backup, "id"))?;
+            info["createdAt"] = backup["createdAt"].clone();
+            info["reason"] = backup["reason"].clone();
+            Ok(info)
+        })
+        .await?;
     }
     if path == "/api/desktop/report" && method == "GET" {
         return Ok(Value::String(crate::diagnostics::report(core)?));
@@ -286,13 +334,18 @@ pub async fn handle(core: &Core, method: &str, path: &str, mut params: Value) ->
                     Some(v) => v
                         .as_u64()
                         .or_else(|| v.as_str()?.parse().ok())
-                        .filter(|v| (1..=1000).contains(v))
-                        .ok_or_else(|| Error::bad("日志条数应在 1 到 1000 之间。"))?,
+                        .filter(|v| (1..=crate::db::LOG_CAPACITY as u64).contains(v))
+                        .ok_or_else(|| {
+                            Error::bad(format!(
+                                "日志条数应在 1 到 {} 之间。",
+                                crate::db::LOG_CAPACITY
+                            ))
+                        })?,
                 };
                 core.db.logs(params["cursor"].as_str(), limit as usize)
             }
             ("DELETE", "/api/proxy/logs") => {
-                core.db.clear_logs()?;
+                core.db.clear_history(core)?;
                 proxy::clear_cache_monitor(core);
                 Ok(Value::Null)
             }

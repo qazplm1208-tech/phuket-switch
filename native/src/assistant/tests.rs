@@ -862,6 +862,13 @@ async fn offline_rescue_all_actions_do_not_send_inference_or_change_other_settin
     core.db.add_backup(&json!({"id":"test-backup","createdAt":now(),"appType":"codex","reason":"模拟备份","files":["模拟敏感路径"]})).unwrap();
     let restored = run("restore_latest_backup").await.unwrap();
     assert_eq!(restored["changed"], true);
+    assert!(
+        restored["findings"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("test-backup")
+    );
+    assert_ne!(restored["summary"], restored["findings"][0]["detail"]);
     assert!(!restored.to_string().contains("模拟敏感路径"));
     assert!(mock.hits.lock().is_empty());
 }
@@ -918,7 +925,7 @@ async fn all_tool_paths_use_redacted_results_and_readonly_probes_do_not_write() 
         ("test_provider_connection", json!({"providerId":cur["id"]})),
         ("run_network_diagnosis", json!({})),
     ] {
-        let (result, note) = tools::execute(&core, tool, &args, &mut progress)
+        let (result, note) = tools::execute(&core, tool, &args, None, &mut progress)
             .await
             .unwrap();
         assert!(!note.is_empty());
@@ -974,7 +981,7 @@ async fn all_tool_paths_use_redacted_results_and_readonly_probes_do_not_write() 
     ];
     for (tool, args) in changed {
         let before = progress.mutations;
-        let (result, note) = tools::execute(&core, tool, &args, &mut progress)
+        let (result, note) = tools::execute(&core, tool, &args, None, &mut progress)
             .await
             .unwrap();
         assert!(progress.mutations > before, "{tool}: {note}");
@@ -1259,4 +1266,93 @@ async fn http_management_router_checks_origin_and_one_shot_decision_body() {
     .await;
     assert_eq!(rescue["changed"], false);
     assert_eq!(mock.hits.lock().len(), 2);
+}
+
+#[tokio::test]
+async fn restore_approval_is_bound_to_the_reviewed_backup_even_if_a_newer_one_arrives() {
+    let (_dir, core) = isolated();
+    let mock=server(|_,i|{
+        if i==0 {
+            Json(json!({"output":[responses_call("restore_config_backup",json!({"latestForApp":"codex"}))]})).into_response()
+        }else{
+            Json(json!({"output_text":"恢复完成"})).into_response()
+        }
+    }).await;
+    custom(&core, &mock, "openai-responses", "demo").await;
+    let f = core.home.join(".codex/AGENTS.md");
+    let write = |t: &str| {
+        crate::configs::commit_files(
+            &core,
+            "codex",
+            "测试快照",
+            vec![(f.clone(), Some(t.as_bytes().to_vec()))],
+        )
+        .unwrap()
+    };
+    write("保留版本");
+    let revision = write("原版");
+    let proposed = handle(&core, "POST", CHAT, chat_input()).await.unwrap();
+    assert!(
+        s(&proposed["approval"], "preview").contains("不切换工作台线路"),
+        "{proposed}"
+    );
+    assert!(s(&proposed["approval"], "preview").contains(s(&revision, "backupId")));
+    write("确认之前的另一份修改");
+    let response = handle(&core, "POST", DECIDE, decision(&proposed, true))
+        .await
+        .unwrap();
+    assert_eq!(response["changed"], true, "{response}");
+    assert_eq!(std::fs::read_to_string(f).unwrap(), "保留版本");
+    assert!(!response.to_string().contains("保留版本"));
+}
+
+#[tokio::test]
+async fn route_review_shows_selected_group_and_blocks_switch_before_approval() {
+    let (_dir, core) = isolated();
+    let mock=server(|_,i|{
+        if i==0 {
+            Json(json!({"output":[responses_call("configure_cross_protocol_routes",json!({"autoPopulate":"claude"}))]})).into_response()
+        }else{
+            Json(json!({"output_text":"检查回执。"})).into_response()
+        }
+    }).await;
+    custom(&core, &mock, "openai-responses", "demo").await;
+    let old = provider(
+        &core,
+        "codex",
+        "http://127.0.0.1:1/v1",
+        "fixture-secret-1",
+        "lab-alpha",
+    );
+    let selected = provider(
+        &core,
+        "codex",
+        "http://127.0.0.1:2/v1",
+        "fixture-secret-2",
+        "lab-alpha",
+    );
+    core.db
+        .update_provider(s(&selected, "id"), &json!({"name":"当前分组"}))
+        .unwrap();
+    let plan = handle(&core, "POST", CHAT, chat_input()).await.unwrap();
+    let text = s(&plan["approval"], "preview");
+    assert!(text.contains("lab-alpha → 当前分组") && text.contains("同名模型"));
+    assert!(!text.contains("fixture-secret"));
+    core.db.set_current("codex", s(&old, "id")).unwrap();
+    let result = handle(&core, "POST", DECIDE, decision(&plan, true))
+        .await
+        .unwrap();
+    assert_eq!(result["changed"], false);
+    assert_eq!(result["steps"][0]["ok"], false);
+    assert_eq!(core.db.get("modelRoutes").unwrap(), json!([]));
+    assert!(
+        !mock
+            .hits
+            .lock()
+            .last()
+            .unwrap()
+            .body
+            .to_string()
+            .contains("当前分组")
+    );
 }

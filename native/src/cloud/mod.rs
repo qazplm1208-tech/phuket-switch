@@ -19,6 +19,8 @@ use auth::Session;
 use serde_json::{Value, json};
 
 pub use auth::Cloud;
+#[cfg(feature = "desktop")]
+pub(crate) use groups::classify as example_group;
 pub use keys::{group_key, raw_key};
 pub use providers::{refresh_models, test_provider};
 

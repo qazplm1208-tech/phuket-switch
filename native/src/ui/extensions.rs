@@ -7,13 +7,111 @@ mod local;
 mod mcp;
 
 const MCP: &str = "扩展.MCP";
-const PROMPTS: &str = "扩展.提示词";
+pub(super) const PROMPTS: &str = "扩展.提示词";
 const SKILLS: &str = "扩展.技能";
 const DOWNLOAD: &str = "扩展.下载";
 const IMAGES: &str = "扩展.生图";
-const BACKUPS: &str = "扩展.备份";
+pub(super) const BACKUPS: &str = "扩展.备份";
 const IMPORT: &str = "扩展.导入来源";
 const RESTORE: &str = "扩展.还原";
+const PREVIEW: &str = "扩展.恢复检查";
+pub(super) const RESCUE_PREVIEW: &str = "助手.恢复检查";
+
+// 短编号用于区分同一秒内的同名快照；所有实际操作始终使用完整编号。
+pub(super) fn backup_tag(id: &str) -> String {
+    let tail = id.chars().rev().take(6).collect::<Vec<_>>();
+    format!("#{}", tail.iter().rev().collect::<String>())
+}
+pub(super) fn backup_title(v: &Value) -> String {
+    let reason = crate::configs::backup_reason(s(v, "reason"));
+    if reason.starts_with("应用系统提示词预设前 · ") {
+        reason.to_owned()
+    } else {
+        format!("{reason}前")
+    }
+}
+
+/// 首先对将要恢复的具体快照做检查。即使选择「最近一份」，确认后也只恢复预览的编号。
+pub(super) fn check_restore(app: &mut Studio, id: &str, client: &str, rescue: bool) {
+    if app.launch.demo {
+        app.notice("演示模式不读取或恢复真实配置。");
+        return;
+    }
+    if !app.busy(PREVIEW) && !app.busy(RESCUE_PREVIEW) && app.modal.is_none() {
+        app.request(
+            if rescue { RESCUE_PREVIEW } else { PREVIEW },
+            "GET",
+            "/api/desktop/backups/preview",
+            json!({"id":id,"appType":client}),
+        );
+    }
+}
+
+pub(super) fn handle_restore(app: &mut Studio) {
+    for (key, rescue) in [(PREVIEW, false), (RESCUE_PREVIEW, true)] {
+        let Some(value) = app.take_result(key) else {
+            continue;
+        };
+        if (rescue && app.page != Page::Assistant)
+            || (!rescue && (app.page != Page::Settings || app.tab != 1 || app.extensions.tab != 5))
+        {
+            continue;
+        }
+        let row = match value {
+            Ok(v) => v,
+            Err(e) => {
+                app.warn(e.message);
+                continue;
+            }
+        };
+        let id = s(&row, "id");
+        let explanation = format!(
+            "{} · {} · {} · {}，涉及 {} 个文件。\n\n{}\n\n覆盖前会再备份当前内容，快照中原本不存在的文件将被移除。不覆盖当前 Codex 交互登录。",
+            app_name(s(&row, "appType")),
+            time_label(s(&row, "createdAt")),
+            backup_tag(id),
+            backup_title(&row),
+            display(&row["fileCount"]),
+            s(&row, "summary")
+        );
+        let params = json!({"backupId":id,"review":row["review"]});
+        if rescue {
+            app.confirm(
+                "确认恢复这份配置？",
+                &explanation,
+                assistant::RESCUE,
+                "POST",
+                "/api/desktop/backups/rescue",
+                params,
+                "",
+                &[],
+            );
+        } else {
+            app.confirm(
+                "确认恢复这份配置？",
+                &explanation,
+                RESTORE,
+                "POST",
+                "/api/desktop/backups/restore",
+                params,
+                "已恢复备份，重启对应客户端后使用新配置。",
+                &[
+                    BACKUPS,
+                    MCP,
+                    PROMPTS,
+                    IMAGES,
+                    DOWNLOAD,
+                    "overview",
+                    "status",
+                    "accounts",
+                    "providers",
+                    "fast",
+                    "settings",
+                ],
+            );
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct State {
@@ -40,6 +138,11 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         || app.extensions.last_tab != app.extensions.tab
     {
         app.extensions.clear_sensitive();
+        if app.extensions.tab == 5 && !app.launch.demo {
+            app.invalidate(BACKUPS);
+            app.invalidate(PREVIEW);
+            app.extensions.local.reset_backup_page();
+        }
     }
     app.extensions.last_frame = frame;
     // 标签顺序和偏好设置入口由外层统一呈现，此处只按原内部编号分发。

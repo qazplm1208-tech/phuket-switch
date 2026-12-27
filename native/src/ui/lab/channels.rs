@@ -434,7 +434,7 @@ impl Monitor {
     fn group_health(&mut self, app: &mut Studio, ui: &mut Ui) {
         let left = countdown(ui, &mut self.local_due);
         let mut refresh = left == 0;
-        app.load_with("logs", LOGS, json!({"limit":1000}));
+        app.load_with("logs", LOGS, json!({"limit":crate::db::LOG_CAPACITY}));
         let logs = app.data("logs");
         if !logs.is_null() && !self.log_snapshot.ptr_eq(&Arc::downgrade(&logs)) {
             self.health = crate::diagnostics::health(arr(&logs["items"]));
@@ -459,7 +459,12 @@ impl Monitor {
         });
         if refresh && !app.busy("logs") {
             self.local_due = Some(Instant::now() + REFRESH);
-            app.request("logs", "GET", LOGS, json!({"limit":1000}));
+            app.request(
+                "logs",
+                "GET",
+                LOGS,
+                json!({"limit":crate::db::LOG_CAPACITY}),
+            );
         }
         app.feedback(ui, "logs");
         if logs.is_null() {

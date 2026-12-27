@@ -306,6 +306,7 @@ pub(super) async fn send(
         model_label(hint, &secrets)
     };
     audit.data["transport"] = json!("http");
+    audit.data["fileAction"] = json!(route.action);
     audit.data["appType"] = json!(if route.dsh {
         "deepseek-harness"
     } else {
@@ -364,6 +365,8 @@ pub(super) async fn send(
             request = request.header(header::ACCEPT, accept.clone());
         }
         let more = n + 1 < list.len();
+        audit.data["attempts"] = json!(n + 1);
+        audit.data["upstreamTransport"] = json!("http");
         let upstream = match request.send().await {
             Ok(response) => response,
             Err(e)

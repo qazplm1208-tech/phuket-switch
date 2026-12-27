@@ -115,11 +115,15 @@ async fn http_boundary_rejects_cross_site_and_desktop_only_actions() {
         "/api/desktop/updates/state",
         "/api/desktop/report",
         "/api/desktop/health",
+        "/api/desktop/backups/preview",
     ] {
         call(&core, "GET", path, Value::Null, 404).await;
     }
     for path in [
         "/api/desktop/accounts/add",
+        "/api/desktop/routes/apply",
+        "/api/desktop/backups/restore",
+        "/api/desktop/backups/rescue",
         "/api/desktop/updates/install",
         "/api/desktop/updates/check",
     ] {
