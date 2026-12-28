@@ -583,9 +583,14 @@ pub(super) fn login_prompt(ui: &mut Ui, title: &str) -> bool {
                 let (mark, _) = ui.allocate_exact_size(Vec2::splat(32.), Sense::hover());
                 ui.painter().circle_filled(mark.center(), 16., p.faint);
                 draw_icon(ui, mark.center(), 18., Icon::Person, p.secondary());
-                ui.add_sized(
-                    vec2((ui.available_width() - 86.).max(1.), 32.),
-                    Label::new(text).wrap().halign(Align::Min),
+                let room = (ui.available_width() - 82.).max(1.);
+                ui.allocate_ui_with_layout(
+                    vec2(room, 32.),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_width(room);
+                        ui.add(Label::new(text).wrap());
+                    },
                 );
                 right(ui, |ui| primary(ui, "登录").clicked())
             })

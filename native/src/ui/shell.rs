@@ -1012,16 +1012,12 @@ impl Studio {
                 p.bg
             }))
             .show(ctx, |ui| {
-                // 鼠标从页底快速移到模式栏并立即按下时，父滚动区可能把单击当作
-                // 拖动，松手后还会继续滑行。仍保留滚轮、滚动条和触屏拖动。
-                let main = if self.page == Page::Providers {
-                    ScrollArea::vertical().scroll_source(egui::scroll_area::ScrollSource {
-                        drag: ctx.input(|i| i.any_touches()),
-                        ..Default::default()
-                    })
-                } else {
-                    ScrollArea::vertical()
-                };
+                // 鼠标在相距较远的操作之间快速单击，不应触发主区的拖动惯性。
+                // 保留触屏拖动、触摸板、鼠标滚轮和滚动条。
+                let main = ScrollArea::vertical().scroll_source(egui::scroll_area::ScrollSource {
+                    drag: ctx.input(|i| i.any_touches()),
+                    ..Default::default()
+                });
                 let reveal =
                     self.page == Page::Providers && std::mem::take(&mut self.connection.reveal);
                 let area = if reveal {

@@ -430,17 +430,17 @@ fn overview(app: &mut Studio, ui: &mut Ui, check: &Value, waiting: bool) {
     };
     let mut buttons = |ui: &mut Ui| {
         ui.horizontal_wrapped(|ui|{
-            if ready && !s(check,"report").is_empty() {
-                ui.add_enabled_ui(!busy&&!app.network.stale,|ui|{
-                    if button(ui,"复制脱敏报告").clicked(){copy_report(app,ui,check);}
-                });
-            }
             ui.add_enabled_ui(!busy,|ui|{
                 if soft_action(ui,"一键诊断").clicked(){
                     app.confirm("检测当前服务的网络路径？","仅访问当前服务首页和 /v1/models，对照直连路径与已有代理。不会携带模型密钥、提交推理或修改系统网络。启用预选后还会比较官方域名的入口。",
                         RECHECK,"POST",CHECK,json!({}),"网络诊断已完成。",&["network",STATUS]);
                 }
             });
+            if ready && !s(check,"report").is_empty() {
+                ui.add_enabled_ui(!busy&&!app.network.stale,|ui|{
+                    if button(ui,"复制脱敏报告").clicked(){copy_report(app,ui,check);}
+                });
+            }
         });
     };
     if ui.available_width() >= 585. {
@@ -541,15 +541,14 @@ fn outcome(ui: &mut Ui, title: &str, item: &Value) {
             hint(
                 ui,
                 if description.is_empty() {
-                    if item.is_null() {
-                        "暂无路径数据"
-                    } else {
-                        "未提供路径说明"
-                    }
+                    "暂无路径数据"
                 } else {
                     description
                 },
             );
+            if item.is_null() || item["skipped"] == true {
+                return;
+            }
             ui.add_space(5.0);
             let first = &item["api"][0];
             let again = &item["api"][1];
@@ -601,15 +600,21 @@ fn policy(app: &mut Studio, ui: &mut Ui, check: &Value, waiting: bool) {
     };
     ui.horizontal_wrapped(|ui| {
         ui.strong("服务出口");
-        chip(
-            ui,
-            active_label(s(routing, "active")),
-            if routing["active"] == "blocked" {
-                p.bad
-            } else {
-                p.muted
-            },
-        );
+        // 选中的偏好和正在使用的出口不一定相同；两者都是默认值时不要重复写三次。
+        if current != "inherit"
+            || selected != current
+            || matches!(s(routing, "active"), "direct" | "proxy" | "blocked")
+        {
+            chip(
+                ui,
+                active_label(s(routing, "active")),
+                if routing["active"] == "blocked" {
+                    p.bad
+                } else {
+                    p.muted
+                },
+            );
+        }
         if required {
             chip(ui, "强制代理", p.warn);
         }
@@ -631,27 +636,22 @@ fn policy(app: &mut Studio, ui: &mut Ui, check: &Value, waiting: bool) {
             );
             let reapprove = matches!(selected.as_str(), "proxy" | "auto")
                 && routing["proxyId"] != cfg["proxyId"];
-            ui.add_enabled_ui(
-                !blocked(&selected) && (selected != current || reapprove),
-                |ui| {
-                    if primary(
-                        ui,
-                        if reapprove && selected == current {
-                            "重新确认"
-                        } else {
-                            "应用"
-                        },
-                    )
-                    .clicked()
-                    {
+            if selected != current || reapprove {
+                ui.add_enabled_ui(!blocked(&selected), |ui| {
+                    let label = if reapprove && selected == current {
+                        "重新确认出口"
+                    } else {
+                        "应用出口"
+                    };
+                    if primary(ui, label).clicked() {
                         confirm_route(
                             app,
                             routing,
                             &route_body(&selected, routing, cfg["preselect"] != false),
                         );
                     }
-                },
-            );
+                });
+            }
             if current != "inherit" && button(ui, "恢复原设置").clicked() {
                 confirm_route(
                     app,

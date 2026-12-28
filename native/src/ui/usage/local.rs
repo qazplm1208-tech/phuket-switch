@@ -54,7 +54,13 @@ impl View {
             ("websocket".into(), "WebSocket".into()),
         ];
         let mut changed = false;
-        let count = if ui.available_width() >= 720. { 4 } else { 2 };
+        let count = if ui.available_width() >= 670. {
+            4
+        } else if ui.available_width() >= 320. {
+            2
+        } else {
+            1
+        };
         // 预留重置位置，筛选后下方的趋势图不因新增一行按钮而移动。
         let has_space = ui.available_width() >= 410.;
         let field_width = ui.available_width() - if has_space { 98. } else { 0. };
