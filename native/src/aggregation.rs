@@ -223,6 +223,10 @@ pub(crate) fn catalog(
     let mut known = HashSet::new();
     let mut order: Vec<_> = all.iter().collect();
     order.sort_by_key(|p| (p["id"] != primary, canonical(text(p, "appType")) != app));
+    // 按全部可选来源判断是否同名，而非只看已勾选成员。取消勾选、搜索或切换主线
+    // 时短编号保持不变；编号不含凭据，只作目视核对，不用于反查或转发。
+    let mut choices = Vec::new();
+    let mut label_counts = HashMap::new();
     for p in order {
         let id = text(p, "id");
         if id.is_empty() || !known.insert(id) {
@@ -282,18 +286,37 @@ pub(crate) fn catalog(
         } else {
             "自定义供应商"
         };
-        out.providers
-            .push(json!({"id":id,"name":label,"appType":p["appType"],
-            "protocol":p["protocol"],"modelCount":names.len()}));
+        let normalized = label.to_lowercase();
+        *label_counts.entry(normalized.clone()).or_insert(0usize) += 1;
         let select = requested
             .as_ref()
             .map_or(main || same && !only && !ultra, |set| set.contains(id));
+        choices.push((p, label, normalized, names, select));
+    }
+    let mut displayed = HashSet::new();
+    for (p, label, normalized, names, select) in choices {
+        let id = text(p, "id");
+        let main = id == primary;
+        let tag = provider_tag(app, p);
+        let short = hex::encode(&tag[..4]);
+        let (source_tag, caption) = if label_counts[&normalized] > 1 {
+            (short.as_str(), format!("{label} [{short}]"))
+        } else {
+            ("", label.to_owned())
+        };
+        if !displayed.insert(caption.to_lowercase()) {
+            return Err(Error::conflict(
+                "聚合来源的显示标识冲突，请修改其中一个供应商名称。",
+            ));
+        }
+        out.providers.push(
+            json!({"id":id,"name":label,"sourceTag":source_tag,"appType":p["appType"],
+            "protocol":p["protocol"],"modelCount":names.len()}),
+        );
         if !select || (!main && out.provider_ids.is_empty()) {
             continue;
         }
         out.provider_ids.push(id.to_owned());
-        let tag = provider_tag(app, p);
-        let short = hex::encode(&tag[..4]);
         for model in names {
             let native_name = app != "claude" || {
                 let name = model.to_ascii_lowercase();
@@ -312,14 +335,10 @@ pub(crate) fn catalog(
                     "聚合目录存在同名标识，请调整供应商后重试。",
                 ));
             }
-            let display = if main {
-                format!("{model} · {label}")
-            } else {
-                format!("{model} · {label} [{short}]")
-            };
-            out.models
-                .push(json!({"id":local,"model":model,"providerId":id,
-                "providerName":label,"displayName":display}));
+            out.models.push(
+                json!({"id":local,"model":model,"providerId":id, "sourceTag":source_tag,
+                "providerName":label,"displayName":format!("{model} · {caption}")}),
+            );
         }
     }
     if ids.is_some_and(|ids| ids.len() != out.provider_ids.len()) {
