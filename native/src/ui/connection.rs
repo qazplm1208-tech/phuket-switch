@@ -10,6 +10,7 @@ const PREFIX: &str = "连接模式.";
 const PREVIEW: &str = "预览聚合目录";
 const SAVE: &str = "应用连接模式";
 const CODEX_RELOAD: &str = "若 /model 未更新，请完全退出并重新打开 Codex，再选择模型。";
+const CODEX_PICK: &str = "应用后在 Codex 的 /model 按来源选模型。";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -46,6 +47,7 @@ impl Mode {
 pub(super) struct State {
     draft: Option<Draft>,
     pub(super) reveal: bool,
+    open_codex: bool,
 }
 impl State {
     pub(super) fn open(&self) -> bool {
@@ -130,6 +132,7 @@ struct Draft {
     review: bool,
     approved: bool,
     reloading: bool,
+    refreshed: Option<String>,
 }
 
 fn ids_of(data: &Value) -> impl Iterator<Item = &str> {
@@ -162,7 +165,47 @@ impl Draft {
             review: target != Mode::Aggregate,
             approved: false,
             reloading: false,
+            refreshed: None,
         }
+    }
+
+    fn refresh(&mut self, latest: Arc<Value>) {
+        let mut next = Self::new(latest, self.target);
+        if self.target == Mode::Aggregate {
+            let available: HashSet<_> = arr(&next.base["providers"])
+                .iter()
+                .map(|row| s(row, "id"))
+                .collect();
+            let main = s(&next.base, "currentProviderId");
+            let primary_changed = self.base["currentProviderId"] != next.base["currentProviderId"];
+            let mut keep = Vec::new();
+            if available.contains(main) {
+                keep.push(main.to_owned());
+            }
+            let mut lost = 0;
+            for id in &self.ids {
+                if id == main {
+                    continue;
+                }
+                if available.contains(id.as_str()) {
+                    keep.push(id.clone());
+                } else {
+                    lost += 1;
+                }
+            }
+            next.ids = keep;
+            next.refreshed = Some(if primary_changed {
+                "主线路已变化。已保留可用成员，请重新核对。".to_owned()
+            } else if lost > 0 {
+                format!("有 {lost} 家已选供应商不再可用，其余勾选已保留。")
+            } else {
+                "目录已刷新，已保留你的勾选。".to_owned()
+            });
+            next.provider_filter = std::mem::take(&mut self.provider_filter);
+            next.model_filter = std::mem::take(&mut self.model_filter);
+        }
+        // 任何刷新都要求重新核对；官方订阅切换确认不能跨版本沿用。
+        *self = next;
     }
 
     fn client(&self) -> &str {
@@ -217,6 +260,9 @@ fn open(app: &mut Studio, data: Arc<Value>, target: Mode) {
 }
 
 pub(super) fn dialog(app: &mut Studio, ctx: &egui::Context) {
+    if app.page != Page::Providers || app.client != "codex" {
+        app.connection.open_codex = false;
+    }
     let Some(mut draft) = app.connection.draft.take() else {
         return;
     };
@@ -225,7 +271,9 @@ pub(super) fn dialog(app: &mut Studio, ctx: &egui::Context) {
         if draft.target != Mode::Direct && result["proxy"]["running"] == false {
             app.warn(format!("{client} 已更新。请先启动本地代理，再重载客户端。"));
         } else if draft.client() == "codex" && draft.target == Mode::Aggregate {
-            app.notice(format!("已更新 Codex 聚合目录。{CODEX_RELOAD}"));
+            app.notice(format!(
+                "已更新聚合目录，请在 Codex 的 /model 按来源选模型。{CODEX_RELOAD}"
+            ));
         } else {
             app.notice(format!(
                 "{client} 已应用{}模式。请重载客户端，必要时新开会话。",
@@ -239,7 +287,7 @@ pub(super) fn dialog(app: &mut Studio, ctx: &egui::Context) {
     let client = draft.client().to_owned();
     let latest = read(app, &client, None);
     if draft.reloading && valid(&latest, &client) {
-        draft = Draft::new(latest.clone(), draft.target);
+        draft.refresh(latest.clone());
     }
     let loading = app.busy(&key(&client));
     let stale =
@@ -268,7 +316,7 @@ pub(super) fn dialog(app: &mut Studio, ctx: &egui::Context) {
         None
     };
     let mut done = false;
-    let modal = egui::Modal::new(Id::new("切换客户端连接")).show(ctx, |ui| {
+    let modal = panel::window(ctx).show(ctx, |ui| {
         let editing = !draft.review;
         ui.set_width(
             (ctx.content_rect().width() - 68.).clamp(270., if editing { 714. } else { 460. }),
@@ -285,6 +333,7 @@ pub(super) fn dialog(app: &mut Studio, ctx: &egui::Context) {
             }
         });
         if changed {
+            draft.refreshed = None;
             app.invalidate(PREVIEW);
         }
         if let Some(error) = &issue {

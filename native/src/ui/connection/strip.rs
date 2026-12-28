@@ -37,8 +37,14 @@ fn help(ui: &mut Ui) {
     let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "连接模式说明"));
     let popup = egui::Popup::from_toggle_button_response(&r)
+        .align(egui::RectAlign::BOTTOM_END)
+        .align_alternatives(&[])
         .width(305.)
-        .gap(5.);
+        .gap(7.);
+    if !ui.clip_rect().intersects(rect) {
+        egui::Popup::close_id(ui.ctx(), popup.get_id());
+        return;
+    }
     let on = popup.is_open() || r.hovered() || r.has_focus();
     let ink = if on { p.accent } else { p.muted };
     if on || glass::skin(ui.ctx()).is_some() {
@@ -50,7 +56,14 @@ fn help(ui: &mut Ui) {
     ui.painter()
         .text(rect.center(), Align2::CENTER_CENTER, "?", heading(12.), ink);
     if popup.show(explanation).is_none() && !r.clicked() {
-        r.on_hover_ui(explanation);
+        let mut tip = egui::Tooltip::for_enabled(&r);
+        tip.popup = tip
+            .popup
+            .align(egui::RectAlign::BOTTOM_END)
+            .align_alternatives(&[])
+            .width(305.)
+            .gap(7.);
+        tip.show(explanation);
     }
 }
 
@@ -176,6 +189,7 @@ pub(in crate::ui) fn header(app: &mut Studio, ui: &mut Ui, rect: Rect) {
     ui.spacing_mut().item_spacing.x = 6.;
     if client == "gpt-native" {
         if button(ui, "前往 Codex 聚合").clicked() {
+            app.connection.open_codex = true;
             go_providers(app, "codex");
         }
         ui.add(Label::new("GPT Native 是虚拟路由，可作为 Codex 的模型来源。").wrap());
@@ -190,7 +204,13 @@ pub(in crate::ui) fn header(app: &mut Studio, ui: &mut Ui, rect: Rect) {
         .filter(|mode| !official && ok && (has_provider || *mode != Mode::Direct));
     help(ui);
     let w = (ui.available_width() - 80.).clamp(239., 294.);
-    let picked = segments(ui, w, current, ok && !loading && !app.busy(SAVE));
+    let mut picked = segments(ui, w, current, ok && !loading && !app.busy(SAVE));
+    if app.connection.open_codex && !loading {
+        app.connection.open_codex = false;
+        if client == "codex" && ok {
+            picked = Some(Mode::Aggregate);
+        }
+    }
     if let Some(mode) = picked {
         if !has_provider && !(mode == Mode::Direct && current.is_some_and(|m| m != Mode::Direct)) {
             app.notice("请先在下方选择并启用一家供应商。");
@@ -239,15 +259,27 @@ pub(in crate::ui) fn header(app: &mut Studio, ui: &mut Ui, rect: Rect) {
         } else {
             name.to_owned()
         };
-        ui.add(
-            Label::new(
-                RichText::new(title)
-                    .font(heading(12.5))
-                    .color(palette(ui).secondary()),
-            )
-            .truncate(),
-        )
-        .on_hover_text(format!("{name} · {info}"));
+        let p = palette(ui);
+        let label = RichText::new(title).font(heading(12.5)).color(p.text);
+        let response = if let Some(skin) = glass::skin(ui.ctx()) {
+            // 随主题取色，独立衬底避免标题压在壁纸亮部；不改变分段控件位置。
+            let font = ui
+                .painter()
+                .layout_no_wrap(label.text().to_owned(), heading(12.5), p.text);
+            let width = (font.size().x + 20.).min(ui.available_width().max(1.));
+            let (rect, resp) = ui.allocate_exact_size(vec2(width, 30.), Sense::hover());
+            ui.painter().add(skin.quiet(rect));
+            if font.size().x + 4. <= width {
+                ui.painter()
+                    .galley(rect.center() - font.size() * 0.5, font, p.text);
+            } else {
+                ui.put(rect.shrink2(vec2(6., 0.)), Label::new(label).truncate());
+            }
+            resp
+        } else {
+            ui.add(Label::new(label).truncate())
+        };
+        response.on_hover_text(format!("{name} · {info}"));
     }
 }
 
