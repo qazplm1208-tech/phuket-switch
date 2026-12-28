@@ -79,8 +79,9 @@ pub(super) struct PendingImage {
     encoded: Vec<u8>,
 }
 
+// 系统面板防重复打开；后台读图只限同时处理一张，不丢弃排在旧任务后的请求。
+static PICKER_JOB: Mutex<()> = Mutex::new(());
 static IMAGE_JOB: Mutex<()> = Mutex::new(());
-static SAVE_JOB: Mutex<()> = Mutex::new(());
 const DRAGON: &[u8] = include_bytes!("../../assets/cloud-dragon.png");
 
 pub(super) fn load_prefs(data: &Path) -> Result<GlassPrefs, String> {
@@ -94,7 +95,7 @@ pub(super) fn load_wallpaper(
     if source == WallpaperSource::None {
         return Ok(None);
     }
-    let _job = IMAGE_JOB.try_lock().ok_or("正在处理壁纸，请稍后再试。")?;
+    let _job = IMAGE_JOB.lock();
     let cached;
     let bytes = match source {
         WallpaperSource::None => return Ok(None),
@@ -117,11 +118,15 @@ pub(super) fn pick_wallpaper() -> Result<Option<PendingImage>, String> {
 fn pick_with(
     select: impl FnOnce() -> Result<Option<PathBuf>, String>,
 ) -> Result<Option<PendingImage>, String> {
-    // 锁覆盖系统面板和解码，双击不会排队打开第二个选择器或占用两份大图内存。
-    let _job = IMAGE_JOB.try_lock().ok_or("正在处理壁纸，请稍后再试。")?;
-    let Some(path) = select()? else {
+    // 打开面板时不占用解码名额，面板关闭后才在工作线程等待读图。
+    let selection = {
+        let _picker = PICKER_JOB.try_lock().ok_or("正在处理壁纸，请稍后再试。")?;
+        select()?
+    };
+    let Some(path) = selection else {
         return Ok(None);
     };
+    let _job = IMAGE_JOB.lock();
     let (bytes, format) = files::read_source(&path)?;
     let wallpaper = pixels::decode(&bytes, format)?;
     drop(bytes);
@@ -140,7 +145,7 @@ pub(super) fn apply_prefs(
     if (pending.is_some() && !custom) || (remove_custom && custom) {
         return Err("壁纸选择与保存操作不一致，请重新确认。".into());
     }
-    let _save = SAVE_JOB.try_lock().ok_or("正在保存外观，请稍后再试。")?;
+    let _save = files::begin_save(data)?;
     let previous = if pending.is_none() && !remove_custom {
         files::read(data, true)?.1
     } else {

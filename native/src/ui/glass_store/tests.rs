@@ -57,7 +57,6 @@ fn classic_is_default_and_images_can_cross_workers() {
 
 #[test]
 fn built_in_is_opt_in_and_does_not_create_a_custom_copy() {
-    let _guard = SERIAL.lock();
     let (_tmp, data) = sandbox();
     let choice = GlassPrefs {
         enabled: true,
@@ -81,6 +80,73 @@ fn built_in_is_opt_in_and_does_not_create_a_custom_copy() {
             .len()
             < 2048
     );
+}
+
+#[test]
+fn concurrent_loads_keep_their_own_wallpaper_after_an_earlier_decode() {
+    use std::sync::{Barrier, mpsc};
+    use std::time::Duration;
+
+    let (_a, first) = sandbox();
+    let (_b, second) = sandbox();
+    files::commit(&first, &custom(), Some(&sample(31, 17))).unwrap();
+    files::commit(&second, &custom(), Some(&sample(19, 23))).unwrap();
+    let start = Barrier::new(4);
+    let (done, finished) = mpsc::channel();
+    std::thread::scope(|scope| {
+        // 模拟已取消预览的工作线程还没释放解码名额。新请求既不能失败，也不能并行解码。
+        let previous = IMAGE_JOB.lock();
+        let jobs = [
+            (&first, WallpaperSource::Custom),
+            (&second, WallpaperSource::Custom),
+            (&first, WallpaperSource::Dragon),
+        ]
+        .map(|(data, source)| {
+            let start = &start;
+            let done = &done;
+            scope.spawn(move || {
+                start.wait();
+                let result = load_wallpaper(data, source);
+                done.send(()).unwrap();
+                result.unwrap().unwrap().sharp.dimensions()
+            })
+        });
+        start.wait();
+        let early = finished.recv_timeout(Duration::from_millis(50));
+        drop(previous);
+        assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+        assert_eq!(
+            jobs.map(|job| job.join().unwrap()),
+            [(31, 17), (19, 23), (1586, 992)]
+        );
+    });
+}
+
+#[test]
+fn save_only_excludes_the_same_data_directory_and_releases_on_drop() {
+    let (tmp, first) = sandbox();
+    let (_other, second) = sandbox();
+    let original = GlassPrefs::default();
+    let changed = GlassPrefs {
+        opacity: 0.37,
+        ..original
+    };
+    apply_prefs(&first, &original, None, false).unwrap();
+    let saving = files::begin_save(&first).unwrap();
+    // 同一临时目录的普通路径与规范路径必须共享占用标记，其他目录可同时提交。
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| apply_prefs(&second, &changed, None, false));
+        assert_eq!(
+            apply_prefs(tmp.path(), &changed, None, false).unwrap_err(),
+            "正在保存外观，请稍后再试。"
+        );
+        other.join().unwrap().unwrap();
+    });
+    assert_eq!(load_prefs(&first).unwrap(), original);
+    assert_eq!(load_prefs(&second).unwrap(), changed);
+    drop(saving);
+    apply_prefs(&first, &changed, None, false).unwrap();
+    assert_eq!(load_prefs(&first).unwrap(), changed);
 }
 
 #[test]
@@ -199,6 +265,8 @@ fn duplicate_picker_and_unconfirmed_combinations_never_commit() {
     fs::write(&src, sample(2, 1)).unwrap();
     let pending = pick_with(|| {
         assert!(pick_with(|| panic!("选择器不应重复打开")).is_err());
+        // 等待用户选图时，其他窗口仍可读取本机副本。
+        assert!(load_wallpaper(&data, WallpaperSource::Custom)?.is_none());
         Ok(Some(src))
     })
     .unwrap()
@@ -340,4 +408,6 @@ fn failed_atomic_replace_leaves_settings_and_image_intact() {
     drop(held);
     assert_eq!(old, fs::read(&path).unwrap());
     assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    apply_prefs(&data, &GlassPrefs::default(), None, true).unwrap();
+    assert_eq!(load_prefs(&data).unwrap(), GlassPrefs::default());
 }

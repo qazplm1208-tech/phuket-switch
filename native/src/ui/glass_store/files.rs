@@ -1,9 +1,11 @@
 //! 一个有界文件同时保存偏好和可选的去元数据副本。只写同目录临时文件，成功后一次替换。
 use super::{GlassPrefs, WallpaperSource};
 use image::ImageFormat;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs::{self, File, Metadata, OpenOptions},
     io::{ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
@@ -260,6 +262,27 @@ pub(super) fn read(data: &Path, with_image: bool) -> Result<(GlassPrefs, Option<
         copy = Some(bytes);
     }
     Ok((header.prefs, copy))
+}
+
+// 只在登记和移除时锁住集合。目录占用期从读取旧副本一直到原子替换结束。
+static SAVING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+pub(super) struct SaveJob(PathBuf);
+
+pub(super) fn begin_save(data: &Path) -> Result<SaveJob, String> {
+    // 先排除网络位置和链接，再统一同一目录的不同写法。首次保存时外观子目录可能还不存在。
+    inspect(&data.join(FOLDER))?;
+    let key = data.canonicalize().map_err(|_| SAVE_FAILED)?;
+    if !SAVING.lock().insert(key.clone()) {
+        return Err("正在保存外观，请稍后再试。".into());
+    }
+    Ok(SaveJob(key))
+}
+
+impl Drop for SaveJob {
+    fn drop(&mut self) {
+        SAVING.lock().remove(&self.0);
+    }
 }
 
 pub(super) fn commit(data: &Path, prefs: &GlassPrefs, image: Option<&[u8]>) -> Result<(), String> {
