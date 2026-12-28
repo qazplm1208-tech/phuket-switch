@@ -1,0 +1,282 @@
+//! 合成演示数据和内存窗口：点选、键入和滚动均走真实 egui 控件，不执行保存。
+use super::*;
+
+// 同名文字有时同时出现在背后的供应商页，弹窗和菜单最后绘制。
+fn visible(rows: &[(String, Rect)], label: &str) -> Rect {
+    rows.iter()
+        .rev()
+        .find(|(text, _)| text.trim() == label)
+        .unwrap_or_else(|| panic!("弹窗中未找到 {label}"))
+        .1
+}
+
+fn hit(w: &mut Panel, label: &str) {
+    let pos = visible(&w.idle(), label).center();
+    assert!(
+        Rect::from_min_size(Pos2::ZERO, w.size).contains(pos),
+        "弹窗控件超出窗口：{label}"
+    );
+    w.press_at(pos);
+}
+
+fn type_in(w: &mut Panel, label: &str, text: &str) {
+    hit(w, label);
+    w.render(vec![Event::Text(text.to_owned())]);
+}
+
+#[tokio::test]
+async fn add_form_aligns_fits_and_keeps_manual_credentials_private() {
+    let mut w = Panel::new();
+    w.click("＋  添加配置");
+    for size in [vec2(920., 620.), vec2(1140., 760.), vec2(1460., 948.)] {
+        w.size = size;
+        let rows = w.idle();
+        let close = visible(&rows, "关闭");
+        let save = visible(&rows, "保存配置");
+        assert!(close.top() > 0. && save.bottom() < size.y);
+        let mut last = close.bottom();
+        let left = visible(&rows, "配置来源").left();
+        for label in [
+            "配置来源",
+            "显示名称",
+            "服务地址",
+            "API 密钥",
+            "默认模型",
+            "备注",
+            "请求速度",
+            "备用线路",
+        ] {
+            let rect = visible(&rows, label);
+            assert!(
+                (rect.left() - left).abs() < 1.
+                    && rect.top() > last
+                    && rect.bottom() + 12. < save.top(),
+                "{size:?} {label} 排版异常：{rect:?}"
+            );
+            last = rect.bottom();
+        }
+        let x = visible(&rows, "例如：日常开发").left();
+        for entry in [
+            "https://example.com/v1",
+            "请输入与服务地址匹配的密钥",
+            "输入模型 ID 或留空跟随客户端",
+            "可选",
+        ] {
+            assert!((visible(&rows, entry).left() - x).abs() < 1.);
+        }
+        assert!(!rows.iter().any(|(text, _)| text == "向下滚动查看更多选项"));
+    }
+    w.size = vec2(920., 620.);
+    type_in(&mut w, "例如：日常开发", "本地合成");
+    type_in(
+        &mut w,
+        "https://example.com/v1",
+        "https://example.invalid/v1",
+    );
+    assert!(
+        !w.app
+            .providers
+            .editor
+            .as_ref()
+            .unwrap()
+            .save_enabled(None, false)
+    );
+    let fake = "仅测试密码遮罩";
+    type_in(&mut w, "请输入与服务地址匹配的密钥", fake);
+    assert!(!w.idle().iter().any(|(text, _)| text.contains(fake)));
+    type_in(&mut w, "可选", "临时备注");
+    hit(&mut w, "单独设置该供应商速度");
+    hit(&mut w, "UltraFast");
+    hit(&mut w, "参与故障转移");
+    type_in(&mut w, "输入模型 ID 或留空跟随客户端", "demo-small");
+    hit(&mut w, "加入列表");
+    let draft = w.app.providers.editor.as_ref().unwrap();
+    assert!(draft.save_enabled(None, false));
+    let body = draft.form(None);
+    assert!(body["apiKey"] == fake);
+    assert_eq!(body["model"], "demo-small");
+    assert_eq!(body["availableModels"], json!(["demo-small"]));
+    assert_eq!(body["notes"], "临时备注");
+    assert_eq!(body["inFailoverQueue"], true);
+    assert_eq!(body["codexFastConfig"]["speedMode"], "ultrafast");
+    hit(&mut w, "取消");
+    assert!(w.app.providers.editor.is_none());
+    w.app.core.close().await;
+}
+
+#[tokio::test]
+async fn edit_uses_a_single_default_model_and_preserves_the_saved_key() {
+    let mut w = Panel::new();
+    w.click("编辑");
+    let rows = w.idle();
+    assert!(
+        !rows
+            .iter()
+            .any(|(label, _)| label == "向下滚动查看更多选项")
+    );
+    for label in [
+        "配置来源",
+        "备注",
+        "全选分组全部模型",
+        "刷新模型",
+        "留空保留已保存的密钥",
+        "优先级",
+    ] {
+        visible(&rows, label);
+    }
+    hit(&mut w, "选择模型");
+    hit(&mut w, "gpt-6.2-astra");
+    let state = w.app.providers.editor.as_ref().unwrap();
+    assert_eq!(state.model, "gpt-6.2-astra");
+    assert!(state.save_enabled(None, false));
+    assert!(state.form(None).get("apiKey").is_none());
+    hit(&mut w, "可用模型 · 3");
+    hit(&mut w, "gpt-6-astra  ×");
+    let draft = w.app.providers.editor.as_ref().unwrap();
+    assert_eq!(draft.models.len(), 2);
+    assert_eq!(draft.form(None)["model"], "gpt-6.2-astra");
+    hit(&mut w, "关闭");
+    assert!(w.app.providers.editor.is_none());
+    w.click("编辑");
+    assert_eq!(w.app.providers.editor.as_ref().unwrap().models.len(), 3);
+    w.app.core.close().await;
+}
+
+#[tokio::test]
+async fn long_model_list_scrolls_without_hiding_actions_or_reopening_at_bottom() {
+    let mut w = Panel::new();
+    w.app.edit_provider(None);
+    let state = w.app.providers.editor.as_mut().unwrap();
+    state.models = (0..40)
+        .map(|i| format!("合成模型-{i:02}-{}", "长线路".repeat(8)))
+        .collect();
+    hit(&mut w, "可用模型 · 40");
+    let rows = w.idle();
+    visible(&rows, "向下滚动查看更多选项");
+    let footer = visible(&rows, "保存配置");
+    let close = visible(&rows, "关闭");
+    let pointer = pos2(460., 315.);
+    w.render(vec![
+        Event::PointerMoved(pointer),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -2600.),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..24 {
+        w.idle();
+    }
+    let after = w.idle();
+    assert!(
+        !after
+            .iter()
+            .any(|(label, _)| label == "向下滚动查看更多选项")
+    );
+    assert!(
+        visible(&after, "保存配置")
+            .center()
+            .distance(footer.center())
+            < 1.
+    );
+    assert!(visible(&after, "关闭").center().distance(close.center()) < 1.);
+    assert!(visible(&after, "备注").bottom() < footer.top());
+    type_in(&mut w, "可选", "末尾可输入");
+    assert_eq!(w.app.providers.editor.as_ref().unwrap().notes, "末尾可输入");
+    hit(&mut w, "取消");
+    w.app.edit_provider(None);
+    let rows = w.idle();
+    assert!(visible(&rows, "配置来源").top() > visible(&rows, "关闭").bottom());
+    assert!(w.app.providers.editor.as_ref().unwrap().notes.is_empty());
+    hit(&mut w, "从分组选择");
+    assert!(w.app.providers.editor.is_none() && w.app.page == Page::Groups);
+    w.app.core.close().await;
+}
+
+#[tokio::test]
+async fn switching_client_preserves_protocol_picker_and_claude_mapping() {
+    let mut w = Panel::new();
+    w.app.edit_provider(None);
+    let client = visible(&w.idle(), "客户端");
+    w.press_at(client.right_center() + vec2(36., 0.));
+    let option = visible(&w.idle(), "DeepSeek Harness");
+    assert!(
+        option.left() > client.right() && option.top() > client.bottom(),
+        "下拉菜单没有展开：{option:?}"
+    );
+    hit(&mut w, "DeepSeek Harness");
+    assert_eq!(
+        w.app.providers.editor.as_ref().unwrap().app,
+        "deepseek-harness"
+    );
+    let name = protocol_name(&w.app.providers.editor.as_ref().unwrap().protocol);
+    hit(&mut w, name);
+    hit(&mut w, "Gemini 原生");
+    assert_eq!(
+        w.app.providers.editor.as_ref().unwrap().protocol,
+        "gemini-native"
+    );
+    let client = visible(&w.idle(), "客户端");
+    w.press_at(client.right_center() + vec2(36., 0.));
+    hit(&mut w, "Claude Code");
+    assert_eq!(w.app.providers.editor.as_ref().unwrap().app, "claude");
+    hit(&mut w, "自动匹配全部");
+    let rows = w.idle();
+    for key in ["默认", "Opus", "Sonnet", "Haiku"] {
+        let cell = visible(&rows, key);
+        assert!(
+            cell.top() > visible(&rows, "备注").bottom()
+                && cell.bottom() < visible(&rows, "保存配置").top()
+        );
+    }
+    assert_eq!(
+        w.app.providers.editor.as_ref().unwrap().form(None)["protocol"],
+        "anthropic-messages"
+    );
+    w.app.core.close().await;
+}
+
+#[tokio::test]
+async fn group_menu_rebinds_only_active_credentials_and_manual_entry_is_cleared() {
+    let mut w = Panel::new();
+    let group = json!({"id":711,"name":"示例分组","platform":"openai","status":"active","protocol":"openai-responses","supportedAppTypes":["codex"],"models":[{"name":"tiny"}]});
+    w.app.put("auth", json!({"authenticated":true}));
+    w.app.put("groups", json!({"groups":[group]}));
+    w.app.put(
+        "keys",
+        json!({"items":[
+            {"id":1,"group_id":712,"status":"active","name":"其他分组"},
+            {"id":2,"group_id":711,"status":"disabled","name":"不可用"},
+            {"id":3,"group_id":711,"status":"active","name":"测试绑定","key_display":"已隐藏"}
+        ]}),
+    );
+    w.app.edit_provider(None);
+    type_in(&mut w, "请输入与服务地址匹配的密钥", "仅做遮罩测试");
+    hit(&mut w, "自定义供应商");
+    hit(&mut w, "示例分组");
+    let state = w.app.providers.editor.as_ref().unwrap();
+    assert!(state.key.is_empty() && state.binding == "3");
+    assert!(state.save_enabled(Some(&group), true));
+    let body = state.form(Some(&group));
+    assert!(body.get("apiKey").is_none());
+    assert_eq!(body["phuketKeyId"], 3);
+    assert_eq!(body["phuketGroupId"], 711);
+    hit(&mut w, "测试绑定 · 已隐藏");
+    hit(&mut w, "新建同组密钥");
+    visible(&w.idle(), "新建密钥并保存");
+    let draft = w.app.providers.editor.as_ref().unwrap();
+    assert_eq!(draft.form(Some(&group))["autoCreatePhuketKey"], true);
+    hit(&mut w, "新建同组密钥");
+    hit(&mut w, "手动填写密钥");
+    assert!(
+        !w.app
+            .providers
+            .editor
+            .as_ref()
+            .unwrap()
+            .save_enabled(Some(&group), true)
+    );
+    hit(&mut w, "取消");
+    assert!(w.app.providers.editor.is_none());
+    w.app.core.close().await;
+}

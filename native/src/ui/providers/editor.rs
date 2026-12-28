@@ -1,0 +1,658 @@
+//! 新增和编辑共用同一表单。固定首尾，只让中间的字段滚动。
+use super::*;
+
+const ROW: f32 = 34.;
+const LABEL: f32 = 74.;
+const GAP: f32 = 9.;
+
+fn row(ui: &mut Ui, label: &str, body: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), ROW),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            if !label.is_empty() {
+                let text = RichText::new(label)
+                    .size(13.5)
+                    .color(palette(ui).secondary());
+                let r = ui.label(text);
+                ui.add_space((LABEL - r.rect.width()).max(0.));
+            }
+            body(ui);
+        },
+    );
+}
+
+fn line(ui: &mut Ui) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.), Sense::hover());
+    ui.painter().hline(r.x_range(), r.center().y, rule(ui));
+}
+
+fn field(ui: &mut Ui, key: &str, value: &mut String, placeholder: &str, width: f32, secret: bool) {
+    let response = ui.add(
+        TextEdit::singleline(value)
+            .id_salt(("供应商字段", key))
+            .password(secret)
+            .hint_text(placeholder)
+            .vertical_align(Align::Center)
+            .margin(Margin::symmetric(11, 6))
+            .min_size(vec2(width, ROW))
+            .desired_width(width - 22.),
+    );
+    if secret {
+        groups::protect_editor(response);
+    }
+}
+
+fn input_row(ui: &mut Ui, label: &str, value: &mut String, placeholder: &str) {
+    row(ui, label, |ui| {
+        field(ui, label, value, placeholder, ui.available_width(), false);
+    });
+}
+
+fn appearance(ui: &mut Ui) {
+    let p = palette(ui);
+    let fill = if glass::skin(ui.ctx()).is_some() {
+        p.bg
+    } else {
+        p.faint
+    };
+    ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+    ui.spacing_mut().interact_size.y = ROW;
+    // 六个客户端可以一次看完；长目录仍由下拉菜单内部滚动。
+    ui.spacing_mut().combo_height = 6. * (ROW + GAP);
+    let v = ui.visuals_mut();
+    v.text_edit_bg_color = Some(fill);
+    v.widgets.inactive.weak_bg_fill = fill;
+    v.widgets.inactive.bg_stroke = Stroke::new(0.8_f32, p.border.gamma_multiply(0.6));
+    v.widgets.open.bg_stroke = Stroke::new(1_f32, p.accent);
+    v.widgets.open.fg_stroke.color = p.text;
+}
+
+// 让下拉框只使用自己的列宽，超长分组、模型与密钥名称不挤占相邻控件。
+fn select_field(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut String,
+    options: &[(String, String)],
+    placeholder: &str,
+    width: f32,
+) -> bool {
+    ui.allocate_ui_with_layout(
+        vec2(width, ROW),
+        Layout::left_to_right(Align::Center),
+        |ui| select_width(ui, label, value, options, placeholder, width),
+    )
+    .inner
+}
+
+fn choose_group(app: &mut Studio, ui: &mut Ui, state: &mut Editor, groups: &Value, auth: &Value) {
+    let new = state.id.is_empty();
+    let mut options = vec![("".to_string(), "自定义供应商".into())];
+    let mut entries = arr(&groups["groups"])
+        .iter()
+        .filter(|g| {
+            g["protocol"].is_string()
+                && !arr(&g["supportedAppTypes"]).is_empty()
+                && !groups::group_blocked(g, auth)
+                && (new || groups::group_supports(g, &state.app))
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|g| !groups::group_supports(g, &state.app));
+    for g in &entries {
+        let Some(id) = g["id"].as_i64() else { continue };
+        let cost = groups::catalog::sale_rate(g)
+            .or_else(|| g["rate_multiplier"].as_f64())
+            .map(|r| format!(" · {r}×"))
+            .unwrap_or_default();
+        let suffix = if groups::group_supports(g, &state.app) {
+            String::new()
+        } else {
+            format!(" · {}", app_name(supported(g)))
+        };
+        options.push((id.to_string(), format!("{}{cost}{suffix}", s(g, "name"))));
+    }
+    fn supported(g: &Value) -> &str {
+        g["supportedAppTypes"][0].as_str().unwrap_or_default()
+    }
+    let mut group_id = state.group.map(|i| i.to_string()).unwrap_or_default();
+    if !group_id.is_empty() && !options.iter().any(|(k, _)| k == &group_id) {
+        options.insert(
+            1,
+            (
+                group_id.clone(),
+                format!(
+                    "{} · #{group_id}",
+                    if state.last_label.is_empty() {
+                        "已保留的分组"
+                    } else {
+                        &state.last_label
+                    }
+                ),
+            ),
+        );
+    }
+    row(ui, "配置来源", |ui| {
+        let width = ui.available_width() - 34. - GAP;
+        // 给最长的客户端名留足位置，分组使用剩余宽度。
+        let client_width = 174.;
+        let group_width = if new {
+            width - client_width - 44. - 2. * GAP
+        } else {
+            width
+        };
+        if select_field(
+            ui,
+            "供应商分组",
+            &mut group_id,
+            &options,
+            "选择分组",
+            group_width,
+        ) {
+            let group = group_id
+                .parse::<i64>()
+                .ok()
+                .and_then(|id| entries.iter().find(|g| g["id"] == id).copied());
+            state.pick_source(group, auth["authenticated"] == true);
+        }
+        if new {
+            let group = entries
+                .iter()
+                .find(|g| state.group.is_some_and(|id| g["id"] == id))
+                .copied();
+            let clients = APPS
+                .iter()
+                .filter(|client| group.is_none_or(|g| groups::group_supports(g, client)))
+                .map(|client| ((*client).to_owned(), app_name(client).to_owned()))
+                .collect::<Vec<_>>();
+            let client = ui.label(RichText::new("客户端").color(palette(ui).secondary()));
+            ui.add_space((44. - client.rect.width()).max(0.));
+            if select_field(
+                ui,
+                "目标客户端",
+                &mut state.app,
+                &clients,
+                "选择客户端",
+                ui.available_width() - 34. - GAP,
+            ) {
+                if let Some(g) = group {
+                    state.group = None;
+                    state.pick_source(Some(g), auth["authenticated"] == true);
+                } else {
+                    state.protocol = protocol_for(&state.app).into();
+                    state.fast = None;
+                    state.key.clear();
+                }
+            }
+        }
+        if grouped_icon(ui, Icon::Refresh, "重新获取分组和可用密钥").clicked() {
+            app.invalidate("groups");
+            app.invalidate("keys");
+        }
+    });
+    if app.error("groups").is_some() {
+        hint(ui, "未能读取分组目录，可以继续使用自定义服务。");
+    }
+    if state.group_changed() && !new {
+        ui.colored_label(
+            palette(ui).warn,
+            "将更新这条供应商的分组、模型及密钥，保留已有路由引用。请确认目标模型仍然可用。",
+        );
+    }
+}
+
+impl Studio {
+    fn credentials(&mut self, ui: &mut Ui, state: &mut Editor, logged: bool, changed: bool) {
+        let new = state.id.is_empty();
+        if let Some(group) = state.group.filter(|_| logged) {
+            self.load_with("keys", "/api/phuket/keys", json!({"page":1,"pageSize":50}));
+            let keys = self.data("keys");
+            let mut options = vec![(
+                "".to_string(),
+                if !new && !changed {
+                    "保留原密钥 / 手动填写".to_owned()
+                } else {
+                    "手动填写密钥".to_owned()
+                },
+            )];
+            for v in arr(&keys["items"])
+                .iter()
+                .filter(|k| k["group_id"] == group && k["status"] == "active")
+            {
+                options.push((
+                    display(&v["id"]),
+                    format!("{} · {}", s(v, "name"), s(v, "key_display")),
+                ));
+            }
+            if state.binding == "auto" && (!keys.is_null() || self.error("keys").is_some()) {
+                state.binding = options.get(1).map(|(id, _)| id.clone()).unwrap_or_default();
+            }
+            options.push(("new".into(), "新建同组密钥".into()));
+            if state.binding == "auto" {
+                hint(ui, "正在读取此分组已有的密钥…");
+            } else {
+                row(ui, "密钥来源", |ui| {
+                    if select_field(
+                        ui,
+                        "供应商密钥",
+                        &mut state.binding,
+                        &options,
+                        "选择密钥",
+                        ui.available_width(),
+                    ) {
+                        state.key.clear();
+                    }
+                });
+            }
+            if state.binding == "new" {
+                hint(ui, "保存时将在当前账号下新建一把同名密钥。");
+            }
+            if self.error("keys").is_some() {
+                self.feedback(ui, "keys");
+            }
+        } else {
+            state.binding.clear();
+        }
+
+        if state.binding.is_empty() {
+            let placeholder = if changed || new {
+                "请输入与服务地址匹配的密钥".to_owned()
+            } else {
+                format!("留空保留已保存的密钥  {}", state.masked)
+            };
+            row(ui, "API 密钥", |ui| {
+                field(
+                    ui,
+                    "API 密钥",
+                    &mut state.key,
+                    &placeholder,
+                    ui.available_width(),
+                    true,
+                );
+            });
+            if !new && changed {
+                ui.colored_label(
+                    palette(ui).warn,
+                    "服务地址或分组已变化，请选择或填写对应的新密钥。",
+                );
+            }
+        }
+    }
+
+    fn model_fields(&mut self, ui: &mut Ui, state: &mut Editor, groups: &Value, changed: bool) {
+        let new = state.id.is_empty();
+        let source_models = arr(&groups["groups"])
+            .iter()
+            .find(|g| state.group.is_some_and(|id| g["id"] == id))
+            .map(crate::cloud::allowed_models)
+            .unwrap_or_default();
+        let saved = !new && !changed;
+        let fetch = "编辑器.刷新模型";
+        if let Some(Ok(reply)) = self.take_result(fetch) {
+            let updated = arr(&reply["providers"])
+                .iter()
+                .find(|p| p["id"] == state.id);
+            if let Some(updated) = updated
+                && saved
+            {
+                let before = state.models.len();
+                state.merge_models(
+                    crate::api::model_names(updated)
+                        .into_iter()
+                        .chain(source_models.iter().cloned()),
+                );
+                self.notice(format!(
+                    "当前有 {} 个模型，新增 {} 个。",
+                    state.models.len(),
+                    state.models.len() - before
+                ));
+                if !arr(&reply["errors"]).is_empty() {
+                    self.warn("部分模型目录未能刷新，已保留本地列表。");
+                }
+            }
+        }
+        if let Some(Ok(reply)) = self.take_result("编辑器.刷新分组") {
+            if let Some(g) = arr(&reply["groups"])
+                .iter()
+                .find(|g| state.group.is_some_and(|id| g["id"] == id))
+            {
+                state.merge_models(crate::cloud::allowed_models(g));
+            }
+            self.put("groups", reply);
+        }
+
+        row(ui, "默认模型", |ui| {
+            let has_choices = !state.models.is_empty();
+            let w = ui.available_width() - GAP - 72. - if has_choices { 108. + GAP } else { 0. };
+            field(
+                ui,
+                "默认模型",
+                &mut state.model,
+                "输入模型 ID 或留空跟随客户端",
+                w,
+                false,
+            );
+            // 两种输入方式共用同一个默认模型，不再将同一 ID 连续显示两遍。
+            if has_choices {
+                ComboBox::from_id_salt("已发现模型")
+                    .width(108.)
+                    .truncate()
+                    .selected_text("选择模型")
+                    .show_ui(ui, |ui| {
+                        ui.set_width(308.);
+                        for name in &state.models {
+                            ui.selectable_value(&mut state.model, name.clone(), name);
+                        }
+                    });
+            }
+            right(ui, |ui| {
+                if action(ui, None, "加入列表", Tone::Neutral).clicked()
+                    && !state.model.trim().is_empty()
+                    && !state.models.contains(&state.model)
+                {
+                    state.models.push(state.model.trim().into());
+                }
+            });
+        });
+        if !state.models.is_empty() || saved || state.group.is_some() {
+            ui.horizontal(|ui| {
+                ui.add_space(LABEL + GAP - 6.);
+                if !state.models.is_empty()
+                    && disclosure(
+                        ui,
+                        &format!("可用模型 · {}", state.models.len()),
+                        state.models_open,
+                    )
+                    .clicked()
+                {
+                    state.models_open = !state.models_open;
+                }
+                if saved || state.group.is_some() {
+                    if ui
+                        .add_enabled_ui(
+                            !self.busy(fetch) && !self.busy("编辑器.刷新分组"),
+                            |ui| action(ui, Some(Icon::Refresh), "刷新模型", Tone::Plain),
+                        )
+                        .inner
+                        .clicked()
+                    {
+                        if saved {
+                            self.action(
+                                fetch,
+                                "POST",
+                                "/api/providers/refresh-models",
+                                json!({"providerId":state.id}),
+                                "",
+                                &["providers", "overview"],
+                            );
+                        } else {
+                            self.request("编辑器.刷新分组", "GET", "/api/phuket/groups", json!({}));
+                        }
+                    }
+                    if !source_models.is_empty()
+                        && action(ui, None, "全选分组全部模型", Tone::Plain).clicked()
+                    {
+                        state.merge_models(source_models);
+                    }
+                }
+            });
+            if state.models_open && !state.models.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(LABEL + GAP - 6.);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(5., 3.);
+                        state.models.retain(|name| {
+                            !action(ui, None, &format!("{}  ×", short(name, 32)), Tone::Remove)
+                                .on_hover_text(format!("{name}\n从列表移除"))
+                                .clicked()
+                        });
+                    });
+                });
+            }
+        }
+        self.feedback(ui, fetch);
+        self.feedback(ui, "编辑器.刷新分组");
+    }
+
+    fn behavior(&self, ui: &mut Ui, state: &mut Editor) {
+        line(ui);
+        if state.app == "claude" {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Claude 模型映射").font(heading(13.5)));
+                if action(ui, Some(Icon::Wand), "自动匹配全部", Tone::Plain).clicked() {
+                    state.claude = crate::cloud::claude_map(&state.models);
+                }
+            });
+            let mut options = vec![("".into(), "不改动".into())];
+            options.extend(state.models.iter().map(|name| (name.clone(), name.clone())));
+            for pair in [
+                [("defaultModel", "默认"), ("opus", "Opus")],
+                [("sonnet", "Sonnet"), ("haiku", "Haiku")],
+            ] {
+                row(ui, "", |ui| {
+                    let w = (ui.available_width() - GAP * 3. - LABEL * 2.) * 0.5;
+                    for (key, label) in pair {
+                        let r = ui.label(RichText::new(label).color(palette(ui).secondary()));
+                        ui.add_space((LABEL - r.rect.width()).max(0.));
+                        let mut selected = s(&state.claude, key).to_owned();
+                        if select_field(ui, key, &mut selected, &options, "不改动", w) {
+                            if selected.is_empty() {
+                                if let Some(o) = state.claude.as_object_mut() {
+                                    o.remove(key);
+                                }
+                            } else {
+                                state.claude[key] = selected.into();
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        if state.app == "codex" {
+            row(ui, "请求速度", |ui| {
+                let mut local = state.fast.is_some();
+                if toggle(ui, &mut local, "单独设置该供应商速度") {
+                    state.fast = local.then(|| (*self.data("fast")).clone());
+                }
+                if let Some(f) = state.fast.as_mut() {
+                    let mut mode = s(f, "speedMode").to_owned();
+                    for (k, label) in [
+                        ("standard", "标准速度"),
+                        ("fast", "Fast"),
+                        ("ultrafast", "UltraFast"),
+                    ] {
+                        if ui.radio_value(&mut mode, k.to_owned(), label).changed() {
+                            f["speedMode"] = json!(mode);
+                        }
+                    }
+                }
+            });
+        }
+        row(ui, "备用线路", |ui| {
+            toggle(ui, &mut state.backup, "参与故障转移");
+            ui.add_space(16.);
+            ui.label("优先级");
+            ui.add(egui::DragValue::new(&mut state.priority).range(-10000..=10000));
+            hint(ui, "数值越小越优先");
+        });
+    }
+
+    fn editor_fields(&mut self, ui: &mut Ui, state: &mut Editor, groups: &Value, auth: &Value) {
+        appearance(ui);
+        choose_group(self, ui, state, groups, auth);
+        input_row(ui, "显示名称", &mut state.name, "例如：日常开发");
+        if state.app == "deepseek-harness" && state.group.is_none() {
+            let items = ["openai-responses", "anthropic-messages", "gemini-native"]
+                .into_iter()
+                .map(|v| (v.into(), protocol_name(v).into()))
+                .collect::<Vec<_>>();
+            row(ui, "协议类型", |ui| {
+                select_field(
+                    ui,
+                    "协议类型",
+                    &mut state.protocol,
+                    &items,
+                    "选择协议",
+                    ui.available_width(),
+                );
+            });
+        }
+        let placeholder = if state.protocol == "openai-responses" {
+            "https://example.com/v1"
+        } else {
+            "https://example.com"
+        };
+        row(ui, "服务地址", |ui| {
+            ui.add_enabled_ui(state.group.is_none(), |ui| {
+                field(
+                    ui,
+                    "服务地址",
+                    &mut state.base,
+                    placeholder,
+                    ui.available_width(),
+                    false,
+                );
+            });
+        });
+        let changed = state.address_changed() || state.group_changed();
+        self.credentials(ui, state, auth["authenticated"] == true, changed);
+        self.model_fields(ui, state, groups, changed);
+        input_row(ui, "备注", &mut state.notes, "可选");
+        self.behavior(ui, state);
+    }
+
+    pub(super) fn show_editor(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.providers.editor.take() else {
+            return;
+        };
+        let mut keep = true;
+        let new = state.id.is_empty();
+        let auth = self.data("auth");
+        let logged = auth["authenticated"] == true;
+        self.load("groups", "/api/phuket/groups");
+        let groups = self.data("groups");
+        let frame = Frame::popup(&ctx.style()).inner_margin(Margin::symmetric(20, 16));
+        let modal = egui::Modal::new(Id::new("供应商编辑器"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                let p = palette(ui);
+                ui.set_width((ctx.content_rect().width() - 80.).min(584.));
+                ui.spacing_mut().item_spacing = vec2(9., 12.);
+                ui.horizontal(|ui| {
+                    let (mark, _) = ui.allocate_exact_size(vec2(22., 22.), Sense::hover());
+                    client_mark(ui, mark.center(), 22., &state.app);
+                    ui.label(
+                        RichText::new(if new {
+                            "添加配置"
+                        } else {
+                            "编辑供应商"
+                        })
+                        .font(heading(17.))
+                        .color(p.text),
+                    );
+                    if new {
+                        hint(ui, protocol_name(&state.protocol));
+                    } else {
+                        hint(
+                            ui,
+                            &format!(
+                                "{}  ·  {}",
+                                app_name(&state.app),
+                                protocol_name(&state.protocol)
+                            ),
+                        );
+                    }
+                    right(ui, |ui| {
+                        if action(ui, None, "关闭", Tone::Plain).clicked() {
+                            keep = false;
+                        }
+                        if new
+                            && action(ui, Some(Icon::Folder), "从分组选择", Tone::Neutral).clicked()
+                        {
+                            keep = false;
+                            self.goto(Page::Groups);
+                        }
+                    });
+                });
+                line(ui);
+                // 额外模型和映射只占用正文。首开回到第一行，编辑过程中保留当前滚动位置。
+                let cap = (ctx.content_rect().height() - 174.).clamp(140., 570.);
+                let mut scroll = ScrollArea::vertical()
+                    .max_height(cap)
+                    .min_scrolled_height(120.)
+                    .auto_shrink([false, true])
+                    .id_salt("供应商字段");
+                if state.newly_opened {
+                    scroll = scroll.vertical_scroll_offset(0.);
+                    state.newly_opened = false;
+                }
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                ui.spacing_mut().scroll.bar_width = 5.;
+                ui.spacing_mut().scroll.bar_inner_margin = 8.;
+                ui.spacing_mut().scroll.foreground_color = true;
+                let body = scroll.show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    self.editor_fields(ui, &mut state, &groups, &auth);
+                });
+                line(ui);
+                ui.horizontal(|ui| {
+                    let more =
+                        body.state.offset.y + body.inner_rect.height() + 2. < body.content_size.y;
+                    if self.busy("保存供应商") {
+                        self.feedback(ui, "保存供应商");
+                    } else if let Some(err) = self.error("保存供应商") {
+                        ui.add_sized(
+                            vec2(ui.available_width() - 215., 32.),
+                            Label::new(RichText::new(&err).color(p.bad)).truncate(),
+                        )
+                        .on_hover_text(err);
+                    } else if more {
+                        hint(ui, "向下滚动查看更多选项");
+                    }
+                    right(ui, |ui| {
+                        let group = arr(&groups["groups"])
+                            .iter()
+                            .find(|g| state.group.is_some_and(|id| g["id"] == id));
+                        let valid = !self.busy("编辑器.刷新模型")
+                            && !self.busy("编辑器.刷新分组")
+                            && state.binding != "auto"
+                            && state.save_enabled(group, logged);
+                        let label = if state.binding == "new" {
+                            "新建密钥并保存"
+                        } else {
+                            "保存配置"
+                        };
+                        if ui
+                            .add_enabled_ui(valid && !self.busy("保存供应商"), |ui| {
+                                primary(ui, label)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            let params = state.form(group);
+                            let path = if new {
+                                "/api/providers".into()
+                            } else {
+                                format!("/api/providers/{}", state.id)
+                            };
+                            self.action(
+                                "保存供应商",
+                                if new { "POST" } else { "PUT" },
+                                &path,
+                                params,
+                                "已保存供应商配置。",
+                                &["overview", "providers", "keys", "usage", "routes"],
+                            );
+                            state.key.clear();
+                        }
+
+                        if action(ui, None, "取消", Tone::Neutral).clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            });
+        if keep && !modal.should_close() {
+            self.providers.editor = Some(state);
+        }
+    }
+}

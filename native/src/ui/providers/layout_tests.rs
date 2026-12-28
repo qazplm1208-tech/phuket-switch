@@ -3,6 +3,9 @@ use super::*;
 use eframe::App;
 use egui::{Event, Modifiers, PointerButton};
 
+#[path = "editor_tests.rs"]
+mod editor_tests;
+
 struct Panel {
     app: Studio,
     size: Vec2,
