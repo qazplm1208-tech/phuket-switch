@@ -2,7 +2,9 @@
 use super::*;
 
 mod panel;
+mod source;
 mod strip;
+pub(super) use source::Source;
 pub(super) use strip::{header, proxy_control};
 
 pub(super) const PATH: &str = "/api/desktop/connection-mode";
@@ -350,8 +352,9 @@ pub(super) fn dialog(app: &mut Studio, ctx: &egui::Context) {
             } else {
                 panel::review(ui, &mut draft, &catalog, &app.data("providers"));
                 if let Some(error) = warning {
-                    ui.add(Label::new(RichText::new(error).color(palette(ui).warn)).truncate())
-                        .on_hover_text(error);
+                    let response =
+                        ui.add(Label::new(RichText::new(error).color(palette(ui).warn)).truncate());
+                    panel::detail(ui, &response, || error.to_owned());
                 }
             }
         });

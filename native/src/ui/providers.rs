@@ -269,15 +269,6 @@ fn client_cards(
                 let official = live.is_some_and(|r| r["codexOfficial"] == true);
                 let managed = !official && status["takeover"][client] == true;
                 let model = model_for(live, current, official);
-                let provider = if official {
-                    "ChatGPT 官方订阅"
-                } else if let Some(pr) = current {
-                    s(pr, "name")
-                } else if providers.is_null() {
-                    "正在读取…"
-                } else {
-                    "未启用供应商"
-                };
                 let route = if official {
                     "官方"
                 } else if status.is_null() {
@@ -304,6 +295,15 @@ fn client_cards(
                     app.client = client.into();
                     app.providers.select_client();
                 }
+                let provider = if official {
+                    connection::Source::plain("ChatGPT 官方订阅")
+                } else if let Some(pr) = current {
+                    connection::Source::provider(app, client, pr)
+                } else if providers.is_null() {
+                    connection::Source::plain("正在读取…")
+                } else {
+                    connection::Source::plain("未启用供应商")
+                };
                 let painter = ui.painter();
                 let line = if selected {
                     p.accent
@@ -341,7 +341,7 @@ fn client_cards(
                         title: app_name(client),
                         state,
                         route,
-                        provider,
+                        provider: &provider.full(),
                         model,
                         selected,
                         icon,
@@ -381,13 +381,8 @@ fn client_cards(
                     p.text,
                 );
                 painter.circle_filled(rect.right_top() + vec2(-17., 23.), 3., color);
-                let label = compact_label(
-                    ui,
-                    provider,
-                    size.x - 28.,
-                    FontId::proportional(12.3),
-                    p.secondary(),
-                );
+                let label =
+                    provider.layout(ui, size.x - 28., FontId::proportional(12.3), p.secondary());
                 painter.galley(
                     left + vec2(14., CLIENT_LINE_Y - label.size().y * 0.5),
                     label,
@@ -465,11 +460,14 @@ fn summary(
         app.data("status")["running"] == true,
         p,
     );
-    let name = if official {
-        "ChatGPT 官方订阅"
+    let source = if official {
+        connection::Source::plain("ChatGPT 官方订阅")
+    } else if let Some(row) = current {
+        connection::Source::provider(app, &app.client, row)
     } else {
-        current.map(|v| s(v, "name")).unwrap_or("未启用供应商")
+        connection::Source::plain("未启用供应商")
     };
+    let name = source.full();
     let model = model_for(active, current, official);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 69.), Sense::hover());
     let painter = ui.painter();
@@ -486,9 +484,14 @@ fn summary(
     }
     let base = rect.left_top();
     let available = rect.width() - if codex { 155. } else { 0. };
-    let title = format!("{} · 当前供应商", app_name(&app.client));
+    let role = if !official && connection::aggregate(app, &app.client).is_some() {
+        "聚合主线路"
+    } else {
+        "当前供应商"
+    };
+    let title = format!("{} · {role}", app_name(&app.client));
     for (i, (label, value, weight)) in [
-        (title.as_str(), name, 0.),
+        (title.as_str(), name.as_str(), 0.),
         (
             if active.is_some_and(|v| v["modelPending"] == true) {
                 "客户端文件"
@@ -527,13 +530,18 @@ fn summary(
         } else {
             heading(13.2)
         };
-        let galley = compact_label(
-            ui,
-            value,
-            available * (if i == 0 { 0.365 } else { 0.315 }) - indent - 12.,
-            font,
-            p.text,
-        );
+        let room = available * (if i == 0 { 0.365 } else { 0.315 }) - indent - 12.;
+        let galley = if i == 0 {
+            let line = source.layout(ui, room, font, p.text);
+            if line.text() != value {
+                let bounds = Rect::from_min_size(from + vec2(indent, 33.), vec2(room.max(0.), 23.));
+                ui.interact(bounds, ui.id().with("当前来源全名"), Sense::hover())
+                    .on_hover_text(value);
+            }
+            line
+        } else {
+            compact_label(ui, value, room, font, p.text)
+        };
         painter.galley(
             from + vec2(indent, 45. - galley.size().y * 0.5),
             galley,
@@ -896,7 +904,13 @@ fn provider_card(app: &mut Studio, ui: &mut Ui, row: &Value, official: bool) {
             let w = ui.available_width();
             ui.horizontal(|ui| {
                 ui.spacing_mut().interact_size.y = 21.;
-                let galley = compact_label(ui, s(row, "name"), w - 150., heading(14.), p.text);
+                let title = connection::Source::provider(app, &app.client, row);
+                let room = w - if activated || (official && row["isCurrent"] == true) {
+                    156.
+                } else {
+                    96.
+                };
+                let galley = title.layout(ui, room, heading(14.), p.text);
                 let (label, resp) =
                     ui.allocate_exact_size(vec2(galley.size().x, 21.), Sense::hover());
                 ui.painter().galley(
@@ -904,7 +918,7 @@ fn provider_card(app: &mut Studio, ui: &mut Ui, row: &Value, official: bool) {
                     galley,
                     p.text,
                 );
-                resp.on_hover_text(s(row, "name"));
+                resp.on_hover_text(title.full());
                 if activated {
                     let (b, _) = ui.allocate_exact_size(vec2(55., 21.), Sense::hover());
                     if material.is_none() {
@@ -1230,8 +1244,13 @@ fn saved_actions(app: &mut Studio, ui: &mut Ui, row: &Value, official: bool) {
                     },
                     p.accent,
                 );
-                ui.strong(short(s(row, "name"), 32))
-                    .on_hover_text(s(row, "name"));
+                let title = connection::Source::provider(app, &app.client, row);
+                let room =
+                    (ui.available_size_before_wrap().x - if active { 4. } else { 140. }).max(130.);
+                let galley = title.layout(ui, room, heading(13.5), p.text);
+                let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
+                ui.painter().galley(rect.min, galley, p.text);
+                response.on_hover_text(title.full());
                 if !active {
                     hint(ui, "当前线路未改变。");
                 }
