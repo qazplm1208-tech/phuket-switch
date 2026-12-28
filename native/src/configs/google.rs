@@ -1,6 +1,6 @@
 use super::{
     agy,
-    connection::Target,
+    connection::{Target, model_preference},
     endpoint,
     files::{self, Paths, Plan},
     http_base,
@@ -174,6 +174,48 @@ fn host_path(base: &str) -> &str {
     base.split_once("://").map_or(base, |(_, s)| s)
 }
 
+// 仅删除聚合时新增的赋值，不按文本全局替换，避免删除多行引号里的同名内容。
+fn remove_model(text: &str) -> Result<String> {
+    let mut out = text.to_owned();
+    for field in fields(text)?
+        .into_iter()
+        .rev()
+        .filter(|field| field.key == MODEL)
+    {
+        let start = text[..field.span.start].rfind('\n').map_or(0, |i| i + 1);
+        let tail = &text[field.span.end..];
+        let end = field.span.end
+            + if tail.starts_with("\r\n") {
+                2
+            } else {
+                usize::from(tail.starts_with('\n'))
+            };
+        out.replace_range(start..end, "");
+    }
+    Ok(out)
+}
+
+fn gemini_model(core: &Core, plan: &mut Plan, target: Target<'_>, raw: &str) -> Result<String> {
+    let env = parse_env(raw)?;
+    let current = env.get(MODEL);
+    let desired = target.default_model();
+    let next = model_preference(
+        core,
+        plan,
+        target,
+        MODEL,
+        current,
+        (!desired.is_empty()).then_some(desired),
+    )?;
+    if next.as_ref() == current {
+        return Ok(raw.to_owned());
+    }
+    match next.as_ref().and_then(Value::as_str) {
+        Some(s) => update(raw, &[(MODEL, s)]),
+        None => remove_model(raw),
+    }
+}
+
 pub(super) fn plan(core: &Core, f: &Paths, plan: &mut Plan, target: Target<'_>) -> Result<()> {
     let Target { p, proxy, .. } = target;
     let (url, key) = endpoint(p, proxy)?;
@@ -183,15 +225,11 @@ pub(super) fn plan(core: &Core, f: &Paths, plan: &mut Plan, target: Target<'_>) 
     } else {
         strip_beta(url).to_owned()
     };
-    let model = target.default_model();
     if app == "gemini" {
         // Gemini CLI 只有默认模型设置，其他选择走原生 models 发现，不写入 agy 的自定义模型表。
         let raw = plan.read(core, &f.env)?.unwrap_or_default();
-        let mut vars = vec![(BASE, base.as_str()), (KEY, key)];
-        if !model.is_empty() || crate::aggregation::is_alias(str_field(&parse_env(raw)?, MODEL)) {
-            vars.push((MODEL, model));
-        }
-        let env = update(raw, &vars)?;
+        let env = update(raw, &[(BASE, base.as_str()), (KEY, key)])?;
+        let env = gemini_model(core, plan, target, &env)?;
         let mut doc = plan.json(core, &f.gemini)?;
         let auth = section(section(&mut doc, "security")?, "auth")?;
         auth["selectedType"] = json!("gemini-api-key");
@@ -205,10 +243,10 @@ pub(super) fn refresh(core: &Core, f: &Paths, plan: &mut Plan, target: Target<'_
     let app = str_field(target.p, "appType");
     let base = format!("{}/{app}", target.proxy.unwrap_or_default());
     if app == "gemini" {
-        let raw = plan.read(core, &f.env)?.unwrap_or_default();
-        let env = parse_env(raw)?;
+        let raw = plan.read(core, &f.env)?.unwrap_or_default().to_owned();
+        let env = parse_env(&raw)?;
         if env[BASE] == base && !target.ids().contains(&str_field(&env, MODEL)) {
-            let changed = update(raw, &[(MODEL, target.default_model())])?;
+            let changed = gemini_model(core, plan, target, &raw)?;
             plan.put(core, &f.env, changed)?;
         }
         return Ok(());
@@ -274,10 +312,20 @@ fn agy_models(
     }
     *previous = custom;
     doc["modelProvider"] = json!("gemini");
-    if !model.is_empty() && (key.is_some() || !target.ids().contains(&str_field(&doc, "model"))) {
-        doc["model"] = json!(model);
-    } else if model.is_empty() && crate::aggregation::is_alias(str_field(&doc, "model")) {
-        doc.as_object_mut().unwrap().remove("model");
+    if key.is_some() || !target.ids().contains(&str_field(&doc, "model")) {
+        let next = model_preference(
+            core,
+            plan,
+            target,
+            "model",
+            doc.get("model"),
+            (!model.is_empty()).then_some(model),
+        )?;
+        if let Some(value) = next {
+            doc["model"] = value;
+        } else {
+            doc.as_object_mut().unwrap().remove("model");
+        }
     }
     if let Some(key) = key {
         let env = json!({(BASE):base,(KEY):key});

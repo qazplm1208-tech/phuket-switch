@@ -759,6 +759,16 @@ pub(crate) fn refresh_menus(
                 }
                 if !group.models.iter().any(|m| m["id"] == doc["model"]) {
                     let next = toml::update(raw, &[], &json!({"model":target.default_model()}))?;
+                    if str_field(p, "model").is_empty() {
+                        super::connection::model_preference(
+                            core,
+                            &mut plan,
+                            target,
+                            "model",
+                            doc.get("model"),
+                            Some(target.default_model()),
+                        )?;
+                    }
                     plan.put(core, &paths.codex, next)?;
                 }
                 build_aggregate(

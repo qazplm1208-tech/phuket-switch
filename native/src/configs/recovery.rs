@@ -103,6 +103,12 @@ pub(super) fn snapshot(
                 let ids: Vec<_> = super::strings(&groups[app]).map(str::to_owned).collect();
                 let stamp = group_stamp(&ids, &core.db.snapshot()?)?;
                 info["aggregate"] = json!({"ids":ids, "stamp":stamp});
+                let original = core.db.get("proxyOriginalConfigs")?;
+                if let Some(defaults) = original[app].get("aggregateDefaults")
+                    && super::connection::valid_defaults(app, defaults)
+                {
+                    info["aggregate"]["defaults"] = defaults.clone();
+                }
                 if app == "codex"
                     && let Some(p) = core.db.current(app)?
                 {
@@ -110,7 +116,6 @@ pub(super) fn snapshot(
                     info["aggregate"]["tier"] = json!(catalog::tier(&fast));
                 }
                 if app == "claude" {
-                    let original = core.db.get("proxyOriginalConfigs")?;
                     info["aggregate"]["menu"] = original[app]["aggregateMenu"].clone();
                     if let Some(saved) = original[app]
                         .get("aggregateDiscovery")
@@ -774,6 +779,12 @@ pub(super) fn prepare(core: &Core, uid: &str, app: &str, plan: &mut Plan) -> Res
                 return Err(invalid());
             }
         }
+        if let Some(defaults) = group.get("defaults") {
+            if !super::connection::valid_defaults(app, defaults) {
+                return Err(invalid());
+            }
+            plan.model_defaults.insert(app.to_owned(), defaults.clone());
+        }
         if app == "claude"
             && let Some(saved) = group.get("discovery")
         {
@@ -959,6 +970,7 @@ pub(super) fn review_id(core: &Core, uid: &str, plan: &Plan, summary: &str) -> R
             &plan.members,
             &plan.claude_menu,
             &plan.claude_discovery,
+            &plan.model_defaults,
         ),
     )?;
     for selection in &plan.prompts {
