@@ -2044,6 +2044,62 @@ async fn cache_affinity_ws_key_only_and_long_threads() {
 }
 
 #[tokio::test]
+async fn cache_affinity_tracking_id_is_part_of_metering_not_the_prefix() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    t.main(&mock.start().await);
+    let root = t.start(false).await;
+    let output = "本地长返回".repeat(72_000);
+    for (i, tracking) in [
+        "at_first", "at_next", "at_next", "at_next", "at_next", "at_next",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = cache_input(tracking, false);
+        if i >= 3 {
+            // 只改变 id 所在的字段位置；移除后两种清单的顺序仍相同。
+            let entry = &mut body["input"][0];
+            remove(entry, "id");
+            entry["id"] = json!(tracking);
+        }
+        let input = body["input"].as_array_mut().unwrap();
+        input.push(json!({"type":"function_call_output","call_id":"call_test","output":output}));
+        if i >= 4 {
+            input.push(json!({"role":"user","content":"继续"}));
+        }
+        let mut reply = completed(&format!("qa_{i}"));
+        reply["usage"] = json!({"input_tokens":8403+i,"output_tokens":5});
+        mock.push(Reply::json(200, reply));
+        let response = t
+            .post(&root, body)
+            .header("session_id", "local-test")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        response.bytes().await.unwrap();
+        let rows = t.wait_logs(i + 1).await;
+        let trace = &rows[0]["nativeCache"];
+        let signals = list(&trace["signals"]);
+        assert_eq!(signals.contains(&json!("metering")), matches!(i, 2 | 5));
+        assert!(!signals.iter().any(|s| s == "tools" || s == "prefix"));
+        if i > 0 {
+            assert_eq!(trace["breakpoint"], "added");
+        }
+        let seen = mock.seen.lock();
+        assert_eq!(seen.len(), i + 1);
+        assert_eq!(seen[i].body["input"][0]["id"], tracking);
+        assert_eq!(seen[i].body["input"][3]["output"], output);
+    }
+    let logs = t.logs().to_string();
+    for text in ["at_first", "at_next", "本地长返回", "call_test"] {
+        assert!(!logs.contains(text));
+    }
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
 async fn cache_affinity_breakpoints_comparison_pause_and_private_trace() {
     let t = Sandbox::new();
     let mock = Mock::default();

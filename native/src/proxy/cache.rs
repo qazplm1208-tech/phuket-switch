@@ -2,8 +2,9 @@
 use super::metrics::Metrics;
 use super::*;
 use regex::Regex;
+use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
-use std::{borrow::Cow, collections::HashSet, sync::LazyLock};
+use std::{collections::HashSet, sync::LazyLock};
 
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
 static SALT: LazyLock<[u8; 32]> = LazyLock::new(rand::random);
@@ -169,21 +170,84 @@ fn within_budget(v: &Value) -> bool {
     let mut nodes = 50_000;
     count(v, &mut size, &mut nodes, 0)
 }
-fn comparison(input: &Value) -> Cow<'_, Value> {
-    let mut result = Cow::Borrowed(input);
-    for (i, v) in list(input).iter().enumerate() {
-        if v["type"] == "additional_tools" && v["tools"].is_array() && v.get("id").is_some() {
-            remove(&mut result.to_mut()[i], "id");
+// 仅借用当前消息。比较时忽略工具清单的外层编号，不为删除它克隆整份历史。
+struct Comparison<'a> {
+    item: &'a Value,
+    id: Option<&'a Value>,
+}
+fn comparison(item: &Value) -> Comparison<'_> {
+    let id = if item["type"] == "additional_tools" && item["tools"].is_array() {
+        item.get("id")
+    } else {
+        None
+    };
+    Comparison { item, id }
+}
+impl Serialize for Comparison<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        if self.id.is_none() {
+            return self.item.serialize(serializer);
         }
+        // preserve_order 下原来的 Map::remove 用末字段填补 id 的位置，不能简单跳过它。
+        let mut fields = self.item.as_object().expect("带编号的工具清单").iter();
+        let last = fields.next_back().expect("工具清单含编号");
+        serializer.collect_map(fields.map(
+            |(key, value)| {
+                if key == "id" { last } else { (key, value) }
+            },
+        ))
     }
-    result
+}
+
+struct InputFingerprints<'a> {
+    full: String,
+    prefix: Option<String>,
+    tool_ids: Vec<(usize, usize, &'a Value)>,
+}
+fn input_fingerprints(body: &Value, previous_count: Option<usize>) -> InputFingerprints<'_> {
+    // 与原来的 [指令, [消息...]] 序列化字节一致；在旧消息边界只复制摘要状态。
+    let mut state = Sha256::new().chain_update(*SALT).chain_update(b"[");
+    let _ = serde_json::to_writer(&mut state, &body["instructions"]);
+    state.update(b",");
+    let mut prefix = None;
+    let mut tool_ids = Vec::new();
+    if let Some(items) = body["input"].as_array() {
+        state.update(b"[");
+        for (i, item) in items.iter().enumerate() {
+            if previous_count == Some(i) {
+                prefix = Some(hex::encode(state.clone().chain_update(b"]]").finalize()));
+            }
+            if i > 0 {
+                state.update(b",");
+            }
+            let view = comparison(item);
+            if let Some(id) = view.id {
+                // 保存消息位置、原字段位置及编号的借用，足以区分原始输入；这些引用不会进入历史。
+                let fields = item.as_object().expect("带编号的工具清单");
+                let pos = fields
+                    .keys()
+                    .position(|k| k == "id")
+                    .expect("工具清单含编号");
+                tool_ids.push((i, pos, id));
+            }
+            let _ = serde_json::to_writer(&mut state, &view);
+        }
+        state.update(b"]");
+    } else {
+        let _ = serde_json::to_writer(&mut state, &body["input"]);
+    }
+    InputFingerprints {
+        full: hex::encode(state.chain_update(b"]").finalize()),
+        prefix,
+        tool_ids,
+    }
 }
 fn points(input: &Value) -> Vec<Point> {
     let mut prefix = Sha256::new().chain_update(*SALT);
     let mut result = Vec::new();
     for (i, item) in list(input).iter().take(32).enumerate() {
         if item["type"] == "additional_tools" {
-            let _ = serde_json::to_writer(&mut prefix, item);
+            let _ = serde_json::to_writer(&mut prefix, &comparison(item));
             continue;
         }
         if !matches!(s(item, "role"), "developer" | "user")
@@ -513,12 +577,7 @@ impl Monitor {
         let comparable = hints.comparable;
         let opts = &body["prompt_cache_options"];
         let client_mark = opts["mode"] == "explicit" || hints.marked;
-        let comparable_input = if comparable {
-            comparison(&body["input"])
-        } else {
-            Cow::Owned(Value::Null)
-        };
-        let parts = list(&comparable_input);
+        let input = &body["input"];
         let mut frame = Baseline {
             ordinal: self.ordinal,
             time: Instant::now(),
@@ -529,16 +588,17 @@ impl Monitor {
             key: fingerprint(&body["prompt_cache_key"]),
             filled: patch.key,
             points: if breakpoint && comparable && !client_mark {
-                points(&comparable_input)
+                points(input)
             } else {
                 Vec::new()
             },
             tools: if comparable {
                 fingerprint(&(
                     &body["tools"],
-                    parts
+                    list(input)
                         .iter()
                         .filter(|v| v["type"] == "additional_tools")
+                        .map(comparison)
                         .collect::<Vec<_>>(),
                 ))
             } else {
@@ -569,13 +629,14 @@ impl Monitor {
             ));
         }
         if self.logging && comparable {
-            frame.count = comparable_input.as_array().map(Vec::len);
-            frame.input_hash = Some(fingerprint(&(&body["instructions"], &*comparable_input)));
+            frame.count = input.as_array().map(Vec::len);
+            let hashes = input_fingerprints(body, same.and_then(|f| f.count));
+            // 输入和工具摘要已包含指令、比较视图和顶层工具。计量对照还必须区分原始编号。
             frame.request = Some(fingerprint(&(
                 &frame.model,
-                &body["instructions"],
-                &body["input"],
-                &body["tools"],
+                &hashes.full,
+                &hashes.tool_ids,
+                &frame.tools,
                 &body["tool_choice"],
                 &body["reasoning"],
                 &body["text"],
@@ -583,13 +644,11 @@ impl Monitor {
                 &body["service_tier"],
                 &body["prompt_cache_key"],
             )));
+            frame.input_hash = Some(hashes.full);
             if let Some(f) = same {
-                if let Some(hash) = &f.input_hash
+                if f.input_hash.is_some()
                     && f.input_hash != frame.input_hash
-                    && !f.count.is_some_and(|n| {
-                        parts.len() > n
-                            && *hash == fingerprint(&(&body["instructions"], &parts[..n]))
-                    })
+                    && f.input_hash != hashes.prefix
                 {
                     signal(&mut trace, "prefix");
                 }
@@ -814,5 +873,47 @@ impl Monitor {
             }
         }
         map.insert(session.to_owned(), Arc::new(frame));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comparison_and_all_prefixes_keep_original_json_bytes() {
+        let body = json!({"instructions":"含转义\n与表情🧭","input":[
+            {"id":"首","type":"additional_tools","tools":[{"id":"内部"}],"role":"developer"},
+            {"type":"additional_tools","id":null,"role":"developer","tools":[]},
+            {"type":"additional_tools","tools":[],"id":"末"},
+            {"type":"additional_tools","tools":{},"id":"类型不符应保留"},
+            {"type":"additional_tools","tools":[]},
+            {"type":"function_call_output","id":"原编号","output":"换行\n及引号\""},
+            {"role":"user","content":[{"type":"input_text","text":"继续"}]}
+        ]});
+        // 仅在测试中复用旧版的克隆删除法，逐字节核对投影、完整摘要和所有可追加边界。
+        let mut old = list(&body["input"]).to_vec();
+        for (item, raw) in old.iter_mut().zip(list(&body["input"])) {
+            if item["type"] == "additional_tools" && item["tools"].is_array() {
+                remove(item, "id");
+            }
+            assert_eq!(
+                serde_json::to_vec(&comparison(raw)).unwrap(),
+                serde_json::to_vec(item).unwrap()
+            );
+        }
+        for n in 0..=old.len() {
+            let hashes = input_fingerprints(&body, Some(n));
+            assert_eq!(hashes.full, fingerprint(&(&body["instructions"], &old)));
+            assert_eq!(
+                hashes.prefix,
+                (n < old.len()).then(|| fingerprint(&(&body["instructions"], &old[..n])))
+            );
+            assert_eq!(hashes.tool_ids.len(), 3);
+        }
+        for input in [json!([]), json!(null), json!("普通字符串")] {
+            let hashes = input_fingerprints(&json!({"input":input}), Some(0)).full;
+            assert_eq!(hashes, fingerprint(&(Value::Null, &input)));
+        }
     }
 }
