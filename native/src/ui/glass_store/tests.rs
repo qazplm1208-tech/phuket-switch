@@ -1,0 +1,343 @@
+use super::*;
+use image::{ImageEncoder, Rgba, RgbaImage, codecs::jpeg::JpegEncoder};
+use sha2::{Digest, Sha256};
+use std::fs;
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn sandbox() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    (tmp, root)
+}
+
+fn sample(w: u32, h: u32) -> Vec<u8> {
+    let rgba = RgbaImage::from_fn(w, h, |x, y| {
+        Rgba([x as u8, y as u8, if x > w / 2 { 255 } else { 0 }, 255])
+    });
+    pixels::encode(&rgba).unwrap()
+}
+
+fn pick(path: &Path) -> PendingImage {
+    pick_with(|| Ok(Some(path.to_owned()))).unwrap().unwrap()
+}
+
+fn custom() -> GlassPrefs {
+    GlassPrefs {
+        enabled: true,
+        opacity: 0.19,
+        blur: 0.47,
+        tint: [9, 20, 3],
+        brightness: 1.42,
+        accent: [50, 90, 77],
+        radius: 3.5,
+        focus_x: 0.82,
+        focus_y: 0.1,
+        wallpaper: WallpaperSource::Custom,
+    }
+}
+
+#[test]
+fn classic_is_default_and_images_can_cross_workers() {
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<Wallpaper>();
+    send_sync::<PendingImage>();
+    assert!(!GlassPrefs::default().enabled);
+    assert_eq!(GlassPrefs::default().wallpaper, WallpaperSource::None);
+    let (_tmp, data) = sandbox();
+    let prefs = load_prefs(&data).unwrap();
+    assert_eq!(prefs, GlassPrefs::default());
+    assert!(load_wallpaper(&data, prefs.wallpaper).unwrap().is_none());
+    assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(DRAGON)),
+        "51445d3345e51c420d110ca374e8e9edb3bdfdb750755df369b5e6d5390ff9ba"
+    );
+}
+
+#[test]
+fn built_in_is_opt_in_and_does_not_create_a_custom_copy() {
+    let _guard = SERIAL.lock();
+    let (_tmp, data) = sandbox();
+    let choice = GlassPrefs {
+        enabled: true,
+        wallpaper: WallpaperSource::Dragon,
+        ..GlassPrefs::default()
+    };
+    let builtin = load_wallpaper(&data, choice.wallpaper).unwrap().unwrap();
+    assert_eq!(builtin.sharp.dimensions(), (1586, 992));
+    assert_eq!(builtin.blurred.dimensions(), (384, 240));
+    assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
+    apply_prefs(&data, &choice, None, false).unwrap();
+    assert_eq!(load_prefs(&data).unwrap(), choice);
+    assert!(
+        load_wallpaper(&data, WallpaperSource::Custom)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        fs::metadata(data.join("glass-preview/appearance.v1"))
+            .unwrap()
+            .len()
+            < 2048
+    );
+}
+
+#[test]
+fn draft_is_not_written_and_switching_sources_keeps_the_custom_copy() {
+    let _guard = SERIAL.lock();
+    let (_tmp, data) = sandbox();
+    let src = data.join("合成原图.PNG");
+    let state = data.join("glass-preview/appearance.v1");
+    fs::write(&src, sample(600, 300)).unwrap();
+    let first = pick(&src);
+    assert_eq!(first.wallpaper.sharp.dimensions(), (600, 300));
+    assert_eq!(first.wallpaper.blurred.dimensions(), (384, 192));
+    assert!(!state.parent().unwrap().exists());
+    let prefs = custom();
+    apply_prefs(&data, &prefs, Some(&first), false).unwrap();
+    let saved = fs::read(&state).unwrap();
+    assert_eq!(load_prefs(&data).unwrap(), prefs);
+    fs::write(&src, sample(20, 20)).unwrap();
+    let newer = pick(&src);
+    assert!(pick_with(|| Ok(None)).unwrap().is_none());
+    drop(newer);
+    assert_eq!(fs::read(&state).unwrap(), saved);
+    fs::remove_file(&src).unwrap();
+    for source in [
+        WallpaperSource::Dragon,
+        WallpaperSource::None,
+        WallpaperSource::Custom,
+    ] {
+        let switched = GlassPrefs {
+            wallpaper: source,
+            ..prefs
+        };
+        apply_prefs(&data, &switched, None, false).unwrap();
+        assert_eq!(load_prefs(&data).unwrap(), switched);
+        let copy = load_wallpaper(&data, WallpaperSource::Custom)
+            .unwrap()
+            .unwrap();
+        assert_eq!(copy.sharp.as_raw(), first.wallpaper.sharp.as_raw());
+        assert_eq!(copy.blurred.as_raw(), first.wallpaper.blurred.as_raw());
+    }
+    apply_prefs(&data, &GlassPrefs::default(), None, true).unwrap();
+    assert!(
+        load_wallpaper(&data, WallpaperSource::Custom)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fs::read_dir(state.parent().unwrap()).unwrap().count(), 1);
+    assert!(fs::metadata(&state).unwrap().len() < 2048);
+}
+
+#[test]
+fn replacing_copy_is_explicit_and_cannot_overwrite_an_external_link() {
+    let _guard = SERIAL.lock();
+    let (_tmp, data) = sandbox();
+    let src = data.join("private.png");
+    let state = data.join("glass-preview/appearance.v1");
+    let alias = data.join("linked.bin");
+    fs::write(&src, sample(75, 90)).unwrap();
+    apply_prefs(&data, &custom(), Some(&pick(&src)), false).unwrap();
+    fs::write(&src, sample(180, 96)).unwrap();
+    let latest = pick(&src);
+    let current = || {
+        load_wallpaper(&data, WallpaperSource::Custom)
+            .unwrap()
+            .unwrap()
+            .sharp
+            .dimensions()
+    };
+    assert_eq!(current(), (75, 90));
+    apply_prefs(&data, &custom(), Some(&latest), false).unwrap();
+    assert_eq!(current(), (180, 96));
+    fs::hard_link(&state, &alias).unwrap();
+    let old = fs::read(&alias).unwrap();
+    assert!(apply_prefs(&data, &GlassPrefs::default(), None, true).is_err());
+    assert!(apply_prefs(&data, &custom(), Some(&latest), false).is_err());
+    assert_eq!(fs::read(&state).unwrap(), old);
+    assert_eq!(fs::read(&alias).unwrap(), old);
+}
+
+#[test]
+fn jpeg_rotation_applied_once_and_no_source_metadata_in_copy() {
+    let _guard = SERIAL.lock();
+    let (_tmp, data) = sandbox();
+    let mut src = Vec::new();
+    let mut encoder = JpegEncoder::new_with_quality(&mut src, 85);
+    // 方向 6（顺时针 90°）和特意放在尾部的合成敏感标记。
+    let exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0SYNTHETIC_META";
+    encoder.set_exif_metadata(exif.to_vec()).unwrap();
+    encoder
+        .write_image(&[33u8; 32 * 24 * 3], 32, 24, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    let file = data.join("SYNTHETIC_SOURCE.JPEG");
+    fs::write(&file, src).unwrap();
+    let pending = pick(&file);
+    assert_eq!(pending.wallpaper.sharp.dimensions(), (24, 32));
+    apply_prefs(&data, &custom(), Some(&pending), false).unwrap();
+    let bytes = fs::read(data.join("glass-preview/appearance.v1")).unwrap();
+    for secret in [
+        b"SYNTHETIC_META".as_slice(),
+        b"SYNTHETIC_SOURCE",
+        data.as_os_str().as_encoded_bytes(),
+    ] {
+        assert!(!bytes.windows(secret.len()).any(|v| v == secret));
+    }
+    let stored = load_wallpaper(&data, WallpaperSource::Custom)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.sharp.dimensions(), (24, 32));
+}
+
+#[test]
+fn duplicate_picker_and_unconfirmed_combinations_never_commit() {
+    let _guard = SERIAL.lock();
+    let (_tmp, data) = sandbox();
+    let src = data.join("test.png");
+    fs::write(&src, sample(2, 1)).unwrap();
+    let pending = pick_with(|| {
+        assert!(pick_with(|| panic!("选择器不应重复打开")).is_err());
+        Ok(Some(src))
+    })
+    .unwrap()
+    .unwrap();
+    assert!(apply_prefs(&data, &custom(), None, false).is_err());
+    assert!(apply_prefs(&data, &custom(), Some(&pending), true).is_err());
+    assert!(apply_prefs(&data, &GlassPrefs::default(), Some(&pending), false).is_err());
+    for bad in [
+        GlassPrefs {
+            opacity: -0.01,
+            ..custom()
+        },
+        GlassPrefs {
+            blur: f32::NAN,
+            ..custom()
+        },
+        GlassPrefs {
+            radius: 28.01,
+            ..custom()
+        },
+        GlassPrefs {
+            focus_x: 1.001,
+            ..custom()
+        },
+        GlassPrefs {
+            focus_y: f32::INFINITY,
+            ..custom()
+        },
+        GlassPrefs {
+            brightness: 1.6,
+            ..custom()
+        },
+    ] {
+        assert!(apply_prefs(&data, &bad, Some(&pending), false).is_err());
+    }
+    assert!(!data.join("glass-preview").exists());
+}
+
+#[test]
+fn unsafe_or_unbounded_sources_are_refused_without_paths() {
+    let (_tmp, data) = sandbox();
+    let file = data.join("SYNTHETIC_PATH.png");
+    fs::write(&file, sample(16, 16)).unwrap();
+    let alias = data.join("alias.png");
+    fs::hard_link(&file, &alias).unwrap();
+    let large = data.join("large.png");
+    fs::File::create(&large)
+        .unwrap()
+        .set_len(20 * 1024 * 1024 + 1)
+        .unwrap();
+    for bad in [
+        file,
+        alias,
+        large,
+        data.join("inner/../test.jpg"),
+        data.join("bad:file.png"),
+        PathBuf::from("https://invalid.example/SYNTHETIC_PATH.png"),
+        PathBuf::from("file:///fake.jpg"),
+        PathBuf::from(r"\\invalid.example\share\bad.png"),
+        PathBuf::from("local.png"),
+        data.join("demo.svg"),
+    ] {
+        let err = files::read_source(&bad).err().unwrap();
+        assert!(
+            !err.contains("SYNTHETIC_PATH")
+                && !err.contains("invalid.example")
+                && !err.contains('\\')
+        );
+    }
+}
+
+#[test]
+fn refuse_animation_mismatched_formats_truncation_and_extreme_dimensions() {
+    use image::ImageFormat::{Jpeg, Png};
+    let mut png = sample(8, 4);
+    assert!(pixels::decode(&png, Jpeg).is_err());
+    assert!(pixels::decode(&png[..png.len() - 1], Png).is_err());
+    assert!(pixels::decode(b"<svg/>", Png).is_err());
+    let mut animated = png.clone();
+    let mut ac = b"\0\0\0\x08acTL\0\0\0\x02\0\0\0\0".to_vec();
+    let mut crc = flate2::Crc::new();
+    crc.update(&ac[4..]);
+    ac.extend_from_slice(&crc.sum().to_be_bytes());
+    animated.splice(33..33, ac);
+    assert!(pixels::decode(&animated, Png).is_err());
+    for (w, h) in [(8193u32, 1u32), (8192, 8192)] {
+        png[16..20].copy_from_slice(&w.to_be_bytes());
+        png[20..24].copy_from_slice(&h.to_be_bytes());
+        let mut crc = flate2::Crc::new();
+        crc.update(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.sum().to_be_bytes());
+        assert!(pixels::decode(&png, Png).err().unwrap().contains("过大"));
+    }
+    let vertical = pixels::decode(&sample(80, 2560), Png).unwrap();
+    assert_eq!(vertical.sharp.dimensions(), (64, 2048));
+    assert_eq!(vertical.blurred.dimensions(), (12, 384));
+}
+
+#[test]
+fn damaged_copy_never_overwrites_previous_configuration_implicitly() {
+    let _guard = SERIAL.lock();
+    let (_tmp, data) = sandbox();
+    let src = data.join("demo.png");
+    fs::write(&src, sample(64, 64)).unwrap();
+    let image = pick(&src);
+    apply_prefs(&data, &custom(), Some(&image), false).unwrap();
+    let path = data.join("glass-preview/appearance.v1");
+    let mut corrupt = fs::read(&path).unwrap();
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(&path, &corrupt).unwrap();
+    assert!(load_wallpaper(&data, WallpaperSource::Custom).is_err());
+    assert!(apply_prefs(&data, &GlassPrefs::default(), None, false).is_err());
+    assert_eq!(fs::read(&path).unwrap(), corrupt);
+    apply_prefs(&data, &GlassPrefs::default(), None, true).unwrap();
+    assert_eq!(load_prefs(&data).unwrap(), GlassPrefs::default());
+    fs::write(&path, b"bad").unwrap();
+    assert!(load_prefs(&data).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_atomic_replace_leaves_settings_and_image_intact() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let _guard = SERIAL.lock();
+    let (_tmp, data) = sandbox();
+    let src = data.join("demo.png");
+    fs::write(&src, sample(16, 16)).unwrap();
+    let pending = pick(&src);
+    apply_prefs(&data, &custom(), Some(&pending), false).unwrap();
+    let path = data.join("glass-preview/appearance.v1");
+    let old = fs::read(&path).unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&path)
+        .unwrap();
+    assert!(apply_prefs(&data, &GlassPrefs::default(), None, true).is_err());
+    drop(held);
+    assert_eq!(old, fs::read(&path).unwrap());
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+}

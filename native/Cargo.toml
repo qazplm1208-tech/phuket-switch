@@ -9,7 +9,7 @@ default-run = "phuket-switch"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:eframe", "dep:egui", "dep:tray-icon", "dep:image", "dep:webbrowser","dep:memmap2", "dep:raw-window-handle", "dep:objc2", "dep:objc2-app-kit", "dep:dispatch2"]
+desktop = ["dep:eframe", "dep:egui", "dep:tray-icon", "dep:image", "dep:webbrowser","dep:memmap2", "dep:raw-window-handle", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:dispatch2", "windows-sys/Win32_UI_Controls_Dialogs"]
 
 [dependencies]
 memmap2 = { version = "0.9", optional = true }
@@ -61,7 +61,7 @@ rand = "0.9"
 eframe = { version = "=0.33.3", optional = true, default-features = false, features = ["default_fonts","glow","x11"] }
 egui = { version = "=0.33.3", optional = true }
 tray-icon = { version = "0.21", optional = true, default-features = false }
-image = { version = "0.25", optional = true, default-features = false, features = ["png","ico"] }
+image = { version = "0.25", optional = true, default-features = false, features = ["png","ico","jpeg"] }
 webbrowser = { version = "1", optional = true }
 
 [dev-dependencies]
@@ -74,7 +74,8 @@ security-framework-sys = "2.17"
 chacha20poly1305 = "0.10.1"
 zeroize = "1.9"
 objc2 = { version = "0.6", optional = true }
-objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = ["std", "NSApplication", "NSWindow"] }
+objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = ["std", "NSApplication", "NSWindow", "NSPanel", "NSResponder", "NSSavePanel", "NSOpenPanel"] }
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSArray", "NSString", "NSURL"] }
 dispatch2 = { version = "0.3", optional = true }
 
 [target.'cfg(windows)'.dependencies]
