@@ -284,12 +284,17 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         app.providers.reset_context();
     }
     let actions = |app: &mut Studio, ui: &mut Ui| {
-        if toolbar(ui, Icon::Routes, "跨协议路由") {
-            app.go_tab(Page::Proxy, 2)
-        }
-        if toolbar(ui, Icon::Users, "接续 Codex 对话") {
-            app.go_tab(Page::Usage, 1)
-        }
+        tools(ui, |ui| {
+            let routes = action(ui, Some(Icon::Routes), "跨协议路由", Tone::Plain);
+            let threads = action(ui, Some(Icon::Users), "接续 Codex 对话", Tone::Plain);
+            if routes.clicked() {
+                app.go_tab(Page::Proxy, 2);
+            }
+            if threads.clicked() {
+                app.go_tab(Page::Usage, 1);
+            }
+            routes.rect.union(threads.rect)
+        });
     };
     if ui.available_width() < 405. {
         section(ui, "客户端总览");
@@ -300,7 +305,8 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
             right(ui, |ui| actions(app, ui));
         });
     }
-    let (active, official, count, current, empty_start) = selector(ui, |ui| {
+    let margin = Margin::symmetric(6, if compact(ui) { 4 } else { 6 });
+    let (active, official, count, current, empty_start) = group(ui, margin, |ui| {
         ui.set_min_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = if compact(ui) { 4. } else { 6. };
         client_cards(app, ui, &providers, &overview, &status);
@@ -381,27 +387,31 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
                 if primary(ui, "＋  添加配置").clicked() {
                     app.edit_provider(None)
                 }
-                if toolbar(ui, Icon::Folder, "从分组添加") {
-                    app.goto(Page::Groups)
-                }
-                if count > 0
-                    && app.providers.search.is_empty()
-                    && ui
+                tools(ui, |ui| {
+                    let groups = action(ui, Some(Icon::Folder), "从分组添加", Tone::Plain);
+                    if groups.clicked() {
+                        app.goto(Page::Groups);
+                    }
+                    if count == 0 || !app.providers.search.is_empty() {
+                        return groups.rect;
+                    }
+                    let refresh = ui
                         .add_enabled_ui(!app.busy("刷新模型"), |ui| {
-                            icon_button(ui, Icon::Refresh, "刷新全部供应商模型")
+                            grouped_icon(ui, Icon::Refresh, "刷新全部供应商模型")
                         })
-                        .inner
-                        .clicked()
-                {
-                    app.action(
-                        "刷新模型",
-                        "POST",
-                        "/api/providers/refresh-models",
-                        json!({}),
-                        "",
-                        &["providers", "overview"],
-                    );
-                }
+                        .inner;
+                    if refresh.clicked() {
+                        app.action(
+                            "刷新模型",
+                            "POST",
+                            "/api/providers/refresh-models",
+                            json!({}),
+                            "",
+                            &["providers", "overview"],
+                        );
+                    }
+                    groups.rect.union(refresh.rect)
+                });
             });
         });
     }
@@ -1273,11 +1283,16 @@ impl Studio {
                 ui.set_width((ctx.content_rect().width() - 130.).min(790.));
                 section(ui, "客户端配置预览");
                 hint(ui, "仅预览待写入内容，密钥已隐藏。此处不会修改文件。");
-                self.feedback(ui, "预览差异");
                 let data = self.data("预览差异");
+                // 占位、警告、长路径和对比正文都在固定高度内滚动，不移动关闭入口。
+                let body_h = (ctx.content_rect().height() - 202.).clamp(128., 540.);
                 ScrollArea::vertical()
-                    .max_height(ctx.content_rect().height() - 220.)
+                    .id_salt(("预览正文", self.providers.preview.as_deref()))
+                    .auto_shrink([false, false])
+                    .min_scrolled_height(body_h)
+                    .max_height(body_h)
                     .show(ui, |ui| {
+                        self.feedback(ui, "预览差异");
                         for w in arr(&data["warnings"]) {
                             hint(ui, &display(w))
                         }

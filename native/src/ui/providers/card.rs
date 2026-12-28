@@ -45,8 +45,8 @@ fn identity(app: &Studio, ui: &mut Ui, row: &Value, activated: bool, official: b
             name.right_center() + vec2(23., 0.),
             Align2::LEFT_CENTER,
             "当前",
-            heading(11.5),
-            accent(ui),
+            FontId::proportional(11.5),
+            p.secondary(),
         );
     } else if retained {
         ui.painter().text(
@@ -200,8 +200,11 @@ pub(super) fn provider_card(app: &mut Studio, ui: &mut Ui, row: &Value, official
         });
 
         let start = ui.cursor().left_top();
-        ui.painter()
-            .hline(start.x..=ui.max_rect().right(), start.y, rule(ui));
+        ui.painter().hline(
+            start.x..=ui.max_rect().right(),
+            start.y,
+            Stroke::new(1_f32, p.border.gamma_multiply(0.50)),
+        );
         ui.add_space(3.);
         let mut activate = None;
         ui.horizontal_wrapped(|ui| {
@@ -214,28 +217,37 @@ pub(super) fn provider_card(app: &mut Studio, ui: &mut Ui, row: &Value, official
                 } else {
                     "切换启用"
                 };
-                if action(
-                    ui,
-                    None,
-                    label,
-                    if activated { Tone::Link } else { Tone::Soft },
-                )
-                .clicked()
-                {
+                if action(ui, None, label, Tone::Neutral).clicked() {
                     activate = Some(writable);
                 }
+                let active = app.providers.options.as_deref() == Some(id);
                 if writable
-                    && action(ui, None, "∨", Tone::Plain)
+                    && disclosure(ui, "", active)
                         .on_hover_text("切换选项与默认模型")
                         .clicked()
                 {
-                    let active = app.providers.options.as_deref() == Some(id);
                     app.providers.options = if active { None } else { Some(id.to_owned()) };
                 }
             }
             let remaining = ui.available_size_before_wrap().x;
-            if remaining > 161. {
-                ui.add_space(remaining - 161.);
+            let gap = if remaining >= 186. { 8. } else { 4. };
+            ui.spacing_mut().item_spacing.x = gap;
+            let needed = ["测速", "预览", "编辑", "删除"]
+                .iter()
+                .map(|label| {
+                    ui.painter()
+                        .layout_no_wrap((*label).to_owned(), FontId::proportional(12.5), p.text)
+                        .size()
+                        .x
+                        + 12.
+                })
+                .sum::<f32>()
+                + gap * 3.
+                + 2.;
+            if remaining >= needed {
+                ui.add_space(remaining - needed);
+            } else {
+                ui.end_row();
             }
             if action(ui, None, "测速", Tone::Plain).clicked() {
                 app.action(

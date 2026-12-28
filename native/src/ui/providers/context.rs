@@ -37,20 +37,32 @@ fn choices(ui: &mut Ui, fields: &mut (String, String)) -> bool {
     let mut changed = false;
     let p = palette(ui);
     let selected = preset(fields);
+    let scale = ((ui.available_width() - 8.) / 296.).clamp(0.89, 1.);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(1., 2.);
         ui.spacing_mut().interact_size.y = 28.;
         for (key, label, width) in PRESETS {
             let on = selected == Some(key);
-            let (rect, r) = ui.allocate_exact_size(vec2(width, 28.), Sense::click());
+            let (rect, r) = ui.allocate_exact_size(vec2(width * scale, 28.), Sense::click());
             let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
             r.widget_info(|| {
                 egui::WidgetInfo::selected(egui::WidgetType::RadioButton, r.enabled(), on, label)
             });
             let radius = glass::skin(ui.ctx()).map_or(7., |s| s.control_radius());
             if on || r.hovered() || r.has_focus() {
-                ui.painter()
-                    .rect_filled(rect, radius, if on { wash(ui) } else { p.faint });
+                ui.painter().rect_filled(
+                    rect,
+                    radius,
+                    if on {
+                        if glass::skin(ui.ctx()).is_some() {
+                            wash(ui)
+                        } else {
+                            p.soft
+                        }
+                    } else {
+                        p.faint
+                    },
+                );
             }
             if r.has_focus() {
                 ui.painter().rect_stroke(
@@ -69,7 +81,7 @@ fn choices(ui: &mut Ui, fields: &mut (String, String)) -> bool {
                 } else {
                     FontId::proportional(12.)
                 },
-                if on { accent(ui) } else { p.secondary() },
+                if on { p.text } else { p.secondary() },
             );
             if r.clicked() {
                 fields.0 = if key == 0 {
@@ -98,15 +110,34 @@ fn custom(ui: &mut Ui, fields: &mut (String, String), dirty: bool) -> (bool, boo
             ("上下文窗口", &mut fields.0, "留空跟随模型默认"),
             ("自动压缩阈值", &mut fields.1, "留空默认约 90%"),
         ] {
-            ui.label(RichText::new(text).size(12.).color(p.secondary()))
-                .on_hover_text("单位：tokens");
+            // 标签和输入框一起换行。超长数字只在输入框内部水平滚动。
+            let label = ui.painter().layout_no_wrap(
+                text.to_owned(),
+                FontId::proportional(12.),
+                p.secondary(),
+            );
+            let label_width = label.size().x;
+            let field_width = (ui.available_width() - label_width - 25.).clamp(64., 109.);
+            if ui.available_size_before_wrap().x < label_width + field_width + 24. {
+                ui.end_row();
+            }
+            let (rect, r) = ui.allocate_exact_size(vec2(label_width, 25.), Sense::hover());
+            centered_line(ui, rect.left_center(), label, p.secondary());
+            r.on_hover_text("单位：tokens");
             changed |= ui
                 .add(
                     TextEdit::singleline(value)
+                        .id_salt(("自定义上下文", text))
+                        .background_color(if glass::skin(ui.ctx()).is_some() {
+                            p.faint
+                        } else {
+                            p.panel
+                        })
                         .hint_text(hint)
                         .font(FontId::proportional(12.))
                         .margin(Margin::symmetric(8, 5))
-                        .desired_width(109.),
+                        .clip_text(true)
+                        .desired_width(field_width),
                 )
                 .changed();
         }
@@ -117,7 +148,10 @@ fn custom(ui: &mut Ui, fields: &mut (String, String), dirty: bool) -> (bool, boo
             changed = true;
         }
         if dirty {
-            undo = action(ui, None, "撤销修改", Tone::Link).clicked();
+            undo = action(ui, None, "撤销修改", Tone::Neutral).clicked();
+        }
+        if ui.available_size_before_wrap().x >= 82. {
+            ui.label(RichText::new("单位：tokens").size(11.5).color(p.muted));
         }
     });
     (changed, undo)
@@ -141,50 +175,66 @@ pub(super) fn context_bar(app: &mut Studio, ui: &mut Ui, can_write: bool) {
     } else {
         "保存为本地偏好，启用并同步 Codex 供应商后生效。"
     };
-    sheet(ui, Margin::symmetric(12, if compact(ui) { 5 } else { 7 })).show(ui, |ui| {
+    let margin = Margin::symmetric(12, if compact(ui) { 5 } else { 7 });
+    let controls = |ui: &mut Ui| {
         ui.set_min_width(ui.available_width());
         ui.spacing_mut().item_spacing = vec2(6., 5.);
         ui.spacing_mut().interact_size.y = 28.;
-        let wide = ui.available_width() >= 626.;
-        let mut expanded = app.providers.context_expanded.unwrap_or_else(|| {
-            app.providers.context.is_some() || !fields.1.is_empty() || preset(&fields).is_none()
-        });
+        let width = ui.available_width();
+        let wide = width >= 642.;
+        let strip_width = if width < 724. { 272. } else { 304. };
+        let mut expanded = app
+            .providers
+            .context_expanded
+            .unwrap_or_else(|| !fields.1.is_empty() || preset(&fields).is_none());
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("Codex 上下文")
-                    .font(heading(13.))
-                    .color(p.text),
-            )
-            .on_hover_text(explanation);
+            let (title, r) = ui.allocate_exact_size(vec2(86., 30.), Sense::hover());
+            let small = width < 810.;
+            ui.painter().text(
+                title.left_center() - vec2(0., if small { 7. } else { 0. }),
+                Align2::LEFT_CENTER,
+                "Codex 上下文",
+                heading(13.),
+                p.text,
+            );
+            if small {
+                ui.painter().text(
+                    title.left_center() + vec2(0., 8.5),
+                    Align2::LEFT_CENTER,
+                    if can_write {
+                        "重启后生效"
+                    } else {
+                        "仅保存偏好"
+                    },
+                    FontId::proportional(10.8),
+                    p.muted,
+                );
+            }
+            r.on_hover_text(explanation);
             if wide {
                 let mut strip = ui.new_child(
                     egui::UiBuilder::new()
                         .id_salt("常用上下文")
-                        .max_rect(Rect::from_min_size(ui.cursor().left_top(), vec2(304., 28.)))
+                        .max_rect(Rect::from_min_size(
+                            ui.cursor().left_top(),
+                            vec2(strip_width, 28.),
+                        ))
                         .layout(Layout::top_down(Align::Min)),
                 );
                 changed = choices(&mut strip, &mut fields);
                 ui.advance_cursor_after_rect(strip.min_rect());
             }
             if changed {
-                expanded = fields != original;
-                app.providers.context_expanded = None;
+                // 常用档位不改变折叠和焦点布局，手动打开的编辑区也不会收起。
+                app.providers.context_expanded = Some(expanded);
             }
-            let custom = if expanded {
-                "自定义  ∧"
-            } else {
-                "自定义  ∨"
-            };
-            if action(
-                ui,
-                None,
-                custom,
-                if expanded { Tone::Link } else { Tone::Plain },
-            )
-            .clicked()
-            {
+            if disclosure(ui, "自定义", expanded).clicked() {
                 expanded = !expanded;
                 app.providers.context_expanded = Some(expanded);
+            }
+            let needed = if !expanded { 210. } else { 144. };
+            if ui.available_size_before_wrap().x < needed {
+                ui.end_row();
             }
             right(ui, |ui| {
                 let label = if can_write {
@@ -199,7 +249,7 @@ pub(super) fn context_bar(app: &mut Studio, ui: &mut Ui, can_write: bool) {
                             None,
                             label,
                             if fields == original {
-                                Tone::Link
+                                Tone::Neutral
                             } else {
                                 Tone::Soft
                             },
@@ -209,7 +259,8 @@ pub(super) fn context_bar(app: &mut Studio, ui: &mut Ui, can_write: bool) {
                 submit = sync.on_hover_text(explanation).clicked();
                 if !expanded && fields != original && ui.available_width() > 66. {
                     undo = action(ui, None, "撤销修改", Tone::Plain).clicked();
-                } else if ui.available_width() > 102. && !expanded {
+                }
+                if !small && ui.available_width() > 102. {
                     ui.label(
                         RichText::new(if can_write {
                             "重启 Codex 生效"
@@ -224,8 +275,7 @@ pub(super) fn context_bar(app: &mut Studio, ui: &mut Ui, can_write: bool) {
         });
         if !wide && choices(ui, &mut fields) {
             changed = true;
-            expanded = fields != original;
-            app.providers.context_expanded = None;
+            app.providers.context_expanded = Some(expanded);
         }
         if expanded {
             let dirty = fields != original;
@@ -233,7 +283,15 @@ pub(super) fn context_bar(app: &mut Studio, ui: &mut Ui, can_write: bool) {
             changed |= edited;
             undo |= revert;
         }
-    });
+    };
+    if glass::skin(ui.ctx()).is_some() {
+        group(ui, margin, controls);
+    } else {
+        // 经典模式把上下文当成页内工具行，不再生成第三种外框。
+        Frame::new()
+            .inner_margin(margin + Margin::same(1))
+            .show(ui, controls);
+    }
     if undo {
         app.providers.reset_context();
         fields = original;
