@@ -9,27 +9,42 @@ async fn wait_ready(w: &mut Window) {
             tokio::time::sleep(Duration::from_millis(8)).await;
         }
         w.idle();
-    }).await.expect("外观加载未按时结束");
+    })
+    .await
+    .expect("外观加载未按时结束");
 }
 
 fn check_visible(w: &mut Window, title: &str) {
     let bounds = label(&w.idle(), title);
-    assert!(Rect::from_min_size(Pos2::ZERO, w.size).contains_rect(bounds), "控件超出窗口：{title}");
+    assert!(
+        Rect::from_min_size(Pos2::ZERO, w.size).contains_rect(bounds),
+        "控件超出窗口：{title}"
+    );
 }
 
 // 换行布局的段落包含前面控件的缩进。只点文字网格本身，不能点整个段落的中心。
 fn press_link(w: &mut Window, title: &str) {
     fn find(shape: &egui::Shape, title: &str) -> Option<Rect> {
         match shape {
-            egui::Shape::Text(text) if text.galley.text() == title => Some(text.visual_bounding_rect()),
+            egui::Shape::Text(text) if text.galley.text() == title => {
+                Some(text.visual_bounding_rect())
+            }
             egui::Shape::Vec(parts) => parts.iter().find_map(|part| find(part, title)),
             _ => None,
         }
     }
     let frame = w.idle();
-    let point = frame.shapes.iter().rev().find_map(|item| {
-        find(&item.shape, title).map(|r| r.intersect(item.clip_rect)).filter(Rect::is_positive)
-    }).unwrap_or_else(|| panic!("找不到可点击的链接：{title}")).center();
+    let point = frame
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|item| {
+            find(&item.shape, title)
+                .map(|r| r.intersect(item.clip_rect))
+                .filter(Rect::is_positive)
+        })
+        .unwrap_or_else(|| panic!("找不到可点击的链接：{title}"))
+        .center();
     w.click(point.x, point.y);
 }
 
@@ -49,7 +64,15 @@ async fn appearance_preview_cancel_apply_restore_and_keyboard() {
     w.press_text("外观与壁纸");
     w.press_text("磨砂玻璃");
     wait_ready(&mut w).await;
-    for label in ["透明度", "模糊强度", "玻璃颜色", "强调色", "壁纸亮度", "应用", "取消"] {
+    for label in [
+        "透明度",
+        "模糊强度",
+        "玻璃颜色",
+        "强调色",
+        "壁纸亮度",
+        "应用",
+        "取消",
+    ] {
         check_visible(&mut w, label);
     }
     assert!(glass::skin(&w.state.ctx).is_some());
@@ -86,10 +109,28 @@ async fn appearance_preview_cancel_apply_restore_and_keyboard() {
 
 fn geometry(w: &mut Window) -> Vec<(String, Rect)> {
     let frame = w.idle();
-    let items = ["Providers", "客户端总览", "Claude Code", "Codex", "GPT Native", "Gemini CLI",
-        "Antigravity CLI", "DeepSeek Harness", "Only Astra", "500K", "保存并同步到 Codex"];
-    let mut locations: Vec<_> = items.iter().map(|title| ((*title).to_owned(), label(&frame, title))).collect();
-    locations.extend(texts(&frame).into_iter().filter(|(title, _)| title.contains("跨协议路由") || title.contains("接续 Codex 对话")));
+    let items = [
+        "Providers",
+        "客户端总览",
+        "Claude Code",
+        "Codex",
+        "GPT Native",
+        "Gemini CLI",
+        "Antigravity CLI",
+        "DeepSeek Harness",
+        "Only Astra",
+        "500K",
+        "保存并同步到 Codex",
+    ];
+    let mut locations: Vec<_> = items
+        .iter()
+        .map(|title| ((*title).to_owned(), label(&frame, title)))
+        .collect();
+    locations.extend(
+        texts(&frame)
+            .into_iter()
+            .filter(|(title, _)| title.contains("跨协议路由") || title.contains("接续 Codex 对话")),
+    );
     assert!(locations.len() >= items.len() + 2);
     assert_eq!(locations[2].1.center().y, locations[4].1.center().y);
     assert!(locations[5].1.top() > locations[4].1.bottom());
@@ -119,7 +160,11 @@ async fn wallpaper_never_changes_grid_buttons_or_origin_at_both_sizes() {
             w.press_text("应用");
             wait_ready(&mut w).await;
             assert_eq!(saved(&w).wallpaper, WallpaperSource::Dragon);
-            assert_eq!(geometry(&mut w), no_wallpaper, "切换壁纸后布局发生变化：{size:?} 深色={dark}");
+            assert_eq!(
+                geometry(&mut w),
+                no_wallpaper,
+                "切换壁纸后布局发生变化：{size:?} 深色={dark}"
+            );
         }
     }
     w.state.core.close().await;
@@ -142,7 +187,13 @@ async fn preview_saved_custom_without_using_system_picker() {
     let checksum: [u8; 32] = Sha256::digest(png).into();
     let meta = serde_json::to_vec(&json!({"prefs":prefs,"custom_sha256":checksum})).unwrap();
     let state = data.join("glass-preview/appearance.v1");
-    let original = [b"PSGLS1\r\n".as_slice(), &(meta.len() as u32).to_le_bytes(), &meta, png].concat();
+    let original = [
+        b"PSGLS1\r\n".as_slice(),
+        &(meta.len() as u32).to_le_bytes(),
+        &meta,
+        png,
+    ]
+    .concat();
     std::fs::create_dir_all(state.parent().unwrap()).unwrap();
     std::fs::write(&state, &original).unwrap();
     w.state.appearance = glass::Appearance::new(&w.state.ctx, data, false);
@@ -166,7 +217,11 @@ async fn preview_saved_custom_without_using_system_picker() {
     press_link(&mut w, "移除本机副本");
     w.press_text("应用");
     wait_ready(&mut w).await;
-    assert!(glass_store::load_wallpaper(&w.state.core.data, WallpaperSource::Custom).unwrap().is_none());
+    assert!(
+        glass_store::load_wallpaper(&w.state.core.data, WallpaperSource::Custom)
+            .unwrap()
+            .is_none()
+    );
     w.state.core.close().await;
 }
 
@@ -193,5 +248,90 @@ async fn failed_image_choice_recovers_and_transparency_does_not_change_blur() {
     assert_eq!(changed.blur, GlassPrefs::default().blur);
     assert_eq!(changed.brightness, 1.);
     assert_eq!(changed.tint, GlassPrefs::default().tint);
+    w.state.core.close().await;
+}
+
+// 直接检查绘制后的控件边界。超椭圆的轮廓是闭合路径，圆角为零时保留普通矩形。
+fn editor_button(frame: &egui::FullOutput, title: &str) -> (Rect, bool) {
+    fn find(shape: &egui::Shape, at: Pos2) -> Option<(Rect, bool)> {
+        let (bounds, curved) = match shape {
+            egui::Shape::Path(path) if path.closed => (Rect::from_points(&path.points), true),
+            egui::Shape::Rect(r) => (r.rect, r.corner_radius != CornerRadius::ZERO),
+            egui::Shape::Vec(items) => return items.iter().find_map(|item| find(item, at)),
+            _ => return None,
+        };
+        (bounds.contains(at) && (29.0..=34.).contains(&bounds.height()) && bounds.width() >= 40.)
+            .then_some((bounds, curved))
+    }
+    let at = label(frame, title).center();
+    frame
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|item| find(&item.shape, at))
+        .unwrap_or_else(|| panic!("未找到外观按钮轮廓：{title}"))
+}
+
+#[tokio::test]
+async fn r2_panel_keeps_complete_rows_equal_right_edges_and_square_zero() {
+    let mut w = Window::open();
+    wait_ready(&mut w).await;
+    for (size, dark, radius) in [
+        (vec2(920., 620.), true, 16.),
+        (vec2(1280., 820.), false, 0.),
+        (vec2(920., 620.), false, 28.),
+        (vec2(1280., 820.), true, 8.),
+    ] {
+        w.size = size;
+        w.state.apply_theme(if dark { "dark" } else { "light" });
+        let prefs = GlassPrefs {
+            enabled: true,
+            radius,
+            wallpaper: WallpaperSource::Dragon,
+            ..GlassPrefs::default()
+        };
+        glass_store::apply_prefs(&w.state.core.data, &prefs, None, false).unwrap();
+        w.state.appearance = glass::Appearance::new(&w.state.ctx, &w.state.core.data, false);
+        wait_ready(&mut w).await;
+        w.key(Key::Comma, Modifiers::COMMAND);
+        let frame = w.idle();
+        let skin = glass::skin(&w.state.ctx).unwrap();
+        if radius == 0. {
+            assert_eq!(
+                (skin.control_radius(), skin.radius(), skin.outer_radius()),
+                (0., 0., 0.)
+            );
+        } else {
+            assert!(skin.control_radius() < skin.radius() && skin.radius() < skin.outer_radius());
+        }
+        let (mode, rounded) = editor_button(&frame, "磨砂玻璃");
+        let (picture, pick_rounded) = editor_button(&frame, "从本机选图…");
+        let (apply, apply_rounded) = editor_button(&frame, "应用");
+        assert_eq!([rounded, pick_rounded, apply_rounded], [radius != 0.; 3]);
+        assert!((mode.right() - picture.right()).abs() < 1.25);
+        assert!((picture.right() - apply.right()).abs() < 1.25);
+        assert!((picture.top() - editor_button(&frame, "无壁纸").0.top()).abs() < 1.);
+        for title in [
+            "裁切焦点",
+            "左右",
+            "上下",
+            "居中",
+            "壁纸亮度",
+            "应用",
+            "取消",
+        ] {
+            let text = label(&frame, title);
+            assert!(text.bottom() <= size.y, "{title} 超出窗口");
+            assert!(
+                frame.shapes.iter().any(|entry| {
+                    matches!(&entry.shape, egui::Shape::Text(g) if g.galley.text() == title
+                    && entry.clip_rect.expand(0.5).contains_rect(g.visual_bounding_rect()))
+                }),
+                "{title} 被裁切"
+            );
+        }
+        w.press_text("取消");
+        assert!(!w.state.appearance.is_open());
+    }
     w.state.core.close().await;
 }

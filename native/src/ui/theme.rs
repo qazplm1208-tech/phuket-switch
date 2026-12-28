@@ -107,8 +107,9 @@ pub(super) fn set_style(ctx: &egui::Context, dark: bool) {
     v.selection.bg_fill = p.strong_border();
     v.selection.stroke = Stroke::new(1.5_f32, p.text);
     v.hyperlink_color = p.accent;
-    v.window_corner_radius = CornerRadius::same(material.map_or(14, |s| s.radius().round() as u8));
-    v.menu_corner_radius = CornerRadius::same(10);
+    v.window_corner_radius =
+        CornerRadius::same(material.map_or(14, |s| s.outer_radius().round() as u8));
+    v.menu_corner_radius = CornerRadius::same(material.map_or(10, |s| s.radius().round() as u8));
     v.window_stroke = Stroke::new(1_f32, p.border);
     v.widgets.noninteractive.weak_bg_fill = p.panel;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, p.border);
@@ -132,7 +133,8 @@ pub(super) fn set_style(ctx: &egui::Context, dark: bool) {
         &mut v.widgets.hovered,
         &mut v.widgets.open,
     ] {
-        w.corner_radius = CornerRadius::same(material.map_or(7, |s| s.radius().min(12.) as u8));
+        w.corner_radius =
+            CornerRadius::same(material.map_or(7, |s| s.control_radius().round() as u8));
         w.expansion = 0.;
     }
     ctx.set_visuals(v);
@@ -260,7 +262,10 @@ pub(super) fn load_fonts(ctx: &egui::Context) {
 pub(super) fn heading(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name("标题".into()))
 }
-pub(super) fn elevated() -> egui::Shadow {
+pub(super) fn elevated(ui: &Ui) -> egui::Shadow {
+    if glass::skin(ui.ctx()).is_some() {
+        return egui::Shadow::NONE;
+    }
     egui::Shadow {
         offset: [0, 1],
         blur: 3,
@@ -270,6 +275,7 @@ pub(super) fn elevated() -> egui::Shadow {
 }
 pub(super) fn chip(ui: &mut Ui, text: &str, color: Color32) {
     let p = palette(ui);
+    let material = glass::skin(ui.ctx());
     let plain = color == p.muted || color == p.text || color == p.secondary();
     let fill = if plain {
         p.soft
@@ -282,9 +288,20 @@ pub(super) fn chip(ui: &mut Ui, text: &str, color: Color32) {
         p.panel.lerp_to_gamma(color, 0.2)
     };
     Frame::new()
-        .corner_radius(14.)
-        .fill(fill)
-        .stroke(Stroke::new(1_f32, border))
+        .corner_radius(material.map_or(14., |s| s.control_radius() * 0.72))
+        .fill(if material.is_some() {
+            Color32::TRANSPARENT
+        } else {
+            fill
+        })
+        .stroke(Stroke::new(
+            1_f32,
+            if material.is_some() {
+                Color32::TRANSPARENT
+            } else {
+                border
+            },
+        ))
         .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(11.5).color(if plain {
@@ -329,7 +346,7 @@ pub(super) fn card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
     let result = Frame::new()
         .fill(p.panel)
         .stroke(Stroke::new(1_f32, p.border))
-        .shadow(elevated())
+        .shadow(elevated(ui))
         .corner_radius(9.)
         .inner_margin(14.)
         .show(ui, |ui| {
@@ -345,11 +362,17 @@ pub(super) fn right<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
 }
 fn btn(ui: &mut Ui, label: String, kind: u8) -> Response {
     let p = palette(ui);
-    let radius = glass::skin(ui.ctx()).map_or(7., |s| s.radius().min(15.));
+    let material = glass::skin(ui.ctx());
+    let radius = material.map_or(7., |s| s.control_radius());
     let (fg, bg, stroke) = match kind {
         1 => (p.contrast(), p.primary, p.primary),
         2 => (p.bad, p.panel, p.strong_border()),
         _ => (p.text, p.panel, p.strong_border()),
+    };
+    let stroke = if material.is_some() && kind != 1 {
+        p.border
+    } else {
+        stroke
     };
     let text = RichText::new(label).font(heading(12.5)).color(fg);
     let r = ui
@@ -406,18 +429,33 @@ pub(super) fn tabs(ui: &mut Ui, chosen: &mut usize, names: &[&str]) -> bool {
             let title = ui.painter().layout_no_wrap(
                 (*name).to_string(),
                 font,
-                if on && surface.is_some() { p.accent } else if on { p.text } else { p.muted },
+                if on && surface.is_some() {
+                    p.accent
+                } else if on {
+                    p.text
+                } else {
+                    p.muted
+                },
             );
             let (rect, r) =
                 ui.allocate_exact_size(vec2(title.size().x + 2. * pad, 38.), Sense::click());
             let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
             if let Some(s) = surface {
-                let radius = s.radius().min(15.);
+                let radius = s.control_radius();
                 if on || r.hovered() || r.has_focus() {
-                    ui.painter().rect_filled(rect.shrink(2.), radius, if on { p.soft } else { p.faint });
+                    ui.painter().rect_filled(
+                        rect.shrink(2.),
+                        radius,
+                        if on { p.soft } else { p.faint },
+                    );
                 }
                 if r.has_focus() {
-                    ui.painter().rect_stroke(rect.shrink(1.), radius, Stroke::new(1.2_f32, p.accent), egui::StrokeKind::Inside);
+                    ui.painter().rect_stroke(
+                        rect.shrink(1.),
+                        radius,
+                        Stroke::new(1.2_f32, p.accent),
+                        egui::StrokeKind::Inside,
+                    );
                 }
             } else if (r.hovered() || r.has_focus()) && !on {
                 ui.painter().rect_filled(rect.shrink(2.), 6., p.faint);
@@ -439,8 +477,10 @@ pub(super) fn tabs(ui: &mut Ui, chosen: &mut usize, names: &[&str]) -> bool {
             }
         }
     });
-    if let Some(idx) = base && let Some(skin) = surface {
-        ui.painter().set(idx, skin.plate(row.response.rect, skin.radius()));
+    if let Some(idx) = base
+        && let Some(skin) = surface
+    {
+        ui.painter().set(idx, skin.quiet(row.response.rect));
     } else {
         ui.painter().hline(
             start..=end,
@@ -669,13 +709,22 @@ pub(super) enum Icon {
     Claude,
 }
 pub(super) fn icon_button(ui: &mut Ui, icon: Icon, title: &str) -> Response {
+    icon_button_inner(ui, icon, title, true)
+}
+pub(super) fn grouped_icon(ui: &mut Ui, icon: Icon, title: &str) -> Response {
+    icon_button_inner(ui, icon, title, false)
+}
+fn icon_button_inner(ui: &mut Ui, icon: Icon, title: &str, standalone: bool) -> Response {
     let p = palette(ui);
     let (r, resp) = ui.allocate_exact_size(vec2(34., 34.), Sense::click());
     let resp = resp
         .on_hover_text(title)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if matches!(icon, Icon::Refresh | Icon::Eye | Icon::EyeOff) && let Some(skin) = glass::skin(ui.ctx()) {
-        glass::plate(ui, r.shrink(1.), skin.radius().min(15.));
+    if standalone
+        && matches!(icon, Icon::Refresh | Icon::Eye | Icon::EyeOff)
+        && let Some(skin) = glass::skin(ui.ctx())
+    {
+        ui.painter().add(skin.quiet(r.shrink(1.)));
     }
     if resp.hovered() || resp.has_focus() {
         ui.painter().rect_filled(r, 7., p.faint);

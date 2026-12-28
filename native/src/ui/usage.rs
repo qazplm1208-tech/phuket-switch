@@ -308,6 +308,9 @@ fn official(app: &mut Studio, ui: &mut Ui) {
                     );
                 }
             } else {
+                let tool_layer =
+                    glass::skin(ui.ctx()).map(|skin| (skin, ui.painter().add(egui::Shape::Noop)));
+                let mut tools = Rect::NOTHING;
                 if !accounts.is_empty() {
                     add(app, ui);
                     if accounts.len() > 1
@@ -320,7 +323,7 @@ fn official(app: &mut Studio, ui: &mut Ui) {
                             accounts.iter().map(|v| s(v, "id").to_string()).collect();
                     }
                     let visible = app.usage.reveal;
-                    if icon_button(
+                    let reveal = grouped_icon(
                         ui,
                         if visible { Icon::EyeOff } else { Icon::Eye },
                         if visible {
@@ -328,19 +331,22 @@ fn official(app: &mut Studio, ui: &mut Ui) {
                         } else {
                             "显示账号邮箱"
                         },
-                    )
-                    .clicked()
-                    {
+                    );
+                    tools = reveal.rect;
+                    if reveal.clicked() {
                         app.usage.reveal = !visible;
                     }
                 }
-                if ui
+                let refresh = ui
                     .add_enabled_ui(!busy, |ui| {
-                        icon_button(ui, Icon::Refresh, "重新读取本机配置")
+                        grouped_icon(ui, Icon::Refresh, "重新读取本机配置")
                     })
-                    .inner
-                    .clicked()
-                {
+                    .inner;
+                if let Some((skin, index)) = tool_layer {
+                    ui.painter()
+                        .set(index, skin.quiet(tools.union(refresh.rect).shrink(1.)));
+                }
+                if refresh.clicked() {
                     clear_threads(app);
                     recheck_accounts(app, true);
                 }
@@ -494,12 +500,16 @@ fn official(app: &mut Studio, ui: &mut Ui) {
             })
         });
     }
-    hint(
-        ui,
-        "备用登录保存在本机系统加密存储中。额度来自 Codex，按官方返回的时间窗口展示，重置时间为本地时间。",
-    );
+    let note = glass::skin(ui.ctx()).map(|skin| (skin, ui.painter().add(egui::Shape::Noop)));
+    let description = ui.label(RichText::new("备用登录保存在本机系统加密存储中。额度来自 Codex，按官方返回的时间窗口展示，重置时间为本地时间。").size(13.).color(p.muted));
     ui.add_space(9.);
-    if ui.link("→  前往 Codex 供应商").clicked() {
+    let link = ui.link("→  前往 Codex 供应商");
+    if let Some((skin, index)) = note {
+        let area = description.rect.union(link.rect);
+        ui.painter()
+            .set(index, skin.quiet(area.expand2(vec2(8., 6.))));
+    }
+    if link.clicked() {
         app.client = "codex".into();
         app.goto(Page::Providers);
     }

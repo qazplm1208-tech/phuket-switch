@@ -164,6 +164,8 @@ struct Confirm {
 }
 struct Studio {
     appearance: glass::Appearance,
+    #[cfg(windows)]
+    corners: Option<instance::WindowCorners>,
     core: Core,
     launch: Launch,
     cache: HashMap<String, Cache>,
@@ -258,7 +260,13 @@ impl Studio {
         };
         let wake = instance::listen(&ctx, window, &core.data, core.shutdown.clone());
         let mut result = Self {
-            appearance: glass::Appearance::new(&ctx, &core.data, launch.demo && launch.capture.is_some()),
+            appearance: glass::Appearance::new(
+                &ctx,
+                &core.data,
+                launch.demo && launch.capture.is_some(),
+            ),
+            #[cfg(windows)]
+            corners: instance::WindowCorners::capture(window),
             wake,
             core,
             launch,
@@ -1090,6 +1098,10 @@ impl eframe::App for Studio {
             }
         }
         self.appearance.begin_frame(ctx, self.dark);
+        #[cfg(windows)]
+        if let Some(corners) = &mut self.corners {
+            corners.sync(glass::skin(ctx).map(|s| s.radius()));
+        }
         self.sidebar(ctx);
         self.header(ctx);
         self.content(ctx);

@@ -11,7 +11,11 @@ fn hex_and_cover_keep_color_ratio_and_crop_bounds() {
     for screen in [vec2(920., 620.), vec2(1280., 820.), vec2(620., 920.)] {
         for source in [vec2(1920., 1080.), vec2(800., 1200.), screen] {
             for focus in [0., 0.5, 1.] {
-                let prefs = GlassPrefs { focus_x: focus, focus_y: focus, ..GlassPrefs::default() };
+                let prefs = GlassPrefs {
+                    focus_x: focus,
+                    focus_y: focus,
+                    ..GlassPrefs::default()
+                };
                 let crop = render::crop(source, screen, prefs);
                 assert!(crop.left() >= 0. && crop.top() >= 0.);
                 assert!(crop.right() <= 1.0001 && crop.bottom() <= 1.0001);
@@ -45,7 +49,10 @@ fn stale_reply_cannot_replace_a_new_edit_or_clear_a_saved_image() {
     assert!(a.is_open());
     send.send(Err("本机副本保存失败".to_string())).unwrap();
     a.poll(&ctx);
-    assert_eq!(a.draft.as_ref().unwrap().warning.as_deref(), Some("本机副本保存失败"));
+    assert_eq!(
+        a.draft.as_ref().unwrap().warning.as_deref(),
+        Some("本机副本保存失败")
+    );
     assert_eq!(a.saved.prefs.wallpaper, WallpaperSource::Custom);
 }
 

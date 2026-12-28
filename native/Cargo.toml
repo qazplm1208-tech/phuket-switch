@@ -9,7 +9,7 @@ default-run = "phuket-switch"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:eframe", "dep:egui", "dep:tray-icon", "dep:image", "dep:webbrowser","dep:memmap2", "dep:raw-window-handle", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:dispatch2", "windows-sys/Win32_UI_Controls_Dialogs"]
+desktop = ["dep:eframe", "dep:egui", "dep:tray-icon", "dep:image", "dep:webbrowser","dep:memmap2", "dep:raw-window-handle", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:dispatch2", "windows-sys/Win32_UI_Controls_Dialogs", "windows-sys/Win32_Graphics_Dwm"]
 
 [dependencies]
 memmap2 = { version = "0.9", optional = true }

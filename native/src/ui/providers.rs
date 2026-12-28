@@ -197,9 +197,9 @@ fn client_cards(
                 };
                 if material.is_none() {
                     painter.rect_filled(
-                    rect.translate(vec2(0., if selected { 2. } else { 1. })),
-                    9.,
-                    Color32::from_black_alpha(if selected { 11 } else { 6 }),
+                        rect.translate(vec2(0., if selected { 2. } else { 1. })),
+                        9.,
+                        Color32::from_black_alpha(if selected { 11 } else { 6 }),
                     );
                 }
                 painter.rect(
@@ -225,10 +225,17 @@ fn client_cards(
                 };
                 let icon_at = left + vec2(if material.is_some() { 25. } else { 22. }, 23.);
                 let indent = if material.is_some() { 43. } else { 38. };
-                if material.is_some() {
-                    painter.circle_filled(icon_at, 11.5, p.soft);
-                }
-                draw_icon(ui, icon_at, 17., icon, if material.is_some() { p.accent } else { p.secondary() });
+                draw_icon(
+                    ui,
+                    icon_at,
+                    17.,
+                    icon,
+                    if material.is_some() && selected {
+                        p.accent
+                    } else {
+                        p.secondary()
+                    },
+                );
                 let label = compact_label(
                     ui,
                     app_name(client),
@@ -236,7 +243,11 @@ fn client_cards(
                     heading(13.2),
                     p.text,
                 );
-                painter.galley(left + vec2(indent, 23. - label.size().y * 0.5), label, p.text);
+                painter.galley(
+                    left + vec2(indent, 23. - label.size().y * 0.5),
+                    label,
+                    p.text,
+                );
                 painter.circle_filled(rect.right_top() + vec2(-17., 23.), 3., color);
                 let label = compact_label(
                     ui,
@@ -256,14 +267,25 @@ fn client_cards(
                     rect.right_bottom() - vec2(26. + badge.size().x, 33.),
                     vec2(badge.size().x + 12., 20.),
                 );
-                painter.rect(
-                    chip,
-                    material.map_or(4., |s| s.radius().min(10.)),
-                    if material.is_some() { p.soft } else { p.bg },
-                    Stroke::new(1_f32, p.border),
-                    egui::StrokeKind::Inside,
+                if material.is_none() {
+                    painter.rect(
+                        chip,
+                        4.,
+                        p.bg,
+                        Stroke::new(1_f32, p.border),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let badge_at = chip.center() - badge.size() * 0.5;
+                painter.galley(
+                    if material.is_some() {
+                        badge_at + vec2(6., 0.)
+                    } else {
+                        badge_at
+                    },
+                    badge,
+                    c,
                 );
-                painter.galley(chip.center() - badge.size() * 0.5, badge, c);
                 let code = compact_label(
                     ui,
                     model,
@@ -273,15 +295,25 @@ fn client_cards(
                 );
                 let rect =
                     Rect::from_min_size(left + vec2(14., 64.), vec2(code.size().x + 12., 20.));
-                painter.rect(
-                    rect,
-                    material.map_or(4., |s| s.radius().min(10.)),
-                    if material.is_some() { Color32::TRANSPARENT } else { p.faint },
-                    if material.is_some() { Stroke::NONE } else { Stroke::new(1_f32, p.border) },
-                    egui::StrokeKind::Inside,
-                );
+                if material.is_none() {
+                    painter.rect(
+                        rect,
+                        4.,
+                        p.faint,
+                        Stroke::new(1_f32, p.border),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 let code_at = rect.center() - code.size() * 0.5;
-                painter.galley(if material.is_some() { code_at - vec2(6., 0.) } else { code_at }, code, p.secondary());
+                painter.galley(
+                    if material.is_some() {
+                        code_at - vec2(6., 0.)
+                    } else {
+                        code_at
+                    },
+                    code,
+                    p.secondary(),
+                );
             }
         });
     }
@@ -310,7 +342,7 @@ fn summary(
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 69.), Sense::hover());
     let painter = ui.painter();
     if let Some(skin) = glass::skin(ui.ctx()) {
-        glass::plate(ui, rect, skin.radius());
+        painter.add(skin.card(rect));
     } else {
         painter.rect(
             rect,
@@ -389,6 +421,8 @@ fn summary(
                 1_f32,
                 if r.hovered() {
                     p.muted
+                } else if glass::skin(ui.ctx()).is_some() {
+                    p.border
                 } else {
                     p.strong_border()
                 },
@@ -697,6 +731,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
 }
 fn provider_card(app: &mut Studio, ui: &mut Ui, row: &Value, official: bool) {
     let p = palette(ui);
+    let material = glass::skin(ui.ctx());
     let id = s(row, "id");
     let activated = row["isCurrent"] == true && !official;
     let root = format!("/api/providers/{id}");
@@ -704,7 +739,7 @@ fn provider_card(app: &mut Studio, ui: &mut Ui, row: &Value, official: bool) {
     let writable = app.client != "gpt-native";
     Frame::new()
         .fill(p.panel)
-        .shadow(elevated())
+        .shadow(elevated(ui))
         .stroke(Stroke::new(
             1_f32,
             if activated {
@@ -732,26 +767,28 @@ fn provider_card(app: &mut Studio, ui: &mut Ui, row: &Value, official: bool) {
                 resp.on_hover_text(s(row, "name"));
                 if activated {
                     let (b, _) = ui.allocate_exact_size(vec2(55., 21.), Sense::hover());
-                    ui.painter().rect(
-                        b,
-                        12.,
-                        p.faint,
-                        Stroke::new(1_f32, p.strong_border()),
-                        egui::StrokeKind::Inside,
-                    );
+                    if material.is_none() {
+                        ui.painter().rect(
+                            b,
+                            12.,
+                            p.faint,
+                            Stroke::new(1_f32, p.strong_border()),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                     draw_icon(
                         ui,
                         b.left_center() + vec2(13., 0.),
                         11.,
                         Icon::Check,
-                        p.text,
+                        if material.is_some() { p.accent } else { p.text },
                     );
                     ui.painter().text(
                         b.left_center() + vec2(23., 0.),
                         Align2::LEFT_CENTER,
                         "当前",
                         heading(11.5),
-                        p.text,
+                        if material.is_some() { p.accent } else { p.text },
                     );
                 } else if official && row["isCurrent"] == true {
                     chip(ui, "已保留", p.muted);
@@ -768,13 +805,15 @@ fn provider_card(app: &mut Studio, ui: &mut Ui, row: &Value, official: bool) {
                         vec2(45. + text.chars().count() as f32 * 6.5, 21.),
                         Sense::hover(),
                     );
-                    ui.painter().rect(
-                        rect,
-                        11.,
-                        p.faint,
-                        Stroke::new(1_f32, p.border),
-                        egui::StrokeKind::Inside,
-                    );
+                    if material.is_none() {
+                        ui.painter().rect(
+                            rect,
+                            11.,
+                            p.faint,
+                            Stroke::new(1_f32, p.border),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                     draw_icon(ui, rect.left_center() + vec2(13., 0.), 12., Icon::Timer, c);
                     ui.painter().text(
                         rect.left_center() + vec2(23., 0.),
@@ -1092,7 +1131,7 @@ fn context_bar(app: &mut Studio, ui: &mut Ui, can_write: bool) {
     });
     let mut changed = false;
     let mut submit = false;
-    Frame::new().fill(p.panel).shadow(elevated()).stroke(Stroke::new(1_f32,p.border)).corner_radius(9.).inner_margin(Margin::symmetric(12,8)).show(ui,|ui|{
+    Frame::new().fill(p.panel).shadow(elevated(ui)).stroke(Stroke::new(1_f32,p.border)).corner_radius(9.).inner_margin(Margin::symmetric(12,8)).show(ui,|ui|{
         let width=ui.available_width();ui.set_min_width(width);
         ui.spacing_mut().item_spacing=vec2(8.,6.);
         ui.spacing_mut().interact_size.y=28.;
@@ -1104,7 +1143,8 @@ fn context_bar(app: &mut Studio, ui: &mut Ui, can_write: bool) {
             ui.scope(|ui|{
                 ui.spacing_mut().interact_size.y=24.;
                 ui.spacing_mut().item_spacing.x=1.;
-                Frame::new().fill(p.faint).corner_radius(8.).stroke(Stroke::new(1_f32,p.border)).inner_margin(3.).show(ui,|ui|{
+                let segment_stroke = if glass::skin(ui.ctx()).is_some() { Color32::TRANSPARENT } else { p.border };
+                Frame::new().fill(p.faint).corner_radius(8.).stroke(Stroke::new(1_f32,segment_stroke)).inner_margin(3.).show(ui,|ui|{
                     ui.horizontal(|ui|{
                         for (key,name) in [(0,"跟随默认"),(200000,"200K"),(272000,"272K"),(500000,"500K"),(1000000,"1M"),(1050000,"1.05M")]{
                             let on=key==selected;

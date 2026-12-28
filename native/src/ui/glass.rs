@@ -1,4 +1,5 @@
 //! 独立预览的本机外观。草稿与已应用的贴图分开持有，取消只丢弃草稿。
+mod curve;
 mod editor;
 mod render;
 #[cfg(test)]
@@ -96,7 +97,11 @@ impl Appearance {
                     _ => None,
                 };
                 if let Some(wallpaper) = wallpaper {
-                    return Ok(Reply::Prefs(GlassPrefs { enabled: true, wallpaper, ..Default::default() }));
+                    return Ok(Reply::Prefs(GlassPrefs {
+                        enabled: true,
+                        wallpaper,
+                        ..Default::default()
+                    }));
                 }
             }
             glass_store::load_prefs(data).map(Reply::Prefs)

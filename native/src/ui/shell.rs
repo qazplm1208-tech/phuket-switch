@@ -109,7 +109,11 @@ const SHORTCUTS: &[(&str, &str, Destination)] = &[
     ),
     ("Skills", "技能 插件", Destination::extension(2)),
     ("CC-Switch 导入", "ccs 迁移", Destination::extension(6)),
-    ("偏好设置", "外观 主题 玻璃 壁纸", Destination::tab(Page::Settings, 0)),
+    (
+        "偏好设置",
+        "外观 主题 玻璃 壁纸",
+        Destination::tab(Page::Settings, 0),
+    ),
     (
         "版本与更新",
         "关于 升级 更新",
@@ -131,12 +135,17 @@ fn nav(ui: &mut Ui, icon: Icon, text: &str, selected: bool, detail: &str) -> boo
     let painter = ui.painter();
     let material = glass::skin(ui.ctx());
     if let Some(skin) = material {
-        let radius = skin.radius().min(16.);
+        let radius = skin.control_radius();
         if selected || r.hovered() || r.has_focus() {
             painter.rect_filled(rect, radius, if selected { p.soft } else { p.border });
         }
         if r.has_focus() {
-            painter.rect_stroke(rect, radius, Stroke::new(1.4_f32, p.accent), egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.4_f32, p.accent),
+                egui::StrokeKind::Inside,
+            );
         }
     } else if selected {
         painter.rect_filled(
@@ -251,23 +260,28 @@ fn pill(
     let (rect, r) = ui.allocate_exact_size(vec2(width, 28.), Sense::click());
     if let Some(skin) = glass::skin(ui.ctx()) {
         if r.hovered() || r.has_focus() {
-            painter.rect_stroke(rect, skin.radius().min(14.), Stroke::new(1_f32, p.accent), egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                rect,
+                skin.radius().min(14.),
+                Stroke::new(1_f32, p.accent),
+                egui::StrokeKind::Inside,
+            );
         }
     } else {
         painter.rect(
-        rect,
-        14.,
-        p.panel,
-        Stroke::new(
-            1_f32,
-            if r.hovered() {
-                p.strong_border()
-            } else {
-                p.border
-            },
-        ),
-        egui::StrokeKind::Inside,
-    );
+            rect,
+            14.,
+            p.panel,
+            Stroke::new(
+                1_f32,
+                if r.hovered() {
+                    p.strong_border()
+                } else {
+                    p.border
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
     }
     let left = rect.left_center();
     if let Some(icon) = icon {
@@ -343,7 +357,11 @@ fn window_controls(ui: &mut Ui) {
             let painter = ui.painter();
             if r.hovered() {
                 painter.rect_filled(
-                    if floating { rect.shrink2(vec2(3., 9.)) } else { rect },
+                    if floating {
+                        rect.shrink2(vec2(3., 9.))
+                    } else {
+                        rect
+                    },
                     if floating { 11. } else { 0. },
                     if idx == 0 {
                         Color32::from_rgb(213, 22, 43)
@@ -384,7 +402,13 @@ fn window_controls(ui: &mut Ui) {
                             Vec2::splat(if maximized { 8. } else { 9. }),
                         ),
                         1.,
-                        if floating && !maximized { Color32::TRANSPARENT } else if r.hovered() { p.border } else { p.bg },
+                        if floating && !maximized {
+                            Color32::TRANSPARENT
+                        } else if r.hovered() {
+                            p.border
+                        } else {
+                            p.bg
+                        },
                         ink,
                         egui::StrokeKind::Middle,
                     );
@@ -403,7 +427,11 @@ fn window_controls(ui: &mut Ui) {
             }
         }
         let x = ui.cursor().right();
-        let separator = if floating { ui.max_rect().shrink2(vec2(0., 15.)) } else { ui.max_rect() };
+        let separator = if floating {
+            ui.max_rect().shrink2(vec2(0., 15.))
+        } else {
+            ui.max_rect()
+        };
         ui.painter()
             .vline(x, separator.y_range(), Stroke::new(1_f32, p.border));
     });
@@ -462,21 +490,29 @@ impl Studio {
             .resizable(false)
             .exact_width(width)
             .show_separator_line(false)
-            .frame(Frame::new().fill(if material.is_some() { Color32::TRANSPARENT } else { p.rail }).inner_margin(Margin {
-                left: 12,
-                right: 11,
-                top: 0,
-                bottom: 0,
-            }))
+            .frame(
+                Frame::new()
+                    .fill(if material.is_some() {
+                        Color32::TRANSPARENT
+                    } else {
+                        p.rail
+                    })
+                    .inner_margin(Margin {
+                        left: 12,
+                        right: 11,
+                        top: 0,
+                        bottom: 0,
+                    }),
+            )
             .show(ctx, |ui| {
                 if let Some(skin) = material {
                     let rail = ui.max_rect().expand2(vec2(5., -7.));
-                    glass::plate(ui, rail, skin.radius() * 1.2);
+                    glass::plate(ui, rail, skin.outer_radius());
                 } else {
                     ui.painter().vline(
-                    ui.max_rect().right() + 10.5,
-                    ui.max_rect().y_range(),
-                    Stroke::new(1_f32, p.border),
+                        ui.max_rect().right() + 10.5,
+                        ui.max_rect().y_range(),
+                        Stroke::new(1_f32, p.border),
                     );
                 }
                 ui.spacing_mut().item_spacing.y = 3.;
@@ -609,12 +645,20 @@ impl Studio {
         egui::TopBottomPanel::top("全局")
             .exact_height(48.)
             .show_separator_line(false)
-            .frame(Frame::new().fill(if material.is_some() { Color32::TRANSPARENT } else { p.bg }).inner_margin(Margin {
-                left: 20,
-                right: if CUSTOM_FRAME { 3 } else { 12 },
-                top: 0,
-                bottom: 0,
-            }))
+            .frame(
+                Frame::new()
+                    .fill(if material.is_some() {
+                        Color32::TRANSPARENT
+                    } else {
+                        p.bg
+                    })
+                    .inner_margin(Margin {
+                        left: 20,
+                        right: if CUSTOM_FRAME { 3 } else { 12 },
+                        top: 0,
+                        bottom: 0,
+                    }),
+            )
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 // 优先给窗口按钮、主题和搜索预留宽度。根据剩余宽度分级简化状态栏。
@@ -626,12 +670,19 @@ impl Studio {
                 let tiny = room < 308.;
                 if let Some(skin) = material {
                     let w = if CUSTOM_FRAME { 108. } else { 0. } + if compact { 90. } else { 143. };
-                    glass::plate(ui, Rect::from_min_max(rect.right_top() + vec2(-w, 6.), rect.right_bottom() - vec2(2., 6.)), skin.radius());
+                    glass::plate(
+                        ui,
+                        Rect::from_min_max(
+                            rect.right_top() + vec2(-w, 6.),
+                            rect.right_bottom() - vec2(2., 6.),
+                        ),
+                        skin.radius(),
+                    );
                 } else {
                     ui.painter().hline(
-                    (rect.left() - 20.)..=(rect.right() + 12.),
-                    rect.bottom() - 0.5,
-                    Stroke::new(1_f32, p.border),
+                        (rect.left() - 20.)..=(rect.right() + 12.),
+                        rect.bottom() - 0.5,
+                        Stroke::new(1_f32, p.border),
                     );
                 }
                 ui.horizontal_centered(|ui| {
@@ -770,8 +821,13 @@ impl Studio {
                         self.go_tab(Page::Groups, 2)
                     }
                     let start = ui.cursor().left();
-                    if let Some(idx) = status_plate && let Some(skin) = material {
-                        let panel = Rect::from_min_max(rect.left_top() + vec2(-3., 6.), pos2(start - 4., rect.bottom() - 6.));
+                    if let Some(idx) = status_plate
+                        && let Some(skin) = material
+                    {
+                        let panel = Rect::from_min_max(
+                            rect.left_top() + vec2(-3., 6.),
+                            pos2(start - 4., rect.bottom() - 6.),
+                        );
                         ui.painter().set(idx, skin.plate(panel, skin.radius()));
                     }
                     right(ui, |ui| {
@@ -807,20 +863,20 @@ impl Studio {
                                 ui.painter().rect_filled(r, 10., p.soft);
                             }
                         } else {
-                        ui.painter().rect(
-                            r,
-                            6.,
-                            p.panel,
-                            Stroke::new(
-                                1_f32,
-                                if b.hovered() {
-                                    p.strong_border()
-                                } else {
-                                    p.border
-                                },
-                            ),
-                            egui::StrokeKind::Inside,
-                        );
+                            ui.painter().rect(
+                                r,
+                                6.,
+                                p.panel,
+                                Stroke::new(
+                                    1_f32,
+                                    if b.hovered() {
+                                        p.strong_border()
+                                    } else {
+                                        p.border
+                                    },
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
                         }
                         draw_icon(
                             ui,
@@ -835,13 +891,13 @@ impl Studio {
                                 vec2(47., 18.),
                             );
                             if material.is_none() {
-                            ui.painter().rect(
-                                key,
-                                3.,
-                                p.soft,
-                                Stroke::new(1_f32, p.border),
-                                egui::StrokeKind::Inside,
-                            );
+                                ui.painter().rect(
+                                    key,
+                                    3.,
+                                    p.soft,
+                                    Stroke::new(1_f32, p.border),
+                                    egui::StrokeKind::Inside,
+                                );
                             }
                             ui.painter().text(
                                 key.center(),
@@ -877,7 +933,11 @@ impl Studio {
         let p = colors_for(ctx, self.dark);
         let material = glass::skin(ctx);
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(if material.is_some() { Color32::TRANSPARENT } else { p.bg }))
+            .frame(Frame::new().fill(if material.is_some() {
+                Color32::TRANSPARENT
+            } else {
+                p.bg
+            }))
             .show(ctx, |ui| {
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -904,22 +964,29 @@ impl Studio {
                                 );
                                 let mark = Rect::from_min_size(rect.min, Vec2::splat(42.));
                                 if let Some(skin) = material {
-                                    ui.painter().rect_filled(mark, skin.radius().min(18.), p.soft);
+                                    ui.painter()
+                                        .rect_filled(mark, skin.radius().min(18.), p.soft);
                                 } else {
-                                ui.painter().rect_filled(
-                                    mark.translate(vec2(0., 1.)),
-                                    9.,
-                                    Color32::from_black_alpha(9),
-                                );
-                                ui.painter().rect(
-                                    mark,
-                                    9.,
-                                    p.faint,
-                                    Stroke::new(1_f32, p.strong_border()),
-                                    egui::StrokeKind::Inside,
-                                );
+                                    ui.painter().rect_filled(
+                                        mark.translate(vec2(0., 1.)),
+                                        9.,
+                                        Color32::from_black_alpha(9),
+                                    );
+                                    ui.painter().rect(
+                                        mark,
+                                        9.,
+                                        p.faint,
+                                        Stroke::new(1_f32, p.strong_border()),
+                                        egui::StrokeKind::Inside,
+                                    );
                                 }
-                                draw_icon(ui, mark.center(), 22., icon, if material.is_some() { p.accent } else { p.text });
+                                draw_icon(
+                                    ui,
+                                    mark.center(),
+                                    22.,
+                                    icon,
+                                    if material.is_some() { p.accent } else { p.text },
+                                );
                                 ui.painter().text(
                                     mark.left_top() + vec2(54., 6.),
                                     Align2::LEFT_CENTER,

@@ -72,6 +72,92 @@ impl Window {
     }
 }
 
+// 只管理 eframe 创建的本进程主窗。没有可读的初始偏好时绝不尝试写入。
+#[cfg(windows)]
+pub(super) struct WindowCorners {
+    handle: isize,
+    initial: i32,
+    last_request: i32,
+}
+
+#[cfg(windows)]
+impl WindowCorners {
+    fn own_window(handle: isize) -> Option<windows_sys::Win32::Foundation::HWND> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+        let hwnd = handle as windows_sys::Win32::Foundation::HWND;
+        let mut pid = 0;
+        // 进程号写入当前栈帧的有效变量；失效或已被复用的句柄不作处理。
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        (thread != 0 && pid == std::process::id()).then_some(hwnd)
+    }
+
+    pub(super) fn capture(window: Window) -> Option<Self> {
+        use windows_sys::Win32::Graphics::Dwm::*;
+        let handle = window.hwnd?;
+        let hwnd = Self::own_window(handle)?;
+        let mut initial: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DEFAULT;
+        // 缓冲区与 DWM 枚举大小一致，系统不支持此属性时保留现有外窗。
+        let result = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                std::ptr::addr_of_mut!(initial).cast(),
+                std::mem::size_of_val(&initial) as u32,
+            )
+        };
+        (result >= 0).then_some(Self {
+            handle,
+            initial,
+            last_request: initial,
+        })
+    }
+
+    fn preference(initial: i32, radius: Option<f32>) -> i32 {
+        use windows_sys::Win32::Graphics::Dwm::*;
+        match radius {
+            None => initial,
+            Some(r) if r < 0.5 => DWMWCP_DONOTROUND,
+            Some(r) if r <= 10. => DWMWCP_ROUNDSMALL,
+            Some(_) => DWMWCP_ROUND,
+        }
+    }
+
+    pub(super) fn sync(&mut self, radius: Option<f32>) {
+        use windows_sys::Win32::Graphics::Dwm::*;
+        let desired = Self::preference(self.initial, radius);
+        if self.last_request == desired {
+            return;
+        }
+        // 失败也记住请求档位，防止每帧重试。不改窗口透明度或命中区域。
+        self.last_request = desired;
+        if let Some(hwnd) = Self::own_window(self.handle) {
+            // 属性只读取本次调用期间有效的枚举值，不持有 Rust 侧指针。
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                    std::ptr::addr_of!(desired).cast(),
+                    std::mem::size_of_val(&desired) as u32,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn window_corner_choice_respects_original_and_three_material_sizes() {
+    use windows_sys::Win32::Graphics::Dwm::*;
+    let choose = |r| WindowCorners::preference(DWMWCP_ROUNDSMALL, r);
+    assert_eq!(choose(None), DWMWCP_ROUNDSMALL);
+    assert_eq!(choose(Some(0.)), DWMWCP_DONOTROUND);
+    assert_eq!(choose(Some(8.)), DWMWCP_ROUNDSMALL);
+    assert_eq!(choose(Some(10.)), DWMWCP_ROUNDSMALL);
+    assert_eq!(choose(Some(16.)), DWMWCP_ROUND);
+    assert_eq!(choose(Some(28.)), DWMWCP_ROUND);
+    assert!(WindowCorners::capture(Window::default()).is_none());
+}
+
 pub(super) fn listen(
     ctx: &egui::Context,
     window: Window,

@@ -1,34 +1,52 @@
 //! 背景只绘制一遍清晰层。磨砂仅在面板内按同一屏幕坐标采样，缩放窗口时无需重新解码。
 use super::*;
-use egui::epaint::{RectShape, Shape};
+use curve::Outline;
+use egui::epaint::Shape;
 use egui::{TextureHandle, TextureId, TextureOptions};
+
+const GRID_X: usize = 33;
+const GRID_Y: usize = 21;
+type LightMap = [u8; GRID_X * GRID_Y];
 
 #[derive(Clone)]
 pub(super) struct Textures {
     sharp: TextureHandle,
     blurred: TextureHandle,
     luminance: f32,
+    lights: Option<Arc<LightMap>>,
 }
 
 impl Textures {
     pub(super) fn upload(ctx: &egui::Context, source: &Wallpaper) -> Self {
-        let layer = |img: &image::RgbaImage| {
+        let layer = |img: &image::RgbaImage, diffuse: bool| {
             let size = [img.width() as usize, img.height() as usize];
-            ctx.load_texture(
-                "本机壁纸",
-                egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()),
-                TextureOptions::LINEAR,
-            )
+            let mut image = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+            if diffuse {
+                // 仅对已散射的低频小纹理补偿色彩损失，保留原图与本机副本。
+                for pixel in &mut image.pixels {
+                    let [r, g, b, a] = pixel.to_array();
+                    let grey = (54 * r as i32 + 183 * g as i32 + 19 * b as i32) / 256;
+                    let pigment =
+                        |v: u8| (v as i32 + (v as i32 - grey) * 2 / 5).clamp(0, a as i32) as u8;
+                    *pixel =
+                        Color32::from_rgba_premultiplied(pigment(r), pigment(g), pigment(b), a);
+                }
+            }
+            ctx.load_texture("本机壁纸", image, TextureOptions::LINEAR)
         };
-        let samples = source.blurred.pixels().step_by((source.blurred.len() / 4096).max(1));
-        let (sum, count) = samples.fold((0., 0_u32), |(sum, count), pixel| {
-            let [r, g, b, _] = pixel.0;
-            (sum + color([r, g, b]).intensity(), count + 1)
+        // 在工作线程取一张低分辨率亮度表；实时调参不读回显存，也不重做解码。
+        let lights: LightMap = std::array::from_fn(|i| {
+            let x = (source.blurred.width() - 1) * (i % GRID_X) as u32 / (GRID_X - 1) as u32;
+            let y = (source.blurred.height() - 1) * (i / GRID_X) as u32 / (GRID_Y - 1) as u32;
+            let [r, g, b, alpha] = source.blurred.get_pixel(x, y).0;
+            (color([r, g, b]).intensity() * alpha as f32).round() as u8
         });
+        let sum: u32 = lights.iter().map(|&n| n as u32).sum();
         Self {
-            sharp: layer(&source.sharp),
-            blurred: layer(&source.blurred),
-            luminance: sum / count.max(1) as f32,
+            sharp: layer(&source.sharp, false),
+            blurred: layer(&source.blurred, true),
+            luminance: sum as f32 / (255. * lights.len() as f32),
+            lights: Some(Arc::new(lights)),
         }
     }
 }
@@ -37,9 +55,21 @@ impl Textures {
 fn gradient(ctx: &egui::Context, dark: bool) -> Textures {
     let base = if dark { [17, 21, 43] } else { [231, 237, 255] };
     let cold = if dark { [51, 80, 151] } else { [158, 204, 252] };
-    let violet = if dark { [109, 76, 155] } else { [182, 166, 246] };
-    let pink = if dark { [124, 69, 117] } else { [252, 209, 232] };
-    let light = if dark { [85, 111, 184] } else { [255, 255, 255] };
+    let violet = if dark {
+        [109, 76, 155]
+    } else {
+        [182, 166, 246]
+    };
+    let pink = if dark {
+        [124, 69, 117]
+    } else {
+        [252, 209, 232]
+    };
+    let light = if dark {
+        [85, 111, 184]
+    } else {
+        [255, 255, 255]
+    };
     let size = [320, 200];
     let layer = |diffuse: f32| {
         let mut pixels = Vec::with_capacity(size[0] * size[1]);
@@ -58,7 +88,11 @@ fn gradient(ctx: &egui::Context, dark: bool) -> Textures {
                 let hue = mix(hue, violet, 0.92 * glow(0.88, 0.15, 0.44, 0.6));
                 let hue = mix(hue, pink, 0.94 * glow(0.99, 0.75, 0.47, 0.47));
                 let hue = mix(hue, light, 0.86 * ribbon(y + 0.69 * x * x - 0.78));
-                let hue = mix(hue, light, 0.64 * ribbon(0.66 - y - 1.55 * (x - 0.49).powi(2)));
+                let hue = mix(
+                    hue,
+                    light,
+                    0.64 * ribbon(0.66 - y - 1.55 * (x - 0.49).powi(2)),
+                );
                 pixels.push(color(hue));
             }
         }
@@ -68,7 +102,12 @@ fn gradient(ctx: &egui::Context, dark: bool) -> Textures {
             TextureOptions::LINEAR,
         )
     };
-    Textures { sharp: layer(0.), blurred: layer(0.08), luminance: if dark { 0.28 } else { 0.88 } }
+    Textures {
+        sharp: layer(0.),
+        blurred: layer(0.08),
+        luminance: if dark { 0.28 } else { 0.88 },
+        lights: None,
+    }
 }
 
 pub(super) type GradientRx = mpsc::Receiver<(bool, Textures)>;
@@ -81,6 +120,7 @@ pub(in crate::ui) struct Skin {
     crop: Rect,
     layers: Option<(TextureId, TextureId)>,
     luminance: f32,
+    feather: f32,
     pub(in crate::ui) palette: Palette,
 }
 
@@ -89,9 +129,33 @@ impl Skin {
         self.prefs.radius
     }
 
-    pub(in crate::ui) fn plate(self, rect: Rect, radius: f32) -> Shape {
-        self.surface(rect, radius, false, Stroke::NONE)
+    pub(in crate::ui) fn outer_radius(self) -> f32 {
+        self.radius() * 1.38
     }
+
+    pub(in crate::ui) fn control_radius(self) -> f32 {
+        (self.radius() * 0.56).min(12.)
+    }
+
+    pub(in crate::ui) fn plate(self, rect: Rect, radius: f32) -> Shape {
+        self.surface(rect, radius, Role::Rail, Stroke::NONE)
+    }
+
+    pub(in crate::ui) fn quiet(self, rect: Rect) -> Shape {
+        self.surface(rect, self.radius() * 0.72, Role::Note, Stroke::NONE)
+    }
+
+    pub(in crate::ui) fn card(self, rect: Rect) -> Shape {
+        self.surface(rect, self.radius(), Role::Card, Stroke::NONE)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Rail,
+    Card,
+    Note,
+    Floating,
 }
 
 fn key() -> Id {
@@ -113,11 +177,19 @@ fn mix(a: [u8; 3], b: [u8; 3], ratio: f32) -> [u8; 3] {
 fn film(tint: [u8; 3], dark: bool) -> Color32 {
     let level = color(tint).intensity();
     if dark {
-        let weight = if level > 0. { (0.12 / level).min(0.46) } else { 0.46 };
+        let weight = if level > 0. {
+            (0.12 / level).min(0.46)
+        } else {
+            0.46
+        };
         let shade = tint.map(|v| (v as f32 * weight) as u8);
         color(mix([9, 14, 36], shade, 0.53))
     } else {
-        color(mix([255; 3], tint, (0.26 / (1. - level).max(0.01)).min(0.72)))
+        color(mix(
+            [255; 3],
+            tint,
+            (0.26 / (1. - level).max(0.01)).min(0.72),
+        ))
     }
 }
 
@@ -135,14 +207,24 @@ fn palette_for(prefs: GlassPrefs, dark: bool) -> Palette {
     p.text = color(text);
     p.panel = film(prefs.tint, dark);
     p.rail = p.panel;
-    p.muted = p.panel.lerp_to_gamma(p.text, if dark { 0.83 } else { 0.76 });
+    p.muted = p
+        .panel
+        .lerp_to_gamma(p.text, if dark { 0.83 } else { 0.76 });
     p.primary = color(prefs.accent);
     p.accent = accent;
-    p.faint = p.panel.lerp_to_gamma(accent, if dark { 0.13 } else { 0.07 });
-    p.soft = p.panel.lerp_to_gamma(accent, if dark { 0.23 } else { 0.14 });
+    p.faint = p
+        .panel
+        .lerp_to_gamma(accent, if dark { 0.13 } else { 0.07 });
+    p.soft = p
+        .panel
+        .lerp_to_gamma(accent, if dark { 0.23 } else { 0.14 });
     p.bg = p.panel.lerp_to_gamma(accent, 0.036);
     p.border = p.text.gamma_multiply(if dark { 0.17 } else { 0.13 });
-    p.good = if dark { color([140, 228, 251]) } else { color([19, 97, 151]) };
+    p.good = if dark {
+        color([140, 228, 251])
+    } else {
+        color([19, 97, 151])
+    };
     p
 }
 
@@ -172,10 +254,14 @@ impl Appearance {
         }
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
-        if std::thread::Builder::new().name("外观渐变".into()).spawn(move || {
-            let _ = tx.send((dark, gradient(&ctx, dark)));
-            ctx.request_repaint();
-        }).is_ok() {
+        if std::thread::Builder::new()
+            .name("外观渐变".into())
+            .spawn(move || {
+                let _ = tx.send((dark, gradient(&ctx, dark)));
+                ctx.request_repaint();
+            })
+            .is_ok()
+        {
             self.gradient_rx = Some(rx);
         }
     }
@@ -197,7 +283,9 @@ impl Appearance {
         if prefs.wallpaper == WallpaperSource::None {
             self.ensure_gradient(ctx, dark);
         }
-        let image = photo.as_ref().or_else(|| self.gradient.as_ref().map(|(_, t)| t));
+        let image = photo
+            .as_ref()
+            .or_else(|| self.gradient.as_ref().map(|(_, t)| t));
         let screen = ctx.content_rect();
         let palette = palette_for(prefs, dark);
         let painter = ctx.layer_painter(egui::LayerId::background());
@@ -206,110 +294,208 @@ impl Appearance {
             prefs,
             dark,
             screen,
-            crop: image.map_or(Rect::ZERO, |t| crop(t.sharp.size_vec2(), screen.size(), prefs)),
+            crop: image.map_or(Rect::ZERO, |t| {
+                crop(t.sharp.size_vec2(), screen.size(), prefs)
+            }),
             layers: image.map(|t| (t.sharp.id(), t.blurred.id())),
             luminance: image.map_or(0.5, |t| t.luminance * prefs.brightness),
+            feather: ctx.pixels_per_point().recip(),
             palette,
         };
         ctx.data_mut(|d| d.insert_temp(key(), state));
-        if prior.is_none_or(|s| s.dark != dark || s.prefs.tint != prefs.tint
-            || s.prefs.accent != prefs.accent || s.prefs.radius != prefs.radius)
-        {
+        if prior.is_none_or(|s| {
+            s.dark != dark
+                || s.prefs.tint != prefs.tint
+                || s.prefs.accent != prefs.accent
+                || s.prefs.radius != prefs.radius
+        }) {
             theme::set_style(ctx, dark);
         }
         if let Some((sharp, _)) = state.layers {
-            painter.add(state.image(screen, 0., sharp, 1.));
+            painter.add(state.image(&Outline::new(screen, 0.), state.crop, sharp, 1.));
             if prefs.wallpaper != WallpaperSource::None || prefs.brightness < 0.75 {
-                painter.add(state.ambient());
+                painter.add(state.ambient(image.and_then(|t| t.lights.as_deref())));
             }
         }
     }
 }
 
+fn local_light(lights: &LightMap, uv: Pos2) -> f32 {
+    let x = uv.x.clamp(0., 1.) * (GRID_X - 1) as f32;
+    let y = uv.y.clamp(0., 1.) * (GRID_Y - 1) as f32;
+    let (ix, iy) = (x as usize, y as usize);
+    let row = |j: usize| {
+        let value = |i| lights[j * GRID_X + i] as f32;
+        egui::lerp(value(ix)..=value((ix + 1).min(GRID_X - 1)), x.fract())
+    };
+    egui::lerp(row(iy)..=row((iy + 1).min(GRID_Y - 1)), y.fract()) / 255.
+}
+
+// 清晰层模拟未散射的直达光。低于半个 8 位色阶时不再绘制，避免残留清晰轮廓。
+fn sharp_weight(blur: f32) -> f32 {
+    let weight = (1. - blur).powi(6);
+    if weight < 0.5 / 255. { 0. } else { weight }
+}
+
 impl Skin {
-    // 页标题和次级文字直接落在靠左的渐变光带上，不给每个标题套独立底框。
-    // 光带随可用宽度衰减至零；远端自然透出原图，不按内容或图片主体改排版。
-    fn ambient(self) -> Shape {
+    // 从低分辨率亮度表取得需保护的位置。亮图只压夜间高光，极深背景只提亮浅色文字区。
+    fn ambient(self, lights: Option<&LightMap>) -> Shape {
         let mut mesh = egui::Mesh::default();
-        let (ink, strength) = if self.dark {
-            (color([17, 21, 52]), 0.77)
+        let ink = if self.dark {
+            color([17, 22, 50])
         } else {
-            (color([247, 248, 255]), if self.prefs.brightness < 0.75 { 0.85 } else { 0.58 })
+            color([244, 246, 255])
         };
-        let w = self.screen.width();
-        let left = (380. / w).clamp(0.26, 0.48);
-        for (index, (x, weight)) in [
-            (0., 0.60), (left * 0.6, 0.96), (left, 1.), (left + 0.12, 0.84),
-            (left + 0.23, 0.48), (left + 0.33, 0.14), (left + 0.44, 0.),
-        ].into_iter().enumerate() {
-            let x = self.screen.left() + w * x;
-            let shade = ink.gamma_multiply(weight * strength);
-            mesh.colored_vertex(pos2(x, self.screen.top()), shade);
-            mesh.colored_vertex(pos2(x, self.screen.bottom()), shade);
-            if index > 0 {
-                let n = index as u32 * 2;
-                mesh.add_triangle(n - 2, n, n - 1);
-                mesh.add_triangle(n - 1, n, n + 1);
+        let title_end = (410. / self.screen.width()).clamp(0.28, 0.51);
+        let smooth = |n: f32| {
+            let t = n.clamp(0., 1.);
+            t * t * (3. - 2. * t)
+        };
+        mesh.vertices.reserve(GRID_X * GRID_Y);
+        mesh.indices.reserve((GRID_X - 1) * (GRID_Y - 1) * 6);
+        for y in 0..GRID_Y {
+            for x in 0..GRID_X {
+                let at = vec2(
+                    x as f32 / (GRID_X - 1) as f32,
+                    y as f32 / (GRID_Y - 1) as f32,
+                );
+                let uv = self.crop.min + at * self.crop.size();
+                let lum = lights.map_or(self.luminance, |map| {
+                    local_light(map, uv) * self.prefs.brightness
+                });
+                let mismatch = if self.dark { lum } else { 1. - lum };
+                let glare = smooth((mismatch - 0.2) / 0.57);
+                let leading = 1. - smooth((at.x - title_end) / 0.36);
+                let strength = if self.dark {
+                    0.41 + 0.33 * leading
+                } else {
+                    0.27 + 0.50 * leading
+                };
+                let alpha = (0.08 * leading + glare * strength).min(0.84);
+                mesh.colored_vertex(
+                    self.screen.min + at * self.screen.size(),
+                    ink.gamma_multiply(alpha),
+                );
+                if x > 0 && y > 0 {
+                    let d = (y * GRID_X + x) as u32;
+                    let b = d - GRID_X as u32;
+                    mesh.add_triangle(b - 1, b, d - 1);
+                    mesh.add_triangle(d - 1, b, d);
+                }
             }
         }
         Shape::mesh(mesh)
     }
 
-    fn image(self, rect: Rect, radius: f32, id: TextureId, alpha: f32) -> Shape {
-        let project = |at: Pos2| self.crop.min + (at - self.screen.min) / self.screen.size() * self.crop.size();
-        let uv = Rect::from_min_max(project(rect.min), project(rect.max));
-        let image = |c| Shape::Rect(RectShape::filled(rect, radius, c).with_texture(id, uv));
+    fn image(self, curve: &Outline, uv: Rect, id: TextureId, alpha: f32) -> Shape {
+        let image = |c| curve.texture(id, uv, c, self.feather);
         let brightness = self.prefs.brightness;
-        let normal = image(Color32::from_gray((brightness.min(1.) * 255.).round() as u8).gamma_multiply(alpha));
+        let normal = image(
+            Color32::from_gray((brightness.min(1.) * 255.).round() as u8).gamma_multiply(alpha),
+        );
         if brightness <= 1. {
             normal
         } else {
             let extra = ((brightness - 1.) * 255. * alpha).round() as u8;
-            Shape::Vec(vec![normal, image(Color32::from_rgb_additive(extra, extra, extra))])
+            Shape::Vec(vec![
+                normal,
+                image(Color32::from_rgb_additive(extra, extra, extra)),
+            ])
         }
     }
 
-    fn surface(self, rect: Rect, radius: f32, floating: bool, edge: Stroke) -> Shape {
-        let radius = radius.min(rect.height() * 0.5).min(rect.width() * 0.5).max(0.);
-        let mut shapes = Vec::with_capacity(6);
-        let shadow = egui::Shadow {
-            offset: [0, if floating { 7 } else { 3 }],
-            blur: if floating { 26 } else { 13 },
-            spread: 0,
-            color: Color32::from_rgba_unmultiplied(23, 26, 68, if self.dark || floating { 43 } else { 21 }),
+    fn scatter(self, rect: Rect, curve: &Outline, out: &mut Vec<Shape>) {
+        let Some((sharp, blurred)) = self.layers else {
+            return;
         };
-        shapes.push(Shape::Rect(shadow.as_shape(rect, radius)));
-        // 浮层要隔开底下的文字，但仍然显示同一局部的磨砂图案。
-        if let Some((sharp, blurred)) = self.layers {
-            // PNG 可以包含全透明区；先垫与背景相同的纸色，不能把后面的文字透进弹层。
-            shapes.push(Shape::rect_filled(rect, radius, self.palette.bg));
-            if self.prefs.blur < 1. {
-                shapes.push(self.image(rect, radius, sharp, 1.));
-            }
-            if self.prefs.blur > 0. {
-                shapes.push(self.image(rect, radius, blurred, self.prefs.blur));
+        let project = |at: Pos2| {
+            self.crop.min + (at - self.screen.min) / self.screen.size() * self.crop.size()
+        };
+        let uv = Rect::from_min_max(project(rect.min), project(rect.max));
+        // 透明 PNG 也要隔开底层文字。当前颜色、纹理和轮廓三个通道共享裁切边界。
+        out.push(curve.paint(self.palette.bg, Stroke::NONE));
+        let direct = sharp_weight(self.prefs.blur);
+        if direct > 0. {
+            out.push(self.image(curve, uv, sharp, 1.));
+        }
+        if direct < 1. {
+            out.push(self.image(curve, uv, blurred, 1. - direct));
+        }
+        // 高强度继续扩大散射范围。只对已有的低分辨率模糊纹理取样，不重做解码或 CPU 滤镜。
+        let spread = (self.prefs.blur - 0.68).max(0.) * 0.16;
+        if spread > 0.001 {
+            let scale = self.crop.size() / self.screen.size()
+                * self.screen.height().min(self.screen.width());
+            for (i, dir) in [Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y]
+                .into_iter()
+                .enumerate()
+            {
+                // 顺序混合后中心占 40%，四个方向各占 15%。
+                let alpha = 0.15 / (0.55 + i as f32 * 0.15);
+                out.push(self.image(curve, uv.translate(dir * scale * spread), blurred, alpha));
             }
         }
-        // 把夜色和浅色底衬限制在材质内，留在外面的原图保持用户设置的亮度。
-        // 底衬只保护可读性，调色层仍严格使用不透明度，不拿模糊代替透明。
-        let strength = if self.dark { self.luminance } else { 1. - self.luminance };
-        let protection = ((strength - 0.2) * 1.65).clamp(0., 1.) * (0.62 - self.prefs.opacity * 0.32);
-        let backing = if self.dark { color([9, 15, 42]) } else { Color32::WHITE }.gamma_multiply(protection);
-        shapes.push(Shape::rect_filled(rect, radius, backing));
-        let tint = self.palette.panel;
-        let opacity = if floating { self.prefs.opacity.max(0.84) } else { self.prefs.opacity };
-        shapes.push(Shape::rect_filled(rect, radius, tint.gamma_multiply(opacity)));
+    }
+
+    fn surface(self, rect: Rect, radius: f32, role: Role, edge: Stroke) -> Shape {
+        if !rect.is_positive() || !rect.is_finite() {
+            return Shape::Noop;
+        }
+        let mut shapes = Vec::with_capacity(6);
+        if role == Role::Rail {
+            let shadow = egui::Shadow {
+                offset: [0, 2],
+                blur: 11,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(23, 26, 68, if self.dark { 28 } else { 15 }),
+            };
+            shapes.push(Shape::Rect(shadow.as_shape(rect, radius * 0.84)));
+        }
+        let curve = Outline::new(rect, radius);
+        self.scatter(rect, &curve, &mut shapes);
+        // 透明度只调节染色层。夜间保留冷色反光，说明区用连续底衬保证跨图明暗对比。
+        let opacity = match role {
+            Role::Card => self.prefs.opacity,
+            Role::Rail => self.prefs.opacity * (0.67 + 0.33 * self.prefs.opacity),
+            Role::Note => self.prefs.opacity.max(if self.dark { 0.74 } else { 0.69 }),
+            Role::Floating => self.prefs.opacity.max(0.84),
+        };
+        let strength = if self.dark {
+            self.luminance
+        } else {
+            1. - self.luminance
+        };
+        let protection = ((strength - 0.17) * 1.7).clamp(0., 1.) * (0.66 - opacity * 0.31);
+        if protection > 0. {
+            let backing = if self.dark {
+                color([9, 16, 52])
+            } else {
+                Color32::WHITE
+            }
+            .gamma_multiply(protection);
+            shapes.push(curve.paint(backing, Stroke::NONE));
+        }
+        let edge_alpha = match (role, self.dark) {
+            (Role::Note, true) => 20,
+            (Role::Note, false) => 42,
+            (Role::Rail, true) | (Role::Floating, true) => 36,
+            (Role::Rail, false) | (Role::Floating, false) => 157,
+            (Role::Card, true) => 27,
+            (Role::Card, false) => 107,
+        };
         let rim = if !edge.is_empty() && edge.color != self.palette.border {
             edge
         } else {
-            Stroke::new(1_f32, Color32::from_white_alpha(if self.dark { 43 } else if floating { 100 } else { 155 }))
+            Stroke::new(0.85_f32, Color32::from_white_alpha(edge_alpha))
         };
-        shapes.push(Shape::rect_stroke(rect, radius, rim, egui::StrokeKind::Inside));
-        if !floating && edge.width <= 1. && rect.width() > 2. * radius + 20. {
-            let a = rect.left_top() + vec2(radius + 3., 0.7);
-            let b = rect.right_top() + vec2(-radius - 3., 0.7);
-            shapes.push(Shape::line_segment([a, b], Stroke::new(0.75_f32, Color32::from_white_alpha(if self.dark { 55 } else { 160 }))));
-        }
+        shapes.push(curve.paint(self.palette.panel.gamma_multiply(opacity), Stroke::NONE));
+        let light = if self.dark {
+            Color32::from_rgba_unmultiplied(178, 197, 255, 22)
+        } else {
+            Color32::from_white_alpha(102)
+        };
+        shapes.push(curve.reflection(light.gamma_multiply(4. * opacity * (1. - opacity))));
+        shapes.push(curve.paint(Color32::TRANSPARENT, rim));
         Shape::Vec(shapes)
     }
 }
@@ -320,14 +506,15 @@ pub(in crate::ui) fn plate(ui: &Ui, rect: Rect, radius: f32) {
     }
 }
 
-// 在 egui 最终裁切前，只替换本应用本帧调色板中的面板底色。
-// 不重排控件、不触碰业务绘图、图像和文字；窗口、菜单、滚动区沿用各自的裁切范围。
+// 在 egui 最终裁切前替换面板底色和常规控件轮廓。不改变点击区域、文字与滚动范围。
 pub(in crate::ui) fn finish_frame(ctx: &egui::Context) {
     let Some(state) = skin(ctx) else { return };
     let ids = ctx.memory(|m| m.layer_ids().collect::<Vec<_>>());
     ctx.graphics_mut(|layers| {
         for id in ids {
-            let Some(list) = layers.get_mut(id) else { continue };
+            let Some(list) = layers.get_mut(id) else {
+                continue;
+            };
             let floating = id.order != egui::Order::Background;
             let count = list.all_entries().len();
             for i in 0..count {
@@ -346,15 +533,40 @@ fn frost(shape: &mut Shape, state: Skin, floating: bool, clip: Rect) {
                 frost(part, state, floating, clip);
             }
         }
-        Shape::Rect(r) if r.fill == state.palette.panel
-            && r.brush.is_none()
-            && r.fill.a() == 255
-            && !r.stroke.is_empty()
-            && r.rect.width() >= 85.
-            && r.rect.height() >= 43.
-            && clip.intersects(r.rect) =>
+        Shape::Rect(r)
+            if r.fill == state.palette.panel
+                && r.brush.is_none()
+                && r.fill.a() == 255
+                && !r.stroke.is_empty()
+                && r.rect.width() >= 85.
+                && r.rect.height() >= 43.
+                && clip.intersects(r.rect) =>
         {
-            *shape = state.surface(r.rect, state.radius(), floating, r.stroke);
+            let (radius, role) = if floating {
+                (state.outer_radius(), Role::Floating)
+            } else {
+                (state.radius(), Role::Card)
+            };
+            *shape = state.surface(r.rect, radius, role, r.stroke);
+        }
+        Shape::Rect(r)
+            if r.brush.is_none()
+                && r.blur_width == 0.
+                && r.corner_radius != CornerRadius::ZERO
+                && r.rect.height() >= 16.
+                && r.rect.width() >= 21.
+                && r.rect.size() != vec2(36., 20.)
+                && clip.intersects(r.rect) =>
+        {
+            // 开关、圆点和图标字形保持本身的几何意义。嵌套控件比父容器更收敛。
+            let radius = if r.rect.height() > 42. {
+                state.radius() * 0.74
+            } else if r.rect.height() <= 25. {
+                state.control_radius() * 0.72
+            } else {
+                state.control_radius()
+            };
+            *shape = Outline::new(r.rect, radius).paint(r.fill, r.stroke);
         }
         _ => {}
     }
