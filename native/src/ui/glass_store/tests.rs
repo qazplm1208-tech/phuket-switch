@@ -47,6 +47,7 @@ fn classic_is_default_and_images_can_cross_workers() {
     let (_tmp, data) = sandbox();
     let prefs = load_prefs(&data).unwrap();
     assert_eq!(prefs, GlassPrefs::default());
+    assert_eq!(load_state(&data).unwrap(), (prefs, false));
     assert!(load_wallpaper(&data, prefs.wallpaper).unwrap().is_none());
     assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
     assert_eq!(
@@ -67,7 +68,8 @@ fn built_in_is_opt_in_and_does_not_create_a_custom_copy() {
     assert_eq!(builtin.sharp.dimensions(), (1586, 992));
     assert_eq!(builtin.blurred.dimensions(), (384, 240));
     assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
-    apply_prefs(&data, &choice, None, false).unwrap();
+    assert!(!apply_prefs(&data, &choice, None, false).unwrap());
+    assert_eq!(load_state(&data).unwrap(), (choice, false));
     assert_eq!(load_prefs(&data).unwrap(), choice);
     assert!(
         load_wallpaper(&data, WallpaperSource::Custom)
@@ -161,13 +163,16 @@ fn draft_is_not_written_and_switching_sources_keeps_the_custom_copy() {
     assert_eq!(first.wallpaper.blurred.dimensions(), (384, 192));
     assert!(!state.parent().unwrap().exists());
     let prefs = custom();
-    apply_prefs(&data, &prefs, Some(&first), false).unwrap();
+    assert_eq!(load_state(&data).unwrap(), (GlassPrefs::default(), false));
+    assert!(apply_prefs(&data, &prefs, Some(&first), false).unwrap());
+    assert_eq!(load_state(&data).unwrap(), (prefs, true));
     let saved = fs::read(&state).unwrap();
     assert_eq!(load_prefs(&data).unwrap(), prefs);
     fs::write(&src, sample(20, 20)).unwrap();
     let newer = pick(&src);
     assert!(pick_with(|| Ok(None)).unwrap().is_none());
     drop(newer);
+    assert_eq!(load_state(&data).unwrap(), (prefs, true));
     assert_eq!(fs::read(&state).unwrap(), saved);
     fs::remove_file(&src).unwrap();
     for source in [
@@ -179,7 +184,8 @@ fn draft_is_not_written_and_switching_sources_keeps_the_custom_copy() {
             wallpaper: source,
             ..prefs
         };
-        apply_prefs(&data, &switched, None, false).unwrap();
+        assert!(apply_prefs(&data, &switched, None, false).unwrap());
+        assert_eq!(load_state(&data).unwrap(), (switched, true));
         assert_eq!(load_prefs(&data).unwrap(), switched);
         let copy = load_wallpaper(&data, WallpaperSource::Custom)
             .unwrap()
@@ -187,7 +193,14 @@ fn draft_is_not_written_and_switching_sources_keeps_the_custom_copy() {
         assert_eq!(copy.sharp.as_raw(), first.wallpaper.sharp.as_raw());
         assert_eq!(copy.blurred.as_raw(), first.wallpaper.blurred.as_raw());
     }
-    apply_prefs(&data, &GlassPrefs::default(), None, true).unwrap();
+    // 经典主题仍可保留旧图。撤销移除后按原样应用，不得把旧图一并删掉。
+    let classic = GlassPrefs::default();
+    assert!(apply_prefs(&data, &classic, None, false).unwrap());
+    assert_eq!(load_state(&data).unwrap(), (classic, true));
+    assert!(apply_prefs(&data, &classic, None, false).unwrap());
+    // 偏好相同但明确要求移除，不属于重复应用。
+    assert!(!apply_prefs(&data, &classic, None, true).unwrap());
+    assert_eq!(load_state(&data).unwrap(), (classic, false));
     assert!(
         load_wallpaper(&data, WallpaperSource::Custom)
             .unwrap()
@@ -216,7 +229,7 @@ fn replacing_copy_is_explicit_and_cannot_overwrite_an_external_link() {
             .dimensions()
     };
     assert_eq!(current(), (75, 90));
-    apply_prefs(&data, &custom(), Some(&latest), false).unwrap();
+    assert!(apply_prefs(&data, &custom(), Some(&latest), false).unwrap());
     assert_eq!(current(), (180, 96));
     fs::hard_link(&state, &alias).unwrap();
     let old = fs::read(&alias).unwrap();
@@ -366,6 +379,49 @@ fn refuse_animation_mismatched_formats_truncation_and_extreme_dimensions() {
 }
 
 #[test]
+fn state_rejects_inconsistent_headers_instead_of_offering_a_copy() {
+    let (_tmp, data) = sandbox();
+    let path = data.join("glass-preview/appearance.v1");
+    let prefs = GlassPrefs::default();
+    // 构造无摘要却有内容、有摘要却没内容、来源要求自选却没有图的文件。
+    files::commit(&data, &prefs, None).unwrap();
+    let mut extra = fs::read(&path).unwrap();
+    extra.push(1);
+    fs::write(&path, extra).unwrap();
+    assert!(load_state(&data).is_err());
+    files::commit(&data, &prefs, Some(&[1])).unwrap();
+    let mut missing = fs::read(&path).unwrap();
+    missing.pop();
+    fs::write(&path, missing).unwrap();
+    assert!(load_state(&data).is_err());
+    files::commit(&data, &custom(), None).unwrap();
+    assert!(load_state(&data).is_err());
+    assert!(!apply_prefs(&data, &prefs, None, true).unwrap());
+    assert_eq!(load_state(&data).unwrap(), (prefs, false));
+}
+
+#[cfg(windows)]
+#[test]
+fn state_does_not_read_even_the_first_byte_of_a_saved_picture() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{LockFile, UnlockFile};
+    let (_tmp, data) = sandbox();
+    let prefs = GlassPrefs::default();
+    files::commit(&data, &prefs, Some(DRAGON)).unwrap();
+    let file = fs::File::open(data.join("glass-preview/appearance.v1")).unwrap();
+    let len = DRAGON.len() as u32;
+    let start = file.metadata().unwrap().len() as u32 - len;
+    let handle = file.as_raw_handle();
+    // 只锁临时文件的图片区域；另一个句柄读该区会失败，文件头仍可读。
+    assert_ne!(unsafe { LockFile(handle, start, 0, len, 0) }, 0);
+    assert_eq!(load_state(&data).unwrap(), (prefs, true));
+    assert!(load_wallpaper(&data, WallpaperSource::Custom).is_err());
+    assert!(apply_prefs(&data, &prefs, None, false).is_err());
+    assert_ne!(unsafe { UnlockFile(handle, start, 0, len, 0) }, 0);
+    assert!(apply_prefs(&data, &prefs, None, false).unwrap());
+}
+
+#[test]
 fn damaged_copy_never_overwrites_previous_configuration_implicitly() {
     let _guard = SERIAL.lock();
     let (_tmp, data) = sandbox();
@@ -377,10 +433,13 @@ fn damaged_copy_never_overwrites_previous_configuration_implicitly() {
     let mut corrupt = fs::read(&path).unwrap();
     *corrupt.last_mut().unwrap() ^= 1;
     fs::write(&path, &corrupt).unwrap();
+    // 合法头只能说明有副本，内容损坏必须在读取或原样应用时检出。
+    assert_eq!(load_state(&data).unwrap(), (custom(), true));
     assert!(load_wallpaper(&data, WallpaperSource::Custom).is_err());
+    assert!(apply_prefs(&data, &custom(), None, false).is_err());
     assert!(apply_prefs(&data, &GlassPrefs::default(), None, false).is_err());
     assert_eq!(fs::read(&path).unwrap(), corrupt);
-    apply_prefs(&data, &GlassPrefs::default(), None, true).unwrap();
+    assert!(!apply_prefs(&data, &GlassPrefs::default(), None, true).unwrap());
     assert_eq!(load_prefs(&data).unwrap(), GlassPrefs::default());
     fs::write(&path, b"bad").unwrap();
     assert!(load_prefs(&data).is_err());
@@ -404,8 +463,12 @@ fn failed_atomic_replace_leaves_settings_and_image_intact() {
         .share_mode(FILE_SHARE_READ)
         .open(&path)
         .unwrap();
+    // 只读且禁止替换的句柄不影响原样应用；确有更改时仍要尝试原子替换。
+    assert!(apply_prefs(&data, &custom(), None, false).unwrap());
+    assert!(apply_prefs(&data, &GlassPrefs::default(), None, false).is_err());
     assert!(apply_prefs(&data, &GlassPrefs::default(), None, true).is_err());
     drop(held);
+    assert_eq!(load_state(&data).unwrap(), (custom(), true));
     assert_eq!(old, fs::read(&path).unwrap());
     assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
     apply_prefs(&data, &GlassPrefs::default(), None, true).unwrap();

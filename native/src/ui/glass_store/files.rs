@@ -231,9 +231,34 @@ pub(super) fn read_source(path: &Path) -> Result<(Vec<u8>, ImageFormat), String>
     Ok((exact(&mut file, size as usize)?, format))
 }
 
-pub(super) fn read(data: &Path, with_image: bool) -> Result<(GlassPrefs, Option<Vec<u8>>), String> {
+pub(super) struct Stored {
+    pub(super) prefs: GlassPrefs,
+    file: File,
+    image_size: usize,
+    checksum: Option<[u8; 32]>,
+}
+
+impl Stored {
+    pub(super) fn has_custom(&self) -> bool {
+        self.checksum.is_some()
+    }
+
+    pub(super) fn image(mut self) -> Result<Option<Vec<u8>>, String> {
+        let Some(expected) = self.checksum else {
+            return Ok(None);
+        };
+        let bytes = exact(&mut self.file, self.image_size)?;
+        if <[u8; 32]>::from(Sha256::digest(&bytes)) != expected {
+            return Err(DAMAGED.into());
+        }
+        Ok(Some(bytes))
+    }
+}
+
+// 只解析有界头，按需在同一文件句柄上继续读图，避免跨两次打开混用不同版本。
+pub(super) fn read(data: &Path) -> Result<Option<Stored>, String> {
     let Some((mut file, size)) = open(&data.join(FOLDER).join(STATE))? else {
-        return Ok((GlassPrefs::default(), None));
+        return Ok(None);
     };
     let mut prefix = [0u8; 12];
     file.read_exact(&mut prefix).map_err(|_| DAMAGED)?;
@@ -252,16 +277,12 @@ pub(super) fn read(data: &Path, with_image: bool) -> Result<(GlassPrefs, Option<
     {
         return Err(DAMAGED.into());
     }
-    // 启动只读取小段偏好；经典主题及内置壁纸均无需预读自选图。
-    let mut copy = None;
-    if with_image && let Some(expected) = header.custom_sha256 {
-        let bytes = exact(&mut file, image_size as usize)?;
-        if <[u8; 32]>::from(Sha256::digest(&bytes)) != expected {
-            return Err(DAMAGED.into());
-        }
-        copy = Some(bytes);
-    }
-    Ok((header.prefs, copy))
+    Ok(Some(Stored {
+        prefs: header.prefs,
+        file,
+        image_size: image_size as usize,
+        checksum: header.custom_sha256,
+    }))
 }
 
 // 只在登记和移除时锁住集合。目录占用期从读取旧副本一直到原子替换结束。

@@ -170,17 +170,12 @@ async fn wallpaper_never_changes_grid_buttons_or_origin_at_both_sizes() {
     w.state.core.close().await;
 }
 
-#[tokio::test]
-async fn preview_saved_custom_without_using_system_picker() {
+fn seed_saved_copy(data: &std::path::Path, source: WallpaperSource) -> (PathBuf, Vec<u8>) {
     use sha2::{Digest, Sha256};
-    let mut w = Window::open();
-    w.size = vec2(920., 620.);
-    wait_ready(&mut w).await;
-    let data = &w.state.core.data;
     // 隔离目录的既有副本用应用图标模拟，不接触下载目录或系统文件选择器。
     let png = include_bytes!("../../../assets/icon.png");
     let prefs = GlassPrefs {
-        wallpaper: WallpaperSource::Custom,
+        wallpaper: source,
         enabled: true,
         ..Default::default()
     };
@@ -196,6 +191,25 @@ async fn preview_saved_custom_without_using_system_picker() {
     .concat();
     std::fs::create_dir_all(state.parent().unwrap()).unwrap();
     std::fs::write(&state, &original).unwrap();
+    (state, original)
+}
+
+fn assert_no_restore_link(w: &mut Window) {
+    assert!(
+        texts(&w.idle())
+            .iter()
+            .all(|(text, _)| text != "使用已存的本机副本"),
+        "没有本机副本时仍显示恢复入口"
+    );
+}
+
+#[tokio::test]
+async fn preview_saved_custom_without_using_system_picker() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    wait_ready(&mut w).await;
+    let data = &w.state.core.data;
+    let (state, original) = seed_saved_copy(data, WallpaperSource::Custom);
     w.state.appearance = glass::Appearance::new(&w.state.ctx, data, false);
     wait_ready(&mut w).await;
     assert!(glass::skin(&w.state.ctx).is_some());
@@ -212,6 +226,12 @@ async fn preview_saved_custom_without_using_system_picker() {
     assert_eq!(geometry(&mut w), custom_layout);
     assert_eq!(saved(&w).wallpaper, WallpaperSource::None);
     w.key(Key::Comma, Modifiers::COMMAND);
+    check_visible(&mut w, "使用已存的本机副本");
+    w.press_text("云上白龙守望者");
+    wait_ready(&mut w).await;
+    check_visible(&mut w, "使用已存的本机副本");
+    w.press_text("取消");
+    w.key(Key::Comma, Modifiers::COMMAND);
     press_link(&mut w, "使用已存的本机副本");
     wait_ready(&mut w).await;
     press_link(&mut w, "移除本机副本");
@@ -222,20 +242,68 @@ async fn preview_saved_custom_without_using_system_picker() {
             .unwrap()
             .is_none()
     );
+    w.key(Key::Comma, Modifiers::COMMAND);
+    assert_no_restore_link(&mut w);
+    w.press_text("取消");
+    w.state.appearance = glass::Appearance::new(&w.state.ctx, &w.state.core.data, false);
+    wait_ready(&mut w).await;
+    w.key(Key::Comma, Modifiers::COMMAND);
+    assert_no_restore_link(&mut w);
+    w.press_text("取消");
     w.state.core.close().await;
 }
 
 #[tokio::test]
-async fn failed_image_choice_recovers_and_transparency_does_not_change_blur() {
+async fn damaged_image_can_be_removed_only_after_confirming_the_error() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    wait_ready(&mut w).await;
+    let data = &w.state.core.data;
+    let (path, mut image) = seed_saved_copy(data, WallpaperSource::None);
+    *image.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, &image).unwrap();
+    assert!(glass_store::load_state(data).unwrap().1);
+    let failure = glass_store::load_wallpaper(data, WallpaperSource::Custom)
+        .err()
+        .expect("损坏的图片不应通过摘要校验");
+    w.state.appearance = glass::Appearance::new(&w.state.ctx, data, false);
+    wait_ready(&mut w).await;
+    for cancel in [true, false] {
+        w.key(Key::Comma, Modifiers::COMMAND);
+        press_link(&mut w, "使用已存的本机副本");
+        wait_ready(&mut w).await;
+        check_visible(&mut w, &failure);
+        check_visible(&mut w, "取消");
+        press_link(&mut w, "移除失效副本");
+        check_visible(&mut w, "撤销移除");
+        assert_eq!(std::fs::read(&path).unwrap(), image);
+        if cancel {
+            w.press_text("取消");
+            assert_eq!(std::fs::read(&path).unwrap(), image);
+        } else {
+            w.press_text("应用");
+            wait_ready(&mut w).await;
+            assert!(!glass_store::load_state(&w.state.core.data).unwrap().1);
+            w.key(Key::Comma, Modifiers::COMMAND);
+            assert_no_restore_link(&mut w);
+        }
+    }
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn clean_profile_has_no_restore_link_and_transparency_does_not_change_blur() {
     let mut w = Window::open();
     w.size = vec2(920., 620.);
     wait_ready(&mut w).await;
     w.key(Key::Comma, Modifiers::COMMAND);
     w.press_text("磨砂玻璃");
-    press_link(&mut w, "使用已存的本机副本");
     wait_ready(&mut w).await;
-    check_visible(&mut w, "还没有可用的本机副本，请从本机选图。");
+    assert_no_restore_link(&mut w);
     check_visible(&mut w, "取消");
+    w.press_text("云上白龙守望者");
+    wait_ready(&mut w).await;
+    assert_no_restore_link(&mut w);
     w.press_text("无壁纸");
     let frame = w.idle();
     let start = label(&frame, "透明度");

@@ -84,8 +84,17 @@ static PICKER_JOB: Mutex<()> = Mutex::new(());
 static IMAGE_JOB: Mutex<()> = Mutex::new(());
 const DRAGON: &[u8] = include_bytes!("../../assets/cloud-dragon.png");
 
+/// 第二项表示合法文件头中存在自选副本，与当前显示的壁纸来源无关。
+pub(super) fn load_state(data: &Path) -> Result<(GlassPrefs, bool), String> {
+    Ok(match files::read(data)? {
+        Some(stored) => (stored.prefs, stored.has_custom()),
+        None => (GlassPrefs::default(), false),
+    })
+}
+
+#[cfg(test)]
 pub(super) fn load_prefs(data: &Path) -> Result<GlassPrefs, String> {
-    files::read(data, false).map(|(prefs, _)| prefs)
+    load_state(data).map(|(prefs, _)| prefs)
 }
 
 pub(super) fn load_wallpaper(
@@ -101,7 +110,10 @@ pub(super) fn load_wallpaper(
         WallpaperSource::None => return Ok(None),
         WallpaperSource::Dragon => DRAGON,
         WallpaperSource::Custom => {
-            cached = files::read(data, true)?.1;
+            let Some(stored) = files::read(data)? else {
+                return Ok(None);
+            };
+            cached = stored.image()?;
             let Some(bytes) = cached.as_deref() else {
                 return Ok(None);
             };
@@ -134,20 +146,30 @@ fn pick_with(
     Ok(Some(PendingImage { wallpaper, encoded }))
 }
 
+/// 仅成功时返回应用后是否保有自选副本，不代表本次是否需要写盘。
 pub(super) fn apply_prefs(
     data: &Path,
     prefs: &GlassPrefs,
     pending: Option<&PendingImage>,
     remove_custom: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     prefs.validate()?;
     let custom = prefs.wallpaper == WallpaperSource::Custom;
     if (pending.is_some() && !custom) || (remove_custom && custom) {
         return Err("壁纸选择与保存操作不一致，请重新确认。".into());
     }
     let _save = files::begin_save(data)?;
-    let previous = if pending.is_none() && !remove_custom {
-        files::read(data, true)?.1
+    let previous = if pending.is_none()
+        && !remove_custom
+        && let Some(stored) = files::read(data)?
+    {
+        let unchanged = stored.prefs == *prefs;
+        // 即使偏好未改也先校验旧副本，不能把损坏文件当成保存成功。
+        let copy = stored.image()?;
+        if unchanged {
+            return Ok(copy.is_some());
+        }
+        copy
     } else {
         None
     };
@@ -157,7 +179,8 @@ pub(super) fn apply_prefs(
     if custom && image.is_none() {
         return Err("没有可用的自选壁纸，请先选择本机图片。".into());
     }
-    files::commit(data, prefs, image)
+    files::commit(data, prefs, image)?;
+    Ok(image.is_some())
 }
 
 #[cfg(test)]

@@ -267,7 +267,7 @@ fn focus(ui: &mut Ui, value: &mut f32, axis: &str) {
     }
 }
 
-fn controls(ui: &mut Ui, draft: &mut Draft, action: &mut Option<Action>) {
+fn controls(ui: &mut Ui, draft: &mut Draft, has_custom: bool, action: &mut Option<Action>) {
     let prefs = &mut draft.look.prefs;
     let p = palette(ui);
     ui.spacing_mut().item_spacing.y = 5.;
@@ -361,7 +361,11 @@ fn controls(ui: &mut Ui, draft: &mut Draft, action: &mut Option<Action>) {
                 *action = Some(Action::UndoRemove);
             }
         } else if draft.pending.is_some() {
-            ui.label("正在预览新图，应用后替换本机副本。");
+            ui.label(if has_custom {
+                "正在预览新图，应用后替换本机副本。"
+            } else {
+                "正在预览新图，应用后保存到本机。"
+            });
             if ui.link("放弃新图").clicked() {
                 *action = Some(Action::Choose(WallpaperSource::None));
             }
@@ -379,7 +383,7 @@ fn controls(ui: &mut Ui, draft: &mut Draft, action: &mut Option<Action>) {
                 })
                 .color(p.muted),
             );
-            if ui.link("使用已存的本机副本").clicked() {
+            if has_custom && ui.link("使用已存的本机副本").clicked() {
                 *action = Some(Action::Choose(WallpaperSource::Custom));
             }
         }
@@ -484,7 +488,9 @@ impl Appearance {
                     .max_height((screen.height() - reserved).max(85.))
                     .show(ui, |ui| {
                         ui.set_width(column);
-                        ui.add_enabled_ui(work.is_none(), |ui| controls(ui, draft, &mut action));
+                        ui.add_enabled_ui(work.is_none(), |ui| {
+                            controls(ui, draft, self.has_custom, &mut action)
+                        });
                     });
                 ui.scope(|ui| {
                     ui.set_width(column);
@@ -494,7 +500,7 @@ impl Appearance {
                     ui.label(match job {
                         Work::Save => "正在保存本机外观…",
                         Work::Pick => "等待选择或处理图片…",
-                        Work::Read | Work::Init => "正在加载壁纸…",
+                        Work::Read | Work::ReadCustom | Work::Init => "正在加载壁纸…",
                     });
                 } else if draft.invalid_hex() {
                     ui.colored_label(p.bad, "请输入 6 位十六进制颜色，例如 #EEF3FA。");
@@ -505,7 +511,7 @@ impl Appearance {
                             && !draft.remove
                             && draft.pending.is_none()
                             && draft.look.prefs.wallpaper != WallpaperSource::Custom
-                            && (startup_warning.is_some() || draft.save_failed)
+                            && (startup_warning.is_some() || draft.offer_removal)
                             && ui.link("移除失效副本").clicked()
                         {
                             action = Some(Action::Remove);

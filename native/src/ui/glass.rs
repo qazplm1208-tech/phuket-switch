@@ -24,7 +24,7 @@ struct Draft {
     accent_hex: String,
     pending: Option<Arc<PendingImage>>,
     remove: bool,
-    save_failed: bool,
+    offer_removal: bool,
     warning: Option<String>,
 }
 
@@ -36,7 +36,7 @@ impl Draft {
             look,
             pending: None,
             remove: false,
-            save_failed: false,
+            offer_removal: false,
             warning: None,
         }
     }
@@ -49,7 +49,7 @@ impl Draft {
             self.remove = false;
         }
         self.warning = None;
-        self.save_failed = false;
+        self.offer_removal = false;
     }
 }
 
@@ -57,14 +57,16 @@ impl Draft {
 enum Work {
     Init,
     Read,
+    ReadCustom,
     Pick,
     Save,
 }
 enum Reply {
-    Prefs(GlassPrefs),
+    Prefs(GlassPrefs, bool),
+    MissingCustom,
     Photo(WallpaperSource, Textures),
     Picked(Option<(Arc<PendingImage>, Textures)>),
-    Saved(GlassPrefs),
+    Saved(GlassPrefs, bool),
 }
 type ResultRx = mpsc::Receiver<Result<Reply, String>>;
 
@@ -72,6 +74,8 @@ type ResultRx = mpsc::Receiver<Result<Reply, String>>;
 pub(super) struct Appearance {
     data: PathBuf,
     saved: Look,
+    // 已确认存在的本机副本与当前壁纸来源无关，切换、取消和预览新图不改变此值。
+    has_custom: bool,
     draft: Option<Draft>,
     work: Option<(Work, ResultRx)>,
     want_open: bool,
@@ -97,14 +101,18 @@ impl Appearance {
                     _ => None,
                 };
                 if let Some(wallpaper) = wallpaper {
-                    return Ok(Reply::Prefs(GlassPrefs {
-                        enabled: true,
-                        wallpaper,
-                        ..Default::default()
-                    }));
+                    return Ok(Reply::Prefs(
+                        GlassPrefs {
+                            enabled: true,
+                            wallpaper,
+                            ..Default::default()
+                        },
+                        false,
+                    ));
                 }
             }
-            glass_store::load_prefs(data).map(Reply::Prefs)
+            let (prefs, has_custom) = glass_store::load_state(data)?;
+            Ok(Reply::Prefs(prefs, has_custom))
         });
         state
     }
@@ -189,9 +197,15 @@ impl Appearance {
                 return;
             }
         }
-        self.run(ctx, Work::Read, move |data, ctx| {
-            let image = glass_store::load_wallpaper(data, source)?
-                .ok_or("还没有可用的本机副本，请从本机选图。")?;
+        let job = if source == WallpaperSource::Custom {
+            Work::ReadCustom
+        } else {
+            Work::Read
+        };
+        self.run(ctx, job, move |data, ctx| {
+            let Some(image) = glass_store::load_wallpaper(data, source)? else {
+                return Ok(Reply::MissingCustom);
+            };
             Ok(Reply::Photo(source, Textures::upload(ctx, &image)))
         });
     }
@@ -219,8 +233,8 @@ impl Appearance {
         let remove = prefs.enabled && draft.remove;
         let pending = draft.pending.clone().filter(|_| prefs.enabled);
         self.run(ctx, Work::Save, move |data, _| {
-            glass_store::apply_prefs(data, &prefs, pending.as_deref(), remove)?;
-            Ok(Reply::Saved(prefs))
+            let has_custom = glass_store::apply_prefs(data, &prefs, pending.as_deref(), remove)?;
+            Ok(Reply::Saved(prefs, has_custom))
         });
     }
 
@@ -235,12 +249,24 @@ impl Appearance {
             Err(_) => Err("外观任务意外停止，请重试。".into()),
         };
         let saving = self.working(Work::Save);
+        let reading_custom = self.working(Work::ReadCustom);
         self.work = None;
         match message {
-            Ok(Reply::Prefs(prefs)) => {
+            Ok(Reply::Prefs(prefs, has_custom)) => {
+                self.has_custom = has_custom;
                 self.saved.prefs = prefs;
                 if prefs.enabled && prefs.wallpaper != WallpaperSource::None {
                     self.load(ctx, prefs.wallpaper);
+                }
+            }
+            Ok(Reply::MissingCustom) => {
+                self.has_custom = false;
+                let message = "本机副本已不存在，请从本机重新选图。".to_owned();
+                if let Some(draft) = &mut self.draft {
+                    draft.warning = Some(message);
+                } else {
+                    self.saved.prefs.wallpaper = WallpaperSource::None;
+                    self.warning = Some(message);
                 }
             }
             Ok(Reply::Photo(source, photo)) => {
@@ -260,7 +286,8 @@ impl Appearance {
                 }
             }
             Ok(Reply::Picked(None)) => {}
-            Ok(Reply::Saved(prefs)) => {
+            Ok(Reply::Saved(prefs, has_custom)) => {
+                self.has_custom = has_custom;
                 if let Some(draft) = self.draft.take() {
                     self.saved = draft.look;
                     self.saved.prefs = prefs;
@@ -274,7 +301,7 @@ impl Appearance {
             Err(error) => {
                 if let Some(draft) = &mut self.draft {
                     draft.warning = Some(error);
-                    draft.save_failed = saving;
+                    draft.offer_removal = reading_custom || (saving && self.has_custom);
                 } else {
                     self.saved.prefs.wallpaper = WallpaperSource::None;
                     self.warning = Some(error);
