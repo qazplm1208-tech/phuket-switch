@@ -283,7 +283,7 @@ pub(super) async fn send(
     let search = {
         let mut search = url::form_urlencoded::Serializer::new(String::new());
         for (k, v) in url::form_urlencoded::parse(head.uri.query().unwrap_or_default().as_bytes()) {
-            if k == "model" {
+            if k.eq_ignore_ascii_case("model") {
                 if query_model
                     .as_deref()
                     .is_some_and(|first| first != v.trim())

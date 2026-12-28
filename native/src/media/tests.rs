@@ -497,6 +497,63 @@ async fn files_crud_bytes_and_headers() {
 }
 
 #[tokio::test]
+async fn aggregate_media_scope_distinguishes_group_changes_and_explicit_file_hints() {
+    let (_tmp, core) = isolated();
+    let main = server(|_, _, _| Json(json!({"id":"main"})).into_response()).await;
+    let second = server(|_, _, _| Json(json!({"id":"selected"})).into_response()).await;
+    let first = activate(&core, provider(&main.base));
+    let mut extra = provider(&second.base);
+    extra["name"] = json!("第二条线路");
+    let other = core.db.create_provider(&extra).unwrap();
+    core.db
+        .set_many(&[
+            (
+                "connectionAggregates",
+                &json!({"codex":[first["id"],other["id"]]}),
+            ),
+            ("proxyTakeover", &json!({"codex":true})),
+        ])
+        .unwrap();
+    let all = core.db.snapshot().unwrap();
+    let group = crate::aggregation::active(&core, "codex", &all, &first)
+        .unwrap()
+        .unwrap();
+    let alias = group
+        .models
+        .iter()
+        .find(|m| m["providerId"] == other["id"])
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let path = format!("/v1/files?purpose=user_data&MoDeL={alias}");
+    let reply = forward(&core, request("GET", &path, "", Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(json_of(reply).await["id"], "selected");
+    let conflict = format!("{path}&model=gpt-6.3-astra");
+    assert!(
+        forward(&core, request("GET", &conflict, "", Body::empty()))
+            .await
+            .is_err()
+    );
+    assert!(main.hits.lock().is_empty());
+    assert_eq!(second.hits.lock().len(), 1);
+    assert_eq!(second.hits.lock()[0].path, "/v1/files?purpose=user_data");
+    let mut changed = other.clone();
+    changed["name"] = json!("只改名称");
+    assert_eq!(
+        callbacks::scope(&core, &other),
+        callbacks::scope(&core, &changed)
+    );
+    // 同一条配置即使地址和密钥均未变，变更分组也不能复用旧 file_id 或本地视频授权。
+    changed["phuketGroupId"] = json!(155);
+    assert_ne!(
+        callbacks::scope(&core, &other),
+        callbacks::scope(&core, &changed)
+    );
+}
+
+#[tokio::test]
 async fn aggregate_files_target_is_explicit_and_cannot_fail_over_to_another_account() {
     let (_tmp, core) = isolated();
     let main = server(|_, _, _| Json(json!({"id":"main"})).into_response()).await;

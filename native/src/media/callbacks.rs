@@ -51,6 +51,9 @@ pub(super) fn scope(core: &Core, provider: &Value) -> [u8; 32] {
         hash.update([0]);
         hash.update(string(provider, key).as_bytes());
     }
+    // 同一供应商记录切换分组后，旧文件编号和本地视频授权均不可继续使用。
+    hash.update([0]);
+    let _ = serde_json::to_writer(&mut hash, &provider["phuketGroupId"]);
     hash.finalize().into()
 }
 
