@@ -177,13 +177,18 @@ impl ToOpenAi {
                 .send(out, "response.in_progress", json!({"response":self.shell}))?;
         }
         let source = event["index"].as_u64().unwrap_or_default();
+        // 部分兼容服务会在结束帧才补上分项，不能只读取起始帧及 message_delta。
+        self.usage.update(if event["message"]["usage"].is_object() {
+            &event["message"]["usage"]
+        } else {
+            &event["usage"]
+        });
         match event["type"].as_str() {
             Some("message_start") => {
                 let message = event
                     .get_mut("message")
                     .filter(|v| v.is_object())
                     .ok_or_else(stream_error)?;
-                self.usage.update(&message["usage"]);
                 self.short = incomplete(&message["stop_reason"]);
                 if let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) {
                     for (i, block) in blocks.iter_mut().filter(|v| v.is_object()).enumerate() {
@@ -215,7 +220,6 @@ impl ToOpenAi {
                 }
             }
             Some("message_delta") => {
-                self.usage.update(&event["usage"]);
                 if !event["delta"]["stop_reason"].is_null() {
                     self.short = incomplete(&event["delta"]["stop_reason"]);
                 }

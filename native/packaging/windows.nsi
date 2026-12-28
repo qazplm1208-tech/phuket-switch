@@ -138,8 +138,13 @@ Function ${P}Inspect
 FunctionEnd
 
 Function ${P}CheckRoot
-    GetFullPathName $0 "$INSTDIR"
-    ${If} $0 != $INSTDIR
+    ; 首次安装时目标尚不存在；NSIS 的 GetFullPathName 会尝试展开已有目录的长名而失败。
+    ; 先由系统规范化路径字符串，不创建目录。仍需逐层检查链接，并在建目录后复查。
+    StrCpy $2 $INSTDIR
+    System::Call 'kernel32::GetFullPathNameW(w r2, i ${NSIS_MAX_STRLEN}, w .r0, p 0) i.r1'
+    ${If} $1 == 0
+    ${OrIf} $1 >= ${NSIS_MAX_STRLEN}
+    ${OrIf} $0 != $INSTDIR
         !insertmacro Refuse "安装路径不是规范的本地目录。"
     ${EndIf}
     StrCpy $0 $INSTDIR 2 1

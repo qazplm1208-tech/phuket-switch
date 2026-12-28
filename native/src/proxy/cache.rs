@@ -14,27 +14,47 @@ fn fingerprint<T: serde::Serialize + ?Sized>(v: &T) -> String {
     hex::encode(hash.finalize())
 }
 pub(super) fn session(headers: &HeaderMap, body: &Value) -> Option<String> {
-    let thread = ["thread_id", "thread-id", "x-thread-id", "conversation_id"]
-        .into_iter()
-        .map(|k| header_text(headers, k))
-        .find(|id| !id.is_empty())
-        .unwrap_or_default();
     let meta = &body["client_metadata"];
-    let mut ids = Vec::new();
-    for id in [
-        routing::identity(headers),
-        thread,
-        s(meta, "session_id"),
-        s(meta, "thread_id"),
-    ]
-    .into_iter()
-    .map(str::trim)
+    session_ids(headers, s(meta, "session_id"), s(meta, "thread_id"))
+}
+pub(super) fn session_ids(headers: &HeaderMap, ms: &str, mt: &str) -> Option<String> {
+    let first = |keys: &[&str]| {
+        keys.iter()
+            .map(|k| header_text(headers, k))
+            .find(|id| !id.is_empty())
+            .unwrap_or_default()
+    };
+    let sid = first(&[
+        "session-id",
+        "session_id",
+        "x-session-id",
+        "x-claude-code-session-id",
+    ]);
+    let tid = first(&["thread_id", "thread-id", "x-thread-id", "conversation_id"]);
+    let (ms, mt) = (ms.trim(), mt.trim());
+    // 来源可变，角色不变。冲突时保留各自位置，不把两个线程折叠到共享的会话上。
+    if (!sid.is_empty() && !ms.is_empty() && sid != ms)
+        || (!tid.is_empty() && !mt.is_empty() && tid != mt)
     {
-        if !id.is_empty() && !ids.contains(&id) {
-            ids.push(id);
-        }
+        return Some(routing::digest(&[sid, ms, tid, mt]));
     }
+    let mut ids: Vec<_> = [sid, ms, tid, mt]
+        .into_iter()
+        .filter(|v| !v.is_empty())
+        .collect();
+    ids.dedup();
     (!ids.is_empty()).then(|| routing::digest(&ids))
+}
+
+pub(super) fn window_hash(header: &str, meta: &Value) -> Option<String> {
+    let valid = |v: &&str| !v.is_empty() && v.len() <= 192;
+    let h = Some(header).filter(valid);
+    let m = meta["x-codex-window-id"].as_str().filter(valid);
+    // 不让旧的正文遮住新请求头，反之亦然；摘要只用于本进程内比较。
+    match (h, m) {
+        (Some(h), Some(m)) if h != m => Some(fingerprint(&[h, m])),
+        _ => h.or(m).map(fingerprint),
+    }
 }
 pub(super) fn rejection(v: &Value, stream: bool) -> Option<&'static str> {
     static INVALID: LazyLock<Regex> = LazyLock::new(|| {
@@ -117,6 +137,7 @@ struct Baseline {
     key: String,
     filled: bool,
     window: Option<String>,
+    context: Option<String>,
     points: Vec<Point>,
     options: String,
     tools: String,
@@ -198,13 +219,73 @@ fn points(input: &Value) -> Vec<Point> {
     }
     result
 }
-fn marked(input: &Value) -> bool {
-    list(input).iter().any(|v| {
-        !v["prompt_cache_breakpoint"].is_null()
+struct InputHints {
+    context: Option<String>,
+    marked: bool,
+    comparable: bool,
+    compaction: Option<String>,
+}
+
+fn input_hints(body: &Value, identified: bool) -> InputHints {
+    // 空串表示本地上下文。外置会话只留加盐摘要，无法确定范围时不与前后轮自动比较。
+    let input = list(&body["input"]);
+    let conversation = &body["conversation"];
+    let mut context = if !body["prompt"].is_null()
+        || input.len() > 50_000
+        || !matches!(
+            body["input"],
+            Value::Null | Value::Array(_) | Value::String(_)
+        ) {
+        None
+    } else if conversation.is_null() {
+        Some(String::new())
+    } else {
+        conversation
+            .as_str()
+            .or_else(|| {
+                conversation
+                    .as_object()
+                    .filter(|v| v.len() == 1)
+                    .and_then(|_| conversation["id"].as_str())
+            })
+            .filter(|id| body["previous_response_id"].is_null() && routing::valid_id(id, 512))
+            .map(fingerprint)
+    };
+    let mut marked = false;
+    let mut compacted = Vec::new();
+    // 与客户端断点共用一次顶层遍历，不为压缩边界再次序列化整份输入。
+    for v in input {
+        match s(v, "type") {
+            _ if !v.is_object() => context = None,
+            "item_reference" => context = None,
+            "compaction" | "context_compaction" if context.is_some() => {
+                if s(v, "encrypted_content").is_empty() && s(v, "id").is_empty() {
+                    context = None;
+                } else {
+                    compacted.push(v);
+                }
+            }
+            _ => {}
+        }
+        marked = marked
+            || !v["prompt_cache_breakpoint"].is_null()
             || list(&v["content"])
                 .iter()
-                .any(|part| !part["prompt_cache_breakpoint"].is_null())
-    })
+                .any(|part| !part["prompt_cache_breakpoint"].is_null());
+    }
+    let comparable = identified
+        && context.as_deref() == Some("")
+        && body["previous_response_id"].is_null()
+        && within_budget(body);
+    if !compacted.is_empty() && !comparable {
+        context = None;
+    }
+    InputHints {
+        context,
+        marked,
+        comparable,
+        compaction: (comparable && !compacted.is_empty()).then(|| fingerprint(&compacted)),
+    }
 }
 fn signal(trace: &mut Value, name: &str) {
     if let Some(signals) = trace["signals"].as_array_mut()
@@ -246,7 +327,9 @@ impl Patch {
     }
 }
 pub(super) struct Monitor {
-    pub session: Option<String>,
+    session: Option<String>,
+    pub history_key: Option<String>,
+    pub window: Option<String>,
     logging: bool,
     ordinal: u64,
     previous: Option<Arc<Baseline>>,
@@ -255,10 +338,13 @@ pub(super) struct Monitor {
     blocked: HashSet<&'static str>,
 }
 impl Monitor {
-    pub fn new(core: &Core, session: Option<String>, logging: bool) -> Self {
+    pub fn new(core: &Core, session: Option<String>, logging: bool, client: &str) -> Self {
         let ordinal = core.proxy.0.cache.ordinal.fetch_add(1, Ordering::Relaxed) + 1;
         Self {
+            // 固定入口仅参与本地历史和日志归属，不能改变上游使用的会话指纹。
+            history_key: session.as_ref().map(|id| format!("{client}:{id}")),
             session,
+            window: None,
             logging,
             ordinal,
             previous: None,
@@ -355,31 +441,50 @@ impl Monitor {
             return patch;
         }
         let last = self
-            .session
+            .history_key
             .as_deref()
             .and_then(|key| core.proxy.0.cache.history.lock().get(key).cloned());
         let expired = last.as_ref().is_some_and(|f| f.time.elapsed() >= LIFETIME);
-        self.previous = last.filter(|f| !expired && f.ordinal < self.ordinal);
-        let prev = self.previous.as_deref();
-        let window = body["client_metadata"]["x-codex-window-id"]
-            .as_str()
-            .filter(|v| !v.is_empty() && v.len() <= 192)
-            .map(fingerprint);
-        let changed = prev
-            .and_then(|p| p.window.as_ref())
-            .zip(window.as_ref())
-            .is_some_and(|(a, b)| a != b);
-        let same = prev.filter(|f| !changed && f.scope == scope && f.model == model);
-        let mut trace = json!({"diagnostic":"off","breakpoint":"off","signals":[],
-            "continuity":if self.session.is_none(){"anonymous"}else if prev.is_some(){"same"}else if expired{"expired"}else{"first"}});
-        if changed {
-            signal(&mut trace, "compacted");
-        }
+        let prior = last.filter(|f| !expired && f.ordinal < self.ordinal);
+        let window = self
+            .window
+            .clone()
+            .or_else(|| window_hash("", &body["client_metadata"]));
+        let changed = prior.as_deref().is_some_and(|p| p.window != window);
+        let route = prior
+            .as_deref()
+            .is_some_and(|f| !changed && f.scope == scope && f.model == model);
+        // 已接受的会话键仍按原线路判断，不随自动诊断的范围变化。
         if let Some(key) = candidate.filter(|key| {
-            self.blocked.is_empty() || same.is_some_and(|f| f.filled && f.key == fingerprint(key))
+            self.blocked.is_empty()
+                || route
+                    && prior
+                        .as_deref()
+                        .is_some_and(|f| f.filled && f.key == fingerprint(key))
         }) {
             patch.key = true;
             body["prompt_cache_key"] = json!(key);
+        }
+        let mut hints = input_hints(body, self.session.is_some());
+        self.previous = prior.filter(|p| hints.context.is_some() && p.context == hints.context);
+        let prev = self.previous.as_deref();
+        let same = prev.filter(|_| route);
+        // 续接只携带增量，未重发压缩项不表示换窗。主动提交压缩项时不能继承旧摘要。
+        if let Some(f) = same
+            && f.response_id.is_some()
+            && f.response_id.as_deref() == body["previous_response_id"].as_str()
+        {
+            hints.compaction.clone_from(&f.compaction);
+        }
+        let changed_compaction =
+            prev.and_then(|p| p.compaction.as_ref()) != hints.compaction.as_ref();
+        let reusable = same.filter(|_| !changed_compaction);
+        let mut trace = json!({"diagnostic":"off","breakpoint":"off","signals":[],
+            "continuity":if self.session.is_none(){"anonymous"}else if prev.is_some(){"same"}else if expired{"expired"}else{"first"}});
+        if changed || changed_compaction {
+            signal(&mut trace, "compacted");
+        }
+        if patch.key {
             trace["sessionKey"] = json!("added");
         } else if body.get("prompt_cache_key").is_some() {
             trace["sessionKey"] = json!("client");
@@ -405,13 +510,9 @@ impl Monitor {
                 signal(&mut trace, "model");
             }
         }
-        let comparable = self.session.is_some()
-            && body["previous_response_id"].is_null()
-            && body["conversation"].is_null()
-            && body["prompt"].is_null()
-            && within_budget(body);
+        let comparable = hints.comparable;
         let opts = &body["prompt_cache_options"];
-        let client_mark = opts["mode"] == "explicit" || marked(&body["input"]);
+        let client_mark = opts["mode"] == "explicit" || hints.marked;
         let comparable_input = if comparable {
             comparison(&body["input"])
         } else {
@@ -454,7 +555,8 @@ impl Monitor {
             request: None,
             input_hash: None,
             count: None,
-            compaction: None,
+            compaction: hints.compaction,
+            context: hints.context,
         };
         if !frame.points.is_empty() {
             frame.options = fingerprint(&(
@@ -481,16 +583,6 @@ impl Monitor {
                 &body["service_tier"],
                 &body["prompt_cache_key"],
             )));
-            let compacted = parts
-                .iter()
-                .filter(|v| matches!(s(v, "type"), "compaction" | "context_compaction"))
-                .collect::<Vec<_>>();
-            if !compacted.is_empty() {
-                frame.compaction = Some(fingerprint(&compacted));
-                if prev.and_then(|f| f.compaction.as_ref()) != frame.compaction.as_ref() {
-                    signal(&mut trace, "compacted");
-                }
-            }
             if let Some(f) = same {
                 if let Some(hash) = &f.input_hash
                     && f.input_hash != frame.input_hash
@@ -516,7 +608,7 @@ impl Monitor {
         } else if diagnostic && self.blocked.is_empty() {
             if self.session.is_none() {
                 trace["diagnostic"] = json!("anonymous");
-            } else if let Some(id) = same
+            } else if let Some(id) = reusable
                 .filter(|p| p.key == frame.key)
                 .and_then(|p| p.response_id.as_ref())
                 && options_ok
@@ -539,7 +631,7 @@ impl Monitor {
                 || !matches!(s(opts, "ttl"), "" | "30m")
             {
                 trace["breakpoint"] = json!("skipped");
-            } else if let Some(f) = same
+            } else if let Some(f) = reusable
                 && f.input.unwrap_or_default() >= 1024
                 && f.tools == frame.tools
                 && f.key == frame.key
@@ -564,7 +656,7 @@ impl Monitor {
         }
         if patch.compare {
             body["prompt_cache_options"]["comparison_response_id"] =
-                json!(same.and_then(|p| p.response_id.as_ref()));
+                json!(reusable.and_then(|p| p.response_id.as_ref()));
         }
         if let Some((i, j)) = patch.point {
             body["input"][i]["content"][j]["prompt_cache_breakpoint"] = json!({"mode":"explicit"});
@@ -630,9 +722,8 @@ impl Monitor {
         {
             signal(&mut trace, "tier_mismatch");
         }
-        if m.failed.is_some()
+        if !m.cache_complete()
             || !matches!(log["statusCode"].as_u64(), Some(200..=299))
-            || m.terminal.is_some_and(|v| v != "completed")
             || !matches!(s(log, "outcome"), "" | "completed")
         {
             log["nativeCache"] = trace;
@@ -644,7 +735,7 @@ impl Monitor {
         frame.tier = m.tier.clone();
         frame.reported = m.model.clone();
         frame.time = Instant::now();
-        if m.terminal == Some("completed")
+        if frame.context.is_some()
             && let Some(id) = &m.response_id
         {
             if self.track_id {
@@ -692,14 +783,20 @@ impl Monitor {
             }
         }
         log["nativeCache"] = trace;
-        let Some(session) = self.session.as_deref() else {
+        let Some(session) = self.history_key.as_deref() else {
             return;
         };
-        if !self.logging && !self.track_id && frame.points.is_empty() && !frame.filled {
-            return;
-        }
         let store = &core.proxy.0.cache;
         let mut map = store.history.lock();
+        // 仅开启断点时，跨到无可标记输入的已完成轮次也要隔开旧断点。
+        if !self.logging
+            && !self.track_id
+            && frame.points.is_empty()
+            && !frame.filled
+            && !map.contains_key(session)
+        {
+            return;
+        }
         if store.floor.load(Ordering::Relaxed) >= self.ordinal
             || map.get(session).is_some_and(|f| f.ordinal > self.ordinal)
         {

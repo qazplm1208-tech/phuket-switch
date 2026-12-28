@@ -3,14 +3,18 @@ use super::*;
 mod data;
 mod local;
 mod online;
+mod threads;
 use data::{Period, amount, money, numeric as n};
 
 #[derive(Default)]
 pub(super) struct State {
     period: Period,
     reveal: bool,
+    pub(in crate::ui) threads: threads::View,
     refresh_ids: Vec<String>,
     last_auto: Option<Instant>,
+    local_check_only: bool,
+    account_boundary: Option<u64>,
     owner: Option<u64>,
     day: Option<chrono::NaiveDate>,
     last_frame: u64,
@@ -98,8 +102,9 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         &["PhuketAI 账户", "Codex 官方", "本地代理"],
     ) {
         app.usage.reveal = false;
-        if app.tab == 1 && !app.launch.demo {
-            app.invalidate("accounts")
+        clear_threads(app);
+        if app.tab == 1 {
+            recheck_accounts(app, false);
         }
         if app.tab == 2 && !app.launch.demo {
             app.invalidate("logs");
@@ -148,10 +153,45 @@ fn user_label(text: &str, show: bool) -> String {
         format!("{}•••", text.chars().take(3).collect::<String>())
     }
 }
+pub(super) fn clear_threads(app: &mut Studio) {
+    threads::clear(app);
+}
+
+// 直达、手动重读和子页返回共用本机账号元数据；仅首次主动打开用量子页沿用原有额度策略。
+pub(super) fn recheck_accounts(app: &mut Studio, local_only: bool) {
+    app.usage.reveal = false;
+    if app.launch.demo {
+        return;
+    }
+    app.usage.local_check_only =
+        local_only || app.usage.account_boundary.is_some() || app.cache.contains_key("accounts");
+    app.usage.account_boundary = Some(app.data_epoch);
+    app.invalidate("accounts");
+}
+
+pub(super) fn accounts_ready(app: &Studio) -> bool {
+    let model = app.data("accounts");
+    if app.busy("accounts")
+        || app.error("accounts").is_some()
+        || !s(&model, "unavailable").is_empty()
+        || !model["official"].is_boolean()
+        || !model["accounts"].is_array()
+    {
+        return false;
+    }
+    let mut active = arr(&model["accounts"])
+        .iter()
+        .filter(|a| a["current"] == true);
+    match active.next() {
+        Some(row) => !s(row, "id").is_empty() && active.next().is_none(),
+        // 仅使用 API 的用户可以没有官方登录，不能因此触发登录。
+        None => model["official"] == false,
+    }
+}
+
 fn official(app: &mut Studio, ui: &mut Ui) {
     let p = palette(ui);
     const PATH: &str = "/api/desktop/accounts/list";
-    app.load("accounts", PATH);
     for key in [
         "切换官方账号",
         "移除账号",
@@ -162,8 +202,16 @@ fn official(app: &mut Studio, ui: &mut Ui) {
         if let Some(r) = app.take_result(key) {
             match r {
                 Ok(v) => {
-                    app.put("accounts", v);
+                    // 上一页发起的额度或切换操作可能晚于本次核对返回，不能覆盖新身份。
+                    if app.usage.account_boundary.is_some_and(|boundary| {
+                        app.cache.get(key).is_some_and(|c| c.generation <= boundary)
+                    }) {
+                        app.invalidate("accounts");
+                    } else {
+                        app.put("accounts", v);
+                    }
                     if key == "切换官方账号" {
+                        clear_threads(app);
                         app.invalidate("overview");
                         app.invalidate("status");
                     }
@@ -175,18 +223,24 @@ fn official(app: &mut Studio, ui: &mut Ui) {
             }
         }
     }
+    app.load("accounts", PATH);
     let model = app.data("accounts");
+    let ready = accounts_ready(app);
+    thread_activity::observe(app);
     let accounts = arr(&model["accounts"]);
     let current = accounts.iter().find(|a| a["current"] == true);
     let active = current.map_or(Value::Null, |v| v["id"].clone());
     let signing = app.busy("新增账号") || model["signingIn"] == true;
     let cancelling = app.busy("取消登录");
-    let busy = signing
+    let busy = threads::busy(app)
+        || signing
         || cancelling
         || ["读取额度", "切换官方账号", "移除账号", "accounts"]
             .iter()
             .any(|k| app.busy(k));
     if !busy
+        && ready
+        && !app.usage.local_check_only
         && app.usage.refresh_ids.is_empty()
         && !app.launch.isolated
         && app.usage.last_auto.is_none()
@@ -197,7 +251,10 @@ fn official(app: &mut Studio, ui: &mut Ui) {
         app.usage.last_auto = Some(Instant::now());
         app.usage.refresh_ids.push(s(row, "id").into());
     }
-    if !busy && let Some(id) = app.usage.refresh_ids.pop() {
+    if ready
+        && !busy
+        && let Some(id) = app.usage.refresh_ids.pop()
+    {
         app.request(
             "读取额度",
             "POST",
@@ -205,7 +262,7 @@ fn official(app: &mut Studio, ui: &mut Ui) {
             json!({"id":id}),
         );
     }
-    let can_add = !busy && s(&model, "unavailable").is_empty();
+    let can_add = !busy && ready;
     let add = |app: &mut Studio, ui: &mut Ui| {
         if ui
             .add_enabled_ui(can_add, |ui| primary(ui, "＋  添加账号"))
@@ -277,8 +334,15 @@ fn official(app: &mut Studio, ui: &mut Ui) {
                         app.usage.reveal = !visible;
                     }
                 }
-                if icon_button(ui, Icon::Refresh, "重新读取本机配置").clicked() {
-                    app.invalidate("accounts");
+                if ui
+                    .add_enabled_ui(!busy, |ui| {
+                        icon_button(ui, Icon::Refresh, "重新读取本机配置")
+                    })
+                    .inner
+                    .clicked()
+                {
+                    clear_threads(app);
+                    recheck_accounts(app, true);
                 }
             }
         });
@@ -298,6 +362,20 @@ fn official(app: &mut Studio, ui: &mut Ui) {
             ui.colored_label(p.warn, s(&model, k));
         }
     }
+    let blocked = if app.busy("accounts") {
+        Some("正在核对本机 Codex 账号信息，请稍候。")
+    } else if !ready {
+        Some("暂时无法读取 Codex 配置。请按上方提示处理，再点“重新读取本机配置”。")
+    } else if signing || cancelling {
+        Some("请先完成或取消账号登录。")
+    } else if app.busy("读取额度") || !app.usage.refresh_ids.is_empty() {
+        Some("额度刷新完成后即可选择对话。")
+    } else if busy && !threads::busy(app) {
+        Some("正在读取或切换账号，请稍候。")
+    } else {
+        None
+    };
+    threads::show(app, ui, blocked);
     for a in accounts {
         let id = s(a, "id");
         let quota = &a["quota"];
@@ -346,7 +424,7 @@ fn official(app: &mut Studio, ui: &mut Ui) {
                             app.confirm("移除本地备用登录","不会注销官方账号，也不会删除聊天记录。","移除账号","POST","/api/desktop/accounts/remove",json!({"id":id}),"已移除备用登录。",&[]);
                         }
                         if !is_active&&primary(ui,"切到此账号").clicked(){
-                            app.confirm("切换官方账号",&format!("将切到 {label}。保留聊天历史和供应商配置，不会自动关闭 Codex。请等当前任务结束后重启 Codex。"),"切换官方账号","POST","/api/desktop/accounts/activate",json!({"id":id,"expected":active}),"账号切换完成。",&[]);
+                            app.confirm("切换官方账号",&format!("将切到 {label}。请等任务结束后重启 Codex。旧对话仍属于原线路，如需在官方线路继续，请选择「接续旧对话」。"),"切换官方账号","POST","/api/desktop/accounts/activate",json!({"id":id,"expected":active}),"账号切换完成。",&[]);
                         }
                         if button(ui,"刷新额度").clicked(){app.request("读取额度","POST","/api/desktop/accounts/refresh",json!({"id":id}));}
                     });
@@ -393,7 +471,7 @@ fn official(app: &mut Studio, ui: &mut Ui) {
             }else{hint(ui,"尚未查询额度。");}
         }));
     }
-    if accounts.is_empty() && !app.busy("accounts") && !signing {
+    if accounts.is_empty() && ready && !signing {
         card(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(10.);

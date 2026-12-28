@@ -223,6 +223,10 @@ pub fn not_applied() -> Value {
     json!({"applied":false,"backupId":null,"changedPaths":[]})
 }
 pub async fn handle(core: &Core, method: &str, path: &str, mut params: Value) -> Result<Value> {
+    // 桌面反馈严格要求对象，特别是清除不能把空值当成用户传入的空对象。
+    if let Some(action) = path.strip_prefix("/api/desktop/feedback/") {
+        return crate::feedback::handle(core, method, action, params).await;
+    }
     if params.is_null() {
         params = json!({});
     }

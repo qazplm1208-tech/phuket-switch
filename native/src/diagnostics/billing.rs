@@ -116,6 +116,8 @@ struct Index<'a> {
     start: Option<i64>,
     end: Option<i64>,
     seen: HashSet<String>,
+    received: usize,
+    overlap: bool,
     matched: HashSet<&'a str>,
     items: Vec<(&'a str, Value)>,
     uncertain: HashSet<&'a str>,
@@ -184,8 +186,11 @@ impl<'a> Index<'a> {
             _ => None,
         };
         if identity.is_some_and(|id| !self.seen.insert(id)) {
+            self.overlap = true;
             return;
         }
+        // 分页与匹配使用相同的去重规则；未匹配本地请求和没有编号的行也占用页内位置。
+        self.received += 1;
         let group = first(&[
             &row["group_id"],
             &row["group"]["id"],
@@ -230,7 +235,11 @@ impl<'a> Index<'a> {
         }
     }
 
-    fn finish(self, partial: bool) -> Value {
+    fn finish(mut self, partial: bool) -> Value {
+        // 已发现重复且仍缺行，不能排除缺失账单造成的冲突。保留待核对项，不确认金额。
+        if partial && self.overlap {
+            self.items.clear();
+        }
         let items: Vec<_> = self
             .items
             .into_iter()
@@ -297,8 +306,8 @@ where
     };
     let (from, to) = (date(start - SKEW)?, date(end + POST_DELAY)?);
     let deadline = Instant::now() + Duration::from_secs(35);
-    let mut fetched = 0;
-    let mut partial = false;
+    let mut expected = None;
+    let mut partial = true;
     for page in 1..=PAGES {
         check_owner(core, account)?;
         let query = json!({"start_date":from,"end_date":to,"page":page,"page_size":PAGE_SIZE});
@@ -308,26 +317,26 @@ where
             .and_then(Result::ok);
         check_owner(core, account)?;
         let Some(rows) = data.as_ref().and_then(page_rows) else {
-            if fetched == 0 {
+            if index.received == 0 {
                 return Err(Error::new(
                     502,
                     "BILLING_UNAVAILABLE",
                     "网站账单暂时无法读取，请检查登录状态后重试。本地用量仍可查看。",
                 ));
             }
-            partial = true;
             break;
         };
+        let before = index.received;
         for row in rows {
             index.observe(row);
         }
-        fetched += rows.len();
-        let total = data.as_ref().and_then(|v| count(&v["total"]));
-        if total.map_or(rows.len() < PAGE_SIZE, |n| fetched as u64 >= n) {
+        // 后续页缺少总数或总数回落时，仍检查本轮已知的最大总数。
+        expected = expected.max(data.as_ref().and_then(|v| count(&v["total"])));
+        if expected.map_or(rows.len() < PAGE_SIZE, |n| index.received as u64 >= n) {
+            partial = expected.is_none() && index.overlap;
             break;
         }
-        if rows.is_empty() || page == PAGES {
-            partial = true;
+        if index.received == before {
             break;
         }
     }
@@ -545,6 +554,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overlapping_pages_must_not_hide_a_conflicting_charge() {
+        let (_dir, core) = isolated();
+        core.db.add_log(&row("local"), Some(38)).unwrap();
+        core.db
+            .set(
+                "phuketSession",
+                &json!({"account":{"id":38},"token":"fixture-session"}),
+            )
+            .unwrap();
+        async fn run(core: &Core, pages: Vec<Value>) -> Value {
+            let expected = pages.len();
+            let mut calls = 0;
+            let mut pages = pages.into_iter();
+            let result = fetch(core, 38, |query| {
+                calls += 1;
+                assert_eq!(query["page"], calls);
+                std::future::ready(Ok(pages.next().expect("不应额外读取账单")))
+            })
+            .await
+            .unwrap();
+            assert_eq!(calls, expected);
+            assert_eq!(result["eligible"], json!(["local"]));
+            result
+        }
+
+        let start = json!({"items":[bill()],"total":3});
+        let duplicate = patch(bill(), json!({"id":"1201"}));
+        let overlap = json!({"items":[duplicate,{"id":1202}],"total":3});
+        let conflict = patch(bill(), json!({"id":1203,"actual_cost":0.006}));
+        let restored = run(
+            &core,
+            vec![
+                start.clone(),
+                overlap.clone(),
+                json!({"items":[conflict],"total":3}),
+            ],
+        )
+        .await;
+        assert_eq!(restored["items"], json!([]));
+        assert_eq!(restored["ambiguous"], json!(["local"]));
+        assert_eq!(restored["partial"], false);
+
+        let unique = run(
+            &core,
+            vec![
+                start.clone(),
+                patch(overlap.clone(), json!({"total":2})),
+                json!({"items":[{"id":1203}]}),
+            ],
+        )
+        .await;
+        assert_eq!(unique["items"][0]["actualCost"], 0.001);
+        assert_eq!(unique["partial"], false);
+
+        let mut full = vec![bill()];
+        full.extend((1..PAGE_SIZE).map(|i| json!({"id":i})));
+        for pages in [
+            vec![start.clone(), overlap, json!({"items":[],"total":3})],
+            vec![start, json!({"items":[duplicate],"total":3})],
+            vec![json!({"items":full}), json!({"items":[duplicate]})],
+        ] {
+            let result = run(&core, pages).await;
+            assert_eq!(result["partial"], true);
+            assert_eq!(result["items"], json!([]));
+            assert_eq!(result["ambiguous"], json!([]));
+        }
+        // 没有编号的账单各自参与匹配，不能把两条相同记录当成同一笔。
+        let anonymous = patch(bill(), json!({"id":null}));
+        let result = run(
+            &core,
+            vec![json!({"items":[anonymous,anonymous],"total":2})],
+        )
+        .await;
+        assert_eq!(result["ambiguous"], json!(["local"]));
+        assert_eq!(result["partial"], false);
+    }
+
+    #[tokio::test]
     async fn first_page_failure_is_safe_later_failure_marks_partial() {
         let (_dir, core) = isolated();
         core.db.add_log(&row("local"), Some(38)).unwrap();
@@ -576,7 +663,9 @@ mod tests {
         let mut n = 0;
         let limited = fetch(&core, 38, |_| {
             n += 1;
-            std::future::ready(Ok(json!({"items":[bill()],"total":100000})))
+            // 每页都有新记录才应读到页数上限，重复整页应提前终止。
+            let item = if n == 1 { bill() } else { json!({"id":n}) };
+            std::future::ready(Ok(json!({"items":[item],"total":100000})))
         })
         .await
         .unwrap();

@@ -1139,7 +1139,17 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
             if index > 0 {
                 ui.separator();
             }
-            ui.push_id(s(row, "id"), |ui| log_item(ui, row));
+            ui.push_id(s(row, "id"), |ui| {
+                log_item(ui, row);
+                if log_matches(row, 2, "")
+                    && ui
+                        .link("反馈请求问题")
+                        .on_hover_text("只选择反馈类型，不带入该条请求或错误原文。")
+                        .clicked()
+                {
+                    app.feedback_box.open("network");
+                }
+            });
         }
     });
 }

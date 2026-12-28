@@ -11,6 +11,7 @@ pub mod cloud;
 pub mod configs;
 pub mod diagnostics;
 pub mod extensions;
+mod feedback;
 pub mod media;
 pub mod network;
 pub mod protocol;
@@ -75,6 +76,7 @@ pub struct Core {
     pub configs: configs::Configs,
     pub accounts: accounts::Accounts,
     pub updates: updates::Updates,
+    pub(crate) feedback: feedback::Feedback,
     pub(crate) changes: Arc<tokio::sync::Mutex<()>>,
     pub(crate) events: runtime::Events,
 }
@@ -107,6 +109,7 @@ impl Core {
             configs: Default::default(),
             accounts: Default::default(),
             updates: Default::default(),
+            feedback: Default::default(),
             changes: Default::default(),
             events: Default::default(),
         };

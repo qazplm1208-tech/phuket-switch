@@ -81,7 +81,7 @@ fn defaults() -> Value {
         "nativeCacheProfiles":[],
         "proxyTakeover":{"claude":false,"codex":false,"gpt-native":false,"claude-desktop":false,"gemini":false,"antigravity":false,"deepseek-harness":false},
         "phuketSession":null, "proxyOriginalConfigs":{}, "antigravityModelBindings":{},
-        "codexIncludeRoutedModels":false,"codexCatalogRouteSlugs":[],"codexResumeProxy":false,"codexOfficialDefaults":null,
+        "codexIncludeRoutedModels":false,"codexCatalogRouteSlugs":[],"codexResumeProxy":false,"codexOfficialDefaults":null,"codexThreadCopies":[],
         "imagePrompt":{"enabled":false,"codexNative":false,"groupId":32,"groupName":"生图-image","baseUrl":"https://ai.pukitcore.com/v1","defaultModel":"gpt-image-2","models":[],"keyId":null,"keyName":"","apiKey":"","maskedKey":"","targets":{"codex":true,"claude":false},"updatedAt":null},
         "aiAssistant":{"source":"auto-deepseek","providerId":null,"groupId":127,"groupName":"Deepseek-1017","protocol":"openai-responses","wireApi":"auto","baseUrl":"https://ai.pukitcore.com/v1",
             "model":"deepseek-v4.1-flash","keyId":null,"keyName":"","apiKey":"","maskedKey":"","hasKey":false,"updatedAt":null}

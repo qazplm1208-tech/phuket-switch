@@ -287,7 +287,7 @@ async fn preview_missing_or_old_is_not_an_error() {
         let c = server.core(dir.path(), platform());
         let state = call(&c, CHECK).await;
         assert_eq!(state["status"], "not-available");
-        assert_eq!(state["releaseName"], "最新原生版未发布");
+        assert_eq!(state["releaseName"], "当前平台暂无正式原生更新");
         assert!(state.get("error").is_none());
         assert!(state.get("downloadUrl").is_none());
         assert_eq!(
@@ -442,6 +442,369 @@ async fn pinned_alternate_entry_and_redirect_whitelist() {
     assert_eq!(bad.calls.lock().len(), 2);
 }
 #[tokio::test]
+async fn unusable_success_manifest_retries_the_pinned_api_before_selecting_a_route() {
+    for invalid in [
+        "<html>网关提示页</html>",
+        "version: 2.0.0\nfiles: []",
+        "version: 2.0.1\nfiles: []",
+        "version: [",
+        "version: 2.0.1\nfiles: [{url: Phuket.Switch.Native.Setup.2.0.1.exe, size: 5}]",
+    ] {
+        let server = Server::listen(move |r| {
+            if r.path.ends_with("/native-latest.yml") {
+                Reply::new(200, invalid)
+            } else {
+                plain(r)
+            }
+        })
+        .await;
+        let dir = temp();
+        let c = server.core(dir.path(), platform());
+        assert_eq!(call(&c, CHECK).await["status"], "available");
+        assert_eq!(call(&c, DOWNLOAD).await["status"], "downloaded");
+        let calls = server.calls.lock();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|r| r.path.ends_with("/assets/18"))
+                .count(),
+            1
+        );
+        assert!(calls.iter().any(|r| r.path.ends_with("/assets/17")));
+        assert!(!calls.iter().any(|r| r.path.ends_with(".exe")));
+    }
+    let server = Server::listen(|r| {
+        if r.path.ends_with("/native-latest.yml") || r.path.ends_with("/assets/18") {
+            Reply::new(200, "version: 1.9.9")
+        } else {
+            plain(r)
+        }
+    })
+    .await;
+    let dir = temp();
+    let c = server.core(dir.path(), platform());
+    assert_eq!(call(&c, CHECK).await["status"], "error");
+    assert!(server.transfers().is_empty());
+}
+
+#[tokio::test]
+async fn recheck_preserves_good_package_and_approval_but_recovers_lost_or_corrupt_files() {
+    let offline = Arc::new(AtomicBool::new(false));
+    let down = offline.clone();
+    let server = Server::listen(move |r| {
+        if down.load(Ordering::Acquire) {
+            Reply::new(503, [])
+        } else {
+            plain(r)
+        }
+    })
+    .await;
+    let dir = temp();
+    let c = server.core(dir.path(), platform());
+    call(&c, CHECK).await;
+    call(&c, DOWNLOAD).await;
+    let before = server.calls.lock().len();
+    assert_eq!(call(&c, CHECK).await["status"], "downloaded");
+    assert!(server.calls.lock().len() > before);
+    assert_eq!(server.transfers().len(), 1);
+    handle(&c, "POST", INSTALL, json!({"version":NEXT, "confirm":true}))
+        .await
+        .unwrap();
+    offline.store(true, Ordering::Release);
+    c.updates.0.scheduled.store(true, Ordering::Release);
+    let r = call(&c, CHECK).await;
+    assert_eq!(r["status"], "downloaded");
+    assert_eq!(r["retryOperation"], "check");
+    assert!(r["error"].is_string());
+    assert_eq!(
+        c.updates.0.state.lock().permission(&platform(), false),
+        Some(Permission::Explicit)
+    );
+    offline.store(false, Ordering::Release);
+    assert_eq!(call(&c, CHECK).await["status"], "downloaded");
+    assert_eq!(
+        c.updates.0.state.lock().permission(&platform(), false),
+        Some(Permission::Explicit)
+    );
+    let mut settings = c.db.get("settings").unwrap();
+    settings["autoSilentUpdate"] = json!(true);
+    c.db.set("settings", &settings).unwrap();
+    fs::remove_file(package(&c)).unwrap();
+    let missing = call(&c, STATE).await;
+    assert_eq!(missing["status"], "available");
+    assert_eq!(missing["retryOperation"], "download");
+    assert!(
+        c.updates.0.state.lock().retry.unwrap().due <= Instant::now() + Duration::from_secs(30)
+    );
+    assert!(c.updates.0.state.lock().approved.is_none());
+    settings["autoSilentUpdate"] = json!(false);
+    c.db.set("settings", &settings).unwrap();
+    assert_eq!(call(&c, CHECK).await["status"], "available");
+    assert_eq!(call(&c, DOWNLOAD).await["status"], "downloaded");
+    fs::write(package(&c), vec![0; PAYLOAD.len()]).unwrap();
+    assert_eq!(call(&c, CHECK).await["status"], "available");
+    assert_eq!(call(&c, DOWNLOAD).await["status"], "downloaded");
+    assert_eq!(fs::read(package(&c)).unwrap(), PAYLOAD);
+    assert_eq!(server.transfers().len(), 3);
+}
+
+#[tokio::test]
+async fn reissued_manifest_cannot_move_approval_to_a_different_digest() {
+    let replaced = Arc::new(AtomicBool::new(false));
+    let changed = replaced.clone();
+    let server = Server::listen(move |r| {
+        if changed.load(Ordering::Acquire) && r.path.ends_with("/native-latest.yml") {
+            let mut data = manifest();
+            let other = STANDARD.encode(Sha512::digest(b"other"));
+            data["sha512"] = json!(other);
+            data["files"][0]["sha512"] = json!(other);
+            return Reply::json(data);
+        }
+        plain(r)
+    })
+    .await;
+    let dir = temp();
+    let c = server.core(dir.path(), platform());
+    call(&c, CHECK).await;
+    call(&c, DOWNLOAD).await;
+    handle(&c, "POST", INSTALL, json!({"version":NEXT,"confirm":true}))
+        .await
+        .unwrap();
+    replaced.store(true, Ordering::Release);
+    let r = call(&c, CHECK).await;
+    assert_eq!(r["status"], "downloaded");
+    assert!(r["error"].as_str().unwrap().contains("清单已变化"));
+    c.shutdown.cancel();
+    let (original, permission) = quit_plan(&c).await.unwrap();
+    assert_eq!(permission, Permission::Explicit);
+    assert_eq!(
+        original.file.unwrap().digest,
+        <[u8; 64]>::from(Sha512::digest(PAYLOAD))
+    );
+    assert_eq!(server.transfers().len(), 1);
+}
+
+#[tokio::test]
+async fn newer_offer_keeps_the_earlier_verified_installer_until_success() {
+    let newer = Arc::new(AtomicBool::new(false));
+    let rollout = newer.clone();
+    let blocked = Arc::new(AtomicBool::new(true));
+    let fail = blocked.clone();
+    let server = Server::listen(move |r| {
+        if !rollout.load(Ordering::Acquire) {
+            return plain(r);
+        }
+        if r.path.ends_with("/latest") || r.path.ends_with("/native-latest.yml") {
+            let body = if r.path.ends_with("/latest") {
+                metadata()
+            } else {
+                manifest()
+            };
+            return Reply::new(200, body.to_string().replace(NEXT, "2.0.2"));
+        }
+        if fail.load(Ordering::Acquire) {
+            Reply::new(503, [])
+        } else {
+            plain(r)
+        }
+    })
+    .await;
+    let dir = temp();
+    let c = server.core(dir.path(), platform());
+    call(&c, CHECK).await;
+    call(&c, DOWNLOAD).await;
+    c.updates.0.state.lock().trust = Trust::SignedUser;
+    newer.store(true, Ordering::Release);
+    let r = check(&c, true).await.unwrap();
+    assert_eq!(r["status"], "available");
+    assert_eq!(r["latestVersion"], "2.0.2");
+    assert_eq!(r["readyVersion"], NEXT);
+    let failed = call(&c, DOWNLOAD).await;
+    assert_eq!(failed["status"], "available");
+    assert_eq!(failed["readyVersion"], NEXT);
+    assert_eq!(fs::read(package(&c)).unwrap(), PAYLOAD);
+    assert_eq!(
+        c.updates.0.state.lock().permission(&platform(), true),
+        Some(Permission::Auto)
+    );
+    assert!(
+        handle(
+            &c,
+            "POST",
+            INSTALL,
+            json!({"version":"2.0.2", "confirm":true})
+        )
+        .await
+        .is_err()
+    );
+    blocked.store(false, Ordering::Release);
+    let r = call(&c, DOWNLOAD).await;
+    assert_eq!(r["status"], "downloaded");
+    assert_eq!(r["readyVersion"], "2.0.2");
+    assert_eq!(c.updates.0.state.lock().permission(&platform(), true), None);
+}
+
+#[tokio::test]
+async fn reenable_checks_refreshes_even_when_a_package_is_ready() {
+    let server = Server::listen(plain).await;
+    let dir = temp();
+    let c = server.core(dir.path(), platform());
+    let mut settings = c.db.get("settings").unwrap();
+    settings["autoCheckUpdates"] = json!(false);
+    c.db.set("settings", &settings).unwrap();
+    call(&c, CHECK).await;
+    call(&c, DOWNLOAD).await;
+    let before = server.calls.lock().len();
+    let other = c.clone();
+    let timer = tokio::spawn(async move { startup(&other).await });
+    tokio::task::yield_now().await;
+    c.call("PUT", "/api/settings", json!({"autoCheckUpdates":true}))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        while server.calls.lock().len() == before || call(&c, STATE).await["status"] != "downloaded"
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.transfers().len(), 1);
+    c.shutdown.cancel();
+    timer.await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_cancels_a_slow_recheck_without_losing_the_original_permission() {
+    let stall = Arc::new(AtomicBool::new(false));
+    let waiting = stall.clone();
+    let server = Server::listen(move |r| {
+        if waiting.load(Ordering::Acquire) && r.path.ends_with("/latest") {
+            let mut reply = Reply::new(200, "{");
+            reply.declared = 100;
+            reply.wait = Duration::from_secs(10);
+            return reply;
+        }
+        plain(r)
+    })
+    .await;
+    let dir = temp();
+    let c = server.core(dir.path(), platform());
+    call(&c, CHECK).await;
+    call(&c, DOWNLOAD).await;
+    handle(
+        &c,
+        "POST",
+        INSTALL,
+        json!({"version": NEXT, "confirm":true}),
+    )
+    .await
+    .unwrap();
+    stall.store(true, Ordering::Release);
+    let other = c.clone();
+    let refresh = tokio::spawn(async move { check(&other, true).await.unwrap() });
+    timeout(Duration::from_secs(2), async {
+        while c.updates.0.state.lock().status() != "checking" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    c.shutdown.cancel();
+    let (offer, permission) = timeout(Duration::from_secs(1), quit_plan(&c))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(offer.version, NEXT);
+    assert_eq!(permission, Permission::Explicit);
+    assert!(quit_plan(&c).await.is_none());
+    assert_eq!(refresh.await.unwrap()["status"], "downloaded");
+    assert_eq!(server.transfers().len(), 1);
+}
+
+#[tokio::test]
+async fn reenable_during_download_defers_exactly_one_check_until_transfer_finishes() {
+    let server = Server::listen(plain).await;
+    let dir = temp();
+    let c = server.core(dir.path(), platform());
+    let mut settings = c.db.get("settings").unwrap();
+    settings["autoCheckUpdates"] = json!(false);
+    c.db.set("settings", &settings).unwrap();
+    call(&c, CHECK).await;
+    let other = c.clone();
+    let timer = tokio::spawn(async move { startup(&other).await });
+    tokio::task::yield_now().await;
+    // 只冻结下载状态，避免测试依赖网速和定时器碰巧交错。
+    let guard = c.updates.0.gate.lock().await;
+    c.updates.0.state.lock().value["status"] = json!("downloading");
+    c.call("PUT", "/api/settings", json!({"autoCheckUpdates":true}))
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(server.calls.lock().len(), 2);
+    c.updates.0.state.lock().value["status"] = json!("available");
+    drop(guard);
+    call(&c, DOWNLOAD).await;
+    timeout(Duration::from_secs(2), async {
+        while server.calls.lock().len() < 5 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        server
+            .calls
+            .lock()
+            .iter()
+            .filter(|r| r.path.ends_with("/latest"))
+            .count(),
+        2
+    );
+    assert_eq!(server.transfers().len(), 1);
+    c.shutdown.cancel();
+    timer.await.unwrap();
+}
+
+#[tokio::test]
+async fn preview_waits_for_a_stable_native_release_and_retries_api_rate_limits() {
+    let preview = Platform {
+        current: "2.0.0-preview.2".into(),
+        ..platform()
+    };
+    let server = Server::listen(|r| {
+        if r.path.ends_with("/latest") {
+            Reply::new(429, []).header("Retry-After: 180")
+        } else {
+            Reply::bad()
+        }
+    })
+    .await;
+    let dir = temp();
+    let c = server.core(dir.path(), preview.clone());
+    c.updates.0.scheduled.store(true, Ordering::Release);
+    let r = call(&c, CHECK).await;
+    assert_eq!(r["status"], "error");
+    assert_eq!(r["retryOperation"], "check");
+    assert!(
+        c.updates.0.state.lock().retry.unwrap().not_before
+            > Instant::now() + Duration::from_secs(175)
+    );
+    let old = Server::listen(|_| {
+        Reply::json(json!({"tag_name":"v1.5.13", "draft":false, "prerelease":false,"assets":[]}))
+    })
+    .await;
+    let isolated = temp();
+    let c = old.core(isolated.path(), preview);
+    let r = call(&c, CHECK).await;
+    assert_eq!(r["status"], "not-available");
+    assert_eq!(r["releaseName"], "当前平台暂无正式原生更新");
+    assert!(r.get("retryAt").is_none());
+    assert_eq!(old.calls.lock().len(), 1);
+    assert!(!feed::eligible("2.0.0-preview.3", "2.0.0-preview.2"));
+    assert!(feed::eligible("2.0.0", "2.0.0-preview.2"));
+}
+#[tokio::test]
 async fn resume_after_shutdown_preserves_the_prefix() {
     let server = Server::listen(|r| {
         if r.path.ends_with(".exe") && r.range.is_empty() {
@@ -549,14 +912,14 @@ async fn invalid_payload_html_or_hash_never_ready() {
     }
 }
 fn blockmap(changed: &str) -> Vec<u8> {
+    map_bytes(json!({"version":"2","files":[{"offset":0,
+        "sizes":[5,8,PAYLOAD.len()-13],"checksums":["first",changed,"tail"]}]}))
+}
+fn map_bytes(map: Value) -> Vec<u8> {
     use std::io::Write;
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), Default::default());
     encoder
-        .write_all(
-            &serde_json::to_vec(&json!({"version":"2","files":[{"offset":0,
-        "sizes":[5,8,PAYLOAD.len()-13],"checksums":["first",changed,"tail"]}]}))
-            .unwrap(),
-        )
+        .write_all(&serde_json::to_vec(&map).unwrap())
         .unwrap();
     encoder.finish().unwrap()
 }
@@ -610,6 +973,198 @@ async fn delta_interrupted_mid_block_then_resumes_and_reuses_old_tail() {
         blockmap("new")
     );
 }
+#[tokio::test]
+async fn delta_blockmap_checks_each_entry_before_selecting_it() {
+    for case in [
+        "网页",
+        "截断",
+        "长度错",
+        "结构错",
+        "格式不匹配",
+        "旧表回源",
+        "旧表双坏",
+        "旧表错版",
+        "备用优先",
+        "忽略范围",
+        "双坏",
+        "双坏续传",
+        "限流",
+    ] {
+        let server = Server::listen(move |r| {
+            let path = &r.path;
+            if path.ends_with("/latest") || path.ends_with("/tags/v2.0.0") {
+                let old = path.ends_with("/tags/v2.0.0");
+                let version = if old { "2.0.0" } else { NEXT };
+                let name = setup_name(version);
+                let mut meta = metadata();
+                let tag = if old && case == "旧表错版" { NEXT } else { version };
+                meta["tag_name"] = json!(format!("v{tag}"));
+                meta["assets"][0]["name"] = json!(name);
+                meta["assets"].as_array_mut().unwrap().push(
+                    json!({"name":format!("{name}.blockmap"),"id":if old {21} else {20}}),
+                );
+                return Reply::json(meta);
+            }
+            if case == "备用优先" && path.ends_with("/native-latest.yml") {
+                return Reply::new(200, "清单不可用");
+            }
+            if path.ends_with("/assets/21") {
+                return if case == "旧表双坏" {
+                    Reply::new(200, "旧块表同样无效")
+                } else {
+                    Reply::new(200, blockmap("old"))
+                };
+            }
+            if path.ends_with(".blockmap") || path.ends_with("/assets/20") {
+                let api = path.ends_with("/assets/20");
+                if path.contains("2.0.0") || case.starts_with("双坏") {
+                    return Reply::new(200, "无效块表");
+                }
+                if case == "限流" {
+                    return if api {
+                        Reply::new(200, "无效")
+                    } else {
+                        Reply::new(429, []).header("Retry-After: 90")
+                    };
+                }
+                if case == "旧表回源" || api != (case == "备用优先") {
+                    return Reply::new(200, blockmap("new"));
+                }
+                return match case {
+                    "截断" => Reply::new(200, &blockmap("new")[..9]),
+                    "结构错" => Reply::new(200, map_bytes(json!({"version":"2","files":[]}))),
+                    "长度错" | "格式不匹配" => {
+                        let (version, size) = if case == "长度错" { ("2", 3) } else { ("other", PAYLOAD.len()) };
+                        Reply::new(200, map_bytes(json!({
+                            "version":version,"files":[{"offset":0,"sizes":[size],"checksums":["different"]}]
+                        })))
+                    }
+                    _ => Reply::new(200, "<html>模拟网页</html>").header("Content-Type: application/octet-stream"),
+                };
+            }
+            if r.range == "bytes=5-12" && case != "忽略范围" {
+                return Reply::partial(5, 13);
+            }
+            if case == "双坏续传" && !r.range.is_empty() {
+                return Reply::partial(3, PAYLOAD.len());
+            }
+            plain(r)
+        }).await;
+        let dir = temp();
+        let c = server.core(dir.path(), platform());
+        old(&c, false);
+        if case.starts_with("旧表") {
+            let local = package(&c)
+                .parent()
+                .unwrap()
+                .join(format!("{}.blockmap", setup_name("2.0.0")));
+            fs::write(local, "无效旧块表").unwrap();
+        }
+        if case == "双坏续传" {
+            seed(&c, &PAYLOAD[..3]);
+        }
+        assert_eq!(call(&c, CHECK).await["status"], "available");
+        let state = call(&c, DOWNLOAD).await;
+        if case == "限流" {
+            assert!(state["error"].as_str().unwrap().contains("限流"));
+            assert!(server.transfers().is_empty());
+        } else {
+            assert_eq!(state["status"], "downloaded", "{case}");
+            assert_eq!(fs::read(package(&c)).unwrap(), PAYLOAD);
+            let expected = match case {
+                "双坏" | "旧表双坏" | "旧表错版" => String::new(),
+                "双坏续传" => format!("bytes=3-{}", PAYLOAD.len() - 1),
+                _ => "bytes=5-12".to_owned(),
+            };
+            assert_eq!(server.transfers(), [expected], "{case}");
+        }
+        let maps: Vec<_> = server
+            .calls
+            .lock()
+            .iter()
+            .filter_map(|r| {
+                if r.path.ends_with(".blockmap") {
+                    Some(if r.path.contains("2.0.0") {
+                        "旧主"
+                    } else {
+                        "新主"
+                    })
+                } else if r.path.ends_with("/assets/20") {
+                    Some("新备")
+                } else if r.path.ends_with("/assets/21") {
+                    Some("旧备")
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let expected = match case {
+            "旧表回源" => vec!["旧主", "旧备", "新备"],
+            "旧表双坏" => vec!["旧主", "旧备"],
+            "旧表错版" => vec!["旧主"],
+            "备用优先" => vec!["新备", "新主"],
+            _ => vec!["新主", "新备"],
+        };
+        assert_eq!(maps, expected, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn delta_cancelled_while_reading_map_keeps_prefix_without_another_request() {
+    let server = Server::listen(|request| {
+        if request.path.ends_with("/latest") {
+            let mut meta = metadata();
+            meta["assets"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":format!("{}.blockmap",setup_name(NEXT)),"id":20}));
+            return Reply::json(meta);
+        }
+        if request.path.ends_with(".blockmap") {
+            let mut r = Reply::new(200, &blockmap("new")[..9]);
+            r.declared = 1024;
+            r.wait = Duration::from_secs(8);
+            return r;
+        }
+        plain(request)
+    })
+    .await;
+    let dir = temp();
+    let c = server.core(dir.path(), platform());
+    old(&c, false);
+    seed(&c, &PAYLOAD[..3]);
+    call(&c, CHECK).await;
+    let copy = c.clone();
+    let task = tokio::spawn(async move { call(&copy, DOWNLOAD).await });
+    timeout(Duration::from_secs(3), async {
+        while !server
+            .calls
+            .lock()
+            .iter()
+            .any(|r| r.path.ends_with(".blockmap"))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    c.shutdown.cancel();
+    let state = timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(state["status"], "downloaded");
+    assert!(server.transfers().is_empty());
+    assert!(
+        !server
+            .calls
+            .lock()
+            .iter()
+            .any(|r| r.path.ends_with("/assets/20"))
+    );
+    assert_eq!(fs::read(part(&c)).unwrap(), &PAYLOAD[..3]);
+}
+
 #[tokio::test]
 async fn wrong_delta_only_rebuilds_once() {
     let server = Server::listen(|r| {
@@ -943,20 +1498,20 @@ async fn signed_release_follows_live_consent_once_on_natural_exit() {
     assert_eq!(call(&c, STATE).await["autoInstallOnQuit"], false);
     c.updates.0.state.lock().trust = Trust::SignedUser;
     assert_eq!(call(&c, STATE).await["autoInstallOnQuit"], true);
-    assert!(quit_plan(&c).is_none());
+    assert!(quit_plan(&c).await.is_none());
     assert!(!c.shutdown.is_cancelled());
     settings["autoInstallSignedUpdates"] = json!(false);
     c.db.set("settings", &settings).unwrap();
     assert_eq!(call(&c, STATE).await["autoInstallOnQuit"], false);
     c.shutdown.cancel();
-    assert!(quit_plan(&c).is_none());
+    assert!(quit_plan(&c).await.is_none());
     settings["autoInstallSignedUpdates"] = json!(true);
     c.db.set("settings", &settings).unwrap();
     let count = server.calls.lock().len();
-    let (offer, permission) = quit_plan(&c).unwrap();
+    let (offer, permission) = quit_plan(&c).await.unwrap();
     assert_eq!(offer.version, NEXT);
     assert_eq!(permission, Permission::Auto);
-    assert!(quit_plan(&c).is_none());
+    assert!(quit_plan(&c).await.is_none());
     assert_eq!(count, server.calls.lock().len());
 }
 #[tokio::test]

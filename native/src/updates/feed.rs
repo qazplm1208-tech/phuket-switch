@@ -179,11 +179,14 @@ pub(super) fn manifest(
     let files = data["files"].as_array().ok_or(Issue::manifest())?;
     let mut matches = files.iter().filter(|f| f["url"] == name);
     let Some(item) = matches.next() else {
-        if files.iter().any(|f| {
-            f["url"]
-                .as_str()
-                .is_some_and(|s| s.contains(['/', '\\', ':']))
-        }) {
+        // 发布记录已列出安装包和清单，此时缺少对应条目不是“已是最新”，应再核对同版备用入口。
+        if (expected.is_some() && platform.mode == Mode::Nsis)
+            || files.iter().any(|f| {
+                f["url"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(['/', '\\', ':']))
+            })
+        {
             return Err(Issue::manifest());
         }
         return Ok(Discovery::Unpublished);
@@ -546,13 +549,20 @@ impl Feed {
             .ok_or(Issue::manifest())?;
         Ok(format!("{API}/assets/{id}"))
     }
-    async fn metadata_asset(&self, version: &str, name: &str, limit: usize) -> Outcome<Vec<u8>> {
+    async fn metadata_asset<T>(
+        &self,
+        version: &str,
+        name: &str,
+        limit: usize,
+        decode: impl Fn(Vec<u8>) -> Outcome<T>,
+    ) -> Outcome<T> {
         let via_api = self.cache.lock().api_first;
         let mut first = None;
         for api in [via_api, !via_api] {
             let result = async {
                 let url = self.asset_url(version, name, api).await?;
-                self.small(&url, false, limit).await
+                // 200 也可能是网关的 HTML、截断的 YAML 或旧清单。解析和版本校验都通过才算命中。
+                decode(self.small(&url, false, limit).await?)
             }
             .await;
             match result {
@@ -610,8 +620,12 @@ impl Feed {
                 manual()
             });
         }
-        let bytes = self.metadata_asset(&version, MANIFEST, MIB).await?;
-        match manifest(&bytes, Some(&version), platform)? {
+        let discovery = self
+            .metadata_asset(&version, MANIFEST, MIB, |bytes| {
+                manifest(&bytes, Some(&version), platform)
+            })
+            .await?;
+        match discovery {
             Discovery::Available(mut item) => {
                 item.confirmed_release &= release["draft"] == false
                     && release["prerelease"] == false
@@ -647,11 +661,20 @@ impl Feed {
             result => Ok(result),
         }
     }
-    pub async fn blockmap(&self, version: &str) -> Outcome<Vec<u8>> {
+    pub async fn blockmap<T>(
+        &self,
+        version: &str,
+        parse: impl Fn(&[u8]) -> Option<T>,
+    ) -> Outcome<(T, Vec<u8>)> {
         self.metadata_asset(
             version,
             &format!("{}.blockmap", super::setup_name(version)),
             4 * MIB,
+            // 在入口选定前校验。解析失败可以尝试同一正式版附件的另一入口，不重发安装包。
+            |bytes| {
+                let table = parse(&bytes).ok_or_else(Issue::manifest)?;
+                Ok((table, bytes))
+            },
         )
         .await
     }

@@ -637,6 +637,7 @@ pub(super) enum Icon {
     Link,
     Routes,
     Tag,
+    Feedback,
     Book,
     Users,
     Timer,
@@ -715,6 +716,25 @@ pub(super) fn draw_icon(ui: &Ui, center: Pos2, size: f32, icon: Icon, color: Col
         Icon::Tag => {
             line(&[(3, 3), (12, 3), (22, 13), (13, 22), (3, 12), (3, 3)]);
             dot(8., 8.)
+        }
+        Icon::Feedback => {
+            line(&[
+                (6, 18),
+                (4, 18),
+                (2, 16),
+                (2, 6),
+                (4, 4),
+                (20, 4),
+                (22, 6),
+                (22, 16),
+                (20, 18),
+                (12, 18),
+                (6, 22),
+                (6, 18),
+            ]);
+            for x in [7., 12., 17.] {
+                dot(x, 11.);
+            }
         }
         Icon::Book => line(&[
             (12, 6),

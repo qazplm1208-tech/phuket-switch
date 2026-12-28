@@ -4,110 +4,109 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 
+#[cfg(test)]
+#[path = "usage_tests.rs"]
+mod usage_tests;
+
+#[path = "metrics_json.rs"]
+mod metrics_json;
+pub(super) use metrics_json::JsonProbe;
+
 pub(super) enum Frame {
     Data(Value),
     Done,
     Invalid,
-    Large(String),
+    // 只有统计可以消费投影。重试检查和协议转换都必须拿到完整原帧。
+    Large(Value),
 }
+
+#[derive(Default)]
+enum Field {
+    #[default]
+    Prefix,
+    Data,
+    Event,
+    Ignore,
+}
+
 pub(super) struct Sse {
-    line: Vec<u8>,
-    data: Vec<u8>,
-    name: String,
-    limit: usize,
-    size: usize,
+    prefix: Vec<u8>,
+    field: Field,
+    name: Vec<u8>,
+    data: JsonProbe,
+    has_data: bool,
+    at_start: bool,
     prev_cr: bool,
-    skip: bool,
-    in_line: bool,
 }
 impl Sse {
     pub fn new(limit: usize) -> Self {
         Self {
-            line: Vec::new(),
-            data: Vec::new(),
-            name: String::new(),
-            limit,
-            size: 0,
+            prefix: Vec::new(),
+            field: Field::Prefix,
+            name: Vec::new(),
+            data: JsonProbe::new(limit),
+            has_data: false,
+            at_start: true,
             prev_cr: false,
-            skip: false,
-            in_line: false,
         }
     }
-    fn add(&mut self, piece: &[u8]) {
-        if piece.is_empty() {
-            return;
-        }
-        self.in_line = true;
-        self.size = self.size.saturating_add(piece.len());
-        if self.size > self.limit && !self.skip {
-            // 超大帧仅从头部辨认终态，不为统计缓存音视频或整段输出。
-            if self.name.is_empty() {
-                let mut head = self.line[..self.line.len().min(256)].to_vec();
-                head.extend_from_slice(&piece[..piece.len().min(256)]);
-                let prefix = String::from_utf8_lossy(&head);
-                if let Some(rest) = prefix
-                    .strip_prefix("data:")
-                    .map(str::trim_start)
-                    .and_then(|v| v.strip_prefix('{'))
-                    .map(str::trim_start)
-                    .and_then(|v| v.strip_prefix("\"type\""))
-                    .map(str::trim_start)
-                    .and_then(|v| v.strip_prefix(':'))
-                    .map(str::trim_start)
-                    .and_then(|v| v.strip_prefix('"'))
-                    .and_then(|v| v.split_once('"'))
-                {
-                    self.name = rest.0.to_owned();
+    fn add(&mut self, mut piece: &[u8]) {
+        // 行首最多读到 event:，后续数据直接喂给 JSON 解码器，不缓存整条 data 行。
+        while !piece.is_empty() && matches!(self.field, Field::Prefix) {
+            self.prefix.push(piece[0]);
+            piece = &piece[1..];
+            match self.prefix.as_slice() {
+                b"\xef\xbb\xbf" if self.at_start => {
+                    self.at_start = false;
+                    self.prefix.clear();
                 }
+                b"data:" => {
+                    self.field = Field::Data;
+                    if self.has_data {
+                        self.data.push(b"\n");
+                    }
+                    self.has_data = true;
+                }
+                b"event:" => {
+                    self.field = Field::Event;
+                    self.name.clear();
+                }
+                _ if self.prefix.len() >= 6 => self.field = Field::Ignore,
+                _ => (),
             }
-            self.skip = true;
-            self.data.clear();
-            self.line.clear();
         }
-        if !self.skip {
-            self.line.extend_from_slice(piece);
+        match self.field {
+            Field::Data => self.data.push(piece),
+            Field::Event if self.name.len().saturating_add(piece.len()) <= 256 => {
+                self.name.extend_from_slice(piece)
+            }
+            Field::Event => {
+                self.name.clear();
+                self.field = Field::Ignore;
+            }
+            _ => (),
         }
     }
     fn end_line(&mut self, frames: &mut Vec<Frame>) {
-        if self.in_line {
-            if !self.skip {
-                if let Some(v) = self.line.strip_prefix(b"data:") {
-                    if !self.data.is_empty() {
-                        self.data.push(b'\n');
-                        self.size += 1;
-                    }
-                    self.data
-                        .extend_from_slice(v.strip_prefix(b" ").unwrap_or(v));
-                } else if let Some(v) = self.line.strip_prefix(b"event:") {
-                    self.name = String::from_utf8_lossy(v).trim().to_owned();
-                }
-            }
-            self.line.clear();
-            self.in_line = false;
+        self.at_start = false;
+        if !self.prefix.is_empty() {
+            self.prefix.clear();
+            self.field = Field::Prefix;
             return;
         }
-        if self.skip {
-            frames.push(Frame::Large(std::mem::take(&mut self.name)));
-        } else if !self.data.is_empty() {
-            let data = self.data.trim_ascii();
-            if data == b"[DONE]" {
-                frames.push(Frame::Done);
-            } else if !data.is_empty() {
-                match serde_json::from_slice::<Value>(data) {
-                    Ok(mut v) if v.is_object() => {
-                        if !self.name.is_empty() && s(&v, "type").is_empty() {
-                            v["type"] = json!(self.name);
-                        }
-                        frames.push(Frame::Data(v));
-                    }
-                    _ => frames.push(Frame::Invalid),
-                }
+        if self.has_data
+            && let Some(mut frame) = self.data.finish()
+        {
+            if let Frame::Data(v) | Frame::Large(v) = &mut frame
+                && !self.name.is_empty()
+                && s(v, "type").is_empty()
+            {
+                v["type"] = json!(String::from_utf8_lossy(&self.name).trim());
             }
+            frames.push(frame);
         }
         self.name.clear();
-        self.data.clear();
-        self.size = 0;
-        self.skip = false;
+        self.has_data = false;
     }
     pub fn push(&mut self, chunk: &[u8]) -> Vec<Frame> {
         let mut out = Vec::new();
@@ -138,15 +137,19 @@ impl Sse {
     }
 }
 
+enum Snapshot {
+    Unknown,
+    Implicit,
+    Tool,
+}
+
 #[derive(Default)]
 pub(super) struct Metrics {
     pub first_byte: Option<u64>,
     first_token: Option<u64>,
-    raw_input: Option<u64>,
+    counts: crate::protocol::Usage,
     pub input: Option<u64>,
     pub cached: Option<u64>,
-    creation: u64,
-    read: u64,
     pub written: Option<u64>,
     pub tokens: Option<u64>,
     total: Option<u64>,
@@ -154,6 +157,7 @@ pub(super) struct Metrics {
     pub generation: bool,
     pub unknown: bool,
     pub done: bool,
+    snapshot: Option<Snapshot>,
     pub terminal: Option<&'static str>,
     pub failed: Option<u16>,
     pub tier: Option<String>,
@@ -206,53 +210,80 @@ fn diagnostic(v: &Value) -> Option<Value> {
     Some(result)
 }
 impl Metrics {
+    // 仅用于缓存。WS 回退会把快照转换成事件，不能用合成的完成事件证明上游已经完成。
+    pub fn note_snapshot(&mut self, v: &Value) {
+        self.snapshot = if v["type"] == "response.completed" || v["status"] == "completed" {
+            None
+        } else if !v["type"].is_null() || !v["status"].is_null() || !v["response"].is_null() {
+            Some(Snapshot::Unknown)
+        } else if list(&v["output"])
+            .iter()
+            .any(|item| s(item, "type").ends_with("_call"))
+        {
+            Some(Snapshot::Tool)
+        } else {
+            Some(Snapshot::Implicit)
+        };
+    }
+    pub fn cache_complete(&self) -> bool {
+        if self.failed.is_some() || self.unknown || self.terminal.is_some_and(|v| v != "completed")
+        {
+            return false;
+        }
+        match self.snapshot {
+            None => self.terminal == Some("completed"),
+            Some(Snapshot::Unknown) => false,
+            Some(Snapshot::Tool) => true,
+            // 无状态的非流快照需有可见输出或已识别的非零用量，不复用防重试的宽泛证据。
+            Some(Snapshot::Implicit) => {
+                self.first_token.is_some()
+                    || [
+                        self.input,
+                        self.tokens,
+                        self.total,
+                        self.cached,
+                        self.written,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|n| n > 0)
+            }
+        }
+    }
     pub fn wait(&mut self, ms: Option<u64>) {
         self.retry_at = ms.map(|ms| Instant::now() + Duration::from_millis(ms));
     }
     fn usage(&mut self, u: &Value) {
-        use retry::number;
-        self.raw_input = number(&u["promptTokenCount"])
-            .or_else(|| number(&u["input_tokens"]))
-            .or_else(|| number(&u["prompt_tokens"]))
-            .or(self.raw_input);
-        let read = number(&u["cache_read_input_tokens"]);
-        self.read = read.unwrap_or(self.read);
-        self.creation = number(&u["cache_creation_input_tokens"]).unwrap_or(self.creation);
-        self.input = self.raw_input.map(|n| n + self.read + self.creation);
-        self.cached = read
-            .or_else(|| number(&u["cachedContentTokenCount"]))
-            .or_else(|| number(&u["input_tokens_details"]["cached_tokens"]))
-            .or_else(|| number(&u["prompt_tokens_details"]["cached_tokens"]))
-            .or(self.cached);
-        self.written = number(&u["input_tokens_details"]["cache_write_tokens"]).or(self.written);
-        if let Some(out) = number(&u["candidatesTokenCount"])
-            .or_else(|| number(&u["output_tokens"]))
-            .or_else(|| number(&u["completion_tokens"]))
-        {
-            self.tokens = Some(out + number(&u["thoughtsTokenCount"]).unwrap_or_default());
-        }
-        self.total = number(&u["totalTokenCount"])
-            .or_else(|| number(&u["total_tokens"]))
-            .or_else(|| Some(self.input? + self.tokens?))
-            .or(self.total);
+        self.counts.update(u);
+        self.input = self.counts.input();
+        self.cached = self.counts.cached();
+        self.written = self.counts.written;
+        self.tokens = self.counts.output();
+        self.total = self.counts.total();
     }
     pub fn frames(&mut self, frames: Vec<Frame>, elapsed: u64) {
         for frame in frames {
             match frame {
-                Frame::Data(v) => self.observe(&v, elapsed),
+                Frame::Data(v) | Frame::Large(v) => {
+                    // 只有进行中快照再收到 [DONE]，说明传输结束，不证明后台任务完成。
+                    if self.terminal.is_none() {
+                        let pending = matches!(
+                            s(&v, "type"),
+                            "response.created" | "response.in_progress" | "response.queued"
+                        ) || [&v["status"], &v["response"]["status"]]
+                            .into_iter()
+                            .any(|status| !status.is_null() && *status != "completed");
+                        self.snapshot = pending.then_some(Snapshot::Unknown);
+                    }
+                    self.observe(&v, elapsed);
+                }
                 Frame::Done => {
                     self.done = true;
-                    if self.output {
+                    if self.output && !self.unknown {
                         self.terminal.get_or_insert("completed");
                     }
                 }
                 Frame::Invalid => self.unknown = true,
-                Frame::Large(kind) => {
-                    self.unknown = true;
-                    if !kind.is_empty() {
-                        self.observe(&json!({"type":kind}), elapsed);
-                    }
-                }
             }
         }
     }
@@ -327,6 +358,13 @@ impl Metrics {
                 ("response.incomplete", _) | (_, "incomplete") => Some("incomplete"),
                 _ => None,
             }
+        }
+        if kind == "response.completed"
+            && [&v["status"], &data["status"]]
+                .into_iter()
+                .any(|status| !status.is_null() && *status != "completed")
+        {
+            self.snapshot = Some(Snapshot::Unknown);
         }
         let failed = retry::failure(v);
         if let Some(u) = [
@@ -436,16 +474,22 @@ impl Trace {
             });
         }
         static SALT: LazyLock<[u8; 32]> = LazyLock::new(rand::random);
-        if let Some(id) = [
-            routing::identity(&plan.headers),
-            s(&input["client_metadata"], "session_id"),
-            s(&input["client_metadata"], "thread_id"),
-            s(input, "prompt_cache_key"),
-        ]
-        .into_iter()
-        .map(str::trim)
-        .find(|v| !v.is_empty())
-        {
+        let monitor = cache::Monitor::new(core, session, enabled, plan.client);
+        // Responses 复用补握手头前确认的缓存身份。临时握手和可跨线程共享的缓存键都不能证明归属。
+        let conversation = if plan.responses() {
+            monitor.history_key.as_deref()
+        } else {
+            [
+                routing::identity(&plan.headers),
+                s(&input["client_metadata"], "session_id"),
+                s(&input["client_metadata"], "thread_id"),
+                s(input, "prompt_cache_key"),
+            ]
+            .into_iter()
+            .map(str::trim)
+            .find(|v| !v.is_empty())
+        };
+        if let Some(id) = conversation {
             let tag = Sha256::new()
                 .chain_update(*SALT)
                 .chain_update(id)
@@ -457,7 +501,7 @@ impl Trace {
             log,
             metrics: Metrics::default(),
             start,
-            monitor: cache::Monitor::new(core, session, enabled),
+            monitor,
             owner,
             enabled,
             finished: false,
@@ -552,7 +596,7 @@ impl Trace {
     }
     pub fn truncated(&mut self) {
         self.log["outcome"] = json!("truncated");
-        self.log["error"] = json!("上游响应流提前结束，未收到有效的完成事件。");
+        self.log["error"] = json!("上游响应未完整结束，未收到有效的结果。");
         self.block();
         self.finish(502);
     }
@@ -624,12 +668,12 @@ impl Trace {
         self.log["cachedTokens"] = json!(m.cached);
         self.log["outputTokens"] = json!(m.tokens);
         self.log["totalTokens"] = json!(m.total);
-        self.log["cacheHitRatePct"] =
-            json!(m.cached.zip(m.input).map(|(cached, input)| if input == 0 {
-                0.0
-            } else {
-                (1000. * cached.min(input) as f64 / input as f64).round() / 10.
-            }));
+        self.log["cacheHitRatePct"] = json!(
+            m.cached
+                .zip(m.input)
+                .filter(|&(cached, input)| input > 0 && cached <= input)
+                .map(|(cached, input)| (1000. * cached as f64 / input as f64).round() / 10.)
+        );
         let owner = if self.log["phuketGroupId"].is_number() {
             self.owner
         } else {

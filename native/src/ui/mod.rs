@@ -7,12 +7,14 @@ mod shell;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod thread_activity;
 mod tray;
 mod usage;
 pub use instance::wake;
 
 mod assistant;
 mod extensions;
+mod feedback;
 mod groups;
 mod lab;
 mod network;
@@ -177,7 +179,9 @@ struct Studio {
     providers: providers::State,
     assistant: assistant::State,
     groups: groups::State,
+    feedback_box: feedback::State,
     usage: usage::State,
+    thread_activity: thread_activity::Activity,
     lab: lab::State,
     proxy: proxy::State,
     routes: routes::State,
@@ -270,7 +274,9 @@ impl Studio {
             providers: Default::default(),
             assistant: Default::default(),
             groups: Default::default(),
+            feedback_box: Default::default(),
             usage: Default::default(),
+            thread_activity: Default::default(),
             lab: Default::default(),
             proxy: Default::default(),
             routes: Default::default(),
@@ -306,6 +312,7 @@ impl Studio {
                     result.page = Page::Usage;
                     result.tab = 1;
                 }
+                "feedback" => result.feedback_box.open("other"),
                 "editor" => result.edit_provider(None),
                 "search" => result.search = Some(String::new()),
                 "edit-existing" => {
@@ -394,8 +401,14 @@ impl Studio {
         }
     }
     fn go_tab(&mut self, page: Page, tab: usize) {
+        if page == Page::Usage && tab == 1 && (self.page != page || self.tab != tab) {
+            usage::recheck_accounts(self, true);
+        }
         if page == Page::Settings && tab == 2 {
-            self.settings.reveal_update();
+            self.invalidate("updates");
+        }
+        if self.page == Page::Usage && (page != self.page || tab != self.tab) {
+            usage::clear_threads(self);
         }
         if self.page != page {
             if self.page == Page::Groups {
@@ -544,6 +557,9 @@ impl Studio {
         }
         self.data_epoch += 1;
         job.generation = self.data_epoch;
+        if !thread_activity::begin(self, &job) {
+            return;
+        }
         let cache = self.cache.entry(job.key.clone()).or_default();
         cache.generation = job.generation;
         cache.failure = None;
@@ -586,6 +602,7 @@ impl Studio {
                     return Ok(diff);
                 }
                 if demo
+                    && path != "/api/desktop/feedback/preview"
                     && (method != "GET"
                         || path.starts_with("/api/phuket/")
                         || path.starts_with("/api/monitors")
@@ -610,6 +627,8 @@ impl Studio {
     }
     fn drain(&mut self) {
         for result in self.rx.try_iter().take(64).collect::<Vec<_>>() {
+            // 页面切走后普通缓存已失效，先收取不含会话内容的操作回执。
+            thread_activity::finish(self, &result);
             let Reply {
                 key,
                 path,
@@ -905,6 +924,7 @@ impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.frame_count += 1;
         self.drain();
+        thread_activity::observe(self);
         extensions::handle_restore(self);
         self.tray_events();
         if self.wake.swap(false, std::sync::atomic::Ordering::AcqRel) {
@@ -962,7 +982,11 @@ impl eframe::App for Studio {
         {
             self.apply_theme("system");
         }
-        if !self.tutorial && self.modal.is_none() && !self.exit_confirm {
+        if !self.tutorial
+            && self.modal.is_none()
+            && !self.exit_confirm
+            && !self.feedback_box.visible
+        {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
                 self.search = Some(String::new());
             }

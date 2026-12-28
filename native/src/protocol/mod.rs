@@ -11,6 +11,7 @@ use crate::{Error, Result};
 use serde_json::{Value, json};
 
 pub use request::{derive_conversation_cache_key, request, request_with_session};
+pub(crate) use response::Usage;
 pub use response::response;
 pub use sse::Translator;
 

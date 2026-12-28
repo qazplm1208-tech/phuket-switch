@@ -1450,6 +1450,600 @@ fn cache_input(tracking: &str, extra: bool) -> Value {
     json!({"model":MODEL,"input":parts,"reasoning":{"effort":"high"}})
 }
 #[tokio::test]
+async fn cache_affinity_complete_snapshots_only() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    t.main(&mock.start().await);
+    let root = t.start(false).await;
+    let pad = "大帧".repeat(50_000);
+    let replies = [
+        (completed("first"), None),
+        (json!({}), Some("first")),
+        (
+            json!({"id":"progress","status":"in_progress","output_text":pad,"usage":{"input_tokens":2048}}),
+            Some("first"),
+        ),
+        (json!({"id":"later","status":"queued"}), Some("first")),
+        (json!({"status":"cancelled","id":"cancel"}), Some("first")),
+        (json!({"id":"empty","output":[],"usage":{}}), Some("first")),
+        (json!({"id":"plain","output_text":pad}), Some("first")),
+        (
+            json!({"id":"counts","usage":{"input_tokens":2048}}),
+            Some("plain"),
+        ),
+        (
+            json!({"id":"tool","output":[{"type":"function_call","name":"demo","arguments":"{}"}]}),
+            Some("counts"),
+        ),
+        (json!({"status":"completed","id":"ok"}), Some("tool")),
+        (completed("last"), Some("ok")),
+    ];
+    let send = || {
+        t.post(&root, cache_input("same", false))
+            .header("session_id", "snapshots")
+    };
+    for (i, (reply, expected)) in replies.into_iter().enumerate() {
+        mock.push(Reply::json(200, reply.clone()));
+        let res = send().send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.text().await.unwrap(), reply.to_string());
+        let logs = t.wait_logs(i + 1).await;
+        assert_eq!(logs[0]["statusCode"], if i == 1 { 502 } else { 200 });
+        if i == 1 {
+            assert_eq!(logs[0]["outcome"], "truncated");
+            assert_eq!(logs[0]["retryBlocked"], "uncertain");
+        }
+        let seen = mock.seen.lock();
+        assert_eq!(seen.len(), i + 1);
+        assert_eq!(
+            seen[i].body["prompt_cache_options"]["comparison_response_id"].as_str(),
+            expected
+        );
+    }
+    let damaged = "data: {\"type\":\n\n".to_owned() + &event(complete_event("bad"));
+    let pending = event(json!({"id":"pending","status":"in_progress","output_text":"尚在生成"}))
+        + "data: [DONE]\n\n";
+    for raw in [damaged, pending] {
+        mock.push(Reply::sse(raw.clone()));
+        assert_eq!(send().send().await.unwrap().text().await.unwrap(), raw);
+    }
+    mock.push(Reply::success("tail"));
+    send().send().await.unwrap().bytes().await.unwrap();
+    assert_eq!(mock.seen.lock().len(), 14);
+    assert_eq!(
+        mock.seen.lock()[13].body["prompt_cache_options"]["comparison_response_id"],
+        "last"
+    );
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn cache_affinity_external_context_and_compaction() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let p = t.main(&mock.start().await);
+    let root = t.start(false).await;
+    let compact = |text: &str| {
+        let mut body = cache_input("tools", false);
+        body["input"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"compaction","id":"same","encrypted_content":text}));
+        body
+    };
+    let cases = [
+        (json!({}), false, false),
+        (json!({}), true, true),
+        (json!({"conversation":"conv_a"}), false, false),
+        (json!({"conversation":{"id":"conv_a"}}), true, false),
+        (json!({"conversation":"conv_b"}), false, false),
+        (json!({"conversation":{}}), false, false),
+        (
+            json!({"conversation":"conv_b","prompt_cache_options":{"comparison_response_id":"client","ttl":"30m"}}),
+            false,
+            false,
+        ),
+        (json!({}), false, false),
+        (json!({"prompt":{"id":"pmpt_ref"}}), false, false),
+        (json!({}), false, false),
+        (compact("甲"), false, false),
+        (compact("甲"), true, true),
+        (compact("乙"), false, false),
+        (json!({"previous_response_id":"response_12"}), true, false),
+        (json!({}), false, false),
+        (json!({}), true, true),
+        (compact(&"x".repeat(2 * 1024 * 1024 + 1)), false, false),
+        (json!({}), false, false),
+    ];
+    for (i, (extra, compare, mark)) in cases.into_iter().enumerate() {
+        let mut body = cache_input("tools", false);
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body["prompt_cache_key"] = json!("fixed");
+        mock.push(Reply::success(&format!("response_{i}")));
+        t.post(&root, body.clone())
+            .header("session_id", "group")
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let seen = mock.seen.lock();
+        assert_eq!(seen.len(), i + 1);
+        let wire = &seen[i].body;
+        let mut expected = body["prompt_cache_options"].clone();
+        if compare {
+            expected["comparison_response_id"] = json!(format!("response_{}", i - 1));
+        }
+        assert_eq!(wire["prompt_cache_options"], expected, "第 {i} 次");
+        assert_eq!(wire["conversation"], body["conversation"]);
+        assert_eq!(wire["previous_response_id"], body["previous_response_id"]);
+        assert_eq!(wire["prompt_cache_key"], "fixed");
+        if mark {
+            body["input"][1]["content"][0]["prompt_cache_breakpoint"] = json!({"mode":"explicit"});
+        }
+        assert_eq!(wire["input"], body["input"]);
+    }
+    t.cfg(json!({"logRequests":false}));
+    handle(
+        &t.core,
+        "PUT",
+        "/api/proxy/native-cache",
+        json!({"providerId":p["id"],"model":MODEL,"diagnostics":false,"breakpoints":true}),
+    )
+    .await
+    .unwrap();
+    for (i, mark) in [false, true, false, false, true].into_iter().enumerate() {
+        let mut body = cache_input("tools", false);
+        if i == 2 {
+            body["conversation"] = json!("conv_a");
+        }
+        mock.push(Reply::success("muted"));
+        t.post(&root, body)
+            .header("session_id", "muted")
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let seen = mock.seen.lock();
+        let wire = &seen.last().unwrap().body;
+        assert!(wire["prompt_cache_options"].is_null());
+        assert_eq!(
+            wire["input"][1]["content"][0]["prompt_cache_breakpoint"].is_object(),
+            mark
+        );
+    }
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn cache_affinity_ws_pending_snapshot() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    t.main(&mock.start().await);
+    let root = t.start(true).await;
+    let mut client = ws_client(&root, ROUTE).await;
+    for status in ["completed", "in_progress", "completed"] {
+        mock.push(Reply::json(
+            200,
+            json!({"id":status,"status":status,"output":[],"usage":{"input_tokens":2048}}),
+        ));
+        let events = ws_turn(
+            &mut client,
+            json!({"model":MODEL,"input":"测试","client_metadata":{"session_id":"snap"}}),
+        )
+        .await;
+        assert_eq!(events.last().unwrap()["response"]["id"], status);
+    }
+    {
+        let seen = mock.seen.lock();
+        assert_eq!(seen.len(), 3);
+        for request in &seen[1..] {
+            assert_eq!(
+                request.body["prompt_cache_options"]["comparison_response_id"],
+                "completed"
+            );
+        }
+    }
+    drop(client);
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn cache_affinity_window_boundary_http() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    t.main(&mock.start().await);
+    let root = t.start(false).await;
+    for (i, (header, meta)) in [
+        ("group:0", None),
+        ("group:0", None),
+        ("group:1", None),
+        ("group:1", Some("group:1")),
+        ("group:2", Some("group:1")),
+        ("group:2", Some("group:2")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = cache_input("tools", true);
+        body["prompt_cache_key"] = json!("client-group");
+        if let Some(value) = meta {
+            body["client_metadata"] = json!({"x-codex-window-id":value});
+        }
+        mock.push(Reply::success(&format!("window-response-{i}")));
+        let response = t
+            .post(&root, body)
+            .header("session_id", "group")
+            .header("x-codex-window-id", header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        response.bytes().await.unwrap();
+        let logs = t.wait_logs(i + 1).await;
+        let seen = mock.seen.lock();
+        assert_eq!(seen.len(), i + 1);
+        let sent = &seen[i].body;
+        let reuse = matches!(i, 1 | 3);
+        let expected = reuse.then(|| format!("window-response-{}", i - 1));
+        assert_eq!(seen[i].headers["x-codex-window-id"], header);
+        assert_eq!(sent["prompt_cache_key"], "client-group");
+        assert_eq!(sent["client_metadata"]["x-codex-window-id"].as_str(), meta);
+        assert_eq!(
+            sent["prompt_cache_options"]["comparison_response_id"].as_str(),
+            expected.as_deref()
+        );
+        assert_eq!(
+            sent["input"][1]["content"][0]["prompt_cache_breakpoint"].is_object(),
+            reuse
+        );
+        if i == 2 {
+            assert!(list(&logs[0]["nativeCache"]["signals"]).contains(&json!("compacted")));
+        }
+        assert_eq!(logs[0]["conversationTag"], logs[i]["conversationTag"]);
+        assert!(!logs.to_string().contains("group:"));
+    }
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn cache_affinity_ws_switch_without_session_header() {
+    for fallback in [false, true] {
+        let t = Sandbox::new();
+        let mock = Mock::default();
+        t.main(&mock.start().await);
+        let root = t.start(true).await;
+        let mut request = format!("{}{ROUTE}", root.replacen("http:", "ws:", 1))
+            .into_client_request()
+            .unwrap();
+        put_header(request.headers_mut(), "x-codex-turn-state", "state-a");
+        put_header(request.headers_mut(), "x-codex-routing-hint", "hint-a");
+        let mut client = tokio_tungstenite::connect_async(request).await.unwrap().0;
+        for (i, thread) in ["thread_a", "", "thread_a", "thread_b", ""]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("resp-{i}");
+            if fallback {
+                mock.push(Reply::success(&id));
+            } else {
+                mock.ws(WsReply::Events(vec![complete_event(&id)]));
+            }
+            let mut body = json!({"model":MODEL,"input":"独立请求"});
+            if thread.is_empty() {
+                body["previous_response_id"] = json!(format!("resp-{}", i - 1));
+            } else {
+                body["prompt_cache_key"] = json!(thread);
+                body["client_metadata"] = json!({"session_id":thread,"thread_id":thread});
+            }
+            let events = ws_turn(&mut client, body).await;
+            assert_eq!(events.last().unwrap()["response"]["id"], id);
+        }
+        {
+            let seen = mock.seen.lock();
+            let upgrades = mock.upgrades.lock();
+            let frames = mock.frames.lock();
+            let headers: Vec<_> = if fallback {
+                seen.iter().map(|r| &r.headers).collect()
+            } else {
+                upgrades.iter().collect()
+            };
+            let sent: Vec<_> = if fallback {
+                seen.iter().map(|r| &r.body).collect()
+            } else {
+                frames.iter().collect()
+            };
+            assert_eq!(sent.len(), 5);
+            assert_eq!(sent[3]["prompt_cache_key"], "thread_b");
+            assert!(sent[3]["prompt_cache_options"]["comparison_response_id"].is_null());
+            assert_eq!(sent[4]["previous_response_id"], "resp-3");
+            assert_eq!(headers.len(), if fallback { 5 } else { 2 });
+            assert_eq!(headers[0]["session_id"], "thread_a");
+            assert_eq!(headers[0]["x-codex-turn-state"], "state-a");
+            assert_eq!(headers[0]["x-codex-routing-hint"], "hint-a");
+            for h in &headers[if fallback { 3 } else { 1 }..] {
+                assert_eq!(h["session_id"], "thread_b");
+                assert!(!h.contains_key("x-codex-turn-state"));
+                assert!(!h.contains_key("x-codex-routing-hint"));
+            }
+        }
+        drop(client);
+        stop(&t.core).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cache_affinity_conversation_tags_follow_only_client_and_linked_threads() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    t.main(&mock.start().await);
+    let root = t.start(true).await;
+    let group = "fixture-shared-session";
+    let key = "fixture-shared-cache";
+    for thread in ["private-a", "private-b"] {
+        mock.push(Reply::success(thread));
+        let response = t
+            .post(
+                &root,
+                json!({"model":MODEL,"input":"样本","prompt_cache_key":key}),
+            )
+            .header("session-id", group)
+            .header("thread-id", thread)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        response.bytes().await.unwrap();
+    }
+    let mut client =
+        tokio_tungstenite::connect_async(format!("{}{ROUTE}", root.replacen("http:", "ws:", 1)))
+            .await
+            .unwrap()
+            .0;
+    let identity = |thread: &str| json!({"prompt_cache_key":key,"client_metadata":{"session_id":group,"thread_id":thread}});
+    for (n, mut body) in [
+        identity("private-a"),
+        json!({"previous_response_id":"r0"}),
+        identity("private-b"),
+        json!({"previous_response_id":"r2"}),
+        json!({"previous_response_id":"r0"}),
+        json!({"client_metadata":{"session_id":group,"thread_id":"private-a","x-codex-window-id":"window-after"}}),
+        json!({"previous_response_id":"unowned"}),
+        json!({"prompt_cache_key":key}),
+        json!({"previous_response_id":"r7"}),
+        json!({}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        body["model"] = json!(MODEL);
+        body["input"] = json!("样本");
+        mock.ws(WsReply::Events(vec![complete_event(&format!("r{n}"))]));
+        let result = ws_turn(&mut client, body).await;
+        assert_eq!(result[0]["type"], "response.completed");
+    }
+    let rows = t.wait_logs(12).await;
+    let tags: Vec<_> = list(&rows)
+        .iter()
+        .rev()
+        .map(|r| s(r, "conversationTag"))
+        .collect();
+    let (a, b) = (tags[0], tags[1]);
+    assert_eq!((a.len(), b.len()), (12, 12));
+    assert_ne!(a, b);
+    assert_eq!(tags, [a, b, a, a, b, b, a, a, "", "", "", ""]);
+    assert!(list(&rows).iter().all(|r| r["attempts"] == 1));
+    for marker in [
+        "fixture-shared",
+        "private-a",
+        "private-b",
+        "window-after",
+        "unowned",
+    ] {
+        assert!(!rows.to_string().contains(marker));
+    }
+    assert_eq!(mock.seen.lock().len(), 2);
+    assert_eq!(mock.frames.lock().len(), 10);
+    assert_eq!(mock.frames.lock()[4]["previous_response_id"], "r0");
+    assert_eq!(mock.frames.lock()[7]["prompt_cache_key"], key);
+    drop(client);
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn cache_affinity_ws_shared_key_and_abbreviated_prewarm() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    t.main(&mock.start().await);
+    let root = t.start(true).await;
+    let mut client = ws_client(&root, ROUTE).await;
+    for id in ["resp-a", "resp-a-next", "resp-b"] {
+        mock.ws(WsReply::Events(vec![complete_event(id)]));
+    }
+    let params = |thread: &str| {
+        json!({"model":MODEL, "prompt_cache_key":"shared-key","input":"内容",
+            "client_metadata":{"session_id":"session-test","thread_id":thread}})
+    };
+    let mut prewarm = params("a");
+    prewarm["generate"] = json!(false);
+    let warm = ws_turn(&mut client, prewarm).await;
+    let first = ws_turn(
+        &mut client,
+        json!({"model":MODEL,"input":"首轮",
+        "previous_response_id":warm[1]["response"]["id"]}),
+    )
+    .await;
+    assert_eq!(first[0]["response"]["id"], "resp-a");
+    let second = ws_turn(
+        &mut client,
+        json!({"model":MODEL,"input":"简写",
+        "previous_response_id":"resp-a","client_metadata":{"session_id":"session-test"}}),
+    )
+    .await;
+    assert_eq!(second[0]["response"]["id"], "resp-a-next");
+    assert_eq!(mock.upgrades.lock().len(), 1);
+    let next = ws_turn(&mut client, params("b")).await;
+    assert_eq!(next[0]["response"]["id"], "resp-b");
+    {
+        let upgrades = mock.upgrades.lock();
+        assert_eq!(upgrades.len(), 2);
+        assert!(!upgrades[1].contains_key("x-codex-routing-hint"));
+        assert!(!upgrades[1].contains_key("x-codex-turn-state"));
+        let frames = mock.frames.lock();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["prompt_cache_key"], "shared-key");
+        assert!(frames[0]["previous_response_id"].is_null());
+        assert_eq!(frames[1]["previous_response_id"], "resp-a");
+        assert!(frames[2]["prompt_cache_options"]["comparison_response_id"].is_null());
+    }
+    let rows = t.wait_logs(3).await;
+    assert_eq!(rows[2]["conversationTag"], rows[1]["conversationTag"]);
+    assert_ne!(rows[2]["conversationTag"], rows[0]["conversationTag"]);
+    drop(client);
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn cache_affinity_ws_body_window_and_linked_session() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    t.main(&mock.start().await);
+    let root = t.start(true).await;
+    let mut client =
+        tokio_tungstenite::connect_async(format!("{}{ROUTE}", root.replacen("http:", "ws:", 1)))
+            .await
+            .unwrap()
+            .0;
+    for id in ["first", "second", "new-window"] {
+        mock.ws(WsReply::Events(vec![complete_event(id)]));
+    }
+    let warm = ws_turn(
+        &mut client,
+        json!({"model":MODEL,"input":[],"generate":false}),
+    )
+    .await;
+    let params = |n| {
+        json!({"model":MODEL,"input":"内容","client_metadata":{
+        "session_id":"group","thread_id":"thread","x-codex-window-id":format!("group:{n}")}})
+    };
+    let mut first = params(0);
+    first["previous_response_id"] = warm[1]["response"]["id"].clone();
+    assert_eq!(
+        ws_turn(&mut client, first).await[0]["response"]["id"],
+        "first"
+    );
+    let second = ws_turn(
+        &mut client,
+        json!({"model":MODEL,"input":"简写","previous_response_id":"first",
+        "client_metadata":{"thread_id":"thread"}}),
+    )
+    .await;
+    assert_eq!(second[0]["response"]["id"], "second");
+    {
+        let upgrades = mock.upgrades.lock();
+        assert_eq!(upgrades.len(), 2);
+        assert_eq!(upgrades[1]["session_id"], "group");
+        let frames = mock.frames.lock();
+        assert!(frames[0]["previous_response_id"].is_null());
+        assert_eq!(frames[1]["previous_response_id"], "first");
+        assert_eq!(
+            frames[1]["prompt_cache_options"]["comparison_response_id"],
+            "first"
+        );
+    }
+    let conflict = ws_turn(
+        &mut client,
+        json!({"model":MODEL,"input":"另一线程","previous_response_id":"second",
+        "client_metadata":{"thread_id":"other"}}),
+    )
+    .await;
+    assert_eq!(conflict[0]["error"]["code"], "previous_response_not_found");
+    assert_eq!(
+        ws_turn(&mut client, params(1)).await[0]["response"]["id"],
+        "new-window"
+    );
+    {
+        let upgrades = mock.upgrades.lock();
+        assert_eq!(upgrades.len(), 3);
+        for h in &upgrades[1..] {
+            assert!(!h.contains_key("x-codex-turn-state"));
+            assert!(!h.contains_key("x-codex-window-id"));
+        }
+        let frames = mock.frames.lock();
+        assert_eq!(frames.len(), 3);
+        assert!(frames[2]["prompt_cache_options"]["comparison_response_id"].is_null());
+    }
+    drop(client);
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
+async fn cache_affinity_ws_key_only_and_long_threads() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    t.main(&mock.start().await);
+    let root = t.start(true).await;
+    let mut client =
+        tokio_tungstenite::connect_async(format!("{}{ROUTE}", root.replacen("http:", "ws:", 1)))
+            .await
+            .unwrap()
+            .0;
+    let long = |suffix| {
+        json!({"client_metadata":{"session_id":"group",
+        "thread_id":format!("{}{suffix}", "x".repeat(8192))}})
+    };
+    for (i, mut body) in [
+        json!({"prompt_cache_key":"key-a"}),
+        json!({"previous_response_id":"r0","prompt_cache_key":"key-b"}),
+        json!({"prompt_cache_key":"key-b"}),
+        long("a"),
+        long("b"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        body["model"] = json!(MODEL);
+        body["input"] = json!("轮次");
+        mock.ws(WsReply::Events(vec![complete_event(&format!("r{i}"))]));
+        assert_eq!(
+            ws_turn(&mut client, body).await[0]["type"],
+            "response.completed"
+        );
+    }
+    {
+        let upgrades = mock.upgrades.lock();
+        let ids: Vec<_> = upgrades
+            .iter()
+            .map(|h| header_text(h, "session_id"))
+            .collect();
+        assert_eq!(ids, ["key-a", "key-b", "group", "group"]);
+        let frames = mock.frames.lock();
+        assert_eq!(frames.len(), 5);
+        assert_eq!(frames[1]["prompt_cache_key"], "key-b");
+        assert_eq!(frames[1]["previous_response_id"], "r0");
+        assert!(
+            frames
+                .iter()
+                .all(|f| f["prompt_cache_options"]["comparison_response_id"].is_null())
+        );
+    }
+    let rows = t.wait_logs(5).await;
+    assert_ne!(rows[0]["conversationTag"], rows[1]["conversationTag"]);
+    assert!(
+        list(&rows)[2..]
+            .iter()
+            .all(|r| r["conversationTag"].is_null())
+    );
+    drop(client);
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
 async fn cache_affinity_breakpoints_comparison_pause_and_private_trace() {
     let t = Sandbox::new();
     let mock = Mock::default();
@@ -1630,6 +2224,79 @@ async fn cache_manual_probe_three_isolated_calls_no_keys_or_inference_logs() {
     assert_eq!(mock.seen.lock().len(), 4);
 }
 #[test]
+fn cache_affinity_key_matrix() {
+    // 仅在内存中构造待发副本，不建立外部连接。
+    let t = Sandbox::new();
+    let p = t.provider(
+        "codex",
+        OPENAI,
+        "https://ai.pukitcore.com/v1",
+        TOKEN,
+        json!({"phuketGroupId":155}),
+        true,
+    );
+    let key = |sid: &str, tid: &str, meta: Value, patch: Value, group: u64| {
+        let mut headers = HeaderMap::new();
+        put_header(&mut headers, "session_id", sid);
+        put_header(&mut headers, "thread-id", tid);
+        let mut body = json!({"model":MODEL,"input":"合成请求","client_metadata":meta});
+        body.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        let session = cache::session(&headers, &body);
+        let mut monitor = cache::Monitor::new(&t.core, session, true, "codex");
+        let mut provider = p.clone();
+        provider["phuketGroupId"] = json!(group);
+        let mut log = json!({"appType":"codex"});
+        let original = body.clone();
+        let undo = monitor.prepare(&t.core, &provider, &mut body, &mut log, false, true);
+        let result = body["prompt_cache_key"].clone();
+        undo.restore(&mut body);
+        assert_eq!(body, original);
+        result
+    };
+    let auto = |s, t, meta| key(s, t, meta, json!({}), 155);
+    let pair = auto("s", "t", json!({}));
+    assert!(pair.as_str().unwrap().starts_with("ps_"));
+    assert_eq!(auto("s", "", json!({"thread_id":"t"})), pair);
+    assert_eq!(auto("", "t", json!({"session_id":"s"})), pair);
+    assert_eq!(
+        auto("s", "t", json!({"session_id":"s","thread_id":"t"})),
+        pair
+    );
+    assert_eq!(auto("s", "s", json!({})), auto("s", "", json!({})));
+    assert_eq!(
+        auto("s", "", json!({})),
+        auto("", "", json!({"thread_id":"s"}))
+    );
+    // 两个独立身份只剩一个时，没有证据表明是同一线程。
+    for (sid, tid) in [("s", ""), ("", "t"), ("s", "other"), ("other", "t")] {
+        assert_ne!(auto(sid, tid, json!({})), pair);
+    }
+    assert_ne!(auto("s", "t", json!({"thread_id":"s"})), pair);
+    assert!(auto("", "", json!({})).is_null());
+    for value in [json!("client"), json!(""), Value::Null] {
+        assert_eq!(
+            key("s", "t", json!({}), json!({"prompt_cache_key":value}), 155),
+            value
+        );
+    }
+    assert!(
+        key(
+            "s",
+            "t",
+            json!({}),
+            json!({"service_tier":"ultrafast"}),
+            155
+        )
+        .is_null()
+    );
+    for group in [49, 142, 153, 154] {
+        assert!(key("s", "t", json!({}), json!({}), group).is_null());
+    }
+}
+
+#[test]
 fn native_profile_compatibility_and_only_astra_session_scope() {
     let t = Sandbox::new();
     // 此测试只构造请求，不建立外部连接。
@@ -1666,7 +2333,7 @@ fn native_profile_compatibility_and_only_astra_session_scope() {
     assert!(a.body.get("prompt_cache_key").is_none());
     trace.observe(&completed("resp-private"));
     trace.finish(200);
-    let mut next = cache::Monitor::new(&t.core, session, true);
+    let mut next = cache::Monitor::new(&t.core, session, true, "codex");
     let mut log = json!({"appType":"codex"});
     let patch = next.prepare(&t.core, &p, &mut a.body, &mut log, false, true);
     assert_eq!(a.body["prompt_cache_key"], key);

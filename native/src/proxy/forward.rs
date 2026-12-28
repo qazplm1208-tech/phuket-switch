@@ -1,5 +1,5 @@
 //! HTTP 的普通成功路径逐块传递 Bytes，由下游背压驱动读取；仅协议转换或工具回调需要解包。
-use super::metrics::{Frame, Sse, Trace};
+use super::metrics::{Frame, JsonProbe, Sse, Trace};
 use super::routing::{Attempt, Plan};
 use super::transport::{Deadline, MAX_DIAGNOSTIC, Open, Post, Wire};
 use super::*;
@@ -385,7 +385,7 @@ struct Pipe {
     translator: Option<Translator>,
     check_terminal: bool,
     read_only: bool,
-    json: Vec<u8>,
+    json: JsonProbe,
     size: usize,
     done: bool,
 }
@@ -395,11 +395,12 @@ impl Pipe {
         self.trace.metrics.first_byte.get_or_insert(elapsed);
         self.size = self.size.saturating_add(chunk.len());
         if self.wire.sse {
-            self.trace.metrics.frames(self.decoder.push(chunk), elapsed);
-        } else if self.size <= MAX_DIAGNOSTIC {
-            self.json.extend_from_slice(chunk);
+            // 单个网络块也可能含大量小事件，限制一次暂存的帧数，不改变下游分块。
+            for piece in chunk.chunks(16 * 1024) {
+                self.trace.metrics.frames(self.decoder.push(piece), elapsed);
+            }
         } else {
-            self.json.clear();
+            self.json.push(chunk);
         }
     }
     fn finish(&mut self) -> Result<Option<Bytes>> {
@@ -430,8 +431,29 @@ impl Pipe {
             self.trace.block();
             self.trace.finish(502);
             return Ok(None);
-        } else if let Ok(value) = serde_json::from_slice::<Value>(&self.json) {
-            self.trace.observe(&value);
+        } else {
+            let snapshot = self.check_terminal && self.wire.status == 200;
+            match self.json.finish() {
+                // 大帧投影为空不代表原文为空。此时字节已原样交付，仅修正日志，绝不补发。
+                Some(Frame::Data(v)) if snapshot && v.as_object().is_some_and(|o| o.is_empty()) => {
+                    self.trace.truncated();
+                    return Ok(None);
+                }
+                Some(Frame::Data(v) | Frame::Large(v)) => {
+                    if snapshot {
+                        self.trace.metrics.note_snapshot(&v);
+                    }
+                    self.trace.observe(&v);
+                }
+                _ if self.check_terminal
+                    && self.wire.ok()
+                    && self.wire.content_type.contains("json") =>
+                {
+                    self.trace.truncated();
+                    return Ok(None);
+                }
+                _ => {}
+            }
         }
         self.trace.finish(self.wire.status);
         Ok(last)
@@ -495,7 +517,7 @@ fn pipe(
         translator,
         check_terminal,
         read_only,
-        json: Vec::new(),
+        json: JsonProbe::new(MAX_DIAGNOSTIC),
         size: 0,
         done: false,
     };

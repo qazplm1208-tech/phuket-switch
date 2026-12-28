@@ -2,6 +2,7 @@
 mod executable;
 mod profile;
 mod rpc;
+mod threads;
 mod vault;
 
 #[cfg(test)]
@@ -118,6 +119,7 @@ struct Inner {
     host: Arc<dyn Host>,
     job: Mutex<Option<Job>>,
     binary: Mutex<Option<PathBuf>>,
+    conversations: Mutex<threads::Selection>,
     // 仅保留展示所需的上次额度和分类错误，不在缓存中持有登录数据。
     results: Mutex<HashMap<String, Value>>,
 }
@@ -145,6 +147,7 @@ impl Accounts {
             host,
             job: Mutex::default(),
             binary: Mutex::default(),
+            conversations: Mutex::default(),
             results: Mutex::default(),
         }))
     }
@@ -463,6 +466,9 @@ pub async fn handle(core: &Core, method: &str, path: &str, params: Value) -> Res
     let action = path
         .strip_prefix("/api/desktop/accounts/")
         .ok_or_else(invalid_action)?;
+    if method == "POST" && matches!(action, "threads" | "continue" | "transcript") {
+        return threads::handle(core, action, params).await;
+    }
     let allowed: &[&str] = match (method, action) {
         ("GET" | "POST", "list") | ("POST", "add" | "cancel") => &[],
         ("POST", "refresh" | "remove") => &["id"],

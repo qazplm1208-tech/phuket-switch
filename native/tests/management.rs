@@ -121,6 +121,9 @@ async fn http_boundary_rejects_cross_site_and_desktop_only_actions() {
     }
     for path in [
         "/api/desktop/accounts/add",
+        "/api/desktop/accounts/threads",
+        "/api/desktop/accounts/continue",
+        "/api/desktop/accounts/transcript",
         "/api/desktop/routes/apply",
         "/api/desktop/backups/restore",
         "/api/desktop/backups/rescue",

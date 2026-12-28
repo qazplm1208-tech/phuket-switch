@@ -80,7 +80,7 @@ const SHORTCUTS: &[(&str, &str, Destination)] = &[
     ),
     (
         "Codex 官方账号与额度",
-        "订阅 换号 官方 余量",
+        "订阅 换号 官方 余量 对话 历史 接续 同步",
         Destination::tab(Page::Usage, 1),
     ),
     (
@@ -498,7 +498,7 @@ impl Studio {
                 let available = matches!(s(&updates, "status"), "downloaded" | "available");
                 ScrollArea::vertical()
                     .id_salt("侧栏滚动")
-                    .max_height((ui.available_height() - 90.).max(38.))
+                    .max_height((ui.available_height() - 130.).max(38.))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         for (page, label, _, icon) in PAGES {
@@ -515,6 +515,8 @@ impl Studio {
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     let label = if updates["status"] == "downloaded" {
                         "更新已就绪".into()
+                    } else if updates["status"] == "available" {
+                        "发现新版本".into()
                     } else {
                         format!("v{VERSION}")
                     };
@@ -563,6 +565,15 @@ impl Studio {
                     if nav(ui, Icon::Book, "使用教程", false, "") {
                         self.tutorial = true;
                         self.guide = 0;
+                    }
+                    if nav(
+                        ui,
+                        Icon::Feedback,
+                        "反馈与建议",
+                        self.feedback_box.visible,
+                        "",
+                    ) {
+                        self.feedback_box.open("other");
                     }
                 });
             });
@@ -983,6 +994,9 @@ impl Studio {
         if self.tutorial {
             self.tutorial_window(ctx);
         }
+        if self.feedback_box.visible {
+            feedback::show(self, ctx);
+        }
         if let Some(confirm) = self.modal.take() {
             let mut keep = true;
             let modal = egui::Modal::new(Id::new("确认操作")).show(ctx, |ui| {
@@ -1075,6 +1089,17 @@ impl Studio {
                                         close = true
                                     }
                                 });
+                                if failed
+                                    && !self.feedback_box.visible
+                                    && self.modal.is_none()
+                                    && ui
+                                        .link("反馈这个问题")
+                                        .on_hover_text("只打开空表单，不携带错误原文。")
+                                        .clicked()
+                                {
+                                    self.feedback_box.open("bug");
+                                    close = true;
+                                }
                             });
                     });
                 if close {
@@ -1107,7 +1132,7 @@ impl Studio {
             ),
             (
                 "用量与额度",
-                "PhuketAI 账单、Codex 官方订阅和本地请求分别展示。本地缓存按输入词元加权，只有账单唯一匹配时才计算实付。旧版加密的备用登录不会自动解密，请在原生版重新添加。",
+                "PhuketAI 账单、Codex 官方订阅和本地请求分别展示。本地缓存按输入词元加权，只有账单唯一匹配时才计算实付。切换官方与 API 后，在「Codex 官方 → 接续旧对话」中选择要带到当前线路的会话。保留原对话，创建后分别更新。旧版备用登录需要重新添加。",
                 Page::Usage,
                 1,
             ),

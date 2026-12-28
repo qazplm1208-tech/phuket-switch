@@ -56,6 +56,10 @@ pub(super) fn prepare_cache(
     if !a.native {
         return cache::Patch::default();
     }
+    if trace.monitor.window.is_none() && a.headers.contains_key("x-codex-window-id") {
+        let header = header_text(&a.headers, "x-codex-window-id");
+        trace.monitor.window = cache::window_hash(header, &a.body["client_metadata"]);
+    }
     trace.monitor.prepare(
         &trace.core,
         plan.provider(index),

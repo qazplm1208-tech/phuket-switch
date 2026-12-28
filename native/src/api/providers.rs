@@ -348,14 +348,25 @@ fn update_settings(core: &Core, params: &Value) -> Result<Value> {
     {
         return Err(Error::bad("无效的显示或更新偏好。"));
     }
-    if params.get("defaultGptFastConfig").is_none() {
+    if params.get("defaultGptFastConfig").is_some() {
+        let fast = normalize_fast(core, &next["defaultGptFastConfig"])?;
+        next["defaultGptFastConfig"] = fast.clone();
+        core.db
+            .set_many(&[("settings", &next), ("fastMode", &fast)])?;
+    } else {
         core.db.set("settings", &next)?;
-        return Ok(next);
     }
-    let fast = normalize_fast(core, &next["defaultGptFastConfig"])?;
-    next["defaultGptFastConfig"] = fast.clone();
-    core.db
-        .set_many(&[("settings", &next), ("fastMode", &fast)])?;
+    // 只在落库成功后唤醒更新任务，不依赖设置页是否仍在渲染。
+    if [
+        "autoCheckUpdates",
+        "autoSilentUpdate",
+        "autoInstallSignedUpdates",
+    ]
+    .iter()
+    .any(|name| params.get(*name).is_some())
+    {
+        core.updates.preferences_changed();
+    }
     Ok(next)
 }
 fn dedicated_match(v: &Value, astra: bool) -> bool {

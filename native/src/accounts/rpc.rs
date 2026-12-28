@@ -1,4 +1,4 @@
-//! 与官方 Codex app-server 的短生命周期 stdio 会话。只允许登录、取消和读取额度。
+//! 与官方 Codex app-server 的短生命周期 stdio 会话。登录、额度和本地对话操作共用启动与消息边界。
 use crate::{Error, Result, VERSION};
 use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, time::Duration};
@@ -23,7 +23,7 @@ fn interrupted() -> Error {
     Error::upstream("Codex 通信中断，请检查客户端状态后重试。")
 }
 
-fn launch_error(kind: std::io::ErrorKind) -> Error {
+pub(super) fn launch_error(kind: std::io::ErrorKind) -> Error {
     use std::io::ErrorKind;
     let message = match kind {
         ErrorKind::PermissionDenied => "系统拒绝启动 Codex，请检查应用的运行权限。",
@@ -130,14 +130,14 @@ fn open_browser(url: &Url) -> Result<()> {
     }
 }
 
-async fn send(writer: &mut (impl AsyncWrite + Unpin), message: Value) -> Result<()> {
+pub(super) async fn send(writer: &mut (impl AsyncWrite + Unpin), message: Value) -> Result<()> {
     let mut line = serde_json::to_vec(&message)?;
     line.push(b'\n');
     writer.write_all(&line).await.map_err(|_| interrupted())?;
     writer.flush().await.map_err(|_| interrupted())
 }
 
-async fn receive(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
+pub(super) async fn receive(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
     const MAX_LINE: usize = 2 * 1024 * 1024;
     let mut line = Vec::new();
     loop {
@@ -148,7 +148,7 @@ async fn receive(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
         let end = available.iter().position(|b| *b == b'\n');
         let n = end.unwrap_or(available.len());
         if line.len() + n > MAX_LINE {
-            return Err(Error::upstream("Codex 账号接口返回的数据过大。"));
+            return Err(Error::upstream("Codex 返回的数据过大，请缩小范围重试。"));
         }
         line.extend_from_slice(&available[..n]);
         reader.consume(n + usize::from(end.is_some()));
@@ -256,21 +256,18 @@ pub(super) async fn exchange(
     result
 }
 
-fn command(binary: &Path, home: &Path) -> Command {
+pub(super) fn command(binary: &Path, home: &Path, official: bool) -> Command {
     let mut cmd = Command::new(binary);
-    cmd.args([
-        "app-server",
-        "-c",
-        "model_provider=\"openai\"",
-        "-c",
-        "analytics.enabled=false",
-    ])
-    .env_clear()
-    .current_dir(home)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .kill_on_drop(true);
+    cmd.args(["app-server", "-c", "analytics.enabled=false"]);
+    if official {
+        cmd.args(["-c", "model_provider=\"openai\""]);
+    }
+    cmd.env_clear()
+        .current_dir(home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     // 采用白名单而不是复制父进程环境，排除 OpenAI API 密钥以及服务地址覆盖。
     for name in [
         "PATH",
@@ -322,7 +319,7 @@ pub(super) async fn run(
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
-    let mut child = command(binary, home)
+    let mut child = command(binary, home, true)
         .spawn()
         .map_err(|e| launch_error(e.kind()))?;
     let output = child.stdout.take().ok_or_else(interrupted)?;

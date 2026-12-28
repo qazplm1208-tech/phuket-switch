@@ -31,7 +31,11 @@ impl Money {
         (units.abs() < 1e30).then_some(Self(units as i128))
     }
     fn cost(v: &Value) -> Option<Self> {
-        Self::parse(v).filter(|m| m.0 >= 0)
+        let value = v.as_f64()?;
+        if value < 0. || (value * 100_000_000.).round() > MAX_COUNTER {
+            return None;
+        }
+        Self::parse(v)
     }
     fn plus(self, other: Self) -> Self {
         Self(self.0.saturating_add(other.0))
@@ -185,27 +189,93 @@ pub(super) fn model(row: &Value) -> &str {
         .unwrap_or("—")
 }
 
+// 1.x 与原生版使用相同的非负安全整数范围，异常读数不能被截成零。
+const MAX_COUNTER: f64 = 9_007_199_254_740_991.;
+pub(super) const UNASSIGNED: &str = "__unassigned__";
+pub(super) fn counter(value: &Value) -> Option<u64> {
+    let n = value.as_f64()?;
+    (n.fract() == 0. && (0.0..=MAX_COUNTER).contains(&n)).then_some(n as u64)
+}
+
 pub(super) fn total_tokens(row: &Value) -> Option<u64> {
-    row["totalTokens"].as_u64().or_else(|| {
-        row["inputTokens"]
-            .as_u64()?
-            .checked_add(row["outputTokens"].as_u64()?)
-    })
+    let input = counter(&row["inputTokens"]);
+    let output = counter(&row["outputTokens"]);
+    let sum = input.unwrap_or_default() + output.unwrap_or_default();
+    counter(&row["totalTokens"])
+        .filter(|&v| v >= sum)
+        .or_else(|| {
+            (input.is_some() && output.is_some() && sum <= MAX_COUNTER as u64).then_some(sum)
+        })
 }
 
-fn counted(row: &Value) -> bool {
+pub(super) fn model_request(row: &Value) -> bool {
     row["inference"] != false
-        && row["attempts"] != 0
-        && row["statusCode"] != 499
-        && !matches!(text(row, "outcome"), "cancelled" | "not_sent")
+        && row["fileAction"].is_null()
+        && !text(row, "model").starts_with("files:")
+}
+pub(super) fn conversation(row: &Value) -> &str {
+    // 匿名请求即便从旧共享缓存键得到过标记，也不能据此认定属于同一会话。
+    if row["nativeCache"]["continuity"] == "anonymous"
+        || row["nativeCache"]["diagnostic"] == "anonymous"
+    {
+        ""
+    } else {
+        text(row, "conversationTag").trim()
+    }
 }
 
-fn success(row: &Value) -> bool {
-    row["statusCode"]
-        .as_u64()
-        .is_some_and(|code| (200..300).contains(&code))
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Unsent,
+    Cancelled,
+    Completed,
+    Incomplete,
+    Interrupted,
+    Failed,
+}
+pub(super) fn outcome(row: &Value) -> Outcome {
+    if row["outcome"] == "not_sent" || counter(&row["attempts"]) == Some(0) {
+        Outcome::Unsent
+    } else if row["outcome"] == "cancelled" || counter(&row["statusCode"]) == Some(499) {
+        Outcome::Cancelled
+    } else if row["streamInterrupted"] == true || row["outcome"] == "truncated" {
+        Outcome::Interrupted
+    } else if row["outcome"] == "incomplete" {
+        Outcome::Incomplete
+    } else if counter(&row["statusCode"]).is_some_and(|code| (200..300).contains(&code))
         && (row["error"].is_null() || row["error"] == "")
+        && (row["attempts"].is_null() || counter(&row["attempts"]).is_some())
         && (row["outcome"].is_null() || row["outcome"] == "completed")
+    {
+        Outcome::Completed
+    } else {
+        Outcome::Failed
+    }
+}
+
+pub(super) fn cache_pair(row: &Value) -> Option<(u64, u64)> {
+    if !model_request(row) || outcome(row) != Outcome::Completed {
+        return None;
+    }
+    let input = counter(&row["inputTokens"])?;
+    let read = counter(&row["cachedTokens"])?;
+    (input > 0 && read <= input).then_some((read, input))
+}
+fn rounded_rate(read: u128, input: u128) -> Option<f64> {
+    (input > 0 && read <= input).then(|| ((read * 10_000 + input / 2) / input) as f64 / 100.)
+}
+fn rate_label(rate: Option<f64>, read: u128) -> String {
+    match rate {
+        None => "—".into(),
+        Some(0.) if read > 0 => "<0.01%".into(),
+        Some(rate) => format!("{rate}%"),
+    }
+}
+pub(super) fn cache_label(row: &Value) -> String {
+    cache_pair(row).map_or_else(
+        || "—".into(),
+        |(read, input)| rate_label(rounded_rate(read.into(), input.into()), read.into()),
+    )
 }
 
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -217,8 +287,13 @@ pub(super) struct Filters {
 }
 impl Filters {
     fn includes(&self, row: &Value) -> bool {
-        row["inference"] != false
-            && (self.conversation.is_empty() || self.conversation == text(row, "conversationTag"))
+        model_request(row)
+            && (self.conversation.is_empty()
+                || if self.conversation == UNASSIGNED {
+                    conversation(row).is_empty()
+                } else {
+                    self.conversation == conversation(row)
+                })
             && (self.provider.is_empty() || self.provider == text(row, "providerId"))
             && (self.model.is_empty() || self.model == model(row))
             && (self.wire.is_empty() || self.wire == text(row, "upstreamTransport"))
@@ -240,12 +315,16 @@ impl Options {
         };
         let (mut tags, mut providers, mut models) =
             (HashSet::new(), HashSet::new(), HashSet::new());
-        for row in rows.iter().filter(|r| r["inference"] != false) {
-            let tag = text(row, "conversationTag");
-            if !tag.is_empty() && tags.insert(tag) {
+        for row in rows.iter().filter(|r| model_request(r)) {
+            let tag = conversation(row);
+            if tag.is_empty() && tags.insert(tag) {
+                options
+                    .tags
+                    .push((UNASSIGNED.into(), "未归属（含匿名）".into()));
+            } else if !tag.is_empty() && tags.insert(tag) {
                 let time = text(row, "createdAt");
                 let when = time.get(5..16).unwrap_or(time).replace('T', " ");
-                let label = tag.chars().take(8).collect::<String>();
+                let label = tag.chars().take(12).collect::<String>();
                 options.tags.push((
                     tag.into(),
                     if when.is_empty() {
@@ -285,8 +364,8 @@ pub(super) struct Counters {
     pub output: Option<u64>,
     pub total: Option<u64>,
     pub cache_reports: usize,
-    paired_input: u128,
-    paired_read: u128,
+    pub paired_input: u128,
+    pub paired_read: u128,
     latency: u128,
     latency_samples: usize,
 }
@@ -298,31 +377,31 @@ fn add(slot: &mut Option<u64>, value: Option<u64>) {
 }
 
 impl Counters {
-    fn observe(&mut self, row: &Value, ok: bool) {
+    fn observe(&mut self, row: &Value, ok: bool, pair: Option<(u64, u64)>) {
         self.requests += 1;
         self.successful += usize::from(ok);
-        let input = row["inputTokens"].as_u64();
-        let read = row["cachedTokens"].as_u64();
-        add(&mut self.input, input);
-        add(&mut self.read, read);
-        add(&mut self.output, row["outputTokens"].as_u64());
-        add(&mut self.total, total_tokens(row));
-        if let Some(ms) = row["latencyMs"].as_u64() {
+        if let Some(ms) = counter(&row["latencyMs"]) {
             self.latency += u128::from(ms);
             self.latency_samples += 1;
         }
-        if ok
-            && let (Some(i), Some(c)) = (input, read)
-            && i > 0
-            && c <= i
-        {
+        if !ok {
+            return;
+        }
+        add(&mut self.input, counter(&row["inputTokens"]));
+        add(&mut self.output, counter(&row["outputTokens"]));
+        add(&mut self.total, total_tokens(row));
+        if let Some((c, i)) = pair {
+            add(&mut self.read, Some(c));
             self.paired_input += u128::from(i);
             self.paired_read += u128::from(c);
             self.cache_reports += 1;
         }
     }
     pub fn cache_rate(&self) -> Option<f64> {
-        (self.paired_input > 0).then(|| 100. * self.paired_read as f64 / self.paired_input as f64)
+        rounded_rate(self.paired_read, self.paired_input)
+    }
+    pub fn cache_label(&self) -> String {
+        rate_label(self.cache_rate(), self.paired_read)
     }
     pub fn average(&self) -> Option<f64> {
         (self.latency_samples > 0).then(|| self.latency as f64 / self.latency_samples as f64)
@@ -338,6 +417,8 @@ pub(super) struct ModelGroup {
 #[derive(Default)]
 pub(super) struct Report {
     pub indices: Vec<usize>,
+    pub cancelled: usize,
+    pub unsent: usize,
     pub stats: Counters,
     pub groups: Vec<ModelGroup>,
     pub clients: Vec<(String, usize)>,
@@ -366,10 +447,19 @@ impl Report {
             .filter(|(_, v)| filter.includes(v))
         {
             report.indices.push(index);
-            if !counted(row) {
-                continue;
-            }
-            let ok = success(row);
+            let ok = match outcome(row) {
+                Outcome::Cancelled => {
+                    report.cancelled += 1;
+                    continue;
+                }
+                Outcome::Unsent => {
+                    report.unsent += 1;
+                    continue;
+                }
+                Outcome::Completed => true,
+                _ => false,
+            };
+            let pair = cache_pair(row);
             let client = text(row, "appType");
             let name = model(row);
             let group = *groups.entry((name, client)).or_insert_with(|| {
@@ -380,8 +470,8 @@ impl Report {
                 });
                 report.groups.len() - 1
             });
-            report.groups[group].stats.observe(row, ok);
-            report.stats.observe(row, ok);
+            report.groups[group].stats.observe(row, ok, pair);
+            report.stats.observe(row, ok, pair);
             let slot = *clients.entry(client).or_insert_with(|| {
                 report.clients.push((client.to_owned(), 0));
                 report.clients.len() - 1
@@ -390,25 +480,22 @@ impl Report {
             if !ok {
                 continue;
             }
-            if let Some(ms) = row["latencyMs"].as_u64() {
+            if let Some(ms) = counter(&row["latencyMs"]) {
                 latency.push(ms);
             }
-            if let Some(ms) = row["firstTokenMs"].as_u64() {
+            if let Some(ms) = counter(&row["firstTokenMs"]) {
                 firsts.push(ms);
             }
-            if report.trend.len() < 20
-                && numeric(&row["cacheHitRatePct"]).is_some_and(|n| (0.0..=100.).contains(&n))
-            {
+            if report.trend.len() < 20 && pair.is_some() {
                 report.trend.push(index);
             }
         }
         report.cold = !filter.conversation.is_empty()
+            && filter.conversation != UNASSIGNED
             && report.trend.len() >= 3
             && report.trend.iter().take(3).all(|&i| {
-                history[i]["inputTokens"]
-                    .as_u64()
-                    .is_some_and(|n| n >= 50_000)
-                    && numeric(&history[i]["cacheHitRatePct"]).is_some_and(|pct| pct < 10.)
+                cache_pair(&history[i])
+                    .is_some_and(|(read, input)| input >= 50_000 && read * 10 < input)
             });
         report.trend.reverse();
         report.median_latency = median(&mut latency);
@@ -462,25 +549,32 @@ impl Ledger {
         {
             index.0.insert(id.into(), Entry::Pending);
         }
+        let mut seen = HashSet::new();
         for record in rows(&bills["items"]) {
             let id = text(record, "logId");
             let Some(slot) = index.0.get_mut(id) else {
                 continue;
             };
+            if !seen.insert(id) {
+                *slot = Entry::Ambiguous;
+                continue;
+            }
             let Some(actual) = Money::cost(&record["actualCost"]) else {
                 continue;
             };
-            // 只承认一个唯一对应的金额；重复项和服务端明示的歧义均不计费。
-            *slot = if matches!(slot, Entry::Pending) {
-                Entry::Matched(Charge {
-                    actual,
-                    read: Money::cost(&record["cacheReadCost"]),
-                    write: Money::cost(&record["cacheWriteCost"]),
-                    tier: tier(text(record, "billedTier")),
-                })
-            } else {
-                Entry::Ambiguous
+            let (read, write) = match (
+                Money::cost(&record["cacheReadCost"]),
+                Money::cost(&record["cacheWriteCost"]),
+            ) {
+                (Some(r), Some(w)) if r.plus(w) <= actual => (Some(r), Some(w)),
+                _ => (None, None),
             };
+            *slot = Entry::Matched(Charge {
+                actual,
+                read,
+                write,
+                tier: tier(text(record, "billedTier")),
+            });
         }
         for id in rows(&bills["ambiguous"]).iter().filter_map(Value::as_str) {
             if let Some(slot) = index.0.get_mut(id) {
@@ -490,6 +584,9 @@ impl Ledger {
         index
     }
     pub fn entry(&self, row: &Value) -> Option<Entry> {
+        if !model_request(row) || outcome(row) == Outcome::Unsent {
+            return None;
+        }
         self.0.get(text(row, "id")).copied()
     }
 }
@@ -499,19 +596,25 @@ pub(super) struct Charges {
     pub count: usize,
     pub matched: usize,
     pub ambiguous: usize,
+    pub other: usize,
+    pub other_cost: Money,
     pub actual: Option<Money>,
     pub read: Option<Money>,
     pub write: Option<Money>,
     pub tiers: Vec<&'static str>,
 }
 impl Charges {
-    fn observe(&mut self, entry: Entry) {
+    fn observe(&mut self, entry: Entry, completed: bool) {
         self.count += 1;
         match entry {
             Entry::Ambiguous => self.ambiguous += 1,
             Entry::Pending => {}
             Entry::Matched(charge) => {
                 self.actual = Some(self.actual.unwrap_or_default().plus(charge.actual));
+                if !completed {
+                    self.other += 1;
+                    self.other_cost = self.other_cost.plus(charge.actual);
+                }
                 // 只有所有已匹配费用均具备读、写两个分项，才显示分项合计。分项已在实扣内。
                 if (self.matched == 0 || self.read.is_some())
                     && let (Some(read), Some(write)) = (charge.read, charge.write)
@@ -557,12 +660,16 @@ impl Reconciliation {
     fn build(rows: &[Value], indices: &[usize], ledger: &Ledger) -> Self {
         let mut result = Self::default();
         let mut positions = HashMap::new();
+        let mut seen = HashSet::new();
         for &i in indices {
             let row = &rows[i];
             let Some(entry) = ledger.entry(row) else {
                 continue;
             };
-            let tag = text(row, "conversationTag");
+            if !seen.insert(text(row, "id")) {
+                continue;
+            }
+            let tag = conversation(row);
             let pos = *positions.entry(tag).or_insert_with(|| {
                 result.conversations.push(Conversation {
                     tag: tag.into(),
@@ -571,8 +678,9 @@ impl Reconciliation {
                 });
                 result.conversations.len() - 1
             });
-            result.summary.observe(entry);
-            result.conversations[pos].charges.observe(entry);
+            let completed = outcome(row) == Outcome::Completed;
+            result.summary.observe(entry, completed);
+            result.conversations[pos].charges.observe(entry, completed);
         }
         result
     }
@@ -656,3 +764,7 @@ pub(super) fn page_range(page: &mut usize, total: usize, size: usize) -> std::op
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "proxy_usage_tests.rs"]
+mod proxy_usage_tests;

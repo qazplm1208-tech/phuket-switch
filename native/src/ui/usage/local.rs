@@ -1,5 +1,5 @@
 use super::*;
-use data::{Entry, Filters, LocalCache, Report};
+use data::{Entry, Filters, LocalCache, Outcome, Report};
 
 const SESSIONS_PER_PAGE: usize = 6;
 const ROWS_PER_PAGE: usize = 20;
@@ -90,6 +90,7 @@ impl View {
         }
         if changed {
             self.first_page();
+            ui.ctx().request_repaint();
         }
     }
 
@@ -107,51 +108,51 @@ impl View {
         let result = &self.cache.charges;
         let summary = &result.summary;
         let mut selected = None;
-        ui.horizontal_wrapped(|ui| {
-            chip(
-                ui,
-                &format!("已匹配 {} / {} 笔", summary.matched, summary.count),
-                p.accent,
+        let details = if summary.read.is_some() {
+            "已含在实扣内"
+        } else {
+            "分项不全或未上报"
+        };
+        four_metrics(
+            ui,
+            [
+                (
+                    "已核实扣费（点）",
+                    amount(summary.actual),
+                    format!("唯一匹配 {} 笔", summary.matched),
+                ),
+                ("缓存读取费", amount(summary.read), details.into()),
+                ("缓存写入费", amount(summary.write), details.into()),
+                (
+                    "待核对",
+                    summary.pending().to_string(),
+                    if summary.ambiguous > 0 {
+                        format!("其中 {} 笔有歧义", summary.ambiguous)
+                    } else {
+                        "未计入实扣".into()
+                    },
+                ),
+            ],
+        );
+        if bills["partial"] == true {
+            ui.colored_label(
+                p.warn,
+                "网站仅返回部分账单。已核实金额不是全部消费，未查到的费用不按零计。",
             );
+        }
+        if summary.other > 0 {
             hint(
                 ui,
-                &format!("核对时间 {}", time_label(s(bills, "checkedAt"))),
+                &format!(
+                    "已核实金额中有 {} 笔来自失败、未完成或取消的请求，共 {} 点。这些请求不参与缓存命中率。",
+                    summary.other, summary.other_cost
+                ),
             );
-        });
-        ui.columns(4, |columns| {
-            metric(
-                &mut columns[0],
-                "确认实扣（点）",
-                &amount(summary.actual),
-                "仅含唯一匹配的账单",
-            );
-            metric(
-                &mut columns[1],
-                "缓存读取费",
-                &amount(summary.read),
-                "已包含在实扣中",
-            );
-            metric(
-                &mut columns[2],
-                "缓存写入费",
-                &amount(summary.write),
-                "已包含在实扣中",
-            );
-            let note = if summary.ambiguous > 0 {
-                format!("其中 {} 笔有歧义", summary.ambiguous)
-            } else {
-                "未计入实扣".into()
-            };
-            metric(
-                &mut columns[3],
-                "待核对",
-                &summary.pending().to_string(),
-                &note,
-            );
-        });
-        if bills["partial"] == true {
-            ui.colored_label(p.warn, "网站仅返回部分账单，合计只包含已确认的消费。");
         }
+        hint(
+            ui,
+            "缓存读写费已包含在实扣中，不另加。任一笔缺分项则不合计分项。— 不代表免费，命中率不能换算为省下的金额。",
+        );
         let groups = &result.conversations;
         if groups.is_empty() {
             hint(ui, "当前筛选范围没有可核对的 PhuketAI 请求。");
@@ -183,7 +184,7 @@ impl View {
                                 let costs = &group.charges;
                                 let time = time_label(s(&history[group.latest], "createdAt"));
                                 if group.tag.is_empty() {
-                                    ui.label(format!("无会话标记（合计）\n{time}"));
+                                    ui.label(format!("未归属合计（非单一会话）\n{time}"));
                                 } else if ui
                                     .link(format!("{}\n{time}", short(&group.tag, 12)))
                                     .on_hover_text("仅查看此会话")
@@ -211,7 +212,7 @@ impl View {
             pages(ui, &mut self.sessions, groups.len(), SESSIONS_PER_PAGE);
             hint(
                 ui,
-                "按当前筛选核对网站账单。缓存费用已含在实扣内；缺少分项不按零计，计费档位不从客户端或上游档位推断。",
+                "只核对有完整用量的 PhuketAI 请求。计费档位以网站账单为准，匿名记录不按共享缓存键归为同一会话。",
             );
         });
         if let Some(tag) = selected {
@@ -229,24 +230,20 @@ impl View {
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 section(ui, "缓存命中趋势");
-                if let Some(&i) = report.trend.last() {
-                    hint(
-                        ui,
-                        &format!(
-                            "最近 {} 次有缓存上报的成功请求，最新 {}",
-                            report.trend.len(),
-                            pct(n(&items[i]["cacheHitRatePct"]))
-                        ),
-                    );
-                }
+                hint(
+                    ui,
+                    &format!("最近 {} 个有效配对 · 右端最新", report.trend.len()),
+                );
             });
             let (bounds, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), 72.), Sense::hover());
             let width = bounds.width() / report.trend.len() as f32;
             for (slot, &index) in report.trend.iter().enumerate() {
                 let row = &items[index];
-                let value = n(&row["cacheHitRatePct"]).unwrap_or_default();
-                let tag = s(row, "conversationTag");
+                let Some((read, input)) = data::cache_pair(row) else {
+                    continue;
+                };
+                let tag = data::conversation(row);
                 let x = bounds.left() + slot as f32 * width;
                 let hit = Rect::from_min_size(pos2(x, bounds.top()), vec2(width, bounds.height()));
                 let response = ui.interact(
@@ -262,7 +259,7 @@ impl View {
                     selected = Some(tag);
                 }
                 let w = (width * 0.70).clamp(2., 40.);
-                let height = bounds.height() * (value as f32 / 100.).clamp(0.03, 1.);
+                let height = (bounds.height() * read as f32 / input as f32).max(1.);
                 let rect = Rect::from_min_size(
                     pos2(hit.center().x - w / 2., bounds.bottom() - height),
                     vec2(w, height),
@@ -277,19 +274,27 @@ impl View {
                     },
                 );
                 response.on_hover_text(format!(
-                    "{} · {} · {} · {} · {value:.1}%",
+                    "{} · {} · {} · {} · {}\n读取 {} / 输入 {} · {}",
                     time_label(s(row, "createdAt")),
                     display(&row["providerName"]),
                     data::model(row),
-                    display(&row["upstreamTransport"])
+                    display(&row["upstreamTransport"]),
+                    data::cache_label(row),
+                    number(read),
+                    number(input),
+                    if tag.is_empty() {
+                        "未归属，不能按会话筛选"
+                    } else {
+                        "点击筛选此会话"
+                    }
                 ));
             }
             hint(
                 ui,
-                "从左到右依次为较早到最新请求。点击带会话标记的柱形即可筛选。",
+                "趋势最多显示最近 20 个有效配对，加权值使用所选范围全部有效配对。点击带会话标记的柱形即可筛选。",
             );
             if report.cold {
-                ui.colored_label(p.warn,"本会话最近三次长输入命中率均低于 10%，可检查供应商切换、上下文压缩和前缀是否变化。");
+                ui.colored_label(p.warn,"此会话最近 3 个有效配对的输入均不少于 5 万词元，命中率均低于 10%。可检查切源、上下文压缩和前缀变化。");
             }
         });
         if let Some(tag) = selected {
@@ -317,15 +322,15 @@ impl View {
         card(ui, |ui| {
             ScrollArea::horizontal().id_salt("用量.请求明细").auto_shrink([false,true]).show(ui,|ui|{
                 Grid::new("用量.逐项实扣").num_columns(10).striped(true).spacing(vec2(13.,10.)).show(ui,|ui|{
-                    for label in ["时间 · 详情","客户端","模型 · 供应商","状态","网站实扣 / 计费档位","输入","缓存","输出","总词元","耗时"]{
+                    for label in ["时间 · 详情","客户端","模型 · 供应商","状态","网站实扣 / 计费档位","输入","配对读取","输出","总词元","耗时"]{
                         hint(ui,label);
                     }
                     ui.end_row();
                     for &idx in visible {
                         let row=&history[idx];
-                        let tag=s(row,"conversationTag");
+                        let tag=data::conversation(row);
                         let mut when=time_label(s(row,"createdAt"));
-                        if !tag.is_empty(){when.push_str(&format!("\n{}",short(tag,10)));}
+                        if !tag.is_empty(){when.push_str(&format!("\n{}",short(tag,12)));}else{when.push_str("\n未归属");}
                         if ui.link(when).on_hover_text("查看或收起转发详情").clicked() {
                             self.selected=if self.selected==Some(idx){None}else{Some(idx)};
                         }
@@ -336,9 +341,12 @@ impl View {
                         ui.label(format!("{}\n{} · {wire}",short(name,22),short(provider,16)))
                             .on_hover_text(format!("{name}\n{provider}\n客户端 {} → 发出 {} → 上游 {}",
                                 proxy::tier(s(row,"clientServiceTier")),proxy::tier(s(row,"serviceTier")),proxy::tier(s(row,"actualServiceTier"))));
-                        let (status,ok)=proxy::status(row);
-                        let tone=if ok{p.good}else if row["attempts"]==0 || row["statusCode"]==499 || row["outcome"]=="cancelled"{p.warn}else{p.bad};
-                        ui.colored_label(tone,format!("{}\n{status}",display(&row["statusCode"])));
+                        let (status,tone)=match data::outcome(row) {
+                            Outcome::Completed=>("完成",p.good),Outcome::Cancelled=>("已取消",p.warn),
+                            Outcome::Unsent=>("未发送",p.warn),Outcome::Failed=>("失败",p.bad),
+                            Outcome::Interrupted=>("流中断",p.bad),Outcome::Incomplete=>("未完成",p.bad),
+                        };
+                        ui.colored_label(tone,format!("{}\n{status}",tokens(data::counter(&row["statusCode"]))));
                         match self.cache.ledger.entry(row) {
                             Some(Entry::Matched(charge))=>{
                                 ui.label(RichText::new(format!("{} 点\n{}",charge.actual,charge.tier)).strong())
@@ -347,14 +355,16 @@ impl View {
                             }
                             entry=>{
                                 let reason=match entry {Some(Entry::Ambiguous)=>"有歧义，不计入实扣",Some(Entry::Pending)=>"待核对，尚无唯一匹配",_=>"暂无可核实的网站账单"};
-                                ui.label("—").on_hover_text(reason);
+                                ui.label(match entry { Some(Entry::Ambiguous)=>"有歧义",Some(Entry::Pending)=>"待核对",_=>"—" }).on_hover_text(reason);
                             }
                         }
-                        ui.label(count(&row["inputTokens"]));
-                        ui.label(count(&row["cachedTokens"])).on_hover_text(format!("缓存命中率 {}",proxy::pct(&row["cacheHitRatePct"])));
-                        ui.label(count(&row["outputTokens"]));
+                        ui.label(tokens(data::counter(&row["inputTokens"])));
+                        ui.label(if let Some((read,_))=data::cache_pair(row) {
+                            format!("{}\n{}",number(read),data::cache_label(row))
+                        } else { "—".to_owned() });
+                        ui.label(tokens(data::counter(&row["outputTokens"])));
                         ui.label(tokens(data::total_tokens(row)));
-                        ui.label(proxy::elapsed(&row["latencyMs"]));
+                        ui.label(ms(data::counter(&row["latencyMs"]).map(|v|v as f64)));
                         ui.end_row();
                     }
                 });
@@ -365,7 +375,28 @@ impl View {
                     if s(&history[idx], "effectiveModel").is_empty() {
                         hint(ui, &format!("请求模型：{}", data::model(&history[idx])));
                     }
-                    proxy::log_item(ui, &history[idx]);
+                    // 只修正当前展开项的显示，不写回日志，也不显示旧百分比或匿名共享标记。
+                    let mut detail = history[idx].clone();
+                    let pair = data::cache_pair(&detail);
+                    ui.label(format!("配对命中率：{}", data::cache_label(&detail)));
+                    if data::conversation(&detail).is_empty() {
+                        detail["conversationTag"] = Value::Null;
+                    }
+                    detail["cacheHitRatePct"] = Value::Null;
+                    detail["cachedTokens"] = json!(pair.map(|(read, _)| read));
+                    detail["outcome"] = json!(match data::outcome(&detail) {
+                        Outcome::Completed => "completed",
+                        Outcome::Cancelled => "cancelled",
+                        Outcome::Unsent => "not_sent",
+                        Outcome::Failed => "failed",
+                        Outcome::Interrupted => "truncated",
+                        Outcome::Incomplete => "incomplete",
+                    });
+                    for key in ["inputTokens", "outputTokens", "latencyMs", "firstTokenMs"] {
+                        detail[key] = json!(data::counter(&detail[key]));
+                    }
+                    detail["totalTokens"] = json!(data::total_tokens(&detail));
+                    proxy::log_item(ui, &detail);
                 });
             }
             pages(ui, &mut self.requests, indices.len(), ROWS_PER_PAGE);
@@ -373,44 +404,104 @@ impl View {
     }
 }
 
+fn four_metrics(ui: &mut Ui, items: [(&str, String, String); 4]) {
+    let columns = if ui.available_width() >= 635. { 4 } else { 2 };
+    for row in items.chunks(columns) {
+        ui.columns(columns, |cols| {
+            for (col, (title, value, note)) in cols.iter_mut().zip(row) {
+                metric(col, title, value, note);
+            }
+        });
+    }
+}
+
+fn cache_overview(ui: &mut Ui, report: &Report, history: &[Value]) {
+    let stats = &report.stats;
+    let latest = report.trend.last().map(|&i| &history[i]);
+    let weighted = stats.cache_label();
+    let coverage = format!("{} / {}", stats.cache_reports, stats.successful);
+    let latest_rate = latest.map_or_else(|| "—".into(), data::cache_label);
+    let paired = if stats.cache_reports == 0 {
+        "没有有效配对".to_owned()
+    } else {
+        format!("读取 {} / 输入 {}", stats.paired_read, stats.paired_input)
+    };
+    let gap = if stats.successful == 0 {
+        "没有成功请求".to_owned()
+    } else {
+        format!("{} 次缺项或无效", stats.successful - stats.cache_reports)
+    };
+    let when = latest.map_or_else(
+        || "没有有效上报".into(),
+        |row| time_label(s(row, "createdAt")),
+    );
+    let rates = [
+        ("所选范围加权命中率", weighted, paired),
+        ("有效配对 / 成功请求", coverage, gap),
+        ("最新有效命中率", latest_rate, when),
+    ];
+    if ui.available_width() < 500. {
+        card(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 20.;
+            for (title, value, detail) in &rates {
+                ui.horizontal(|ui| {
+                    hint(ui, title);
+                    ui.strong(value).on_hover_text(detail);
+                });
+            }
+        });
+    } else {
+        ui.columns(3, |cols| {
+            for (col, (title, value, note)) in cols.iter_mut().zip(&rates) {
+                metric(col, title, value, note);
+            }
+        });
+    }
+    hint(
+        ui,
+        "加权 = 配对读取合计 ÷ 配对输入合计。最新有效上报不一定是最近一次请求；— 不是 0%。",
+    );
+}
+
 fn metrics(ui: &mut Ui, report: &Report) {
     let stats = &report.stats;
-    ui.columns(4, |cols| {
-        metric(
-            &mut cols[0],
-            "成功率",
-            &ratio(stats.successful, stats.requests),
-            &format!("{} / {} 次", stats.successful, stats.requests),
-        );
-        metric(
-            &mut cols[1],
-            "缓存读取率",
-            &pct(stats.cache_rate()),
-            &format!("配对上报 {} 次", stats.cache_reports),
-        );
-        metric(
-            &mut cols[2],
-            "首字中位数",
-            &ms(report.median_first),
-            &format!("总耗时中位数 {}", ms(report.median_latency)),
-        );
-        metric(
-            &mut cols[3],
-            "总词元",
-            &tokens(stats.total),
-            &format!(
-                "输入 {} · 输出 {}",
-                tokens(stats.input),
-                tokens(stats.output)
+    four_metrics(
+        ui,
+        [
+            (
+                "有效请求数",
+                stats.requests.to_string(),
+                format!("已取消 {} · 未发送 {}", report.cancelled, report.unsent),
             ),
-        );
-    });
+            (
+                "成功率",
+                ratio(stats.successful, stats.requests),
+                format!(
+                    "成功 {} · 失败或未完成 {}",
+                    stats.successful,
+                    stats.requests - stats.successful
+                ),
+            ),
+            (
+                "首字中位数",
+                ms(report.median_first),
+                format!("总耗时中位数 {}", ms(report.median_latency)),
+            ),
+            (
+                "成功请求总词元",
+                tokens(stats.total),
+                format!(
+                    "输入 {} · 输出 {}",
+                    tokens(stats.input),
+                    tokens(stats.output)
+                ),
+            ),
+        ],
+    );
     hint(
         ui,
         &format!(
-            "有效 {} 次，取消或未发送 {} 次。平均耗时 {}，成功请求平均首字 {}。缓存命中按成功请求的配对输入词元加权。",
-            stats.requests,
-            report.indices.len().saturating_sub(stats.requests),
+            "有效请求平均耗时 {}，成功请求平均首字 {}。取消和未发送不参与成功率。成功请求词元只合计已上报值，缓存读取已包含在输入中。",
             ms(stats.average()),
             ms(report.average_first)
         ),
@@ -469,11 +560,11 @@ fn model_summary(ui: &mut Ui, report: &Report, page: &mut usize) {
                             "客户端",
                             "请求数",
                             "成功数",
-                            "输入",
-                            "缓存",
-                            "输出",
+                            "成功输入",
+                            "配对读取",
+                            "成功输出",
                             "总词元",
-                            "命中率",
+                            "加权命中率",
                             "平均耗时",
                         ] {
                             hint(ui, title);
@@ -489,7 +580,7 @@ fn model_summary(ui: &mut Ui, report: &Report, page: &mut usize) {
                             for v in [c.input, c.read, c.output, c.total] {
                                 ui.label(tokens(v));
                             }
-                            ui.label(pct(c.cache_rate()));
+                            ui.label(c.cache_label());
                             ui.label(ms(c.average()));
                             ui.end_row();
                         }
@@ -507,9 +598,12 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
     );
     let log = app.data("logs");
     let history = arr(&log["items"]);
+    let compact = ui.available_width() < 440.;
     ui.horizontal_wrapped(|ui| {
         section(ui, "本机请求分析");
-        chip(ui, &format!("最近 {} 条", history.len()), palette(ui).muted);
+        if !compact {
+            chip(ui, &format!("最近 {} 条", history.len()), palette(ui).muted);
+        }
         right(ui, |ui| {
             if button(ui, "刷新记录").clicked() {
                 app.invalidate("logs");
@@ -534,16 +628,6 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         }
         return;
     }
-    let files = history
-        .iter()
-        .filter(|v| v["fileAction"].is_string() || s(v, "model").starts_with("files:"))
-        .count();
-    if files > 0 {
-        hint(
-            ui,
-            &format!("{files} 条文件操作仅计入请求日志，不计入模型成功率、缓存和词元。"),
-        );
-    }
     let logged = app.data("auth")["authenticated"] == true;
     if logged {
         app.load("billing", "/api/proxy/billing");
@@ -551,15 +635,34 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
     let billing = logged.then(|| app.data("billing")).filter(|v| !v.is_null());
     let view = &mut app.usage.local;
     view.cache.observe(&log, billing.as_ref());
-    view.filters(ui);
     if view.cache.summarize(&log, &view.filters) {
         view.first_page();
     }
+    cache_overview(ui, &view.cache.report, history);
+    if compact {
+        hint(ui, &format!("取自最近 {} 条本机日志。", history.len()));
+    }
+    view.filters(ui);
     ui.add_space(6.);
-    metrics(ui, &view.cache.report);
     if logged {
         ui.horizontal_wrapped(|ui| {
             section(ui, "会话实扣");
+            if let Some(bills) = &billing {
+                let summary = &app.usage.local.cache.charges.summary;
+                let p = palette(ui);
+                chip(
+                    ui,
+                    &format!("已匹配 {} / {} 笔", summary.matched, summary.count),
+                    p.accent,
+                );
+                if bills["partial"] == true {
+                    chip(ui, "部分账单", p.warn);
+                }
+                hint(
+                    ui,
+                    &format!("核对时间 {}", time_label(s(bills, "checkedAt"))),
+                );
+            }
             if ui
                 .add_enabled_ui(!app.busy("billing"), |ui| button(ui, "重新核对账单"))
                 .inner
@@ -573,10 +676,24 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
             app.usage.local.reconcile(ui, history, &bills);
         }
     } else {
-        hint(ui, "登录 PhuketAI 后可核对网站实扣。本地统计无需登录。");
+        hint(
+            ui,
+            "登录 PhuketAI 后可核对网站实扣。本地统计无需登录，不能按缓存命中率推算省下的金额。",
+        );
     }
     let view = &mut app.usage.local;
     view.trend(ui, history);
+    metrics(ui, &view.cache.report);
+    let auxiliary = history
+        .iter()
+        .filter(|row| !data::model_request(row))
+        .count();
+    if auxiliary > 0 {
+        hint(
+            ui,
+            &format!("{auxiliary} 条文件等非推理操作仅保留在请求日志，不参与本页统计。"),
+        );
+    }
     model_summary(ui, &view.cache.report, &mut view.models);
     view.details(ui, history);
 }

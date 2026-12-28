@@ -114,6 +114,20 @@ pub(super) fn size(path: &Path) -> Outcome<Option<u64>> {
         Ok(_) => independent(&open(path, false, false)?).map(Some),
     }
 }
+// 状态轮询不新建目录、不占用传输锁，也不跟随缓存中的目录链接。
+pub(super) fn staged(data: &Path, spec: &FileSpec) -> Outcome<PathBuf> {
+    let root = data.join("native-updates");
+    let stage = root.join("verified");
+    directory(data)?;
+    directory(&root)?;
+    directory(&stage)?;
+    let path = stage.join(&spec.name);
+    match size(&path)? {
+        None => Err(Issue::new(Kind::Missing)),
+        Some(len) if len != spec.size => Err(Issue::new(Kind::Integrity)),
+        _ => Ok(path),
+    }
+}
 pub(super) fn remove(path: &Path) -> Outcome<()> {
     if size(path)?.is_some() {
         std::fs::remove_file(path)?;

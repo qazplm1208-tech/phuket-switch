@@ -2,12 +2,6 @@ use super::*;
 #[derive(Default)]
 pub(super) struct State {
     about: bool,
-    pinned_update: bool,
-}
-impl State {
-    pub(super) fn reveal_update(&mut self) {
-        self.pinned_update = false;
-    }
 }
 pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
     const ORDER: [usize; 7] = [0, 1, 4, 3, 2, 5, 6];
@@ -34,7 +28,6 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         ],
     ) {
         app.extensions.clear_sensitive();
-        app.settings.pinned_update = false;
         if selected == 7 {
             app.tab = 0;
             app.invalidate("updates");
@@ -44,7 +37,6 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         }
     }
     if app.tab == 1 {
-        app.settings.pinned_update = false;
         extensions::show(app, ui);
     } else {
         preferences(app, ui)
@@ -57,6 +49,17 @@ fn preferences(app: &mut Studio, ui: &mut Ui) {
         return;
     }
     let p = palette(ui);
+    // 从左下角或搜索进入时直接展示更新，不依赖异步网络卡片加载后的滚动位置。
+    if app.tab == 2 {
+        section(ui, "软件更新");
+        updates(app, ui);
+        app.feedback(ui, "写入偏好");
+        if button(ui, "返回常规偏好设置").clicked() {
+            app.go_tab(Page::Settings, 0);
+            return;
+        }
+        ui.add_space(5.);
+    }
     section(ui, "外观与通用设置");
     ui.add_space(9.);
     card(ui, |ui| {
@@ -130,15 +133,11 @@ fn preferences(app: &mut Studio, ui: &mut Ui) {
         });
     });
     network::show(app, ui);
-    let pos = ui.cursor().min;
-    let snap = app.tab == 2 && !app.settings.pinned_update;
-    app.settings.pinned_update = app.tab == 2;
-    section(ui, "软件更新");
-    updates(app, ui);
-    if snap {
-        ui.scroll_to_rect(Rect::from_min_size(pos, vec2(50., 20.)), Some(Align::Min));
+    if app.tab != 2 {
+        section(ui, "软件更新");
+        updates(app, ui);
+        app.feedback(ui, "写入偏好");
     }
-    app.feedback(ui, "写入偏好");
     card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(42., 42.), Sense::hover());
@@ -192,6 +191,7 @@ fn updates(app: &mut Studio, ui: &mut Ui) {
     }
     let mode = s(&result, "mode");
     let installable = mode == "nsis";
+    let preview_build = VERSION.contains('-');
     let status = s(&result, "status");
     let running = matches!(status, "checking" | "downloading")
         || app.busy("检查更新")
@@ -211,10 +211,16 @@ fn updates(app: &mut Studio, ui: &mut Ui) {
             );
             right(ui, |ui| {
                 if ui
-                    .add_enabled_ui(
-                        !running && status != "downloaded" && !app.launch.demo,
-                        |ui| primary(ui, "检查更新"),
-                    )
+                    .add_enabled_ui(!running && !app.launch.demo, |ui| {
+                        primary(
+                            ui,
+                            if status == "downloaded" {
+                                "重新检查"
+                            } else {
+                                "检查更新"
+                            },
+                        )
+                    })
                     .inner
                     .clicked()
                 {
@@ -230,12 +236,20 @@ fn updates(app: &mut Studio, ui: &mut Ui) {
         }
         if !s(&result, "error").is_empty() {
             ui.colored_label(p.bad, s(&result, "error"));
+            if ui.link("反馈更新问题").clicked() {
+                app.feedback_box.open("interface");
+            }
         }
         if !s(&result, "retryAt").is_empty() {
             hint(
                 ui,
                 &format!(
-                    "网络暂时不可用，预计 {} 重试。",
+                    "{}将在 {} 重试。",
+                    if result["retryOperation"] == "download" {
+                        "更新下载"
+                    } else {
+                        "更新检查"
+                    },
                     time_label(s(&result, "retryAt"))
                 ),
             );
@@ -281,21 +295,34 @@ fn updates(app: &mut Studio, ui: &mut Ui) {
                         ),
                     );
                 }
-                if status == "downloaded" {
-                    hint(ui, "下载与校验完成。确认后将退出客户端并启动安装。");
+                let ready = s(&result, "readyVersion");
+                if !ready.is_empty() && status != "downloading" {
+                    let action = if app.launch.isolated {
+                        "隔离工作区不执行安装。"
+                    } else if result["autoInstallOnQuit"] == true {
+                        "将在正常退出时自动安装。"
+                    } else {
+                        "确认后才会退出并安装。"
+                    };
+                    hint(
+                        ui,
+                        &format!("v{ready} 已下载并通过校验，尚未安装。{action}"),
+                    );
                     if ui
-                        .add_enabled_ui(!app.launch.isolated, |ui| primary(ui, "退出并安装"))
+                        .add_enabled_ui(!running && !app.launch.isolated, |ui| {
+                            primary(ui, format!("退出并安装 v{ready}"))
+                        })
                         .inner
                         .clicked()
                     {
                         app.confirm(
                             "安装已验证的新版本",
-                            "正在进行的请求会被中断，请确认已完成本地任务。",
+                            &format!("将安装 v{ready}。正在进行的请求会被中断，请先完成本地任务。"),
                             "应用更新",
                             "POST",
                             "/api/desktop/updates/install",
-                            json!({"version":result["latestVersion"],"confirm":true}),
-                            "已通过更新校验。",
+                            json!({"version":ready,"confirm":true}),
+                            "已确认安装，正在退出客户端。",
                             &[],
                         )
                     }
@@ -347,11 +374,31 @@ fn updates(app: &mut Studio, ui: &mut Ui) {
         }
     });
     card(ui, |ui| {
+        hint(
+            ui,
+            if preview_build {
+                "当前是原生预览版。只检查正式原生更新，不接收其他预览版或 1.x 更新。"
+            } else {
+                "只检查正式原生更新，不接收预览版或 1.x 更新。"
+            },
+        );
+        if app.launch.isolated {
+            hint(
+                ui,
+                if app.launch.preview {
+                    "当前为 --preview 隔离体验，启动和运行期间均不自动检查更新，退出时不安装。"
+                } else {
+                    "当前为隔离工作区，不自动检查更新，也不执行安装。"
+                },
+            );
+        }
         for (key, label) in [
-            ("autoCheckUpdates", "启动时自动检查更新"),
+            ("autoCheckUpdates", "启动后及每 4 小时自动检查更新"),
             ("autoSilentUpdate", "在后台自动下载并校验"),
         ] {
-            if key == "autoSilentUpdate" && !installable {
+            if key == "autoSilentUpdate" && !installable
+                || key == "autoCheckUpdates" && app.launch.isolated
+            {
                 continue;
             }
             let mut flag = prefs[key] != false;
@@ -359,7 +406,7 @@ fn updates(app: &mut Studio, ui: &mut Ui) {
                 app.save_pref(key, flag.into());
             }
         }
-        if installable {
+        if installable && !app.launch.isolated && !preview_build {
             let mut flag = prefs["autoInstallSignedUpdates"] == true;
             if ui
                 .add_enabled_ui(prefs["autoSilentUpdate"] == true || flag, |ui| {
@@ -376,8 +423,12 @@ fn updates(app: &mut Studio, ui: &mut Ui) {
         }
         hint(
             ui,
-            if installable {
-                "支持弱网重试与断点续传。预览版不会自动安装，安装前需确认。"
+            if installable && app.launch.isolated {
+                "手动检查发现更新后，可按偏好下载和校验。请在正式工作区安装。"
+            } else if installable && preview_build {
+                "支持弱网重试与断点续传。从预览版升级到正式版需要逐次确认。"
+            } else if installable {
+                "支持弱网重试与断点续传。自动安装还需启用后台下载，并通过同一发布者签名和当前用户安装范围校验。"
             } else {
                 "便携版和 macOS 只检查更新，需要手动替换程序。不会把旧版 Electron 安装包当作原生版。"
             },

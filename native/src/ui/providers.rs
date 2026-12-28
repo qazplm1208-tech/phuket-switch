@@ -392,7 +392,7 @@ fn summary(
         painter.text(
             b.left_center() + vec2(31., 0.),
             Align2::LEFT_CENTER,
-            "官方账号与额度",
+            "账号与对话",
             heading(12.),
             p.text,
         );
@@ -447,14 +447,23 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
     if let Some(Ok(_)) = app.take_result("保存上下文") {
         app.providers.context = None;
     }
-    ui.horizontal(|ui| {
+    let actions = |app: &mut Studio, ui: &mut Ui| {
+        if toolbar(ui, Icon::Routes, "跨协议路由") {
+            app.go_tab(Page::Proxy, 2)
+        }
+        if toolbar(ui, Icon::Users, "接续 Codex 对话") {
+            app.go_tab(Page::Usage, 1)
+        }
+    };
+    if ui.available_width() < 405. {
         section(ui, "客户端总览");
-        right(ui, |ui| {
-            if toolbar(ui, Icon::Routes, "跨协议路由") {
-                app.go_tab(Page::Proxy, 2)
-            }
+        ui.horizontal_wrapped(|ui| actions(app, ui));
+    } else {
+        ui.horizontal(|ui| {
+            section(ui, "客户端总览");
+            right(ui, |ui| actions(app, ui));
         });
-    });
+    }
     client_cards(app, ui, &providers, &overview, &status);
     let active = arr(&overview["liveCliStates"])
         .iter()

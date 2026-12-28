@@ -73,13 +73,29 @@ pub(super) fn portable(v: &[Value]) -> Result<Vec<Value>> {
 pub(super) struct Last {
     pub id: String,
     pub items: Vec<Value>,
-    pub session: Option<String>,
     pub bytes: usize,
+}
+
+// 旧响应只保留有限的路由信息；完整历史仍只留最近一轮。
+#[derive(Default)]
+pub(super) struct Affinity {
+    pub prewarm: bool,
+    pub identity: String,
+    pub session: Option<String>,
+    pub window: Option<String>,
+    pub meta_session: String,
+    pub meta_thread: String,
+}
+struct Owner {
+    id: String,
+    scope: Option<String>,
+    affinity: Arc<Affinity>,
 }
 #[derive(Default)]
 pub(super) struct History {
     pub last: Option<Last>,
-    owners: VecDeque<(String, Option<String>)>,
+    pub affinity: Arc<Affinity>,
+    owners: VecDeque<Owner>,
     prewarms: VecDeque<(String, Value, usize)>,
     warm_bytes: usize,
 }
@@ -89,13 +105,23 @@ impl History {
             .as_ref()
             .filter(|last| !id.is_empty() && last.id == id)
     }
+    pub fn linked(&self, id: &str) -> Option<&Affinity> {
+        self.owners
+            .iter()
+            .rev()
+            .find(|o| o.id == id)
+            .map(|o| o.affinity.as_ref())
+    }
     pub fn remember(&mut self, id: &str, owner: Option<&str>) {
         if id.is_empty() || id.len() > 512 {
             return;
         }
-        self.owners.retain(|(k, _)| k != id);
-        self.owners
-            .push_back((id.to_owned(), owner.map(str::to_owned)));
+        self.owners.retain(|o| o.id != id);
+        self.owners.push_back(Owner {
+            id: id.to_owned(),
+            scope: owner.map(str::to_owned),
+            affinity: self.affinity.clone(),
+        });
         if self.owners.len() > 128 {
             self.owners.pop_front();
         }
@@ -110,9 +136,8 @@ impl History {
         if id.is_empty() {
             return Ok(false);
         }
-        let owner = match self.owners.iter().rev().find(|(key, _)| key == id) {
-            Some((_, Some(owner))) => Some(owner.as_str()),
-            Some((_, None)) => return Err(resend()),
+        let owner = match self.owners.iter().rev().find(|o| o.id == id) {
+            Some(o) => Some(o.scope.as_deref().ok_or_else(resend)?),
             None => previous,
         };
         let stale = owner.map_or(backup, |owner| owner != scope);
@@ -259,12 +284,7 @@ impl Capture {
             _ => (),
         }
     }
-    pub fn finish(
-        mut self,
-        v: &Value,
-        session: Option<String>,
-        prior: &mut Option<Last>,
-    ) -> Option<Last> {
+    pub fn finish(mut self, v: &Value, prior: &mut Option<Last>) -> Option<Last> {
         let response = &v["response"];
         let id = s(response, "id");
         if self.overflow || id.is_empty() || id.len() > 512 {
@@ -308,7 +328,6 @@ impl Capture {
             id: id.to_owned(),
             items: history,
             bytes: self.bytes + self.output_bytes,
-            session,
         })
     }
 }

@@ -257,7 +257,11 @@ impl ToClaude {
         if kind == "ping" {
             return Ok(false);
         }
-        self.usage.update(&response["usage"]);
+        self.usage.update(if response["usage"].is_object() {
+            &response["usage"]
+        } else {
+            &event["usage"]
+        });
         if !self.started {
             let message = message_shell(&self.model, response["id"].as_str(), &self.usage);
             emit(out, "message_start", None, json!({"message":message}))?;

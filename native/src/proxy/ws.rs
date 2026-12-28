@@ -1,7 +1,7 @@
 //! Responses WebSocket：同一连接串行创建，控制帧独立接收。只在交付前的明确拒绝上重试。
 use super::*;
 use super::{
-    history::{self, Capture, History},
+    history::{self, Affinity, Capture, History},
     metrics::Trace,
     retry::{Budget, Next},
     routing::{Attempt, Plan},
@@ -353,6 +353,97 @@ impl Session {
         self.turn = None;
         self.headers.remove("x-codex-routing-hint");
     }
+    fn bind_affinity(&mut self, body: &Value, prewarm: bool) -> Result<()> {
+        // 只有明确引用本连接已见的响应，才能沿用被简写的字段，不能按共享缓存键拼接历史。
+        fn linked_id(value: &str, previous: Option<&str>) -> Result<String> {
+            let value = value.trim();
+            if value.is_empty() {
+                return Ok(previous.unwrap_or_default().to_owned());
+            }
+            // 超长标识只保留不可提升为请求头的摘要，不能把不同线程都当成缺失。
+            let current = if value.len() > 8192 || value.starts_with('\0') {
+                format!("\0{}", routing::digest(value))
+            } else {
+                value.to_owned()
+            };
+            if previous.is_some_and(|old| !old.is_empty() && old != current) {
+                return Err(forward::resend());
+            }
+            Ok(current)
+        }
+        let id = s(body, "previous_response_id");
+        let meta = &body["client_metadata"];
+        let linked = self.history.linked(id);
+        let meta_session = linked_id(
+            s(meta, "session_id"),
+            linked.map(|a| a.meta_session.as_str()),
+        )?;
+        let meta_thread = linked_id(s(meta, "thread_id"), linked.map(|a| a.meta_thread.as_str()))?;
+        let next = id
+            .is_empty()
+            .then(|| history::next_window(&self.headers, meta))
+            .flatten();
+        if let Some(window) = &next {
+            put_header(&mut self.headers, "x-codex-window-id", window);
+        }
+        let session = cache::session_ids(&self.headers, &meta_session, &meta_thread);
+        let header_window = header_text(&self.headers, "x-codex-window-id");
+        let window = if let Some(prior) = linked
+            && header_window.is_empty()
+            && s(meta, "x-codex-window-id").is_empty()
+        {
+            prior.window.clone()
+        } else {
+            cache::window_hash(header_window, meta)
+        };
+        // 真正的续接优先沿用已成功的握手，预热则允许首个实际请求补齐身份。
+        let same_link = linked.filter(|a| {
+            !a.prewarm && a.meta_session == meta_session && a.meta_thread == meta_thread
+        });
+        let identity = [
+            header_text(&self.headers, "session-id"),
+            header_text(&self.headers, "session_id"),
+            header_text(&self.headers, "x-session-id"),
+            same_link.map(|a| a.identity.as_str()).unwrap_or_default(),
+            &meta_session,
+            &meta_thread,
+            s(body, "prompt_cache_key"),
+            linked.map(|a| a.identity.as_str()).unwrap_or_default(),
+        ]
+        .into_iter()
+        .map(str::trim)
+        .find(|v| !v.is_empty() && v.len() <= 8192 && v.bytes().all(|b| (32..=126).contains(&b)))
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if self.identity.is_empty() {
+                self.identity = crate::id();
+            }
+            self.identity.clone()
+        });
+        let old = &self.history.affinity;
+        if next.is_some()
+            || !old.identity.is_empty()
+                && (old.identity != identity || old.session != session || old.window != window)
+        {
+            self.clear_sticky();
+            self.video = None;
+        }
+        if id.is_empty() && !prewarm {
+            self.video = None;
+            if self.scope.is_some() {
+                self.turn = None;
+            }
+        }
+        self.history.affinity = Arc::new(Affinity {
+            prewarm,
+            identity,
+            session,
+            window,
+            meta_session,
+            meta_thread,
+        });
+        Ok(())
+    }
     fn switch_scope(&mut self, scope: &str) {
         if self.scope.as_deref().is_some_and(|old| old != scope) {
             self.clear_sticky();
@@ -399,7 +490,14 @@ impl Session {
         // 只读现有选路快照。测速更新不打断在途请求，新一轮再核对实际出口。
         let route = route_identity(&self.core, &a.url).await;
         let identity = (&p["id"], scope, &route, a.url.as_str());
-        let key = routing::digest(&(identity, header_text(&a.headers, "x-codex-window-id")));
+        let key = routing::digest(&(
+            identity,
+            header_text(&a.headers, "session-id"),
+            header_text(&a.headers, "session_id"),
+            header_text(&a.headers, "x-codex-window-id"),
+            &self.history.affinity.session,
+            &self.history.affinity.window,
+        ));
         let recovery_key = routing::digest(&(identity, &a.body["model"]));
         if self.core.proxy.0.ws_cooldown.active(&recovery_key) {
             self.socket = None;
@@ -443,41 +541,14 @@ impl Session {
         };
         remove(&mut body, "type");
         let prewarm = body["generate"] == false && !body["previous_response_id"].is_string();
+        self.bind_affinity(&body, prewarm).map_err(map)?;
         let size = job.size + self.history.expand_warm(&mut body);
         let id = s(&body, "previous_response_id").to_owned();
-        if id.is_empty() && !prewarm {
-            self.video = None;
-            if let Some(window) = history::next_window(&self.headers, &body["client_metadata"]) {
-                put_header(&mut self.headers, "x-codex-window-id", &window);
-                self.clear_sticky();
-            }
-            if self.scope.is_some() {
-                self.turn = None;
-            }
-        }
-        let meta = &body["client_metadata"];
-        if let Some(id) = [
-            s(&body, "prompt_cache_key"),
-            s(meta, "session_id"),
-            s(meta, "thread_id"),
-        ]
-        .into_iter()
-        .map(str::trim)
-        .find(|v| !v.is_empty() && v.len() <= 8192)
-        {
-            self.identity = id.to_owned();
-        } else if self.identity.is_empty() {
-            self.identity = crate::id();
-        }
         let mut headers = self.headers.clone();
         if !headers.contains_key("session_id") && !headers.contains_key("session-id") {
-            put_header(&mut headers, "session_id", &self.identity);
+            put_header(&mut headers, "session_id", &self.history.affinity.identity);
         }
-        let session = cache::session(&self.headers, &body).or_else(|| {
-            self.history
-                .prior(&id)
-                .and_then(|last| last.session.clone())
-        });
+        let session = self.history.affinity.session.clone();
         let cfg = self.core.db.get("proxySettings").map_err(map)?;
         if cfg["openaiWebSocket"] != true {
             return Err((cancelled(), None));
@@ -513,6 +584,7 @@ impl Session {
         }
         self.core.proxy.0.counter.fetch_add(1, Ordering::Relaxed);
         let mut trace = Trace::new(&self.core, &plan, &body, session, true, start);
+        trace.monitor.window = self.history.affinity.window.clone();
         let deadline = Deadline::new(start, plan.timeout());
         let result = timeout(
             deadline.left(),
@@ -908,11 +980,8 @@ impl Session {
                         delivered = true;
                         deadline.run(send(sink, payload)).await?;
                         if matches!(s(v, "type"), "response.completed" | "response.incomplete") {
-                            self.history.last = std::mem::take(&mut capture).finish(
-                                v,
-                                trace.monitor.session.clone(),
-                                &mut self.history.last,
-                            );
+                            self.history.last =
+                                std::mem::take(&mut capture).finish(v, &mut self.history.last);
                         }
                     }
                     if end {

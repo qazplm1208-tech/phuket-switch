@@ -233,6 +233,9 @@ impl HttpEvents {
                         "上游未返回有效的 Responses 对象。",
                     ));
                 }
+                if direction.is_none() {
+                    trace.metrics.note_snapshot(&value);
+                }
                 let mut created = shell(model);
                 if value["id"].is_string() {
                     created["id"] = value["id"].clone();

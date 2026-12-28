@@ -1,10 +1,11 @@
-"""Windows 发布产物端到端干验收，只解包，不启动安装程序、写注册表或触碰真实配置。"""
+"""Windows 发布产物验收。无界面模式额外测试便携自解压；不运行安装版、不写卸载登记。"""
 from pathlib import Path
 import argparse
 import gzip
 import importlib.util
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -42,6 +43,26 @@ def verify(artifacts, package, folder, stage, tool):
         require(markers[0].read_bytes()==artifacts.MARKER,"安装版标记内容不一致。")
 
 
+def verify_fresh_path(artifacts, portable, stage, payload):
+    # 安装与便携版共享 CheckRoot。必须让 NSIS 自己创建新路径；仅用 7-Zip 展开无法覆盖首次安装。
+    parent=stage/"全新 目录"
+    parent.mkdir()
+    probe=parent/portable.name
+    shutil.copyfile(portable,probe)
+    target=parent/("Phuket Switch Native "+artifacts.version())
+    require(not target.exists() and len(str(target))<=190,"首次解压验收需要较短的全新临时路径。")
+    require(artifacts.digest(probe)==artifacts.digest(portable),"临时自解压程序与原件不一致。")
+    # 默认目标位于副本旁边，不传 /D，不使用客户端目录，也不启动解压出的应用。
+    result=subprocess.run([str(probe),"/S"],cwd=parent,timeout=120,creationflags=subprocess.CREATE_NO_WINDOW,
+                          stdin=subprocess.DEVNULL)
+    require(result.returncode==0 and target.is_dir(),"便携程序未能在全新路径创建目录，请检查 NSIS 路径判定。")
+    actual={p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file()}
+    require(actual==set(artifacts.WINDOWS_FILES),"首次解压时的程序或组件清单不正确。")
+    for name in actual:
+        require(artifacts.digest(target/name)==artifacts.digest(payload/name),"首次解压内容不正确："+name)
+    print("NSIS 首次创建含空格和中文的新目录，载荷与 ZIP 一致。",flush=True)
+
+
 def main():
     if os.name!="nt":
         raise SystemExit("请使用 Windows 机器进行包内组件启动校验。")
@@ -49,7 +70,7 @@ def main():
     parser.add_argument("--packages",type=Path,required=True)
     parser.add_argument("--bin-dir",type=Path,required=True)
     parser.add_argument("--sevenzip",type=Path,default=Path("C:/Program Files/7-Zip/7z.exe"))
-    parser.add_argument("--headless",action="store_true",help="无交互桌面的构建机：改用隔离服务启动检查")
+    parser.add_argument("--headless",action="store_true",help="无交互桌面：隔离检查便携解压和服务启动")
     args=parser.parse_args()
     base=Path(__file__).resolve().parent.parent
     artifacts=import_file("native_artifacts",base/"packaging/artifacts.py")
@@ -97,6 +118,7 @@ def main():
         for name in ["ffmpeg","ffprobe"]:
             require(run(tools/(name+".exe"),"-version").startswith((name+" version").encode()),name+" 版本检查未通过。")
         if args.headless:
+            verify_fresh_path(artifacts,root/names[1],stage,payload)
             ready=preview/"port.txt"
             run(main_exe,"--headless","--profile",str(preview/"isolated"),"--offline-start",
                 "--port","0","--ready-file",str(ready),"--quit-after","1")

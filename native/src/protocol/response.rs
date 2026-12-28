@@ -26,43 +26,157 @@ fn wire_id(prefix: &str, source: Option<&str>) -> String {
     }
 }
 
-/// Messages 的输入、缓存读取和缓存写入分别计数；增量帧可能只更新输出计数。
+/// 每次请求仅累计明确上报的各分量，不保存响应原文。旁路统计和协议转换共用同一口径。
 #[derive(Default)]
-pub(super) struct Usage {
-    input: u64,
-    read: u64,
-    write: u64,
-    output: u64,
+pub(crate) struct Usage {
+    raw: Option<u64>,
+    read: Option<u64>,
+    creation: Option<u64>,
+    included_read: Option<u64>,
+    base_output: Option<u64>,
+    thoughts: Option<u64>,
+    reported_total: Option<u64>,
+    total_pending: bool,
+    detailed: bool,
+    confirmed: bool,
+    pub(crate) written: Option<u64>,
+}
+
+const MAX_SAFE_COUNT: u64 = 9_007_199_254_740_991;
+
+fn count(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+        .filter(|n| *n <= MAX_SAFE_COUNT)
 }
 
 impl Usage {
-    pub(super) fn update(&mut self, usage: &Value) {
-        for (field, current) in [
-            ("input_tokens", &mut self.input),
-            ("cache_read_input_tokens", &mut self.read),
-            ("cache_creation_input_tokens", &mut self.write),
-            ("output_tokens", &mut self.output),
-        ] {
-            if let Some(n) = usage[field].as_u64() {
-                *current = n;
+    pub(crate) fn update(&mut self, u: &Value) {
+        if !u.is_object() {
+            return;
+        }
+        let raw = count(&u["promptTokenCount"])
+            .or_else(|| count(&u["input_tokens"]))
+            .or_else(|| count(&u["prompt_tokens"]))
+            .or(self.raw);
+        let base = count(&u["candidatesTokenCount"])
+            .or_else(|| count(&u["output_tokens"]))
+            .or_else(|| count(&u["completion_tokens"]))
+            .or(self.base_output);
+        let thoughts = count(&u["thoughtsTokenCount"]).or(self.thoughts);
+        let total = count(&u["totalTokenCount"]).or_else(|| count(&u["total_tokens"]));
+        let was_closed = matches!(
+            (self.input(), self.output(), self.reported_total),
+            (Some(input), Some(out), Some(sum)) if input + out == sum
+        );
+        let changed_input = self.raw.is_some() && raw != self.raw;
+        let revised = changed_input
+            || (self.base_output.is_some() && self.base_output != base)
+            || (self.thoughts.is_some() && self.thoughts != thoughts);
+        self.raw = raw;
+        self.base_output = base;
+        self.thoughts = thoughts;
+        self.reported_total = total.or(self.reported_total);
+        self.included_read = count(&u["cachedContentTokenCount"])
+            .or_else(|| count(&u["input_tokens_details"]["cached_tokens"]))
+            .or_else(|| count(&u["prompt_tokens_details"]["cached_tokens"]))
+            .or_else(|| count(&u["prompt_cache_hit_tokens"]))
+            .or(self.included_read);
+        self.read = count(&u["cache_read_input_tokens"]).or(self.read);
+        let creation = count(&u["cache_creation_input_tokens"]);
+        self.creation = creation.or(self.creation);
+        self.written = count(&u["input_tokens_details"]["cache_write_tokens"])
+            .or(creation)
+            .or(self.written);
+
+        // 上游总量可以先到或后到，本地相加的总量不参与判定。分量更新后不沿用过期总量。
+        let exact = matches!(
+            (raw, self.output(), self.reported_total),
+            (Some(input), Some(out), Some(total)) if input + out == total
+        );
+        if total.is_some() || exact {
+            self.total_pending = false;
+        } else if let Some(reported) = self.reported_total {
+            // 逐帧补齐占位零期间只留证据，不覆盖展示值。超过上限或已闭合快照被修订时彻底作废。
+            let lower = raw.unwrap_or(0) + base.unwrap_or(0) + thoughts.unwrap_or(0);
+            if lower > reported || (was_closed && revised) {
+                self.reported_total = None;
+                self.total_pending = false;
+            } else if revised {
+                self.total_pending = true;
             }
         }
+        if changed_input || total.is_some() {
+            self.confirmed = false;
+        }
+        self.confirmed |= exact && (self.read.unwrap_or(0) > 0 || self.creation.unwrap_or(0) > 0);
+        self.detailed |= self.included_read.is_some()
+            || u["input_tokens_details"].is_object()
+            || u["prompt_tokens_details"].is_object()
+            || count(&u["prompt_tokens"]).is_some()
+            || count(&u["promptTokenCount"]).is_some();
+    }
+
+    pub(crate) fn input(&self) -> Option<u64> {
+        let raw = self.raw?;
+        if self.detailed || self.confirmed {
+            return Some(raw);
+        }
+        // Messages 的独立读写分项不在裸输入内。
+        let n = raw + self.read.unwrap_or(0) + self.creation.unwrap_or(0);
+        (n <= MAX_SAFE_COUNT).then_some(n)
+    }
+
+    pub(crate) fn cached(&self) -> Option<u64> {
+        self.included_read
+            .or(self.read)
+            .filter(|&n| self.input().is_none_or(|v| n <= v))
+    }
+
+    pub(crate) fn output(&self) -> Option<u64> {
+        if let Some(base) = self.base_output {
+            let n = base + self.thoughts.unwrap_or(0);
+            return (n <= MAX_SAFE_COUNT).then_some(n);
+        }
+        // Gemini 只有思考读数时须能和明确总量核对，不用总量差额猜测任何分项。
+        let thoughts = self.thoughts?;
+        (self.raw? + thoughts == self.reported_total?).then_some(thoughts)
+    }
+
+    pub(crate) fn total(&self) -> Option<u64> {
+        self.reported_total
+            .filter(|_| !self.total_pending)
+            .or_else(|| {
+                let n = self.input()? + self.output()?;
+                (n <= MAX_SAFE_COUNT).then_some(n)
+            })
     }
 
     pub(super) fn message(&self) -> Value {
-        // Responses 的 input_tokens 已包含缓存，不重复加算。
-        json!({"input_tokens":self.input,"output_tokens":self.output})
+        // 只从包含读缓存的输入中拆分可信读数，不为写入量添加新的协议字段。
+        let mut usage = json!({"input_tokens":self.raw.unwrap_or_default(),"output_tokens":self.output().unwrap_or_default()});
+        if let (Some(input), Some(read)) = (self.raw, self.cached())
+            && (self.detailed || self.confirmed || read == 0)
+            && read <= input
+        {
+            usage["input_tokens"] = json!(input - read);
+            usage["cache_read_input_tokens"] = json!(read);
+        }
+        usage
     }
 
     fn responses(&self) -> Value {
-        let input = self
-            .input
-            .saturating_add(self.read)
-            .saturating_add(self.write);
+        let input = self.input().unwrap_or_default();
+        let output = self.output().unwrap_or_default();
+        let mut details = json!({});
+        if let Some(read) = self.cached().filter(|&n| n <= input) {
+            details["cached_tokens"] = json!(read);
+        }
         json!({
-            "input_tokens":input, "input_tokens_details":{"cached_tokens":self.read},
-            "output_tokens":self.output, "output_tokens_details":{"reasoning_tokens":0},
-            "total_tokens":input.saturating_add(self.output),
+            "input_tokens":input, "input_tokens_details":details,
+            "output_tokens":output, "output_tokens_details":{"reasoning_tokens":0},
+            "total_tokens":self.total().unwrap_or(input + output),
         })
     }
 }

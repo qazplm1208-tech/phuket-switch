@@ -3,6 +3,9 @@ use super::*;
 use eframe::App;
 use egui::{Event, Key, Modifiers, PointerButton};
 
+mod thread_focus;
+mod thread_status;
+
 struct Window {
     state: Studio,
     frame: eframe::Frame,
@@ -757,4 +760,331 @@ fn file_status_does_not_claim_downstream_receipt() {
         proxy::status(&json!({"statusCode":200,"inference":true,"outcome":"completed"})),
         ("完成", true)
     );
+}
+
+#[tokio::test]
+async fn thread_copy_controls_confirm_and_clear_sensitive_preview_on_navigation() {
+    let mut w = Window::open();
+    w.state.go_tab(Page::Usage, 1);
+    w.idle();
+    w.state.usage.threads.open = true;
+    w.state.put("对话列表",json!({"target":"openai","items":[{"ticket":crate::id(),"title":"回归检查","updatedAt":1711111111,"busy":false,"shortId":"01234567"}]}));
+    for width in [1140., 920.] {
+        w.size.x = width;
+        let output = w.idle();
+        let a = label(&output, "接续对话");
+        let b = label(&output, "仅文字");
+        assert!(
+            a.right() < width
+                && a.left() > b.right()
+                && b.left() > label(&output, "回归检查").right()
+        );
+        assert!(a.bottom() < w.size.y);
+    }
+    w.press_text("接续对话");
+    let popup = w.state.modal.take().expect("接续需要确认");
+    assert!(popup.body.contains("官方订阅"));
+    assert_eq!(popup.query.path, "/api/desktop/accounts/continue");
+    assert!(!w.state.busy("接续对话"));
+    w.idle();
+    w.press_text("仅文字");
+    assert_eq!(
+        w.state.modal.take().unwrap().query.path,
+        "/api/desktop/accounts/transcript"
+    );
+    w.state
+        .put("文字预览", json!({"text":"界面专用文字","partial":false}));
+    assert!(texts(&w.idle()).iter().any(|(s, _)| s == "界面专用文字"));
+    w.state.go_tab(Page::Usage, 2);
+    assert!(w.state.data("文字预览").is_null() && w.state.data("对话列表").is_null());
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn thread_entry_never_opens_history_and_identifies_the_actual_selected_row() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    let entry = texts(&w.idle())
+        .into_iter()
+        .find(|(text, _)| text.trim() == "接续 Codex 对话")
+        .expect("供应商首屏应有接续入口")
+        .1;
+    assert!(entry.right() < w.size.x && entry.bottom() < w.size.y);
+    w.click(entry.center().x, entry.center().y);
+    assert_eq!((w.state.page, w.state.tab), (Page::Usage, 1));
+    assert!(!w.state.usage.threads.open && w.state.data("对话列表").is_null());
+    assert!(
+        texts(&w.idle())
+            .iter()
+            .any(|(s, _)| s.contains("演示模式不读取"))
+    );
+    let title = format!("{}核对结尾", "同名".repeat(34));
+    w.state.usage.threads.open = true;
+    w.state.put("对话列表", json!({"target":"custom","items":[
+        {"ticket":"qa-one","title":title,"shortId":"aaaabbbb","updatedAt":1711111111,"busy":false},
+        {"ticket":"qa-two","title":title,"shortId":"ccccdddd","updatedAt":1711111111,"busy":false}
+    ]}));
+    for (action, path) in [("接续对话", "continue"), ("仅文字", "transcript")] {
+        let labels = texts(&w.idle());
+        let buttons: Vec<_> = labels.iter().filter(|(s, _)| s == action).collect();
+        assert_eq!(buttons.len(), 2);
+        let target = buttons[1].1;
+        assert!(target.right() < w.size.x && target.bottom() < w.size.y);
+        w.click(target.center().x, target.center().y);
+        let modal = w.state.modal.take().expect("两种操作都必须先核对");
+        assert!(modal.body.contains(&title) && modal.body.contains("短 ID ccccdddd"));
+        assert!(modal.body.contains("目标：当前 API 供应商") && !modal.body.contains("aaaabbbb"));
+        assert!(modal.query.path.ends_with(path));
+        assert_eq!(modal.query.params["ticket"], "qa-two");
+        assert!(!w.state.busy("接续对话") && !w.state.busy("文字预览"));
+        w.idle();
+    }
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn thread_preview_and_branch_receipt_never_cross_between_similar_titles() {
+    let prefix = "针对跨端切换后的工作区设置，核对所有配置的版本、路径、分组和恢复办法，然后按照用户要求保存最终报告：测试项目";
+    for size in [vec2(920., 620.), vec2(1140., 760.)] {
+        let mut w = Window::open();
+        w.size = size;
+        w.state.go_tab(Page::Usage, 1);
+        w.idle();
+        w.state.usage.threads.open = true;
+        w.state.put("对话列表", json!({"target":"openai","items":[
+            {"ticket":"qa-a","title":format!("{prefix}甲"),"shortId":"a1b2c3d4","updatedAt":1798355000},
+            {"ticket":"qa-b","title":format!("{prefix}乙"),"shortId":"b1c2d3e4","updatedAt":1798354000}
+        ]}));
+        // 走真实行选择和确认框；截下待提交操作，注入合成回包，不启动 Codex 或访问剪贴板。
+        for preview in [true, false, true] {
+            let (action, index, ticket, short_id, suffix) = if preview {
+                ("仅文字", 0, "qa-a", "a1b2c3d4", "测试项目甲")
+            } else {
+                ("接续对话", 1, "qa-b", "b1c2d3e4", "测试项目乙")
+            };
+            let visible = texts(&w.idle());
+            let target = visible
+                .iter()
+                .filter(|(text, _)| text == action)
+                .nth(index)
+                .unwrap_or_else(|| {
+                    let rows: Vec<_> = visible
+                        .iter()
+                        .filter(|(text, _)| {
+                            text.contains("短 ID") || text == "仅文字" || text == "接续对话"
+                        })
+                        .collect();
+                    panic!("{size:?} · 找不到{action}第 {} 行：{rows:?}", index + 1)
+                })
+                .1;
+            assert!(
+                target.bottom() < size.y,
+                "{size:?} · {action}超出窗口：{target:?}"
+            );
+            w.click(target.center().x, target.center().y);
+            let modal = w.state.modal.take().expect("缺少对话核对框");
+            assert_eq!(modal.query.params["ticket"], ticket);
+            assert!(modal.body.contains(short_id) && modal.body.contains(suffix));
+            assert!(modal.body.contains("目标：官方订阅"));
+            assert!(w.state.data("文字预览").is_null() && w.state.data("接续对话").is_null());
+            if preview {
+                w.state.put(
+                    "文字预览",
+                    json!({"text":"合成甲的可见文字","partial":false}),
+                );
+            } else {
+                w.state.put(
+                    "接续对话",
+                    json!({"id":"77778888-7777-4444-8111-000000000011","existing":false}),
+                );
+            }
+            let frame = texts(&w.idle());
+            assert!(
+                frame
+                    .iter()
+                    .any(|(s, _)| s.contains(short_id) && s.contains(suffix))
+            );
+            assert_eq!(frame.iter().any(|(s, _)| s == "复制新对话链接"), !preview);
+            assert_eq!(frame.iter().any(|(s, _)| s == "复制文字"), preview);
+            assert_eq!(
+                frame.iter().any(|(s, _)| s.contains("合成甲的可见文字")),
+                preview
+            );
+        }
+        w.state.core.close().await;
+    }
+}
+
+#[tokio::test]
+async fn thread_filter_removes_preview_and_blocks_indistinguishable_rows() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    w.state.go_tab(Page::Usage, 1);
+    w.idle();
+    w.state.usage.threads.open = true;
+    w.state.put("对话列表", json!({"target":"openai","items":[
+        {"ticket":"qa-a","title":"未命名对话 · aabbccdd","shortId":"aabbccdd","updatedAt":1711111111},
+        {"ticket":"qa-b","title":"","shortId":"aabbccdd","updatedAt":1711111111},
+        {"ticket":"qa-c","title":"正在进行","shortId":"1234abcd","updatedAt":1711111112,"busy":true}
+    ]}));
+    let labels = texts(&w.idle());
+    assert!(
+        labels
+            .iter()
+            .any(|(s, _)| s.contains("同名且短 ID 和时间相同"))
+    );
+    assert!(
+        !labels
+            .iter()
+            .any(|(s, _)| matches!(s.as_str(), "接续对话" | "仅文字"))
+    );
+    w.state.put(
+        "文字预览",
+        json!({"text":"仅本机合成的旧文字","partial":false}),
+    );
+    w.press_text("标题、Codex 对话链接或完整 ID");
+    w.run(vec![Event::Paste("codex://threads/无效".into())]);
+    let edited = texts(&w.idle());
+    assert!(edited.iter().any(|(s, _)| s.contains("链接或 ID 格式不对")));
+    assert!(w.state.data("文字预览").is_null() && w.state.data("对话列表").is_null());
+    assert!(!edited.iter().any(|(s, _)| s.contains("仅本机合成的旧文字")));
+    w.key(Key::Enter, Modifiers::NONE);
+    assert!(!w.state.busy("对话列表"));
+    w.press_text("收起");
+    assert!(!w.state.usage.threads.open);
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn thread_compact_width_keeps_long_titles_and_both_actions_in_bounds() {
+    let mut w = Window::open();
+    let title = format!("{}结尾", "X".repeat(70));
+    for width in [920., 736., 614., 520.] {
+        w.size = vec2(width, 760.);
+        w.state.goto(Page::Providers);
+        let header = texts(&w.idle());
+        for name in ["接续 Codex 对话", "跨协议路由"] {
+            let rect = header
+                .iter()
+                .find(|(text, _)| text.trim() == name)
+                .unwrap()
+                .1;
+            assert!(
+                rect.right() <= width && rect.left() > 180.,
+                "{width} · {name}：{rect:?}"
+            );
+        }
+        w.state.go_tab(Page::Usage, 1);
+        w.state.usage.threads.open = true;
+        w.state.put("对话列表", json!({"target":"openai","items":[
+            {"ticket":"qa-long","title":title,"shortId":"abcd1234","updatedAt":1711111111,"busy":false}
+        ]}));
+        let frame = w.idle();
+        let name = label(&frame, &title);
+        for action in ["仅文字", "接续对话", "查询 / 刷新"] {
+            assert!(
+                texts(&frame).iter().any(|(text, _)| text == action),
+                "{width} · 未显示操作：{action}"
+            );
+        }
+        let view = label(&frame, "仅文字");
+        let fork = label(&frame, "接续对话");
+        for rect in [name, view, fork] {
+            assert!(
+                rect.left() > 180. && rect.right() <= width && rect.bottom() < w.size.y,
+                "{width} · 对话控件位置异常：{rect:?}"
+            );
+        }
+        assert!(!name.intersects(view) && !name.intersects(fork) && !view.intersects(fork));
+    }
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn feedback_opens_locally_and_exports_only_the_selected_preview() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    w.idle();
+    w.state.launch.demo = false;
+    w.press_text("反馈与建议");
+    let frame = w.idle();
+    assert!(w.state.feedback_box.visible);
+    assert!(texts(&frame).iter().any(|(s, _)| s == "仅本机 · 未发送"));
+    assert!(!w.state.core.home.join("Downloads").exists());
+    for name in [
+        "版本与系统",
+        "请求表现",
+        "缓存与用量",
+        "更新状态",
+        "保存草稿",
+        "生成脱敏预览",
+    ] {
+        let r = label(&frame, name);
+        assert!(
+            r.right() < w.size.x && r.bottom() < w.size.y,
+            "控件越界：{name}"
+        );
+    }
+    let field = texts(&frame)
+        .into_iter()
+        .find(|(label, _)| label.starts_with("例如：切换到官方订阅"))
+        .unwrap()
+        .1;
+    w.click(field.center().x, field.center().y);
+    w.run(vec![Event::Text(
+        "模拟错误 qa@example.invalid，切线后消息不可见".into(),
+    )]);
+    w.press_text("版本与系统");
+    w.press_text("生成脱敏预览");
+    w.settle("反馈.预览").await;
+    let frame = w.idle();
+    let text = texts(&frame);
+    assert!(
+        text.iter()
+            .any(|(s, _)| s.contains("模拟错误") && s.contains("版本环境"))
+    );
+    assert!(
+        !text
+            .iter()
+            .any(|(s, _)| s.contains("qa@example.invalid") || s.contains("近期模型请求记录"))
+    );
+    assert!(!w.state.core.home.join("Downloads").exists());
+    // 预览切页后再核对实际按钮，点击不应引发提交。
+    w.idle();
+    w.press_text("导出 Markdown");
+    w.settle("反馈.导出").await;
+    let output = w.state.core.home.join("Downloads");
+    let files = std::fs::read_dir(output)
+        .unwrap()
+        .flatten()
+        .collect::<Vec<_>>();
+    assert_eq!(files.len(), 1);
+    let md = std::fs::read_to_string(files[0].path()).unwrap();
+    assert!(md.contains("模拟错误") && md.contains("版本环境") && !md.contains("example.invalid"));
+    let frame = w.idle();
+    assert!(texts(&frame).iter().all(|(s, _)| s != "导出 Markdown"));
+    w.press_text("返回修改");
+    w.idle();
+    w.press_text("关闭");
+    w.press_text("放弃并关闭");
+    assert!(!w.state.feedback_box.visible);
+    assert!(w.state.data("反馈.预览").is_null());
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn sidebar_update_entry_keeps_actions_above_network_and_names_the_installer() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    w.state.go_tab(Page::Settings, 2);
+    w.state.put("updates",json!({"status":"available","mode":"nsis","latestVersion":"2.0.6","readyVersion":"2.0.5","error":"测试网络出错","partialBytes":5000000}));
+    let frame = w.idle();
+    let header = label(&frame, "软件更新");
+    assert!(header.top() > 0. && header.top() < w.size.y * 0.55);
+    assert!(label(&frame, "发现新版本 v2.0.6").top() < w.size.y);
+    assert!(label(&frame, "退出并安装 v2.0.5").bottom() < w.size.y);
+    w.press_text("反馈更新问题");
+    assert!(w.state.feedback_box.visible);
+    assert!(texts(&w.idle()).iter().any(|(s, _)| s == "仅本机 · 未发送"));
+    w.state.core.close().await;
 }

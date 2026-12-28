@@ -28,6 +28,7 @@ enum Kind {
     Manifest,
     Range,
     Content,
+    Missing,
     Storage,
     Cancelled,
     Integrity,
@@ -78,6 +79,7 @@ impl Issue {
     fn message(self, check: bool) -> &'static str {
         match self.kind {
             Kind::Storage => "无法安全读写原生更新缓存，请检查磁盘空间、文件类型和目录权限。",
+            Kind::Missing => "已下载的更新包已丢失，请重新下载。",
             Kind::Integrity => "安装包 SHA-512 校验未通过，未安装此版本。",
             Kind::Signature => "安装包签名验证失败或发布者不匹配，未安装此版本。",
             Kind::Cancelled => "更新任务已停止，已保留可续传的数据。",
@@ -162,6 +164,25 @@ impl Platform {
 }
 #[derive(Clone, Default)]
 pub struct Updates(Arc<Inner>);
+impl Updates {
+    // 反馈只取当前内存中的状态，不验证安装包、不读取设置、不触发检查或重试。
+    pub(crate) fn feedback_status(&self) -> &'static str {
+        match self.0.state.lock().status() {
+            "idle" => "尚未检查",
+            "checking" => "正在检查",
+            "not-available" => "未发现新版本",
+            "available" => "有可用更新",
+            "downloading" => "正在下载",
+            "downloaded" => "已下载",
+            "error" => "检查或下载失败",
+            _ => "未知",
+        }
+    }
+
+    pub(crate) fn preferences_changed(&self) {
+        self.0.wake.notify_one();
+    }
+}
 #[derive(Default)]
 struct Inner {
     platform: Platform,
@@ -241,6 +262,8 @@ fn online() -> Option<bool> {
 struct State {
     value: Value,
     offer: Option<Offer>,
+    // 新版本只是候选。直到它完成下载、摘要和签名验证，旧包仍可按原许可安装。
+    previous_ready: Option<Offer>,
     approved: Option<Offer>,
     trust: Trust,
     handed_off: bool,
@@ -251,11 +274,27 @@ impl State {
     fn status(&self) -> &str {
         self.value["status"].as_str().unwrap_or("idle")
     }
+    fn ready(&self) -> Option<&Offer> {
+        match self.status() {
+            "downloaded" => self.offer.as_ref(),
+            "available" | "downloading" => self.previous_ready.as_ref(),
+            _ => None,
+        }
+    }
+    fn forget_ready(&mut self, message: &str) {
+        if self.status() == "downloaded" {
+            self.value["status"] = json!("available");
+        }
+        self.previous_ready = None;
+        self.approved = None;
+        self.trust = Trust::Manual;
+        self.value["error"] = json!(message);
+    }
     fn permission(&self, platform: &Platform, consent: bool) -> Option<Permission> {
-        if self.handed_off || self.status() != "downloaded" || platform.mode != Mode::Nsis {
+        if self.handed_off || self.status() == "downloading" || platform.mode != Mode::Nsis {
             return None;
         }
-        let offer = self.offer.as_ref()?;
+        let offer = self.ready()?;
         let spec = offer.file.as_ref()?;
         if spec.name != setup_name(&offer.version)
             || !feed::eligible(&offer.version, &platform.current)
@@ -274,7 +313,7 @@ impl State {
     }
     fn take_plan(&mut self, platform: &Platform, consent: bool) -> Option<(Offer, Permission)> {
         let permission = self.permission(platform, consent)?;
-        let offer = self.offer.clone()?;
+        let offer = self.ready()?.clone();
         self.handed_off = true;
         self.approved = None;
         Some((offer, permission))
@@ -288,7 +327,8 @@ impl State {
         };
         v["mode"] = json!(platform.mode);
         v["currentVersion"] = json!(platform.current);
-        if self.status() == "downloaded" {
+        if let Some(ready) = self.ready() {
+            v["readyVersion"] = json!(ready.version);
             v["autoInstallOnQuit"] =
                 json!(self.permission(platform, install_consent(core)) == Some(Permission::Auto));
         }
@@ -367,6 +407,39 @@ fn read(core: &Core) -> Value {
     let inner = &core.updates.0;
     inner.state.lock().read(core)
 }
+// 调用方持有更新任务锁。轮询只读文件属性；重新检查或下载时再核对完整摘要。
+async fn validate_ready(core: &Core, full: bool) {
+    let inner = &core.updates.0;
+    let Some(offer) = inner.state.lock().ready().cloned() else {
+        return;
+    };
+    let result = async {
+        let spec = offer.file.as_ref().ok_or(Issue::manifest())?;
+        if spec.name != inner.platform.name(&offer.version) {
+            return Err(Issue::manifest());
+        }
+        let path = storage::staged(&core.data, spec)?;
+        if full {
+            storage::digest(&path, spec, &core.shutdown).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = result
+        && e.kind != Kind::Cancelled
+    {
+        let mut state = inner.state.lock();
+        let lost_current = state.status() == "downloaded";
+        state.forget_ready("已下载的更新包丢失、损坏或无法读取，请重新下载。");
+        if !full && lost_current && state.retry.is_none() {
+            state.retry(
+                Operation::Download,
+                e,
+                retry_allowed(core, Operation::Download),
+            );
+        }
+    }
+}
 fn retry_allowed(core: &Core, op: Operation) -> bool {
     core.updates.0.scheduled.load(Ordering::Acquire)
         && !core.shutdown.is_cancelled()
@@ -398,16 +471,24 @@ async fn check(core: &Core, background: bool) -> Result<Value> {
     if background && !prefs(core).is_some_and(|p| p.check) {
         return Ok(read(core));
     }
-    let previous = {
+    validate_ready(core, true).await;
+    if core.shutdown.is_cancelled() || background && !prefs(core).is_some_and(|p| p.check) {
+        return Ok(read(core));
+    }
+    let (previous, ready) = {
         let mut state = inner.state.lock();
-        if matches!(state.status(), "downloading" | "downloaded") || state.approved.is_some() {
+        if state.status() == "downloading" || state.handed_off {
             return Ok(state.read(core));
         }
         state.clear_retry();
-        let previous = state.read(core);
-        state.trust = Trust::Manual;
+        let ready = state.ready().cloned();
+        let previous = if state.value.is_null() {
+            json!({"status":"idle"})
+        } else {
+            state.value.clone()
+        };
         state.value = json!({"status":"checking"});
-        previous
+        (previous, ready)
     };
     let rollback = Restore {
         inner,
@@ -428,8 +509,33 @@ async fn check(core: &Core, background: bool) -> Result<Value> {
     let mut silent = false;
     {
         let mut state = inner.state.lock();
-        match result {
-            Ok(Discovery::Available(mut offer)) => {
+        // 逐版确认只绑定原包。旧清单、暂未发布和同版本重发都不能替换可用的安装包。
+        let keep_ready = |old: &Offer, found: &Discovery| match found {
+            Discovery::Available(new) => {
+                state.approved.is_some()
+                    || new.file.is_none()
+                    || !feed::eligible(&new.version, &old.version)
+            }
+            _ => true,
+        };
+        match (result, ready) {
+            (Ok(found), Some(mut old)) if keep_ready(&old, &found) => {
+                old.state["checkedAt"] = json!(now());
+                state.value = old.state.clone();
+                state.value["status"] = json!("downloaded");
+                if let Discovery::Available(new) = found
+                    && old.version == new.version
+                    && let (Some(a), Some(b)) = (&old.file, &new.file)
+                    && (a.digest != b.digest || a.size != b.size || a.name != b.name)
+                {
+                    state.value["error"] =
+                        json!("同一版本的更新清单已变化，已保留原先校验通过的安装包。");
+                }
+                state.offer = Some(old);
+                state.previous_ready = None;
+                state.failures = [0; 2];
+            }
+            (Ok(Discovery::Available(mut offer)), ready) => {
                 state.failures[0] = 0;
                 if state
                     .offer
@@ -440,23 +546,31 @@ async fn check(core: &Core, background: bool) -> Result<Value> {
                 }
                 offer.state["checkedAt"] = json!(now());
                 state.value = offer.state.clone();
+                state.previous_ready = ready;
                 state.offer = Some(offer);
                 silent = inner.platform.mode == Mode::Nsis
                     && prefs(core).is_some_and(|p| p.silent && (!background || p.check));
             }
-            Ok(other) => {
+            (Ok(other), _) => {
                 state.failures = [0; 2];
                 state.offer = None;
                 state.value = json!({"status":"not-available","checkedAt":now()});
                 if matches!(other, Discovery::Unpublished) {
-                    state.value["releaseName"] = json!("最新原生版未发布");
+                    state.value["releaseName"] = json!("当前平台暂无正式原生更新");
                     state.value["releaseNotes"] =
                         json!("当前平台暂无正式原生更新包，不会使用旧版 Electron 安装包。");
                 }
             }
-            Err(e) => {
-                if background || e.kind == Kind::Cancelled {
+            (Err(e), ready) => {
+                if background
+                    || e.kind == Kind::Cancelled
+                    || ready.is_some()
+                    || previous["status"] == "available"
+                {
                     state.value = previous;
+                    if !background && e.kind != Kind::Cancelled {
+                        state.value["error"] = json!(e.message(true));
+                    }
                 } else {
                     state.value =
                         json!({"status":"error","checkedAt":now(),"error":e.message(true)});
@@ -489,6 +603,10 @@ async fn download(core: &Core, silent: bool, background: bool) -> Result<Value> 
     if !allowed() {
         return Ok(read(core));
     }
+    validate_ready(core, true).await;
+    if core.shutdown.is_cancelled() || !allowed() {
+        return Ok(read(core));
+    }
     let offer = {
         let mut state = inner.state.lock();
         if state.status() == "downloaded" {
@@ -508,7 +626,6 @@ async fn download(core: &Core, silent: bool, background: bool) -> Result<Value> 
         }
         state.clear_retry();
         state.value = offer.state.clone();
-        state.trust = Trust::Manual;
         state.value["status"] = json!("downloading");
         state.value["silentDownloading"] = json!(silent);
         offer
@@ -545,6 +662,8 @@ async fn download(core: &Core, silent: bool, background: bool) -> Result<Value> 
     state.value = offer.state.clone();
     match result {
         Ok(trust) => {
+            state.previous_ready = None;
+            state.approved = None;
             state.trust = trust;
             state.failures = [0; 2];
             state.value["status"] = json!("downloaded");
@@ -589,13 +708,10 @@ async fn approve(core: &Core, params: Value) -> Result<Value> {
     }
     let offer = {
         let state = inner.state.lock();
-        if state.status() != "downloaded" {
-            return Err(Error::conflict("请先完成更新下载与校验。"));
-        }
         let candidate = state
-            .offer
-            .clone()
-            .ok_or_else(|| Error::conflict("请重新检查更新。"))?;
+            .ready()
+            .cloned()
+            .ok_or_else(|| Error::conflict("请先完成更新下载与校验。"))?;
         if params["version"] != candidate.version {
             return Err(Error::conflict(
                 "确认的版本与已下载版本不一致，请重新确认。",
@@ -606,23 +722,31 @@ async fn approve(core: &Core, params: Value) -> Result<Value> {
     if let Err(err) = install::authorize(&core.data, &inner.platform, &offer, &core.shutdown).await
     {
         let mut state = inner.state.lock();
-        state.approved = None;
-        state.trust = Trust::Manual;
-        state.value = offer.state.clone();
-        state.value["error"] = json!(err.message(false));
+        if err.kind != Kind::Cancelled {
+            state.forget_ready(err.message(false));
+        }
         return Err(err.as_error());
     }
     let mut state = inner.state.lock();
+    state.clear_retry();
+    state.previous_ready = None;
+    state.value = offer.state.clone();
+    state.value["status"] = json!("downloaded");
+    state.offer = Some(offer.clone());
     state.approved = Some(offer);
     Ok(state.read(core))
 }
 // 先确认桌面已决定退出，再读取最新许可。下载中直接跳过，不在退出时等待网络或下载新包。
-fn quit_plan(core: &Core) -> Option<(Offer, Permission)> {
+async fn quit_plan(core: &Core) -> Option<(Offer, Permission)> {
     if !core.shutdown.is_cancelled() {
         return None;
     }
     let inner = &core.updates.0;
-    let _gate = inner.gate.try_lock().ok()?;
+    if inner.state.lock().status() == "downloading" {
+        return None;
+    }
+    // 退出信号会中止复查和摘要读取。等复查恢复原状态，避免丢掉已经就绪的安装许可。
+    let _gate = inner.gate.lock().await;
     let consent = install_consent(core);
     inner.state.lock().take_plan(&inner.platform, consent)
 }
@@ -631,7 +755,7 @@ pub async fn on_quit(core: &Core) -> Result<()> {
     if cfg!(test) || !cfg!(feature = "desktop") {
         return Ok(());
     }
-    let Some((offer, permission)) = quit_plan(core) else {
+    let Some((offer, permission)) = quit_plan(core).await else {
         return Ok(());
     };
     let _exclusive = core.changes.lock().await;
@@ -661,7 +785,8 @@ pub async fn startup(core: &Core) {
     const PERIOD: Duration = Duration::from_secs(4 * 3600);
     let mut periodic = Instant::now() + Duration::from_secs(8);
     let mut first = true;
-    let mut previous = None::<Preferences>;
+    let mut recheck = false;
+    let mut previous = prefs(core);
     loop {
         let due = inner.state.lock().retry.map_or(periodic, |r| r.due);
         let delay = due
@@ -687,10 +812,9 @@ pub async fn startup(core: &Core) {
             tokio::select! {_=core.shutdown.cancelled()=>break,_=tokio::time::sleep(Duration::from_secs(5))=>{}}
             continue;
         };
-        let resumed = previous.is_some_and(|v| !v.silent && p.silent);
-        if previous.is_some_and(|v| !v.check && p.check) {
-            periodic = Instant::now() + PERIOD;
-        }
+        // 重新开启时如果仍在下载，保留补查请求，任务结束后再检查。
+        recheck = p.check && (recheck || previous.is_some_and(|v| !v.check));
+        let resumed = !recheck && previous.is_some_and(|v| !v.silent && p.silent);
         previous = Some(p);
         let (retry, status) = {
             let mut state = inner.state.lock();
@@ -705,7 +829,7 @@ pub async fn startup(core: &Core) {
             first = false;
             continue;
         }
-        if matches!(status.as_str(), "checking" | "downloading" | "downloaded") {
+        if matches!(status.as_str(), "checking" | "downloading") {
             periodic = Instant::now() + PERIOD;
             first = false;
             continue;
@@ -731,13 +855,17 @@ pub async fn startup(core: &Core) {
                 let _ = download(core, true, true).await;
             } else {
                 let _ = check(core, true).await;
+                recheck = false;
+                first = false;
+                periodic = Instant::now() + PERIOD;
             }
         } else if resumed && status == "available" && inner.platform.mode == Mode::Nsis {
             let _ = download(core, true, true).await;
-        } else if Instant::now() >= periodic {
-            if !first || status == "idle" {
+        } else if recheck || Instant::now() >= periodic {
+            if recheck || !first || status == "idle" {
                 let _ = check(core, true).await;
             }
+            recheck = false;
             first = false;
             periodic = Instant::now() + PERIOD;
         }
@@ -754,7 +882,12 @@ pub async fn handle(core: &Core, method: &str, path: &str, params: Value) -> Res
         return Err(Error::bad("更新接口不接受自定义地址、安装路径或额外参数。"));
     }
     match (method, path) {
-        ("GET", "/api/desktop/updates/state") => Ok(read(core)),
+        ("GET", "/api/desktop/updates/state") => {
+            if let Ok(_guard) = core.updates.0.gate.try_lock() {
+                validate_ready(core, false).await;
+            }
+            Ok(read(core))
+        }
         ("POST", "/api/desktop/updates/check") => check(core, false).await,
         ("POST", "/api/desktop/updates/download") => download(core, false, false).await,
         ("POST", "/api/desktop/updates/install") => approve(core, params).await,

@@ -341,7 +341,7 @@ fn responses_reply_maps_reasoning_refusals_tool_ids_and_stop_reasons() {
         r,
         json!({
             "id":"msg_resp_123","role":"assistant","model":"模型别名","type":"message",
-            "stop_sequence":null,"stop_reason":"tool_use","usage":{"input_tokens":9,"output_tokens":4},
+            "stop_sequence":null,"stop_reason":"tool_use","usage":{"input_tokens":3,"cache_read_input_tokens":6,"output_tokens":4},
             "content":[
                 {"type":"thinking","thinking":"概要","signature":""},
                 {"type":"text","text":"答复"},{"type":"text","text":"拒绝"},{"type":"text","text":"补充"},
@@ -423,6 +423,89 @@ fn kinds(events: &[Value]) -> Vec<&str> {
         .iter()
         .map(|item| item["type"].as_str().unwrap())
         .collect()
+}
+
+#[test]
+fn cache_read_is_split_once_and_missing_read_is_not_zero() {
+    for (details, read) in [
+        (json!({"cached_tokens":1536}), Some(1536)),
+        (json!({"cached_tokens":0}), Some(0)),
+        (json!({"cached_tokens":3000}), None),
+        (json!({}), None),
+    ] {
+        let usage = json!({"input_tokens":2048,"input_tokens_details":details,"output_tokens":8});
+        let msg = response(ClaudeToOpenAi, json!({"output":[],"usage":usage}), "别名").unwrap();
+        let u = &msg["usage"];
+        assert_eq!(u["cache_read_input_tokens"].as_u64(), read);
+        assert_eq!(u["input_tokens"], 2048 - read.unwrap_or_default());
+        let back = response(OpenAiToClaude, msg, "别名").unwrap();
+        assert_eq!(back["usage"]["input_tokens"], 2048);
+        assert_eq!(
+            back["usage"]["input_tokens_details"]["cached_tokens"].as_u64(),
+            read
+        );
+        assert_eq!(back["usage"]["total_tokens"], 2056);
+    }
+    let events = wire(&[
+        json!({"type":"response.created","response":{"usage":{"input_tokens":2048}}}),
+        json!({"type":"response.completed","response":{"usage":{"input_tokens_details":{"cached_tokens":1536},"output_tokens":8}}}),
+    ]);
+    let frames = translate(ClaudeToOpenAi, events.as_bytes(), 3, false);
+    let delta = frames
+        .iter()
+        .find(|v| v["type"] == "message_delta")
+        .unwrap();
+    assert_eq!(
+        delta["usage"],
+        json!({"input_tokens":512,"cache_read_input_tokens":1536,"output_tokens":8})
+    );
+}
+
+#[test]
+fn split_response_usage_reaches_the_final_message_without_extra_fields() {
+    let counts = json!({"input_tokens":2048,"output_tokens":8,
+        "cache_read_input_tokens":1536,"cache_creation_input_tokens":256});
+    for (first, last) in [
+        (counts, json!({"total_tokens":2056})),
+        (
+            json!({"output_tokens":8,"total_tokens":2056}),
+            json!({"input_tokens":2048,"cache_read_input_tokens":1536}),
+        ),
+        (
+            json!({"input_tokens":2048,"output_tokens":8}),
+            json!({"input_tokens_details":{"cached_tokens":1536}}),
+        ),
+        (
+            json!({"input_tokens":2048,"cache_read_input_tokens":1536,"total_tokens":2056}),
+            json!({"output_tokens":8}),
+        ),
+    ] {
+        let events = wire(&[
+            json!({"type":"response.created","response":{"usage":first}}),
+            json!({"type":"response.completed","response":{"usage":last},"padding":"填".repeat(90000)}),
+        ]);
+        let frames = translate(ClaudeToOpenAi, events.as_bytes(), 4093, false);
+        let delta = frames
+            .iter()
+            .find(|event| event["type"] == "message_delta")
+            .unwrap();
+        assert_eq!(
+            delta["usage"],
+            json!({"input_tokens":512,"cache_read_input_tokens":1536,"output_tokens":8})
+        );
+    }
+    let events = wire(&[
+        json!({"type":"message_start","message":{"id":"msg_1","content":[],"usage":{"input_tokens":256,"cache_read_input_tokens":1536}}}),
+        json!({"type":"message_delta","usage":{"output_tokens":8}}),
+        json!({"type":"message_stop","usage":{"cache_creation_input_tokens":256}}),
+    ]);
+    let frames = translate(OpenAiToClaude, events.as_bytes(), 3, false);
+    let last = &frames.last().unwrap()["response"]["usage"];
+    assert_eq!(
+        last,
+        &json!({"input_tokens":2048,"input_tokens_details":{"cached_tokens":1536},
+        "output_tokens":8,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":2056})
+    );
 }
 
 #[test]

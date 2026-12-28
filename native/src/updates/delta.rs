@@ -37,7 +37,7 @@ fn parse(data: &[u8], total: u64) -> Option<Table> {
         return None;
     }
     let mut map: Map = serde_json::from_slice(&bytes).ok()?;
-    if map.files.len() != 1 || map.version.is_empty() {
+    if map.files.len() != 1 || map.version.trim().is_empty() {
         return None;
     }
     let blocks = map.files.pop()?;
@@ -53,7 +53,7 @@ fn parse(data: &[u8], total: u64) -> Option<Table> {
         || blocks
             .checksums
             .iter()
-            .any(|s| s.is_empty() || s.len() > 512)
+            .any(|s| s.trim().is_empty() || s.len() > 512)
     {
         return None;
     }
@@ -133,18 +133,19 @@ async fn build(
         Some(n) if n <= 4 * 1024 * 1024 => parse(&storage::read(&local, n)?, size),
         _ => None,
     };
-    let previous = if let Some(p) = previous {
-        p
-    } else {
-        let Some(p) = parse(&feed.blockmap(&platform.current).await?, size) else {
-            return Ok(None);
-        };
-        p
+    let previous = match previous {
+        Some(table) => table,
+        None => {
+            feed.blockmap(&platform.current, |bytes| parse(bytes, size))
+                .await?
+                .0
+        }
     };
-    let bytes = feed.blockmap(version).await?;
-    let Some(next) = parse(&bytes, spec.size) else {
-        return Ok(None);
-    };
+    let (next, bytes) = feed
+        .blockmap(version, |bytes| {
+            parse(bytes, spec.size).filter(|map| map.version == previous.version)
+        })
+        .await?;
     let Some(operations) = operations(&previous, &next, spec.size) else {
         return Ok(None);
     };
