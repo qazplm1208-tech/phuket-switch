@@ -20,7 +20,11 @@ const PREWARM_FIELDS: [&str; 11] = [
 pub(super) fn items(v: Value) -> Vec<Value> {
     match v {
         Value::Array(v) => v,
-        Value::String(text) => vec![json!({"role":"user","content":text})],
+        Value::String(text) => {
+            let mut message = json!({"role":"user"});
+            message["content"] = Value::String(text);
+            vec![message]
+        }
         _ => Vec::new(),
     }
 }
@@ -218,17 +222,18 @@ impl Capture {
         } else {
             prior.map_or(0, |last| last.bytes)
         });
-        let mut ret = Self {
+        Self {
             bytes,
             overflow: !known || bytes > LIMIT,
+            prepend_prior: !expanded && prior.is_some(),
             ..Self::default()
-        };
-        if !ret.overflow {
-            // 完成本轮后再移动旧历史；取消、失败和重试都不会复制或破坏上一轮。
-            ret.prepend_prior = !expanded && prior.is_some();
-            ret.input = items(input.clone());
         }
-        ret
+    }
+    // 等上游首事件通过所有重试判断，才接收输入。超限或来源不明时连视频快照也不创建。
+    pub fn accept_input(&mut self, take: impl FnOnce() -> Value) {
+        if !self.overflow {
+            self.input = items(take());
+        }
     }
     pub fn append_tools(&mut self, response: &Value, done: &[Value], next: &Value) {
         if self.overflow {
@@ -259,7 +264,7 @@ impl Capture {
             self.input.push(item.clone());
         }
     }
-    pub fn observe(&mut self, v: &Value) {
+    pub fn observe(&mut self, v: &mut Value) {
         if self.overflow {
             return;
         }
@@ -276,7 +281,7 @@ impl Capture {
             "response.output_item.done" if v["item"].is_object() => {
                 self.output_bytes += size(&v["item"]);
                 if self.bytes + self.output_bytes <= LIMIT {
-                    self.output.push(v["item"].clone());
+                    self.output.push(v["item"].take());
                 } else {
                     self.overflow = true;
                 }
@@ -284,18 +289,19 @@ impl Capture {
             _ => (),
         }
     }
-    pub fn finish(mut self, v: &Value, prior: &mut Option<Last>) -> Option<Last> {
-        let response = &v["response"];
+    pub fn finish(mut self, v: &mut Value, prior: &mut Option<Last>) -> Option<Last> {
+        let response = v.get_mut("response")?;
         let id = s(response, "id");
         if self.overflow || id.is_empty() || id.len() > 512 {
             return None;
         }
+        let id = id.to_owned();
         if !list(&response["output"]).is_empty() {
             self.output_bytes = size(&response["output"]);
             if self.bytes + self.output_bytes > LIMIT {
                 return None;
             }
-            self.output = list(&response["output"]).to_vec();
+            self.output = items(response["output"].take());
         } else {
             if self.pending_tool
                 && !self
@@ -307,8 +313,8 @@ impl Capture {
             }
             if !self.text.is_empty() && !self.output.iter().any(|item| item["role"] == "assistant")
             {
-                let item =
-                    json!({"role":"assistant","content":[{"type":"output_text","text":self.text}]});
+                let mut item = json!({"role":"assistant","content":[{"type":"output_text"}]});
+                item["content"][0]["text"] = Value::String(self.text);
                 self.output_bytes += size(&item);
                 self.output.push(item);
             }
@@ -325,7 +331,7 @@ impl Capture {
         };
         history.extend(self.output);
         Some(Last {
-            id: id.to_owned(),
+            id,
             items: history,
             bytes: self.bytes + self.output_bytes,
         })

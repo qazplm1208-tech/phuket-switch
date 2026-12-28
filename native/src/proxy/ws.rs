@@ -686,7 +686,7 @@ impl Session {
                 }
                 expanded = true;
             }
-            let original = if to_claude && size <= 32 * 1024 * 1024 {
+            let mut original = if to_claude && size <= 32 * 1024 * 1024 {
                 request["input"].clone()
             } else {
                 Value::Null
@@ -924,6 +924,18 @@ impl Session {
                             }
                         }
                     }
+                    // 首次明确拒绝、切换供应商或恢复历史都已在上面处理。此后只有视频回调还要改写请求体。
+                    if !received && round == 0 {
+                        capture.accept_input(|| {
+                            if to_claude {
+                                original.take()
+                            } else if video.is_some() {
+                                a.body["input"].clone()
+                            } else {
+                                a.body.get_mut("input").map(Value::take).unwrap_or_default()
+                            }
+                        });
+                    }
                     received = true;
                     if let Some(video) = video.as_mut() {
                         let payload = packet.bytes()?;
@@ -969,7 +981,8 @@ impl Session {
                     }
                     for mut packet in buffered.drain(..) {
                         let payload = packet.bytes()?;
-                        let v = &packet.event;
+                        // 已固定交付字节。统计读完原始事件后，历史可以接收其中的输出而不再克隆。
+                        let v = &mut packet.event;
                         trace.observe(v);
                         if packet.synthetic {
                             trace.metrics.response_id = None;

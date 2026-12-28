@@ -1305,6 +1305,59 @@ async fn ws_retry_first_rejection_but_never_after_delivery() {
     );
     stop(&t.core).await.unwrap();
 }
+#[test]
+fn ws_history_owns_input_and_output_only_after_acceptance() {
+    let mut input = json!([{"type":"function_call_output","output":"合成工具结果".repeat(8192)}]);
+    let mut done = json!({"type":"response.output_item.done","item":{"id":"原序","role":"assistant","content":"事件输出"}});
+    let mut end = json!({"type":"response.completed","response":{"id":"r","output":[]}});
+    let mut capture = history::Capture::new(&input, None, true, false);
+    let input_ptr = s(&input[0], "output").as_ptr();
+    let item_ptr = s(&done["item"], "content").as_ptr();
+    let bytes = input.to_string().len() + done["item"].to_string().len();
+    capture.accept_input(|| input.take());
+    capture.observe(&mut done);
+    let last = capture.finish(&mut end, &mut None).unwrap();
+    assert_eq!(last.bytes, bytes);
+    assert_eq!(s(&last.items[0], "output").as_ptr(), input_ptr);
+    assert_eq!(s(&last.items[1], "content").as_ptr(), item_ptr);
+
+    let mut prior = Some(last);
+    let mut input = json!("继续");
+    let mut end = complete_event("r2");
+    let content = &end["response"]["output"][0]["content"][0];
+    let text_ptr = s(content, "text").as_ptr();
+    let mut capture = history::Capture::new(&input, prior.as_ref(), true, false);
+    capture.accept_input(|| input.take());
+    let last = capture.finish(&mut end, &mut prior).unwrap();
+    assert!(prior.is_none());
+    assert_eq!(
+        last.items[2].to_string(),
+        r#"{"role":"user","content":"继续"}"#
+    );
+    assert_eq!(s(&last.items[3]["content"][0], "text").as_ptr(), text_ptr);
+}
+
+#[test]
+fn ws_history_exact_limit_and_invalid_turn_leave_prior_safe() {
+    const LIMIT: usize = 32 * 1024 * 1024;
+    let mut body = Value::String("x".repeat(LIMIT - 4));
+    let mut capture = history::Capture::new(&body, None, true, false);
+    capture.accept_input(|| body.take());
+    let mut end = json!({"response":{"id":"a","output":[]}});
+    let mut prior = capture.finish(&mut end, &mut None);
+    assert_eq!(prior.as_ref().unwrap().bytes, LIMIT - 2);
+    for (input, known) in [(json!("x"), true), (json!(""), false)] {
+        let mut next = history::Capture::new(&input, prior.as_ref(), known, false);
+        next.accept_input(|| panic!("超限或来源不明时不应获取输入"));
+        assert!(next.finish(&mut end, &mut prior).is_none());
+        assert_eq!(prior.as_ref().unwrap().id, "a");
+    }
+    let mut next = history::Capture::new(&json!(""), prior.as_ref(), true, false);
+    next.accept_input(|| json!(""));
+    assert_eq!(next.finish(&mut end, &mut prior).unwrap().bytes, LIMIT);
+    assert!(prior.is_none());
+}
+
 #[tokio::test]
 async fn ws_missing_continuation_expanded_once_then_scoped_switch() {
     let t = Sandbox::new();
