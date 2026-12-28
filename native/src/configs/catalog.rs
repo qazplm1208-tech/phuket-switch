@@ -3,7 +3,10 @@ use super::{
     files::{CATALOG, Paths, Plan, Policy, parse_json},
     names, no_change, str_field, strings, toml,
 };
-use crate::{Core, Error, Result};
+use crate::{
+    Core, Error, Result,
+    aggregation::{self, is_alias},
+};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -64,7 +67,7 @@ fn virtual_base(model: &str) -> &str {
         .unwrap_or(model)
 }
 fn native(model: &str) -> bool {
-    virtual_base(model) == model
+    virtual_base(model) == model && !is_alias(model)
 }
 fn speed_candidate(name: &str) -> bool {
     super::matches_re!(r"(?i)^gpt-[0-9]", name)
@@ -166,7 +169,7 @@ impl<'a> Selection<'a> {
         (tier(self.fast) == "fast" && self.fast["strategy"] != "tier_only")
             .then(|| self.fast["fastModelMap"][name].as_str())
             .flatten()
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !is_alias(s))
     }
 
     fn variants(&self) -> bool {
@@ -184,8 +187,10 @@ impl<'a> Selection<'a> {
         };
         let base = if !preferred.is_empty() {
             preferred
-        } else if observed.is_empty() {
-            FALLBACK[0]
+        } else if observed.is_empty() || is_alias(observed) {
+            strings(&self.target["availableModels"])
+                .find(|s| native(s) && !s.is_empty())
+                .unwrap_or(FALLBACK[0])
         } else {
             self.fast["fastModelMap"]
                 .as_object()
@@ -400,6 +405,91 @@ fn speed_entry(base: &Value, priority: usize, ultra: bool) -> Value {
     entry
 }
 
+const GROUP_LABEL: &str = "Phuket Switch 聚合 · ";
+
+// 主线路保留普通 slug。只清理 Switch 写入的来源标注，不按分隔符猜测用户自定义的名称。
+fn clear_group_label(entry: &mut Value) -> bool {
+    let Some(label) = str_field(entry, "description").strip_prefix(GROUP_LABEL) else {
+        return false;
+    };
+    if entry["display_name"] == label {
+        entry["display_name"] = entry["slug"].clone();
+    }
+    entry["description"] = entry["slug"].clone();
+    true
+}
+
+/// 聚合与普通路由的模型来源互斥。能力按真实模型推导，提交给 Codex 的 slug 才是本地 ID。
+pub(super) fn build_aggregate(
+    core: &Core,
+    plan: &mut Plan,
+    rows: &[Value],
+    fast: &Value,
+) -> Result<()> {
+    let file = Paths::new(core).catalog;
+    let mut doc = match plan.read(core, &file)? {
+        Some(raw) => parse_json(Some(raw))?,
+        None => json!({"version":4, "models":[]}),
+    };
+    let existing = doc["models"]
+        .as_array()
+        .ok_or_else(|| Error::conflict("原模型目录没有 models 数组，未覆盖。"))?;
+    let meta: HashMap<_, _> = existing
+        .iter()
+        .map(|item| (str_field(item, "slug"), item))
+        .collect();
+    let mut models = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id = str_field(row, "id");
+        let mut entry = model_entry(
+            str_field(row, "model"),
+            models.len() + 1,
+            meta.get(id).copied(),
+            false,
+            fast,
+        );
+        entry["slug"] = row["id"].clone();
+        entry["visibility"] = json!("list");
+        entry["supported_in_api"] = json!(true);
+        // 聚合模型的目标唯一，不展示必须改走其他供应商的速度档位。
+        if let Some(tiers) = entry["additional_speed_tiers"].as_array_mut() {
+            tiers.retain(|v| v != "ultrafast");
+        }
+        if let Some(tiers) = entry["service_tiers"].as_array_mut() {
+            tiers.retain(|v| v["id"] != "ultrafast");
+        }
+        if entry["default_service_tier"] == "ultrafast" {
+            entry["default_service_tier"] = Value::Null;
+        }
+        entry["display_name"] = row["displayName"].clone();
+        entry["description"] = json!(format!("{GROUP_LABEL}{}", str_field(row, "displayName")));
+        models.push(entry);
+    }
+    doc["models"] = Value::Array(models);
+    plan.put_json(core, &file, &doc)
+}
+
+/// 切回官方时只清理 Switch 保留的别名，不修改用户原有的其他目录文件。
+pub(super) fn remove_aliases(core: &Core, plan: &mut Plan) -> Result<()> {
+    let file = Paths::new(core).catalog;
+    let Some(raw) = plan.read(core, &file)? else {
+        return Ok(());
+    };
+    let mut doc = parse_json(Some(raw))?;
+    if let Some(entries) = doc["models"].as_array_mut() {
+        let before = entries.len();
+        entries.retain(|row| !is_alias(str_field(row, "slug")));
+        let mut changed = entries.len() != before;
+        for entry in entries {
+            changed |= clear_group_label(entry);
+        }
+        if changed {
+            plan.put_json(core, &file, &doc)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn build(
     core: &Core,
     plan: &mut Plan,
@@ -418,9 +508,14 @@ pub(super) fn build(
         let Some(text) = plan.read(core, &path)? else {
             continue;
         };
-        let doc = parse_json(Some(text))?;
+        let mut doc = parse_json(Some(text))?;
         if !doc["models"].is_array() {
             return Err(Error::conflict("原模型目录没有 models 数组，未覆盖。"));
+        }
+        if path == file {
+            for entry in doc["models"].as_array_mut().unwrap() {
+                clear_group_label(entry);
+            }
         }
         docs.push(doc);
     }
@@ -582,8 +677,15 @@ pub(crate) fn catalog_with_routes(
     if let Some(p) = core.db.current("codex")? {
         let fast = fast_for(core, &p, &Value::Null)?;
         let all = core.db.snapshot()?;
-        let selection = Selection::new(&all, &p, &fast, proxy, false)?;
-        build(core, &mut plan, &selection, sync, true, proposed)?;
+        if let Some(group) = aggregation::active(core, "codex", &all, &p)? {
+            build_aggregate(core, &mut plan, &group.models, &fast)?;
+            plan.expected = Some(all);
+            plan.warnings
+                .push("当前是聚合模式。已保留路由设置，切回路由模式后才使用路由目录。");
+        } else {
+            let selection = Selection::new(&all, &p, &fast, proxy, false)?;
+            build(core, &mut plan, &selection, sync, true, proposed)?;
+        }
         if let Some(rules) = proposed {
             plan.state.push(("modelRoutes", rules.clone()));
         }
@@ -605,40 +707,98 @@ pub(crate) fn catalog_with_routes(
     )
 }
 
-/// 仅在当前或专属供应商的模型发生变化时刷新已有目录；不动认证、TOML、接管和备份。
+/// 刷新只同步已管理的模型字段，不重新接管、替换登录或更改其他客户端的连接地址。
 pub fn refresh_catalog(core: &Core, updated_ids: &[String]) -> Result<Value> {
+    refresh_menus(core, updated_ids, false)
+}
+
+pub(crate) fn refresh_menus(
+    core: &Core,
+    updated_ids: &[String],
+    aggregates_only: bool,
+) -> Result<Value> {
     if updated_ids.is_empty() {
         return Ok(no_change());
     }
     let _lock = core.configs.0.lock();
-    let Some(p) = core.db.current("codex")? else {
-        return Ok(no_change());
-    };
-    let fast = fast_for(core, &p, &Value::Null)?;
     let all = core.db.snapshot()?;
-    let proxy = core.db.get("proxyTakeover")?["codex"] == true;
-    let selection = Selection::new(&all, &p, &fast, proxy, false)?;
-    if ![Some(&p), selection.ultra, selection.only_astra]
-        .into_iter()
-        .flatten()
-        .any(|p| updated_ids.iter().any(|id| p["id"] == *id))
-    {
-        return Ok(no_change());
-    }
+    let takeover = core.db.get("proxyTakeover")?;
+    let groups = core.db.get("connectionAggregates")?;
     let paths = Paths::new(core);
     let mut plan = Plan::default();
-    if plan.read(core, &paths.catalog)?.is_none()
-        && !toml::parse(plan.read(core, &paths.codex)?.unwrap_or_default())
-            .is_ok_and(|doc| doc["model_catalog_json"] == CATALOG)
-    {
-        return Ok(no_change());
+    let mut client = "codex";
+    for app in super::APPS {
+        if !super::connection::grouped(&takeover, &groups, app)
+            || !strings(&groups[app]).any(|id| updated_ids.iter().any(|updated| updated == id))
+        {
+            continue;
+        }
+        let p = super::connection::selected(&all, app)
+            .ok_or_else(|| Error::conflict("聚合主线路已失效，请重新选择成员。"))?;
+        let group = aggregation::active(core, app, &all, p)?
+            .ok_or_else(|| Error::conflict("聚合模式已变化，请重新刷新。"))?;
+        let root = core.proxy_root(app);
+        let target = super::connection::Target::new(p, root.as_deref(), Some(&group))?;
+        client = app;
+        match app {
+            "codex" => {
+                let raw = plan.read(core, &paths.codex)?.unwrap_or_default();
+                let doc = toml::parse(raw)?;
+                let custom = &doc["model_providers"]["custom"];
+                if doc["model_provider"] != "custom"
+                    || doc["model_catalog_json"] != CATALOG
+                    || !super::live::at_proxy(
+                        app,
+                        str_field(custom, "base_url"),
+                        &core.db.get("proxySettings")?,
+                    )
+                {
+                    return Err(Error::conflict(
+                        "Codex 的原线路已在外部更改，请先确认连接模式。",
+                    ));
+                }
+                if !group.models.iter().any(|m| m["id"] == doc["model"]) {
+                    let next = toml::update(raw, &[], &json!({"model":target.default_model()}))?;
+                    plan.put(core, &paths.codex, next)?;
+                }
+                build_aggregate(
+                    core,
+                    &mut plan,
+                    &group.models,
+                    &fast_for(core, p, &Value::Null)?,
+                )?;
+            }
+            "claude" => super::claude::refresh(core, &paths, &mut plan, target)?,
+            "deepseek-harness" => super::dsh::refresh(core, &paths, &mut plan, target)?,
+            "antigravity" | "gemini" => super::google::refresh(core, &paths, &mut plan, target)?,
+            _ => {}
+        }
     }
-    let routed = proxy && core.db.get("codexIncludeRoutedModels")? == true;
-    build(core, &mut plan, &selection, routed, false, None)?;
+    if !aggregates_only
+        && !super::connection::grouped(&takeover, &groups, "codex")
+        && let Some(p) = super::connection::selected(&all, "codex")
+    {
+        let fast = fast_for(core, p, &Value::Null)?;
+        let proxy = takeover["codex"] == true;
+        let selection = Selection::new(&all, p, &fast, proxy, false)?;
+        if [Some(p), selection.ultra, selection.only_astra]
+            .into_iter()
+            .flatten()
+            .any(|p| updated_ids.iter().any(|id| p["id"] == *id))
+            && (plan.read(core, &paths.catalog)?.is_some()
+                || toml::parse(plan.read(core, &paths.codex)?.unwrap_or_default())
+                    .is_ok_and(|doc| doc["model_catalog_json"] == CATALOG))
+        {
+            let routed = proxy && core.db.get("codexIncludeRoutedModels")? == true;
+            build(core, &mut plan, &selection, routed, false, None)?;
+        }
+    }
+    // 一个供应商可同时属于多个客户端，所有相关菜单共用一份可回退的计划。
+    plan.expected = Some(all);
     plan.commit(
         core,
-        "codex",
-        "刷新 Codex 模型目录",
+        client,
+        "刷新客户端模型目录",
         Policy {
             skip_backup: true,
             ..Policy::default()

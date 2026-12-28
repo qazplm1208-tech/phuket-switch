@@ -398,6 +398,11 @@ pub(crate) struct Plan {
     pub download: Option<Value>,
     pub state: Vec<(&'static str, Value)>,
     pub toggle: Option<(String, Option<String>)>,
+    // None 不改变当前成员；空数组明确清除。首次接管不能复活旧的聚合组。
+    pub members: Option<Vec<String>>,
+    pub claude_menu: Option<Value>,
+    pub claude_discovery: Option<Value>,
+    pub expected: Option<std::sync::Arc<Vec<Value>>>,
     pub restored: Option<String>,
     pub snapshot_together: bool,
     pub restored_provider: Option<crate::db::RestoredProvider>,
@@ -577,7 +582,12 @@ impl Plan {
                 writing_env = true;
                 agy::write(core, &self.agy.as_ref().unwrap()["env"])?;
             }
-            if self.toggle.is_some() || self.restored.is_some() {
+            if self.toggle.is_some()
+                || self.restored.is_some()
+                || self.members.is_some()
+                || self.claude_menu.is_some()
+                || self.claude_discovery.is_some()
+            {
                 let mut flags = core.db.get("proxyTakeover")?;
                 let mut originals = core.db.get("proxyOriginalConfigs")?;
                 if !flags.is_object() || !originals.is_object() {
@@ -594,8 +604,47 @@ impl Plan {
                         originals.as_object_mut().unwrap().remove(client);
                     }
                 }
-                self.state.push(("proxyOriginalConfigs", originals));
-                self.state.push(("proxyTakeover", flags));
+                if self.toggle.is_some() || self.members.is_some() {
+                    let client = crate::canonical(app);
+                    let mut groups = core.db.get("connectionAggregates")?;
+                    let group = groups
+                        .as_object_mut()
+                        .ok_or_else(|| Error::conflict("聚合状态无效。"))?;
+                    if flags[client] == true
+                        && let Some(ids) = self.members.as_ref().filter(|v| !v.is_empty())
+                    {
+                        group.insert(client.to_owned(), json!(ids));
+                    } else {
+                        group.remove(client);
+                    }
+                    self.state.push(("connectionAggregates", groups));
+                }
+                let update_menu = self.claude_menu.is_some()
+                    || self.claude_discovery.is_some()
+                    || (app == "claude" && self.members.is_some());
+                if update_menu
+                    && let Some(entry) = originals.get_mut("claude").and_then(Value::as_object_mut)
+                {
+                    if let Some(saved) = self.claude_discovery.take() {
+                        entry.insert("aggregateDiscovery".to_owned(), saved);
+                    } else if self.members.is_some() {
+                        entry.remove("aggregateDiscovery");
+                    }
+                    if let Some(menu) = self.claude_menu.take() {
+                        entry.insert("aggregateMenu".to_owned(), menu);
+                    } else if self.members.is_some() {
+                        entry.remove("aggregateMenu");
+                    }
+                }
+                if self.toggle.is_some() || self.restored.is_some() || update_menu {
+                    self.state.push(("proxyOriginalConfigs", originals));
+                    self.state.push(("proxyTakeover", flags));
+                }
+            }
+            if let Some(expected) = &self.expected
+                && *core.db.snapshot()? != **expected
+            {
+                return Err(Error::conflict("供应商已变化，请刷新后重新确认。"));
             }
             if !self.state.is_empty()
                 || self.restored_provider.is_some()

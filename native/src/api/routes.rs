@@ -54,7 +54,10 @@ pub(crate) fn fill_plan(providers: &[Value], rules: &[Value], source: &str) -> R
             ),
         )?;
         for model in names {
-            if !model_slug(&model) || known.contains(&(client, model.as_str())) {
+            if !model_slug(&model)
+                || crate::aggregation::is_alias(&model)
+                || known.contains(&(client, model.as_str()))
+            {
                 continue;
             }
             let index = *slots.entry((client, model.clone())).or_insert_with(|| {
@@ -149,6 +152,8 @@ pub(super) async fn handle(core: &Core, method: &str, path: &str, params: Value)
                 let target = field(rule, "targetModel");
                 if !matches!(client.as_str(), "codex" | "claude" | "deepseek-harness")
                     || (source != "*" && !model_slug(source))
+                    || crate::aggregation::is_alias(source)
+                    || crate::aggregation::is_alias(target)
                     || !rule["enabled"].is_boolean()
                     || !text(&rule["targetModel"], 256)
                     || rule

@@ -1,9 +1,11 @@
 use super::{
-    agy, endpoint,
+    agy,
+    connection::Target,
+    endpoint,
     files::{self, Paths, Plan},
     http_base,
     live::Observed,
-    names, preview, section, str_field, strip_beta, strip_v1,
+    preview, section, str_field, strip_beta, strip_v1,
 };
 use crate::{Core, Error, Result};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -172,13 +174,8 @@ fn host_path(base: &str) -> &str {
     base.split_once("://").map_or(base, |(_, s)| s)
 }
 
-pub(super) fn plan(
-    core: &Core,
-    f: &Paths,
-    plan: &mut Plan,
-    p: &Value,
-    proxy: Option<&str>,
-) -> Result<()> {
+pub(super) fn plan(core: &Core, f: &Paths, plan: &mut Plan, target: Target<'_>) -> Result<()> {
+    let Target { p, proxy, .. } = target;
     let (url, key) = endpoint(p, proxy)?;
     let app = str_field(p, "appType");
     let base = if proxy.is_some() {
@@ -186,32 +183,71 @@ pub(super) fn plan(
     } else {
         strip_beta(url).to_owned()
     };
-    let model = str_field(p, "model");
+    let model = target.default_model();
     if app == "gemini" {
+        // Gemini CLI 只有默认模型设置，其他选择走原生 models 发现，不写入 agy 的自定义模型表。
+        let raw = plan.read(core, &f.env)?.unwrap_or_default();
         let mut vars = vec![(BASE, base.as_str()), (KEY, key)];
-        if !model.is_empty() {
+        if !model.is_empty() || crate::aggregation::is_alias(str_field(&parse_env(raw)?, MODEL)) {
             vars.push((MODEL, model));
         }
-        let env = update(plan.read(core, &f.env)?.unwrap_or_default(), &vars)?;
+        let env = update(raw, &vars)?;
         let mut doc = plan.json(core, &f.gemini)?;
         let auth = section(section(&mut doc, "security")?, "auth")?;
         auth["selectedType"] = json!("gemini-api-key");
         plan.put(core, &f.env, env)?;
         return plan.put_json(core, &f.gemini, &doc);
     }
+    agy_models(core, f, plan, target, &base, Some(key))
+}
+
+pub(super) fn refresh(core: &Core, f: &Paths, plan: &mut Plan, target: Target<'_>) -> Result<()> {
+    let app = str_field(target.p, "appType");
+    let base = format!("{}/{app}", target.proxy.unwrap_or_default());
+    if app == "gemini" {
+        let raw = plan.read(core, &f.env)?.unwrap_or_default();
+        let env = parse_env(raw)?;
+        if env[BASE] == base && !target.ids().contains(&str_field(&env, MODEL)) {
+            let changed = update(raw, &[(MODEL, target.default_model())])?;
+            plan.put(core, &f.env, changed)?;
+        }
+        return Ok(());
+    }
+    agy_models(core, f, plan, target, &base, None)
+}
+
+fn agy_models(
+    core: &Core,
+    f: &Paths,
+    plan: &mut Plan,
+    target: Target<'_>,
+    base: &str,
+    key: Option<&str>,
+) -> Result<()> {
+    let model = target.default_model();
     let bindings = core.db.get("antigravityModelBindings")?;
     let mut doc = plan.json(core, &f.agy)?;
+    if key.is_none() && doc["modelProvider"] != "gemini" {
+        return Err(Error::conflict(
+            "Antigravity 线路已在外部更改，请先确认连接模式。",
+        ));
+    }
     let previous = section(section(&mut doc, "customModelsConfig")?, "customModels")?;
-    let models: Vec<_> = names(p)
+    let models: Vec<_> = target
+        .ids()
         .into_iter()
         .filter(|model| !super::matches_re!(r"(?i)image", model))
-        .take(24)
+        .take(if target.models.is_some() {
+            usize::MAX
+        } else {
+            24
+        })
         .map(|label| {
             (
                 label,
                 format!(
                     "gemini-api://{}/v1beta/models/{}",
-                    host_path(&base),
+                    host_path(base),
                     utf8_percent_encode(label, URI_CHARS)
                 ),
             )
@@ -221,11 +257,7 @@ pub(super) fn plan(
         .as_object()
         .unwrap()
         .iter()
-        .filter(|(id, v)| {
-            !v.is_object()
-                || (!models.iter().any(|(_, uri)| v["modelName"] == *uri)
-                    && bindings.get(*id).is_none_or(|s| s != &v["modelName"]))
-        })
+        .filter(|(id, v)| !v.is_object() || bindings.get(*id).is_none_or(|s| s != &v["modelName"]))
         .collect();
     let mut custom = json!({});
     let mut managed = json!({});
@@ -242,14 +274,20 @@ pub(super) fn plan(
     }
     *previous = custom;
     doc["modelProvider"] = json!("gemini");
-    if !model.is_empty() {
+    if !model.is_empty() && (key.is_some() || !target.ids().contains(&str_field(&doc, "model"))) {
         doc["model"] = json!(model);
+    } else if model.is_empty() && crate::aggregation::is_alias(str_field(&doc, "model")) {
+        doc.as_object_mut().unwrap().remove("model");
     }
-    let env = json!({(BASE):base,(KEY):key});
-    if !agy::valid(&env) {
-        return Err(Error::conflict("Antigravity 用户环境变量无效。"));
+    if let Some(key) = key {
+        let env = json!({(BASE):base,(KEY):key});
+        if !agy::valid(&env) {
+            return Err(Error::conflict("Antigravity 用户环境变量无效。"));
+        }
+        plan.agy = Some(json!({"bindings":managed,"env":env}));
+    } else {
+        plan.state.push(("antigravityModelBindings", managed));
     }
-    plan.agy = Some(json!({"bindings":managed,"env":env}));
     plan.put_json(core, &f.agy, &doc)
 }
 

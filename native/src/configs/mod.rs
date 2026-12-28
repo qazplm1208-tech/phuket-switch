@@ -24,6 +24,9 @@ mod agy;
 mod catalog;
 mod claude;
 mod codex;
+pub(crate) mod connection;
+#[cfg(test)]
+mod connection_tests;
 pub(crate) mod download;
 mod dsh;
 pub(crate) mod files;
@@ -35,7 +38,7 @@ mod prompt;
 mod recovery;
 pub(crate) use recovery::restore_preview;
 pub(crate) mod toml;
-pub(crate) use catalog::{catalog_with_routes, sorted as sorted_models};
+pub(crate) use catalog::{catalog_with_routes, refresh_menus, sorted as sorted_models};
 pub(crate) use google::parse_env;
 pub(crate) use preview::{Secrets, recognizable, secret};
 #[cfg(test)]
@@ -158,7 +161,7 @@ fn names(p: &Value) -> Vec<&str> {
     distinct(std::iter::once(str_field(p, "model")).chain(strings(&p["availableModels"])))
 }
 
-fn domestic(p: &Value) -> bool {
+pub(crate) fn domestic(p: &Value) -> bool {
     ["phuketPlatform", "phuketGroupName", "model"]
         .iter()
         .any(|k| {
@@ -180,18 +183,42 @@ fn section<'a>(doc: &'a mut Value, name: &str) -> Result<&'a mut Value> {
 }
 
 fn provider_plan(core: &Core, p: &Value, options: &Value) -> Result<Plan> {
-    let paths = Paths::new(core);
     let proxy = options["proxyRoot"].as_str().map(proxy_root).transpose()?;
     let mut plan = Plan::default();
+    let app = app_name(p)?;
+    let active = if proxy.is_some() && app != "gpt-native" {
+        let all = core.db.snapshot()?;
+        let active = crate::aggregation::active(core, app, &all, p)?;
+        if active.is_some() {
+            plan.expected = Some(all);
+        }
+        active
+    } else {
+        None
+    };
+    plan_provider(core, &mut plan, p, proxy, &options["fast"], active.as_ref())?;
+    Ok(plan)
+}
+
+fn plan_provider(
+    core: &Core,
+    plan: &mut Plan,
+    p: &Value,
+    proxy: Option<&str>,
+    fast: &Value,
+    aggregate: Option<&crate::aggregation::Catalog>,
+) -> Result<()> {
+    let paths = Paths::new(core);
+    let target = connection::Target::new(p, proxy, aggregate)?;
     match app_name(p)? {
-        "claude" => claude::plan(core, &paths, &mut plan, p, proxy)?,
-        "codex" => codex::plan(core, &paths, &mut plan, p, proxy, &options["fast"], None)?,
-        "gemini" | "antigravity" => google::plan(core, &paths, &mut plan, p, proxy)?,
-        "deepseek-harness" => dsh::plan(core, &paths, &mut plan, p, proxy)?,
+        "claude" => claude::plan(core, &paths, plan, target)?,
+        "codex" => codex::plan(core, &paths, plan, target, fast, None)?,
+        "gemini" | "antigravity" => google::plan(core, &paths, plan, target)?,
+        "deepseek-harness" => dsh::plan(core, &paths, plan, target)?,
         "gpt-native" => {}
         _ => unreachable!(),
     }
-    Ok(plan)
+    Ok(())
 }
 
 pub(crate) fn backup_reason(raw: &str) -> &str {
@@ -318,40 +345,45 @@ pub async fn takeover(
             .filter(|p| p["appType"] == app)
             .ok_or_else(|| Error::conflict("请先选择对应客户端的供应商。"))
     };
-    if enable && (core.db.get("proxyTakeover")?[app] != true || refresh) {
+    let start = enable && (core.db.get("proxyTakeover")?[app] != true || refresh);
+    if start {
         provider()?;
-        if core.proxy_status()?["running"] != true {
-            crate::proxy::start(core).await?;
+        if app == "codex" && resume_provider_id.is_none() && is_official(core) {
+            return Err(Error::conflict(
+                "当前使用 Codex 官方登录，请先在桌面确认切换到 API 供应商。",
+            ));
         }
     }
-    let _lock = core.configs.0.lock();
-    let status = core.proxy_status()?;
-    let already = status["takeover"][app] == true;
-    let system = if already == enable && !refresh {
-        no_change()
-    } else if enable {
-        let current = provider()?;
-        let base = status["baseUrl"]
-            .as_str()
-            .filter(|_| status["running"] == true)
-            .ok_or_else(|| Error::conflict("本地代理未启动，未写入接管配置。"))?;
-        let mut options = json!({"proxyRoot":base,"fast":fast});
-        if !already {
-            options["takeover"] = json!("enable");
-        }
-        apply_locked(core, &current, &options, !already)?
-    } else if let Some(p) = core.db.current(app)? {
-        apply_locked(core, &p, &json!({"takeover":"disable"}), true)?
-    } else if let Some(uid) = core.db.get("proxyOriginalConfigs")?[app]["backupId"].as_str() {
-        restore_locked(core, uid, Some(app), None)?
-    } else {
-        let plan = Plan {
-            toggle: Some((app.to_owned(), None)),
-            ..Plan::default()
+    crate::proxy::with_listener(core, start, |status| {
+        let _lock = core.configs.0.lock();
+        let already = status["takeover"][app] == true;
+        let system = if already == enable && !refresh {
+            no_change()
+        } else if enable {
+            let current = provider()?;
+            let base = status["baseUrl"]
+                .as_str()
+                .filter(|_| status["running"] == true)
+                .ok_or_else(|| Error::conflict("本地代理未启动，未写入接管配置。"))?;
+            let mut options = json!({"proxyRoot":base,"fast":fast});
+            if !already {
+                options["takeover"] = json!("enable");
+            }
+            apply_locked(core, &current, &options, !already)?
+        } else if let Some(p) = core.db.current(app)? {
+            apply_locked(core, &p, &json!({"takeover":"disable"}), true)?
+        } else if let Some(uid) = core.db.get("proxyOriginalConfigs")?[app]["backupId"].as_str() {
+            restore_locked(core, uid, Some(app), None)?
+        } else {
+            let plan = Plan {
+                toggle: Some((app.to_owned(), None)),
+                ..Plan::default()
+            };
+            plan.commit(core, app, "解除代理接管", Policy::default())?
         };
-        plan.commit(core, app, "解除代理接管", Policy::default())?
-    };
-    Ok(json!({"proxy":core.proxy_status()?,"system":system}))
+        Ok(json!({"proxy":core.proxy_status()?,"system":system}))
+    })
+    .await
 }
 
 /// 供同一内核的提示词、扩展模块复用；这里只接受列入白名单的客户端文件。
@@ -426,12 +458,16 @@ fn commit_image_locked(
         } else {
             core.proxy_root("codex")
         };
+        let all = core.db.snapshot()?;
+        let aggregate = crate::aggregation::active(core, "codex", &all, &p)?;
+        if aggregate.is_some() {
+            plan.expected = Some(all);
+        }
         codex::plan(
             core,
             &paths,
             &mut plan,
-            &p,
-            root.as_deref(),
+            connection::Target::new(&p, root.as_deref(), aggregate.as_ref())?,
             &Value::Null,
             Some(new),
         )?;

@@ -1,9 +1,10 @@
 use super::{
+    connection::Target,
     domestic, endpoint,
     files::{self, Paths, Plan},
     http_base,
     live::Observed,
-    names, preview, str_field, strip_beta, strip_v1,
+    preview, str_field, strip_beta, strip_v1,
 };
 use crate::{Core, Error, Result};
 use serde_json::{Value, json};
@@ -173,17 +174,44 @@ fn upsert<'a>(patch: &'a mut Vec<Yaml>, id: &str) -> Result<&'a mut Yaml> {
     map(item, "config")
 }
 
-pub(super) fn plan(
-    core: &Core,
-    f: &Paths,
-    plan: &mut Plan,
-    p: &Value,
-    proxy: Option<&str>,
-) -> Result<()> {
+fn menu(target: Target<'_>) -> Value {
+    Value::Array(target.ids().into_iter().enumerate().map(|(index,id)| {
+        let name = target.models.map_or(id, |rows| str_field(&rows[index], "displayName"));
+        json!({"id":id,"name":name,"input":["text","image"],
+            "reasoningEfforts":{"off":null,"low":"low","medium":"medium","high":"high","xhigh":"xhigh","max":"max"}})
+    }).collect())
+}
+
+pub(super) fn refresh(core: &Core, f: &Paths, plan: &mut Plan, target: Target<'_>) -> Result<()> {
+    let mut patch = load(plan.read(core, &f.patch)?, false)?;
+    let items = patch.as_sequence_mut().ok_or_else(invalid)?;
+    let providers = map(upsert(items, LLM)?, "providers")?;
+    let entry = providers.get_mut(PROVIDER).ok_or_else(invalid)?;
+    let (api, base) = wire(target.p, target.proxy);
+    if entry["baseURL"] != base || entry["api"] != api {
+        return Err(Error::conflict(
+            "DeepSeek Harness 线路已变化，请重新同步连接模式。",
+        ));
+    }
+    entry["models"] = serde_yaml::to_value(menu(target)).map_err(|_| invalid())?;
+    entry["displayName"] = Yaml::from(str_field(target.p, "name"));
+    let agent = upsert(items, AGENT)?;
+    if agent["provider"] == PROVIDER
+        && !target
+            .ids()
+            .contains(&agent["model"].as_str().unwrap_or_default())
+    {
+        agent["model"] = Yaml::from(target.default_model());
+    }
+    plan.put(core, &f.patch, dump(&patch)?)
+}
+
+pub(super) fn plan(core: &Core, f: &Paths, plan: &mut Plan, target: Target<'_>) -> Result<()> {
+    let Target { p, proxy, .. } = target;
     let (_, key) = endpoint(p, proxy)?;
     let mut credentials = load(plan.read(core, &f.credentials)?, true)?;
     let mut patch = load(plan.read(core, &f.patch)?, false)?;
-    let models = names(p);
+    let models = target.ids();
     let first = models
         .first()
         .ok_or_else(|| Error::conflict("请先为 DeepSeek Harness 供应商选择模型。"))?;
@@ -196,15 +224,16 @@ pub(super) fn plan(
     map(&mut credentials, "refs")?[KEY] = Yaml::from(key);
     let (api, base) = wire(p, proxy);
     let provider = json!({"displayName":p["name"],"apiKeyEnv":KEY,"api":api,"baseURL":base,
-        "models":models.iter().map(|id| json!({"id":id,"name":id,"input":["text","image"],
-            "reasoningEfforts":{"off":null,"low":"low","medium":"medium","high":"high","xhigh":"xhigh","max":"max"}})).collect::<Vec<_>>()});
+        "models":menu(target)});
     let patch_items = patch.as_sequence_mut().ok_or_else(invalid)?;
     map(upsert(patch_items, LLM)?, "providers")?[PROVIDER] =
         serde_yaml::to_value(provider).map_err(|_| invalid())?;
     let agent = upsert(patch_items, AGENT)?;
     agent["provider"] = Yaml::from(PROVIDER);
     agent["model"] = Yaml::from(*first);
-    agent["reasoningEffort"] = Yaml::from("max");
+    if agent.get("reasoningEffort").is_none() {
+        agent["reasoningEffort"] = Yaml::from("max");
+    }
     plan.put(core, &f.credentials, dump(&credentials)?)?;
     plan.put(core, &f.patch, dump(&patch)?)
 }

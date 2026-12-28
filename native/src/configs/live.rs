@@ -44,6 +44,7 @@ pub(super) fn at_proxy(app: &str, base: &str, settings: &Value) -> bool {
         "gemini" | "antigravity" => (strip_beta(base), format!("/{app}")),
         "deepseek-harness" => (strip_v1(strip_beta(base)), format!("/{app}")),
         "claude-desktop" => (strip_v1(base), format!("/{app}")),
+        "claude" if strip_v1(base).ends_with("/claude") => (strip_v1(base), "/claude".to_owned()),
         _ => (strip_v1(base), String::new()),
     };
     Url::parse(base).is_ok_and(|u| {
@@ -165,6 +166,13 @@ pub(super) fn codex_observed(
         .map(|p| &p["codexFastConfig"])
         .filter(|v| v.is_object())
         && doc["service_tier"] != catalog::tier(config)
+        && !(doc["service_tier"] == "default"
+            && catalog::tier(config) == "ultrafast"
+            && core.proxy_root("codex").is_some()
+            && core
+                .db
+                .get("connectionAggregates")
+                .is_ok_and(|v| v["codex"].as_array().is_some_and(|ids| !ids.is_empty())))
     {
         observed.warning = Some("当前配置的服务档位与供应商偏好不同。");
     }
@@ -210,6 +218,18 @@ pub(super) fn expected_model(
     fast: Option<&Value>,
 ) -> Option<String> {
     let app = str_field(p, "appType");
+    if proxied && let Ok(Some(group)) = crate::aggregation::active(core, app, providers, p) {
+        let default = str_field(&p["claudeModelMap"], "defaultModel");
+        if app == "claude"
+            && let Some(m) = group
+                .models
+                .iter()
+                .find(|row| row["providerId"] == p["id"] && row["model"] == default)
+        {
+            return Some(str_field(m, "id").to_owned());
+        }
+        return group.models.first()?.get("id")?.as_str().map(str::to_owned);
+    }
     let name = match app {
         "codex" => {
             if str_field(p, "model").is_empty() {
