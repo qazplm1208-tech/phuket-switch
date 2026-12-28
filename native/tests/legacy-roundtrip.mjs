@@ -1,4 +1,4 @@
-// Phuket Switch 1.5.13 → Rust 无界面版 → 1.5.13。
+// Phuket Switch 1.5.14 → Rust 无界面版 → 1.5.14。
 // 运行：node native/tests/legacy-roundtrip.mjs；加 --keep 可保留本轮隔离样本。
 // 只有子进程载入旧版库。旧库和 Rust 使用同一个临时 profile，不借用本机客户端配置。
 
@@ -23,7 +23,7 @@ const sourceExe = process.env.PHUKET_TEST_EXE
     path.join(project,'.desktop','native','target','x86_64-pc-windows-msvc','release',binary),
     path.join(project,'.desktop','native','target','release',binary)].find(p=>fs.existsSync(p))
     ?? path.join(project,'native','target','release',binary);
-const version = '1.5.13';
+const version = '1.5.14';
 const seconds = 6;
 const forbidden = '禁止访问真实配置或越过隔离目录。';
 const pending = new Set();
@@ -64,8 +64,8 @@ const localBase = 'http://127.0.0.1:1';
 const beforePrompt = '\uFEFF# 原始提示词\r\n中文、空白和 CRLF 需原样恢复。  \r\n';
 const afterPrompt = '# 旧版写入的模拟提示词\n第二行\n';
 const newClaudePrompt = '旧版创建的临时 Claude 提示词\n';
-const extraKey = 'roundtrip.unowned.1.5.13';
-const extraRaw = '{ "future": [null, false, 23, {"key":"中文扩展字段"}], "format": "1.5.13" }';
+const extraKey = 'roundtrip.unowned.1.5.14';
+const extraRaw = '{ "future": [null, false, 23, {"key":"中文扩展字段"}], "format": "1.5.14" }';
 const editPatch = { notes: '由 Rust 修改 · 保留分组与凭据\n第二行', priority: 27, inFailoverQueue: false };
 const oldPromptPatch = { name: '旧预设 · Rust 已改名', content: '# 修改后\n不写入实际客户端。' };
 const addedPrompt = { name: 'Rust 新建预设', appType: 'codex', content: '仅写入临时库的 Markdown。\n' };
@@ -161,7 +161,7 @@ async function legacyModules(root) {
   requireThat(os.homedir() === f.home && path.resolve(os.tmpdir()) === f.tmp, forbidden);
   const load = name => import(pathToFileURL(path.join(project, 'dist', name)).href);
   const constants = await load('shared/constants.js');
-  requireThat(constants.APP_VERSION === version, 'dist 不是 1.5.13，拒绝把其他版本当作旧版测试。');
+  requireThat(constants.APP_VERSION === version, 'dist 不是 1.5.14，拒绝把其他版本当作旧版测试。');
   const old = await load('server/db.js');
   const files = await load('server/configFiles.js');
   const sync = await load('server/configSync.js');
@@ -272,7 +272,7 @@ function seed(lib) {
         session.token, session.refreshToken],
       newProvider: { appType: 'codex', name: 'Rust 新建供应商', protocol: 'openai-responses',
         model: 'gpt-synthetic-native', availableModels: ['gpt-synthetic-native','gpt-synthetic-alt'],
-        apiKey: key('new'), baseUrl: localBase + '/new/v1', notes: '新增后回到 1.5.13 读取', priority: 13, inFailoverQueue: true },
+        apiKey: key('new'), baseUrl: localBase + '/new/v1', notes: '新增后回到 1.5.14 读取', priority: 13, inFailoverQueue: true },
     };
   } finally { db.close(); }
 
@@ -352,7 +352,7 @@ function verifyLegacy(lib, old, native) {
   const reopened = rawSnapshot(lib);
   // 两个实现都可以追加新字段或表，但旧版仅打开数据库不能损坏 Rust 写入的任何现有记录。
   for (const table of ['providers', 'prompts', 'backups', 'logs', 'extra', 'schema']) {
-    same('1.5.13 打开并关闭后未改写 ' + table, reopened[table], raw[table]);
+    same('1.5.14 打开并关闭后未改写 ' + table, reopened[table], raw[table]);
   }
   for (const [k, v] of Object.entries(raw.kv)) {
     same('旧版重开后状态仍在 ' + k, reopened.kv[k], v);
@@ -425,7 +425,7 @@ async function exercise(root, port, old, child) {
       '临时代理状态异常，已停止后续写操作。');
     same('代理设置和显式超时未被重置', value.settings, old.proxySettings);
   };
-  stage = 'Rust 读取 1.5.13';
+  stage = 'Rust 读取 1.5.14';
   same('管理接口仅响应本机测试', (await get('/api/health')).ok, true);
   const providers = await get('/api/providers');
   // 除每轮唯一的就绪文件，还用本轮数据库标记确认连接的是刚启动的子进程。
@@ -602,13 +602,13 @@ async function main() {
   try {
     stage = '旧版建库';
     const old = await worker(root, 'seed');
-    console.log('1/3  1.5.13 已建立合成库并退出，包含 ' + old.providers.length + ' 个供应商、' + old.logs.total + ' 条日志和可恢复备份。');
+    console.log('1/3  1.5.14 已建立合成库并退出，包含 ' + old.providers.length + ' 个供应商、' + old.logs.total + ' 条日志和可恢复备份。');
     stage = '启动隔离无界面版';
     const native = await runNative(root, old);
     console.log('2/3  Rust 完成本机读写及旧备份还原，未启动代理，已按时退出。');
     stage = '旧版复读';
     const result = await worker(root, 'verify', { old, native });
-    console.log('3/3  1.5.13 已重新打开并还原 Rust 备份：' + result.providers + ' 个供应商、' +
+    console.log('3/3  1.5.14 已重新打开并还原 Rust 备份：' + result.providers + ' 个供应商、' +
       result.prompts + ' 个预设、' + result.logs + ' 条日志、' + result.backups + ' 份备份；逐项核对 ' + result.originalSettings + ' 行原设置。');
     if (failures.length) {
       for (const issue of failures) console.error('不兼容：' + issue);

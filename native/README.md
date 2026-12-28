@@ -107,7 +107,7 @@ cargo fmt --manifest-path native/Cargo.toml --all -- --check
 
 - [管理接口测试](tests/management.rs) 逐项核对 [1.x 管理接口契约](../shared/api-contract.md) 中 90 条路由的方法、路径、是否无输入和成功状态码；典型操作另做读写与端到端测试。桌面账号、更新特权操作不通过管理 HTTP 暴露。管理端口不再提供 Electron 的 Web UI。
 - 桌面交互回归在 [ui/tests.rs](src/ui/tests.rs)，用原生输入事件检查导航、窄屏、主题切换和弹窗。Windows 真实窗口检查：`python native/tests/desktop-smoke.py --native <原生程序>`。验收打包结果：`python native/tests/packages.py --packages <打包目录> --bin-dir <编译目录>`。脚本不执行安装器。
-- 仅在同 1.x 比较时需要构建它的 dist/server、dist/shared，使用 Node 24。执行 `node native/tests/legacy-roundtrip.mjs` 验证 1.x 建库、原生读写、旧版读回，程序路径可通过 `PHUKET_TEST_EXE` 指定。测试不使用当前用户的工作区。
+- 仅做兼容回归时需要 1.x 的 Node 依赖。用 Node 24 执行 `npx --no-install tsc -p tsconfig.server.json` 构建本仓库的 1.5.14，再执行 `node native/tests/legacy-roundtrip.mjs` 验证 1.5.14 建库、原生读写、旧版读回，程序路径可通过 `PHUKET_TEST_EXE` 指定。测试不使用当前用户的工作区。
 - Windows 桌面实测：`python native/bench/desktop.py --legacy "<旧版解包目录>/Phuket Switch.exe" --native "<原生程序>" --rounds 5 --seconds 8 --output "<新结果文件>"`。逐轮交错、统计整个进程树，用临时副本关闭开机联网、记录首屏和自动退出。不能据此推算真实代理高负载下的内存。
 - 转发实测：`node native/bench/proxy.mjs --native "<原生程序>"`。本机模拟上游，分开核验串行、8 并发、JSON、SSE、日志、连接池、缓存用量和首块可见性。页面加载时间与本地代理处理时间不是模型推理速度。
 
