@@ -7,6 +7,8 @@ use tray_icon::{
 
 pub(super) struct NativeTray {
     _icon: TrayIcon,
+    #[cfg(windows)]
+    pub(super) window: instance::Window,
     toggle: MenuItem,
     speeds: Vec<CheckMenuItem>,
     rx: mpsc::Receiver<String>,
@@ -84,6 +86,8 @@ impl NativeTray {
         }));
         Some(Self {
             _icon: icon,
+            #[cfg(windows)]
+            window,
             toggle,
             speeds,
             rx,
@@ -105,7 +109,7 @@ impl NativeTray {
     }
 }
 impl Studio {
-    pub(super) fn tray_events(&mut self) {
+    pub(super) fn update_tray(&mut self) {
         let status = self.data("status");
         let fast = self.data("fast");
         let Some(tray) = self.tray.as_mut() else {
@@ -116,6 +120,12 @@ impl Studio {
             status["settings"]["port"].as_u64().unwrap_or_default(),
             s(&fast, "speedMode"),
         );
+    }
+    pub(super) fn tray_events(&mut self) {
+        self.update_tray();
+        let Some(tray) = self.tray.as_mut() else {
+            return;
+        };
         let events = tray.rx.try_iter().collect::<Vec<_>>();
         if events.is_empty() {
             return;

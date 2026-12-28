@@ -33,20 +33,37 @@ impl Window {
         let _ = cc;
         Self::default()
     }
+    #[cfg(windows)]
+    fn owned_hwnd(self) -> Option<windows_sys::Win32::Foundation::HWND> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+        let hwnd = self.hwnd? as windows_sys::Win32::Foundation::HWND;
+        let mut pid = 0;
+        // 退出时句柄可能已销毁或被复用，只允许通知本进程的窗口。
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        (thread != 0 && pid == std::process::id()).then_some(hwnd)
+    }
+    #[cfg(windows)]
+    pub(super) fn notify_hidden(self) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, PostMessageW, WM_NULL};
+        if let Some(hwnd) = self.owned_hwnd() {
+            // 隐藏时 egui 可能合并掉新的重绘请求。只唤醒消息队列，不激活窗口或要求绘制。
+            unsafe {
+                if IsWindowVisible(hwnd) == 0 {
+                    return PostMessageW(hwnd, WM_NULL, 0, 0) != 0;
+                }
+            }
+        }
+        false
+    }
     pub(super) fn show(self, ctx: &egui::Context) {
         #[cfg(windows)]
-        if let Some(hwnd) = self.hwnd {
+        if let Some(hwnd) = self.owned_hwnd() {
             use windows_sys::Win32::UI::WindowsAndMessaging::*;
-            let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
-            let mut pid = 0;
-            // 句柄来自 eframe 创建的主窗口，退出时可能已经销毁；先校验所属进程。
             unsafe {
-                if GetWindowThreadProcessId(hwnd, &mut pid) != 0 && pid == std::process::id() {
-                    if IsIconic(hwnd) != 0 {
-                        ShowWindowAsync(hwnd, SW_RESTORE);
-                    } else if IsWindowVisible(hwnd) == 0 {
-                        ShowWindowAsync(hwnd, SW_SHOW);
-                    }
+                if IsIconic(hwnd) != 0 {
+                    ShowWindowAsync(hwnd, SW_RESTORE);
+                } else if IsWindowVisible(hwnd) == 0 {
+                    ShowWindowAsync(hwnd, SW_SHOW);
                 }
             }
         }
@@ -173,7 +190,14 @@ pub(super) fn listen(
             flag.store(true, Ordering::Release);
             window.show(&ctx);
         };
-        let _ = platform::serve(&path, open, cancel).await;
+        let _ = platform::serve(&path, open, cancel.clone()).await;
+        #[cfg(windows)]
+        {
+            cancel.cancelled().await;
+            if !window.notify_hidden() {
+                ctx.request_repaint();
+            }
+        }
     });
     signal
 }

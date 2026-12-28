@@ -2898,6 +2898,7 @@ dependencies = [
  "walkdir",
  "webbrowser",
  "windows-sys 0.61.2",
+ "winit",
  "winresource",
  "zeroize",
  "zip",

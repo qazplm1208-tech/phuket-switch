@@ -11,6 +11,8 @@ mod tests;
 mod theme;
 mod thread_activity;
 mod tray;
+#[cfg(windows)]
+mod tray_loop;
 mod usage;
 pub use instance::wake;
 
@@ -47,6 +49,14 @@ pub struct Launch {
     pub quit_after: Option<u64>,
     pub isolated: bool,
     pub preview: bool,
+}
+impl Launch {
+    fn use_tray(&self) -> bool {
+        !self.isolated
+            || (!self.demo
+                && self.capture.is_none()
+                && std::env::var_os("PHUKET_QA_TRAY").is_some())
+    }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum Page {
@@ -141,6 +151,7 @@ struct Query {
     refresh: Vec<String>,
     generation: u64,
 }
+const REPLY_BATCH: usize = 64;
 struct Reply {
     key: String,
     path: String,
@@ -249,14 +260,10 @@ impl Studio {
                     .as_deref()
                     != Some(VERSION));
         let window = instance::Window::capture(cc);
-        let tray = if launch.isolated
-            && (launch.demo
-                || launch.capture.is_some()
-                || std::env::var_os("PHUKET_QA_TRAY").is_none())
-        {
-            None
-        } else {
+        let tray = if launch.use_tray() {
             tray::NativeTray::new(&ctx, window)
+        } else {
+            None
         };
         let wake = instance::listen(&ctx, window, &core.data, core.shutdown.clone());
         let mut result = Self {
@@ -583,6 +590,8 @@ impl Studio {
         let core = self.core.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
+        #[cfg(windows)]
+        let window = self.tray.as_ref().map(|tray| tray.window);
         let demo = self.launch.demo;
         let sample = if demo && job.method == "GET" {
             job.path
@@ -637,11 +646,17 @@ impl Studio {
                 success,
                 refresh,
             });
+            #[cfg(windows)]
+            if window.is_some_and(instance::Window::notify_hidden) {
+                return;
+            }
             ctx.request_repaint();
         });
     }
-    fn drain(&mut self) {
-        for result in self.rx.try_iter().take(64).collect::<Vec<_>>() {
+    fn drain(&mut self) -> usize {
+        let replies = self.rx.try_iter().take(REPLY_BATCH).collect::<Vec<_>>();
+        let count = replies.len();
+        for result in replies {
             // 页面切走后普通缓存已失效，先收取不含会话内容的操作回执。
             thread_activity::finish(self, &result);
             let Reply {
@@ -784,6 +799,7 @@ impl Studio {
                 }
             }
         }
+        count
     }
     fn apply_theme(&mut self, value: &str) {
         self.theme = value.into();
@@ -928,12 +944,19 @@ pub fn run(core: Core, launch: Launch) -> crate::Result<()> {
         dithering: false,
         ..Default::default()
     };
+    #[cfg(windows)]
+    if launch.use_tray() {
+        return tray_loop::run(core, launch, options).map_err(window_error);
+    }
     eframe::run_native(
         "Phuket Switch",
         options,
         Box::new(move |ctx| Ok(Box::new(Studio::new(ctx, core, launch)))),
     )
-    .map_err(|_| crate::Error::internal("无法初始化原生窗口，请检查显示驱动和 OpenGL 支持。"))
+    .map_err(window_error)
+}
+fn window_error(_: eframe::Error) -> crate::Error {
+    crate::Error::internal("无法初始化原生窗口，请检查显示驱动和 OpenGL 支持。")
 }
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {

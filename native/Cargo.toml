@@ -9,7 +9,7 @@ default-run = "phuket-switch"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:eframe", "dep:egui", "dep:tray-icon", "dep:image", "dep:webbrowser","dep:memmap2", "dep:raw-window-handle", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:dispatch2", "windows-sys/Win32_UI_Controls_Dialogs", "windows-sys/Win32_Graphics_Dwm"]
+desktop = ["dep:eframe", "dep:egui", "dep:tray-icon", "dep:image", "dep:webbrowser","dep:memmap2", "dep:raw-window-handle", "dep:winit", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:dispatch2", "windows-sys/Win32_UI_Controls_Dialogs", "windows-sys/Win32_Graphics_Dwm"]
 
 [dependencies]
 memmap2 = { version = "0.9", optional = true }
@@ -80,6 +80,7 @@ dispatch2 = { version = "0.3", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = { version = "0.6", optional = true }
+winit = { version = "=0.30.13", optional = true, default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_System_DataExchange","Win32_System_Memory","Win32_System_Threading","Win32_System_Console","Win32_UI_WindowsAndMessaging","Win32_UI_Shell","Win32_Security_Cryptography","Win32_System_Registry","Win32_Storage_FileSystem","Win32_Graphics_Gdi","Win32_Security","Win32_System_LibraryLoader","Win32_Networking_WinSock","Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis"] }
 
 [target.'cfg(windows)'.build-dependencies]
