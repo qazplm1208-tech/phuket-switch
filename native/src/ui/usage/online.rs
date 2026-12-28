@@ -44,17 +44,14 @@ fn summary(ui: &mut Ui, account: &Value, dashboard: &Value, costs: &data::Accoun
     for row in metrics.chunks(columns) {
         metric_row(ui, row);
     }
-    if costs.fallback {
-        hint(
-            ui,
-            "部分费用汇总不可用，已按密钥费用中有数据的项目汇总。未上报的请求数和词元数显示为“—”。",
-        );
+    let notice = if costs.fallback {
+        "部分费用汇总不可用，已按密钥费用中有数据的项目汇总。未上报的请求数和词元数显示为“—”。"
     } else if stats.is_null() {
-        hint(
-            ui,
-            "网站未返回汇总数据，缺失费用、请求数和词元数不按零计算。",
-        );
-    }
+        "网站未返回汇总数据，缺失费用、请求数和词元数不按零计算。"
+    } else {
+        return;
+    };
+    quiet_group(ui, |ui| hint(ui, notice));
 }
 
 fn trend(

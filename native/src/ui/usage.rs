@@ -449,8 +449,8 @@ fn official(app: &mut Studio, ui: &mut Ui) {
             let name_width=(ui.available_width()-actions-65.).max(160.);
             ui.horizontal(|ui|{
                 let (r,_)=ui.allocate_exact_size(Vec2::splat(38.),Sense::hover());
-                ui.painter().rect_filled(r,10.,p.primary);
-                draw_icon(ui,r.center(),19.,Icon::Person,p.contrast());
+                ui.painter().circle_filled(r.center(),19.,p.faint);
+                draw_icon(ui,r.center(),20.,Icon::Person,p.secondary());
                 ui.allocate_ui_with_layout(vec2(name_width,44.),Layout::top_down(Align::Min),|ui|{
                     ui.spacing_mut().item_spacing=vec2(6.,2.);
                     ui.horizontal_wrapped(|ui|{
@@ -471,7 +471,7 @@ fn official(app: &mut Studio, ui: &mut Ui) {
                         if a["current"]!=true&&danger(ui,"移除").clicked(){
                             app.confirm("移除本地备用登录","不会注销官方账号，也不会删除聊天记录。","移除账号","POST","/api/desktop/accounts/remove",json!({"id":id}),"已移除备用登录。",&[]);
                         }
-                        if !is_active&&primary(ui,"切到此账号").clicked(){
+                        if !is_active&&soft_action(ui,"切到此账号").clicked(){
                             app.confirm("切换官方账号",&format!("将切到 {label}。请等任务结束后重启 Codex。旧对话仍属于原线路，如需在官方线路继续，请选择「接续旧对话」。"),"切换官方账号","POST","/api/desktop/accounts/activate",json!({"id":id,"expected":active}),"账号切换完成。",&[]);
                         }
                         if button(ui,"刷新额度").clicked(){app.request("读取额度","POST","/api/desktop/accounts/refresh",json!({"id":id}));}
@@ -492,8 +492,9 @@ fn official(app: &mut Studio, ui: &mut Ui) {
                             let n_item=base+i;
                             if n_item>=count{break}
                             if n_item==windows.len(){
-                                Frame::new().fill(p.faint).corner_radius(7.).inner_margin(Margin::symmetric(14,10)).show(col,|ui|{
+                                Frame::new().inner_margin(Margin::symmetric(14,6)).show(col,|ui|{
                                     ui.set_min_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y=4.;
                                     hint(ui,"额外点数");
                                     ui.label(RichText::new(display(&quota["credits"])).font(heading(18.)));
                                 });

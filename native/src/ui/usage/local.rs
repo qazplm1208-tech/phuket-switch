@@ -166,28 +166,32 @@ impl View {
                 ),
             ],
         );
-        if bills["partial"] == true {
-            ui.colored_label(
-                p.warn,
-                "网站仅返回部分账单。已核实金额不是全部消费，未查到的费用不按零计。",
-            );
-        }
-        if summary.other > 0 {
+        let groups = &result.conversations;
+        quiet_group(ui, |ui| {
+            if bills["partial"] == true {
+                ui.colored_label(
+                    p.warn,
+                    "网站仅返回部分账单。已核实金额不是全部消费，未查到的费用不按零计。",
+                );
+            }
+            if summary.other > 0 {
+                hint(
+                    ui,
+                    &format!(
+                        "已核实金额中有 {} 笔来自失败、未完成或取消的请求，共 {} 点。这些请求不参与缓存命中率。",
+                        summary.other, summary.other_cost
+                    ),
+                );
+            }
             hint(
                 ui,
-                &format!(
-                    "已核实金额中有 {} 笔来自失败、未完成或取消的请求，共 {} 点。这些请求不参与缓存命中率。",
-                    summary.other, summary.other_cost
-                ),
+                "缓存读写费已包含在实扣中，不另加。任一笔缺分项则不合计分项。— 不代表免费，命中率不能换算为省下的金额。",
             );
-        }
-        hint(
-            ui,
-            "缓存读写费已包含在实扣中，不另加。任一笔缺分项则不合计分项。— 不代表免费，命中率不能换算为省下的金额。",
-        );
-        let groups = &result.conversations;
+            if groups.is_empty() {
+                hint(ui, "当前筛选范围没有可核对的 PhuketAI 请求。");
+            }
+        });
         if groups.is_empty() {
-            hint(ui, "当前筛选范围没有可核对的 PhuketAI 请求。");
             return;
         }
         let visible = data::page_range(&mut self.sessions, groups.len(), SESSIONS_PER_PAGE);
@@ -353,9 +357,19 @@ impl View {
                     }
                 ));
             }
+            let tagged = report
+                .trend
+                .iter()
+                .filter(|&&idx| !data::conversation(&items[idx]).is_empty())
+                .count();
+            let guide = match tagged {
+                0 => "这些请求未标记会话，悬停可查看明细。",
+                n if n == report.trend.len() => "点击柱形可筛选对应会话。",
+                _ => "点击有会话标记的柱形可筛选，未归属的只能查看明细。",
+            };
             hint(
                 ui,
-                "点击柱形筛选对应会话。趋势最多展示 20 条，加权值按全部有效配对计算。",
+                &format!("{guide}趋势最多展示 20 条，加权值按全部有效配对计算。"),
             );
             if report.cold {
                 ui.colored_label(p.warn,"此会话最近 3 个有效配对的输入均不少于 5 万词元，命中率均低于 10%。可检查切源、上下文压缩和前缀变化。");
@@ -517,10 +531,6 @@ fn cache_overview(ui: &mut Ui, report: &Report, history: &[Value]) {
     } else {
         metric_row(ui, &rates);
     }
-    hint(
-        ui,
-        "加权命中率按读取总量 ÷ 输入总量计算，只统计配对完整的请求。— 表示未上报。",
-    );
 }
 
 fn metrics(ui: &mut Ui, report: &Report) {
@@ -558,14 +568,16 @@ fn metrics(ui: &mut Ui, report: &Report) {
             ),
         ],
     );
-    hint(
-        ui,
-        &format!(
-            "有效请求平均耗时 {}，成功请求平均首字 {}。取消和未发送不参与成功率。成功请求词元只合计已上报值，缓存读取已包含在输入中。",
-            ms(stats.average()),
-            ms(report.average_first)
-        ),
-    );
+    quiet_group(ui, |ui| {
+        hint(
+            ui,
+            &format!(
+                "平均耗时 {}，成功请求平均首字 {}。成功率不计已取消或未发送的请求。输入量含缓存读取，未上报的词元不计。",
+                ms(stats.average()),
+                ms(report.average_first)
+            ),
+        );
+    });
 }
 
 fn model_summary(ui: &mut Ui, report: &Report, page: &mut usize) {
@@ -658,11 +670,32 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
     );
     let log = app.data("logs");
     let history = arr(&log["items"]);
-    let compact = ui.available_width() < 440.;
+    let logged = app.data("auth")["authenticated"] == true;
+    if logged && !history.is_empty() {
+        app.load("billing", "/api/proxy/billing");
+    }
+    let billing = logged.then(|| app.data("billing")).filter(|v| !v.is_null());
+    let view = &mut app.usage.local;
+    if !history.is_empty() {
+        view.cache.observe(&log, billing.as_ref());
+        if view.cache.summarize(&log, &view.filters) {
+            view.first_page();
+        }
+    }
+    let status = if history.is_empty() || view.filters == Filters::default() {
+        format!("最近 {} 条", history.len())
+    } else {
+        format!(
+            "匹配 {} 条 / 最近 {} 条",
+            view.cache.report.indices.len(),
+            history.len()
+        )
+    };
+    let compact = ui.available_width() < 500.;
     ui.horizontal_wrapped(|ui| {
         section(ui, "本机请求分析");
-        if !compact {
-            chip(ui, &format!("最近 {} 条", history.len()), palette(ui).muted);
+        if !compact && !history.is_empty() {
+            chip(ui, &status, palette(ui).muted);
         }
         right(ui, |ui| {
             if button(ui, "刷新记录").clicked() {
@@ -688,55 +721,54 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         }
         return;
     }
-    let logged = app.data("auth")["authenticated"] == true;
-    if logged {
-        app.load("billing", "/api/proxy/billing");
-    }
-    let billing = logged.then(|| app.data("billing")).filter(|v| !v.is_null());
     let view = &mut app.usage.local;
-    view.cache.observe(&log, billing.as_ref());
-    if view.cache.summarize(&log, &view.filters) {
-        view.first_page();
-    }
     cache_overview(ui, &view.cache.report, history);
-    if compact {
-        hint(ui, &format!("取自最近 {} 条本机日志。", history.len()));
-    }
-    view.filters(ui);
-    ui.add_space(6.);
+    quiet_group(ui, |ui| {
+        if compact {
+            hint(ui, &status);
+        }
+        let note = if logged {
+            "加权命中率 = 配对读取总量 ÷ 配对输入总量。— 表示未上报。"
+        } else {
+            "加权命中率 = 配对读取总量 ÷ 配对输入总量。— 表示未上报。命中率不等于节省金额，实扣请登录后查看。"
+        };
+        ui.label(RichText::new(note).size(12.).color(palette(ui).muted));
+        view.filters(ui);
+    });
+    ui.add_space(4.);
     if logged {
-        ui.horizontal_wrapped(|ui| {
-            section(ui, "会话实扣");
-            if let Some(bills) = &billing {
-                let summary = &app.usage.local.cache.charges.summary;
-                let p = palette(ui);
-                chip(
-                    ui,
-                    &format!("已匹配 {} / {} 笔", summary.matched, summary.count),
-                    p.accent,
-                );
-                if bills["partial"] == true {
-                    chip(ui, "部分账单", p.warn);
+        quiet_group(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                section(ui, "会话实扣");
+                if let Some(bills) = &billing {
+                    let summary = &app.usage.local.cache.charges.summary;
+                    let p = palette(ui);
+                    chip(
+                        ui,
+                        &format!("已匹配 {} / {} 笔", summary.matched, summary.count),
+                        p.accent,
+                    );
+                    if bills["partial"] == true {
+                        chip(ui, "部分账单", p.warn);
+                    }
+                    hint(
+                        ui,
+                        &format!("核对时间 {}", time_label(s(bills, "checkedAt"))),
+                    );
                 }
-                hint(
-                    ui,
-                    &format!("核对时间 {}", time_label(s(bills, "checkedAt"))),
-                );
-            }
-            if ui
-                .add_enabled_ui(!app.busy("billing"), |ui| button(ui, "重新核对账单"))
-                .inner
-                .clicked()
-            {
-                app.invalidate("billing");
-            }
+                if ui
+                    .add_enabled_ui(!app.busy("billing"), |ui| button(ui, "重新核对账单"))
+                    .inner
+                    .clicked()
+                {
+                    app.invalidate("billing");
+                }
+            });
+            app.feedback(ui, "billing");
         });
-        app.feedback(ui, "billing");
         if let Some(bills) = billing {
             app.usage.local.reconcile(ui, history, &bills);
         }
-    } else {
-        hint(ui, "登录后可核对网站实扣。缓存命中率不等于节省的费用。");
     }
     let view = &mut app.usage.local;
     view.trend(ui, history);
@@ -746,10 +778,12 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         .filter(|row| !data::model_request(row))
         .count();
     if auxiliary > 0 {
-        hint(
-            ui,
-            &format!("{auxiliary} 条文件等非推理操作仅保留在请求日志，不参与本页统计。"),
-        );
+        quiet_group(ui, |ui| {
+            hint(
+                ui,
+                &format!("{auxiliary} 条文件等非推理操作仅保留在请求日志，不参与本页统计。"),
+            )
+        });
     }
     model_summary(ui, &view.cache.report, &mut view.models);
     view.details(ui, history);

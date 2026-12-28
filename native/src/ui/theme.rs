@@ -388,6 +388,22 @@ pub(super) fn card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
     result.inner
 }
 
+// 一组说明或工具共用一块磨砂底；经典模式不额外套卡，不改变布局。
+pub(super) fn quiet_group<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
+    let Some(skin) = glass::skin(ui.ctx()) else {
+        return content(ui);
+    };
+    let paint = ui.painter().add(egui::Shape::Noop);
+    let band = Frame::new()
+        .inner_margin(Margin::symmetric(12, 7))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            content(ui)
+        });
+    ui.painter().set(paint, skin.quiet(band.response.rect));
+    band.inner
+}
+
 pub(super) fn right<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
     ui.with_layout(Layout::right_to_left(Align::Center), content)
         .inner
@@ -504,6 +520,14 @@ pub(super) fn tabs(ui: &mut Ui, chosen: &mut usize, names: &[&str]) -> bool {
             let (rect, r) =
                 ui.allocate_exact_size(vec2(title.size().x + 2. * pad, 38.), Sense::click());
             let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+            r.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::SelectableLabel,
+                    r.enabled(),
+                    on,
+                    *name,
+                )
+            });
             if let Some(s) = surface {
                 let radius = s.control_radius();
                 if on || r.hovered() || r.has_focus() {
@@ -528,7 +552,14 @@ pub(super) fn tabs(ui: &mut Ui, chosen: &mut usize, names: &[&str]) -> bool {
                         egui::StrokeKind::Inside,
                     );
                 }
-            } else if (r.hovered() || r.has_focus()) && !on {
+            } else if r.has_focus() {
+                ui.painter().rect_stroke(
+                    rect.shrink(1.5),
+                    7.,
+                    Stroke::new(1.1_f32, p.accent),
+                    egui::StrokeKind::Inside,
+                );
+            } else if r.hovered() && !on {
                 ui.painter().rect_filled(rect.shrink(2.), 6., p.faint);
             }
             let title_width = title.size().x;

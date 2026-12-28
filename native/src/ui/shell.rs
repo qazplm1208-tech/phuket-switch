@@ -24,6 +24,7 @@ struct Destination {
     page: Page,
     tab: usize,
     extension: Option<usize>,
+    focus: Option<network::Focus>,
 }
 impl Destination {
     const fn tab(page: Page, tab: usize) -> Self {
@@ -31,6 +32,7 @@ impl Destination {
             page,
             tab,
             extension: None,
+            focus: None,
         }
     }
     const fn extension(tab: usize) -> Self {
@@ -38,6 +40,7 @@ impl Destination {
             page: Page::Settings,
             tab: 1,
             extension: Some(tab),
+            focus: None,
         }
     }
     fn open(self, app: &mut Studio) {
@@ -48,6 +51,9 @@ impl Destination {
             app.proxy.all_logs();
         }
         app.go_tab(self.page, self.tab);
+        if let Some(focus) = self.focus {
+            app.network.reveal(focus);
+        }
     }
 }
 
@@ -80,8 +86,19 @@ const SHORTCUTS: &[(&str, &str, Destination)] = &[
     ),
     (
         "网络优化",
-        "路径 代理 dns 网络检测 直连 测网",
-        Destination::tab(Page::Settings, 0),
+        "路径 代理 dns 网络检测 服务出口 测网",
+        Destination {
+            focus: Some(network::Focus::Overview),
+            ..Destination::tab(Page::Settings, 0)
+        },
+    ),
+    (
+        "网络直连（绕过代理）",
+        "网卡 物理网卡 网络直连 绕过代理",
+        Destination {
+            focus: Some(network::Focus::Bypass),
+            ..Destination::tab(Page::Settings, 0)
+        },
     ),
     (
         "Codex 官方账号与额度",

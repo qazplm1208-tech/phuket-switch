@@ -324,7 +324,7 @@ fn tab_bar(app: &mut Studio, ui: &mut Ui, auth: &Value) -> bool {
         }
     };
     if ui.available_width() >= 600. {
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             let tabs_width = (ui.available_width() - if logged { 182. } else { 54. }).max(386.);
             ui.allocate_ui_with_layout(vec2(tabs_width, 42.), Layout::top_down(Align::Min), |ui| {
                 clicked = tabs(ui, &mut app.tab, &names);

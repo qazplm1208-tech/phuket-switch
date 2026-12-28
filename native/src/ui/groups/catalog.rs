@@ -371,7 +371,12 @@ fn prices(ui: &mut Ui, group: &Value, page: &mut usize) {
         hint(ui, "暂无模型价格。");
         return;
     }
-    hint(ui, "人民币 / 百万词元；按次或按图片计费的模型单独标示。");
+    ui.spacing_mut().item_spacing.y = 5.;
+    ui.label(
+        RichText::new("元 / 百万词元，按次或按图另标")
+            .size(11.8)
+            .color(palette(ui).muted),
+    );
     let count = models.len().div_ceil(10);
     *page = (*page).clamp(1, count);
     for m in models.iter().skip((*page - 1) * 10).take(10) {
@@ -446,6 +451,8 @@ fn group_card(app: &mut Studio, ui: &mut Ui, g: &Value, auth: &Value) {
     let sale = sale_rate(g);
     ui.push_id(("广场", id), |ui| {
         card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 5.;
+            ui.spacing_mut().interact_size.y = 25.;
             ui.horizontal_wrapped(|ui| {
                 // 图标只指示分组声明的类别，不根据兼容接口推断真实厂商。
                 let category = match s(g, "adapterCategory") {
@@ -524,7 +531,7 @@ fn group_card(app: &mut Studio, ui: &mut Ui, g: &Value, auth: &Value) {
                 .map(app_name)
                 .collect::<Vec<_>>();
             if !apps.is_empty() {
-                hint(ui, &apps.join("  ·  "));
+                ui.label(RichText::new(apps.join("  ·  ")).size(12.3).color(p.muted));
             }
             if image {
                 hint(ui, "生图和编辑通过独立密钥调用，不用于对话。");
@@ -534,29 +541,93 @@ fn group_card(app: &mut Studio, ui: &mut Ui, g: &Value, auth: &Value) {
             if blocked && !s(&g["operating_access"], "reason").is_empty() {
                 hint(ui, s(&g["operating_access"], "reason"));
             }
-            egui::CollapsingHeader::new(format!("模型与价格  ·  {} 个", arr(&g["models"]).len()))
-                .id_salt(("价格", id))
-                .show(ui, |ui| {
-                    let page = app.groups.catalog.model_pages.entry(id).or_insert(1);
-                    prices(ui, g, page);
+            let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                ui.make_persistent_id(("价格", id)),
+                false,
+            );
+            let toggle = |ui: &mut Ui, fold: &mut egui::collapsing_header::CollapsingState| {
+                let label = format!("模型与价格  ·  {} 个", arr(&g["models"]).len());
+                let font = FontId::proportional(12.5);
+                let text = ui
+                    .painter()
+                    .layout_no_wrap(label.clone(), font, Color32::PLACEHOLDER);
+                let (bounds, r) =
+                    ui.allocate_exact_size(vec2(text.size().x + 22., 32.), Sense::click());
+                r.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::CollapsingHeader,
+                        r.enabled(),
+                        fold.is_open(),
+                        &label,
+                    )
                 });
-            ui.add_enabled_ui(!blocked, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if image {
-                        if soft_action(ui, "配置原生生图").clicked() {
-                            image_settings(app);
-                        }
-                    } else if soft_action(ui, "添加为供应商").clicked() {
-                        bind(app, g, None);
-                    }
-                    if logged {
-                        ui.add_enabled_ui(g["status"] == "active", |ui| {
-                            if button(ui, "新建分组密钥").clicked() {
-                                keys::create(app, id);
+                let ink = if r.hovered() || r.has_focus() {
+                    p.accent
+                } else {
+                    p.secondary()
+                };
+                if r.has_focus() {
+                    ui.painter().rect_stroke(
+                        bounds,
+                        7.,
+                        Stroke::new(1_f32, p.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let c = bounds.left_center() + vec2(6., 0.);
+                let rot = egui::emath::Rot2::from_angle(
+                    fold.openness(ui.ctx()) * std::f32::consts::FRAC_PI_2,
+                );
+                let points =
+                    [vec2(-1.9, -3.6), vec2(1.7, 0.), vec2(-1.9, 3.6)].map(|v| c + rot * v);
+                ui.painter().add(egui::Shape::line(
+                    points.to_vec(),
+                    Stroke::new(1.4_f32, ink),
+                ));
+                ui.painter().galley(
+                    bounds.left_center() + vec2(17., -text.size().y * 0.5),
+                    text,
+                    ink,
+                );
+                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    fold.toggle(ui);
+                }
+            };
+            let mut controls = |ui: &mut Ui| {
+                ui.add_enabled_ui(!blocked, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if image {
+                            if soft_action(ui, "配置原生生图").clicked() {
+                                image_settings(app);
                             }
-                        });
-                    }
+                        } else if soft_action(ui, "添加为供应商").clicked() {
+                            bind(app, g, None);
+                        }
+                        if logged {
+                            ui.add_enabled_ui(g["status"] == "active", |ui| {
+                                if button(ui, "新建分组密钥").clicked() {
+                                    keys::create(app, id);
+                                }
+                            });
+                        }
+                    });
                 });
+            };
+            ui.add_space(2.);
+            let footer_min = if logged { 375. } else { 266. };
+            if ui.available_width() >= footer_min {
+                ui.horizontal(|ui| {
+                    toggle(ui, &mut fold);
+                    right(ui, &mut controls);
+                });
+            } else {
+                toggle(ui, &mut fold);
+                controls(ui);
+            }
+            fold.show_body_unindented(ui, |ui| {
+                let page = app.groups.catalog.model_pages.entry(id).or_insert(1);
+                prices(ui, g, page);
             });
         });
     });
@@ -573,53 +644,71 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
     if app.groups.catalog.category.is_empty() {
         app.groups.catalog.category = "all".to_owned();
     }
-    ui.horizontal_wrapped(|ui| {
-        section(ui, "分组目录");
-        let p = palette(ui);
-        chip(
-            ui,
-            if app.launch.demo {
-                "示例目录"
-            } else if offline {
-                "离线目录"
-            } else if data["authenticated"] == true {
-                "账户目录"
-            } else {
-                "公开目录"
-            },
-            if offline { p.warn } else { p.accent },
-        );
-        if filter(ui, &mut app.groups.catalog.query, "查找分组、编号或模型").changed() {
-            app.groups.catalog.page = 1;
-        }
-        if !logged && button(ui, "登录 PhuketAI").clicked() {
-            app.groups.login.return_tab = Some(0);
-            app.go_tab(Page::Groups, 2);
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 5.;
-        for (id, label) in CATEGORIES {
-            let active = app.groups.catalog.category == id;
-            let p = palette(ui);
-            let style =
-                RichText::new(label)
-                    .size(13.)
-                    .color(if active { p.accent } else { p.muted });
-            if ui
-                .add(
-                    Button::new(style)
-                        .fill(if active { p.soft } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::NONE)
-                        .corner_radius(7.)
-                        .min_size(vec2(38., 30.)),
-                )
-                .clicked()
-            {
-                app.groups.catalog.category = id.to_owned();
-                app.groups.catalog.page = 1;
-            }
-        }
+    let mut match_count = None;
+    quiet_group(ui, |ui| {
+        let show_count = ui.available_width() >= 635.;
+        ui.vertical(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                section(ui, "分组目录");
+                let p = palette(ui);
+                chip(
+                    ui,
+                    if app.launch.demo {
+                        "示例目录"
+                    } else if offline {
+                        "离线目录"
+                    } else if data["authenticated"] == true {
+                        "账户目录"
+                    } else {
+                        "公开目录"
+                    },
+                    if offline { p.warn } else { p.muted },
+                );
+                if show_count {
+                    match_count = Some(ui.allocate_exact_size(vec2(99., 24.), Sense::hover()).0);
+                }
+                if filter(ui, &mut app.groups.catalog.query, "查找分组、编号或模型").changed()
+                {
+                    app.groups.catalog.page = 1;
+                }
+                if !logged && button(ui, "登录 PhuketAI").clicked() {
+                    app.groups.login.return_tab = Some(0);
+                    app.go_tab(Page::Groups, 2);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4., 4.);
+                ui.spacing_mut().button_padding.x =
+                    if ui.available_width() < 740. { 9. } else { 11. };
+                for (id, label) in CATEGORIES {
+                    let active = app.groups.catalog.category == id;
+                    let p = palette(ui);
+                    let style = RichText::new(label).size(13.).color(if active {
+                        glass::skin(ui.ctx()).map_or(p.accent, |s| s.active_ink())
+                    } else {
+                        p.secondary()
+                    });
+                    if ui
+                        .add(
+                            Button::new(style)
+                                .fill(if active {
+                                    glass::skin(ui.ctx()).map_or(p.soft, |s| s.active_fill())
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::NONE)
+                                .corner_radius(7.)
+                                .min_size(vec2(38., 30.)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        app.groups.catalog.category = id.to_owned();
+                        app.groups.catalog.page = 1;
+                    }
+                }
+            });
+        });
     });
     feedback(app, ui, "groups");
     if data.is_null() {
@@ -643,14 +732,35 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
         })
         .collect::<Vec<_>>();
     if offline {
-        hint(ui, "当前为离线参考目录，倍率与权限以账户实时数据为准。");
-    } else if !search.is_empty() || app.groups.catalog.category != "all" {
-        hint(ui, &format!("匹配 {} 个分组", shown.len()));
+        quiet_group(ui, |ui| {
+            hint(ui, "离线目录仅供参考，倍率与权限以账户实时数据为准。")
+        });
     }
-    ui.add_space(8.);
-    let columns = if ui.available_width() >= 1180.0 {
+    let filtered = !search.is_empty() || app.groups.catalog.category != "all";
+    if let Some(rect) = match_count {
+        let count = if filtered {
+            format!("匹配 {} 个分组", shown.len())
+        } else {
+            format!("共 {} 个分组", shown.len())
+        };
+        let ink = palette(ui).muted;
+        ui.painter().with_clip_rect(rect).text(
+            rect.left_center(),
+            Align2::LEFT_CENTER,
+            count,
+            FontId::proportional(11.8),
+            ink,
+        );
+    } else if filtered {
+        quiet_group(ui, |ui| hint(ui, &format!("匹配 {} 个分组", shown.len())));
+    }
+    ui.add_space(5.);
+    // 用两列所需的真实卡宽计算断点，最小窗口仍可在同一行比较两家。
+    let width = ui.available_width();
+    let gap = ui.spacing().item_spacing.x;
+    let columns = if width >= 3. * 378. + 2. * gap {
         3
-    } else if ui.available_width() >= 700.0 {
+    } else if width >= 2. * 320. + gap {
         2
     } else {
         1
@@ -681,7 +791,9 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
         .map(|g| s(g, "name"))
         .collect::<Vec<_>>();
     if !media.is_empty() {
-        hint(ui, &format!("视频分组暂未适配：{}", media.join("、")));
+        quiet_group(ui, |ui| {
+            hint(ui, &format!("视频分组暂未适配：{}", media.join("、")))
+        });
     }
 }
 

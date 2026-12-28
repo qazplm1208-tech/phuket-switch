@@ -24,6 +24,55 @@ pub(super) struct State {
     last_frame: u64,
     stale: bool,
     inventory_loaded: bool,
+    focus: Option<Focus>,
+    highlight: Option<(Focus, Instant)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Focus {
+    Overview,
+    Bypass,
+}
+
+impl State {
+    pub(super) fn reveal(&mut self, target: Focus) {
+        self.focus = Some(target);
+        self.highlight = None;
+    }
+
+    fn focus_title(&mut self, ui: &mut Ui, target: Focus, text: &str, size: f32) {
+        let p = palette(ui);
+        if self.focus == Some(target) {
+            self.focus = None;
+            self.highlight = Some((target, Instant::now()));
+            // 仅定位一次，加载中的状态或定时复查不能夺走用户稍后的滚动。
+            let anchor = Rect::from_min_size(ui.cursor().min - vec2(0., 16.), vec2(1., 32.));
+            ui.scroll_to_rect_animation(
+                anchor,
+                Some(Align::Min),
+                egui::style::ScrollAnimation::none(),
+            );
+        }
+        let remaining = self
+            .highlight
+            .filter(|(kind, _)| *kind == target)
+            .map(|(_, when)| Duration::from_millis(1800).saturating_sub(when.elapsed()))
+            .unwrap_or_default();
+        let active = !remaining.is_zero();
+        if active {
+            ui.ctx().request_repaint_after(remaining);
+        }
+        let response = ui.label(RichText::new(text).font(heading(size)).color(if active {
+            p.accent
+        } else {
+            p.text
+        }));
+        if active {
+            let pos = response.rect.left_center() - vec2(7., 0.);
+            ui.painter()
+                .rect_filled(Rect::from_center_size(pos, vec2(2.5, 15.)), 1.25, p.accent);
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -243,6 +292,7 @@ fn render(app: &mut Studio, ui: &mut Ui, detailed: bool) {
     poll(app, ui, &check);
     let waiting = busy(app) || check["status"] == "running";
     if !detailed {
+        app.network.highlight = None;
         card(ui, |ui| shortcut(app, ui, &bypass, waiting));
     }
     card(ui, |ui| {
@@ -363,6 +413,7 @@ fn shortcut(app: &mut Studio, ui: &mut Ui, status: &Value, waiting: bool) {
                 .clicked()
             {
                 app.go_tab(Page::Settings, 0);
+                app.network.reveal(Focus::Bypass);
             }
             bypass_switch(app, ui, status, waiting);
             bypass_badge(ui, status);
@@ -399,11 +450,12 @@ fn overview(app: &mut Studio, ui: &mut Ui, check: &Value, waiting: bool) {
     let stale = app.network.stale;
     let no_samples = check["direct"].is_null() && check["proxy"].is_null();
     let idle = check["status"] == "idle" && no_samples;
-    let title = |ui: &mut Ui| {
+    let title = |app: &mut Studio, ui: &mut Ui| {
         ui.horizontal_wrapped(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(16., 16.), Sense::hover());
             draw_icon(ui, rect.center(), 16., Icon::Pulse, p.text);
-            ui.label(RichText::new("网络优化").font(heading(13.5)));
+            app.network
+                .focus_title(ui, Focus::Overview, "网络优化", 13.5);
             if busy {
                 ui.spinner();
                 chip(ui, "正在更新诊断结果", p.accent);
@@ -428,7 +480,7 @@ fn overview(app: &mut Studio, ui: &mut Ui, check: &Value, waiting: bool) {
         };
         hint(ui, &format!("{}{date}{note}", short(target, 48)));
     };
-    let mut buttons = |ui: &mut Ui| {
+    let buttons = |app: &mut Studio, ui: &mut Ui| {
         ui.horizontal_wrapped(|ui|{
             ui.add_enabled_ui(!busy,|ui|{
                 if soft_action(ui,"一键诊断").clicked(){
@@ -449,13 +501,13 @@ fn overview(app: &mut Studio, ui: &mut Ui, check: &Value, waiting: bool) {
             let left = (ui.available_width() - reserved).max(230.);
             ui.allocate_ui_with_layout(vec2(left, 42.), Layout::top_down(Align::Min), |ui| {
                 ui.set_min_width(left);
-                title(ui);
+                title(app, ui);
             });
-            right(ui, buttons);
+            right(ui, |ui| buttons(app, ui));
         });
     } else {
-        title(ui);
-        buttons(ui);
+        title(app, ui);
+        buttons(app, ui);
     }
     feedback(app, ui, "network");
     feedback(app, ui, RECHECK);
@@ -661,7 +713,10 @@ fn policy(app: &mut Studio, ui: &mut Ui, check: &Value, waiting: bool) {
             }
         });
     });
-    hint(ui, s(routing, "reason"));
+    let reason = s(routing, "reason");
+    if !reason.is_empty() {
+        hint(ui, reason.strip_prefix("沿用原设置：").unwrap_or(reason));
+    }
     if selected == "auto" {
         hint(
             ui,
@@ -953,7 +1008,8 @@ fn bypass_card(app: &mut Studio, ui: &mut Ui, status: &Value, waiting: bool) {
     let running = status["bridgeRunning"] == true;
     let restricted = app.data("network")["routing"]["proxyRequired"] == true;
     ui.horizontal_wrapped(|ui| {
-        section(ui, "网络直连（绕过代理）");
+        app.network
+            .focus_title(ui, Focus::Bypass, "网络直连（绕过代理）", 15.);
         bypass_badge(ui, status);
         ui.add_enabled_ui(!waiting && !app.busy(STATUS) && !app.launch.demo, |ui| {
             if button(ui, "刷新网卡").clicked() {

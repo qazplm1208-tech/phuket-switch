@@ -390,7 +390,10 @@ fn top_bar(app: &mut Studio, ui: &mut Ui, status: &Value) {
     ui.add_space(6.);
     if !s(target, "warning").is_empty() {
         Frame::new()
-            .fill(p.warn.gamma_multiply(0.08))
+            .fill(
+                p.panel
+                    .lerp_to_gamma(p.warn, if ui.visuals().dark_mode { 0.12 } else { 0.07 }),
+            )
             .corner_radius(8.)
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
@@ -486,9 +489,15 @@ fn welcome(app: &mut Studio, ui: &mut Ui, height: f32) {
         2
     };
     let narrow = ui.available_width() < 490.;
-    let row_height = if narrow && columns == 2 { 56. } else { 42. };
+    let row_height = if narrow && columns == 2 {
+        50.
+    } else if height <= 225. {
+        35.
+    } else {
+        42.
+    };
     let estimated =
-        if narrow { 98. } else { 82. } + (row_height + 8.) * (PROMPTS.len() / columns) as f32;
+        if narrow { 98. } else { 74. } + (row_height + 8.) * (PROMPTS.len() / columns) as f32;
     ui.add_space(((height - estimated) / 2.).max(6.));
     ui.horizontal_top(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(38., 38.), Sense::hover());
