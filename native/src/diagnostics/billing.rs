@@ -109,17 +109,53 @@ impl Candidate<'_> {
 
 type MatchKey<'a> = (u64, &'a str, u64, u64);
 
+struct Receipt<'a> {
+    log_id: &'a str,
+    at: i64,
+    read: u64,
+    write: u64,
+    item: Value,
+}
+
+impl Receipt<'_> {
+    fn confirm_repeat(&mut self, next: &Self) -> bool {
+        // 同一候选已限定分组、模型和总用量。另核对时间及读写拆分，实扣不套用明细求和的容差。
+        if self.log_id != next.log_id
+            || self.at != next.at
+            || self.read != next.read
+            || self.write != next.write
+            || self.item["actualCost"] != next.item["actualCost"]
+        {
+            return false;
+        }
+        // 只保留各页独立核实且一致的分项，后续页不能补回有分歧的字段。
+        let fields = self.item.as_object_mut().expect("已核对的账单金额");
+        if ["cacheReadCost", "cacheWriteCost"]
+            .iter()
+            .any(|&key| fields.get(key).and_then(Value::as_f64) != next.item[key].as_f64())
+        {
+            fields.remove("cacheReadCost");
+            fields.remove("cacheWriteCost");
+        }
+        if fields.get("billedTier") != next.item.get("billedTier") {
+            fields.remove("billedTier");
+        }
+        true
+    }
+}
+
 #[derive(Default)]
 struct Index<'a> {
     candidates: HashMap<MatchKey<'a>, Vec<Candidate<'a>>>,
     eligible: Vec<&'a str>,
     start: Option<i64>,
     end: Option<i64>,
-    seen: HashSet<String>,
+    // 只保留核对结果的位置，不保留原始账单。None 表示首条记录无法唯一确认。
+    seen: HashMap<String, Option<usize>>,
     received: usize,
     overlap: bool,
     matched: HashSet<&'a str>,
-    items: Vec<(&'a str, Value)>,
+    items: Vec<Receipt<'a>>,
     uncertain: HashSet<&'a str>,
     ambiguous: Vec<&'a str>,
 }
@@ -177,20 +213,13 @@ impl<'a> Index<'a> {
         index
     }
 
-    fn observe(&mut self, row: &Value) {
-        let identity = match &row["id"] {
-            Value::String(id) if !id.is_empty() => Some(id.clone()),
-            Value::Number(id) => {
-                Some(count(&row["id"]).map_or_else(|| id.to_string(), |n| n.to_string()))
-            }
-            _ => None,
-        };
-        if identity.is_some_and(|id| !self.seen.insert(id)) {
-            self.overlap = true;
-            return;
+    fn mark_ambiguous(&mut self, id: &'a str) {
+        if self.uncertain.insert(id) {
+            self.ambiguous.push(id);
         }
-        // 分页与匹配使用相同的去重规则；未匹配本地请求和没有编号的行也占用页内位置。
-        self.received += 1;
+    }
+
+    fn match_receipt(&mut self, row: &Value) -> Option<Receipt<'a>> {
         let group = first(&[
             &row["group_id"],
             &row["group"]["id"],
@@ -198,40 +227,77 @@ impl<'a> Index<'a> {
         ]);
         let write = first(&[&row["cache_creation_tokens"], &row["cache_write_tokens"]]);
         let optional = |v: &Value| if v.is_null() { Some(0) } else { count(v) };
-        let (Some(group), Some(input), Some(output), Some(read), Some(write), Some(time)) = (
-            count(group),
-            count(&row["input_tokens"]),
-            count(&row["output_tokens"]),
-            optional(&row["cache_read_tokens"]),
-            optional(write),
-            timestamp(&row["created_at"]),
-        ) else {
-            return;
-        };
-        let key = (group, s(row, "model"), input + read + write, output);
-        let Some(candidates) = self.candidates.get(&key) else {
-            return;
-        };
+        let read = optional(&row["cache_read_tokens"])?;
+        let write = optional(write)?;
+        let at = timestamp(&row["created_at"])?.timestamp_millis();
+        let key = (
+            count(group)?,
+            s(row, "model"),
+            count(&row["input_tokens"])? + read + write,
+            count(&row["output_tokens"])?,
+        );
+        let candidates = self.candidates.get(&key)?;
         let duration = count(&row["duration_ms"]);
         let possible: Vec<_> = candidates
             .iter()
-            .filter(|log| log.accepts(time.timestamp_millis(), read, duration))
+            .filter(|log| log.accepts(at, read, duration))
             .map(|log| log.id)
             .collect();
-        if possible.is_empty() {
+        if let [id] = possible.as_slice()
+            && let Some(mut item) = charge(row)
+        {
+            item["logId"] = json!(id);
+            return Some(Receipt {
+                log_id: id,
+                at,
+                read,
+                write,
+                item,
+            });
+        }
+        for id in possible {
+            self.mark_ambiguous(id);
+        }
+        None
+    }
+
+    fn observe(&mut self, row: &Value) {
+        let hit = self.match_receipt(row);
+        let identity = match &row["id"] {
+            Value::String(id) if !id.is_empty() => Some(id.clone()),
+            Value::Number(id) => {
+                Some(count(&row["id"]).map_or_else(|| id.to_string(), |n| n.to_string()))
+            }
+            _ => None,
+        };
+        if let Some(previous) = identity.as_ref().and_then(|id| self.seen.get(id)).copied() {
+            self.overlap = true;
+            // 同编号每个版本都参与排除，不能由页序决定哪段对话入账。
+            if let Some(position) = previous {
+                let first = &mut self.items[position];
+                if hit.as_ref().is_some_and(|next| first.confirm_repeat(next)) {
+                    return;
+                }
+                let id = first.log_id;
+                self.mark_ambiguous(id);
+            }
+            if let Some(hit) = hit {
+                self.mark_ambiguous(hit.log_id);
+            }
             return;
         }
-        let mut cost = charge(row);
-        for &id in &possible {
-            if possible.len() == 1
-                && let Some(mut item) = cost.take()
-                && self.matched.insert(id)
-            {
-                item["logId"] = json!(id);
-                self.items.push((id, item));
-            } else if self.uncertain.insert(id) {
-                self.ambiguous.push(id);
+        // 非目标模型也占用一行；没有编号的记录不能猜测为同一笔。
+        self.received += 1;
+        let position = hit.and_then(|hit| {
+            if !self.matched.insert(hit.log_id) {
+                self.mark_ambiguous(hit.log_id);
+                return None;
             }
+            self.items.push(hit);
+            Some(self.items.len() - 1)
+        });
+        if let Some(id) = identity {
+            self.seen.insert(id, position);
         }
     }
 
@@ -243,8 +309,8 @@ impl<'a> Index<'a> {
         let items: Vec<_> = self
             .items
             .into_iter()
-            .filter(|(id, _)| !self.uncertain.contains(id))
-            .map(|(_, v)| v)
+            .filter(|hit| !self.uncertain.contains(hit.log_id))
+            .map(|hit| hit.item)
             .collect();
         json!({"items":items,"eligible":self.eligible,"ambiguous":self.ambiguous,"partial":partial,"checkedAt":now()})
     }
@@ -475,6 +541,104 @@ mod tests {
     }
 
     #[test]
+    fn changed_receipt_blocks_both_dialogues_but_not_unrelated_charges() {
+        let a = patch(
+            row("甲"),
+            json!({"phuketGroupId":155,"model":"gpt-6.3-astra","effectiveModel":"gpt-6.3-astra",
+                "inputTokens":8403,"cachedTokens":8400,"outputTokens":5}),
+        );
+        let b = patch(
+            a.clone(),
+            json!({"id":"乙","inputTokens":8404,"cachedTokens":8401,"conversationTag":"乙"}),
+        );
+        let c = patch(
+            a.clone(),
+            json!({"id":"丙","outputTokens":8,"conversationTag":"丙"}),
+        );
+        let rows = [a, b, c];
+        let first = json!({"id":1201,"group_id":155,"model":"gpt-6.3-astra",
+            "created_at":"2026-12-19T02:01:03Z","input_tokens":3,"cache_read_tokens":8400,
+            "output_tokens":5,"rate_multiplier":0.08,"actual_cost":0.00028672});
+        let other = patch(
+            first.clone(),
+            json!({"id":"1201","cache_read_tokens":8401,"actual_cost":0.00028675}),
+        );
+        let stable = patch(
+            first.clone(),
+            json!({"id":1203,"output_tokens":8,"actual_cost":0.00035840,"rate_multiplier":0.10}),
+        );
+        let separate = patch(other.clone(), json!({"id":1202}));
+        let valid = reconcile(&rows, &[first.clone(), separate.clone(), stable.clone()]);
+        assert_eq!(
+            valid["items"],
+            json!([{"logId":"甲","actualCost":0.00028672},{"logId":"乙","actualCost":0.00028675},
+                {"logId":"丙","actualCost":0.00035840}])
+        );
+        for mut ledger in [
+            vec![first.clone(), other.clone()],
+            vec![other.clone(), first.clone()],
+            vec![first.clone(), other.clone(), first.clone()],
+            vec![other, first, separate],
+        ] {
+            ledger.push(stable.clone());
+            let result = reconcile(&rows, &ledger);
+            assert_eq!(
+                result["items"],
+                json!([{"logId":"丙","actualCost":0.00035840}])
+            );
+            let ids = result["ambiguous"].as_array().unwrap();
+            assert_eq!(ids.len(), 2);
+            assert!(ids.contains(&json!("甲")) && ids.contains(&json!("乙")));
+            assert_eq!(conversation_costs(&rows, &result)["pending"], 2);
+        }
+    }
+
+    #[test]
+    fn repeated_receipts_retain_only_independently_verified_fields() {
+        let rows = [row("甲")];
+        let equivalent = patch(
+            bill(),
+            json!({"id":"1201","input_tokens":"75","actual_cost":"1e-3","rate_multiplier":"0.5",
+                "cache_creation_cost":null,"cache_write_cost":"0.0001","created_at":"2026-12-19T10:01:05.500+08:00"}),
+        );
+        assert_eq!(
+            reconcile(&rows, &[bill(), equivalent])["items"],
+            reconcile(&rows, &[bill()])["items"]
+        );
+        for change in [
+            json!({"actual_cost":0.00100003}),
+            json!({"actual_cost":null}),
+            json!({"model":"另一模型"}),
+            json!({"input_tokens":null}),
+            json!({"input_tokens":74,"cache_creation_tokens":26}),
+        ] {
+            let changed = patch(bill(), change);
+            for ledger in [[bill(), changed.clone()], [changed, bill()]] {
+                let result = reconcile(&rows, &ledger);
+                assert_eq!(result["items"], json!([]));
+                assert_eq!(result["ambiguous"], json!(["甲"]));
+            }
+        }
+        for change in [
+            json!({"rate_multiplier":0.1}),
+            json!({"rate_multiplier":null}),
+            json!({"cache_read_cost":null}),
+            json!({"cache_creation_cost":0.0002,"cache_read_cost":0.0011}),
+        ] {
+            let changed = patch(bill(), change);
+            for ledger in [vec![bill(), changed.clone(), bill()], vec![changed, bill()]] {
+                let result = reconcile(&rows, &ledger);
+                assert_eq!(
+                    result["items"],
+                    json!([{"logId":"甲","actualCost":0.001,"billedTier":"priority"}])
+                );
+                assert_eq!(result["ambiguous"], json!([]));
+                assert!(conversation_costs(&rows, &result)["read"].is_null());
+            }
+        }
+    }
+
+    #[test]
     fn decimal_syntax_and_legacy_snapshot_rules() {
         for v in [
             json!("-1"),
@@ -607,6 +771,20 @@ mod tests {
         .await;
         assert_eq!(unique["items"][0]["actualCost"], 0.001);
         assert_eq!(unique["partial"], false);
+
+        // 编号已补齐也不能掩盖同一笔实扣跨页发生的变化。
+        let changed = patch(duplicate.clone(), json!({"actual_cost":0.006}));
+        let inconsistent = run(
+            &core,
+            vec![
+                start.clone(),
+                json!({"items":[changed,{"id":1202},{"id":1203}],"total":3}),
+            ],
+        )
+        .await;
+        assert_eq!(inconsistent["partial"], false);
+        assert_eq!(inconsistent["items"], json!([]));
+        assert_eq!(inconsistent["ambiguous"], json!(["local"]));
 
         let mut full = vec![bill()];
         full.extend((1..PAGE_SIZE).map(|i| json!({"id":i})));
