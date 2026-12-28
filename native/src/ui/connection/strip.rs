@@ -119,7 +119,7 @@ fn segments(ui: &mut Ui, width: f32, current: Option<Mode>, enabled: bool) -> Op
             let stroke = if r.has_focus() {
                 Stroke::new(1.2_f32, p.accent)
             } else if selected && skin.is_none() {
-                Stroke::new(1_f32, p.border)
+                Stroke::new(1_f32, p.strong_border())
             } else {
                 Stroke::NONE
             };

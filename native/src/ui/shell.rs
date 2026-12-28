@@ -1260,7 +1260,9 @@ impl Studio {
                 self.exit_confirm = false;
             }
         }
-        if let Some((text, failed, start)) = self.message.clone() {
+        if !self.connection.open()
+            && let Some((text, failed, start)) = self.message.clone()
+        {
             let duration = Duration::from_secs(if failed { 6 } else { 3 });
             if start.elapsed() >= duration {
                 self.message = None;

@@ -139,7 +139,7 @@ async fn segments_help_search_preview_and_demo_never_write() {
         assert!(seen(&mut w, "模型预览 · 5 个"));
         assert!(seen(&mut w, "已选 2 / 3 家"));
         assert!(seen(&mut w, "主线路固定 · 3 个"));
-        click(&mut w, "Only Astra");
+        click_member(&mut w, "Only Astra");
         assert!(seen(&mut w, "已选 2 / 3 家"));
         click(&mut w, "搜索供应商或客户端");
         w.run(vec![Event::Text("Claude".into())]);
@@ -290,8 +290,8 @@ async fn refresh_keeps_manual_deselection_and_never_substitutes_a_same_named_mem
     let bottom = locate(&mut w, "下一步").y;
     click_member(&mut w, "Pro 500");
     assert!(seen(&mut w, "模型预览 · 3 个"));
-    let compact = locate(&mut w, "下一步").y - locate(&mut w, "Codex · 选择聚合成员").y;
-    assert!(compact < bottom - top - 80., "少两个模型应收起两行空白");
+    assert_eq!(locate(&mut w, "下一步").y, bottom);
+    assert_eq!(locate(&mut w, "Codex · 选择聚合成员").y, top);
     click(&mut w, "刷新");
     assert!(seen(&mut w, "模型预览 · 3 个") && seen(&mut w, "已选 1 / 3 家"));
     click(&mut w, "Claude · 工作区");
@@ -310,7 +310,7 @@ async fn refresh_keeps_manual_deselection_and_never_substitutes_a_same_named_mem
     click(&mut w, "取消");
     assert_eq!(w.state.core.proxy_status().unwrap()["running"], false);
     println!(
-        "小窗编辑区（标题至下一步）高度：5 项 {:.1}，3 项 {compact:.1}；按编号保留勾选、排除同名替换。",
+        "小窗编辑区（标题至下一步）高度：5 项与 3 项均为 {:.1}；按编号保留勾选、排除同名替换。",
         bottom - top
     );
     w.state.core.close().await;
@@ -345,13 +345,29 @@ async fn same_name_members_roundtrip_via_private_api_and_old_takeover_control() 
     load(&mut w).await;
     assert_eq!(w.state.data(CODEX)["mode"], "direct");
     click(&mut w, "聚合");
-    assert!(seen(&mut w, "#1  重复名称") && seen(&mut w, "#2  重复名称"));
+    let initial = w.state.data(CODEX);
+    let tags = arr(&initial["providers"])
+        .iter()
+        .map(|p| s(p, "sourceTag"))
+        .collect::<Vec<_>>();
+    assert_eq!((tags[0].len(), tags[1].len(), tags[2].len()), (8, 8, 0));
+    assert_ne!(tags[0], tags[1]);
+    let main = format!("重复名称 [{}]", tags[0]);
+    let other_label = format!("重复名称 [{}]", tags[1]);
+    for name in [&main, &other_label] {
+        assert_eq!(
+            texts(&w.idle()).iter().filter(|(t, _)| t == name).count(),
+            2,
+            "成员和模型预览都应显示同一短码"
+        );
+    }
     click(&mut w, "可选来源");
     w.settle(PREVIEW).await;
     assert!(seen(&mut w, "模型预览 · 3 个"));
     assert!(!seen(&mut w, "synthetic-ui-local"));
     click(&mut w, "下一步");
     assert!(seen(&mut w, "3 家供应商 · 3 个模型"));
+    assert!(seen(&mut w, &main) && seen(&mut w, &other_label));
     assert_eq!(c.proxy_status().unwrap()["running"], false);
     assert!(!c.home.join(".codex/config.toml").exists());
     apply(&mut w, "aggregate").await;
@@ -363,7 +379,11 @@ async fn same_name_members_roundtrip_via_private_api_and_old_takeover_control() 
     assert_eq!(c.proxy_status().unwrap()["takeover"]["claude"], false);
     assert!(c.home.join(".codex/config.toml").is_file());
     click(&mut w, "聚合");
-    click_member(&mut w, "#2  重复名称");
+    assert!(!seen(&mut w, RELOAD), "上一轮成功提示仍盖住操作区");
+    click(&mut w, "下一步");
+    assert!(seen(&mut w, "确认连接方式"));
+    click(&mut w, "返回编辑");
+    click_member(&mut w, &other_label);
     w.settle(PREVIEW).await;
     click(&mut w, "下一步");
     assert!(seen(&mut w, "移出"));
@@ -382,6 +402,7 @@ async fn same_name_members_roundtrip_via_private_api_and_old_takeover_control() 
     w.size = vec2(920., 620.);
     load(&mut w).await;
     click(&mut w, "路由");
+    assert!(seen(&mut w, &main));
     assert!(seen(&mut w, "将移除聚合专用模型"));
     apply(&mut w, "route").await;
     assert!(
@@ -391,12 +412,167 @@ async fn same_name_members_roundtrip_via_private_api_and_old_takeover_control() 
             .is_none()
     );
     click(&mut w, "直连");
+    assert!(seen(&mut w, &main));
     apply(&mut w, "direct").await;
     assert_eq!(c.proxy_status().unwrap()["takeover"]["codex"], false);
     assert_eq!(c.proxy_status().unwrap()["requestCount"], 0);
     assert_eq!(db.get("modelRoutes").unwrap(), json!([]));
     println!("同名成员隔离、跨来源、编辑成员、旧接管入口、聚合→路由→直连通过；回环代理请求数 0。");
     c.close().await;
+}
+
+#[tokio::test]
+async fn same_frame_notifications_do_not_cover_the_first_cancel_or_continue() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    for action in ["下一步", "取消"] {
+        w.state.notice(format!("已更新目录。{PICK}{RELOAD}"));
+        assert!(seen(&mut w, RELOAD));
+        click(&mut w, "聚合");
+        assert!(w.state.message.is_none());
+        click(&mut w, action);
+        if action == "下一步" {
+            assert!(seen(&mut w, "确认连接方式"));
+            click(&mut w, "取消");
+        }
+        assert!(!w.state.connection.open());
+    }
+    w.state.warn("合成错误应留在弹窗内");
+    click(&mut w, "聚合");
+    let err = locate(&mut w, "合成错误应留在弹窗内");
+    assert!(err.y < locate(&mut w, "下一步").y);
+    click(&mut w, "取消");
+    assert!(!w.state.connection.open());
+    assert!(seen(&mut w, "合成错误应留在弹窗内"));
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn long_source_codes_stay_visible_searchable_and_match_preview_and_review() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    let mut rows = (*w.state.data("providers")).clone();
+    let name = "同名长线路".repeat(14);
+    rows[0]["name"] = json!(&name);
+    rows[1]["name"] = json!(&name);
+    w.state.put("providers", rows);
+    click(&mut w, "聚合");
+    let initial = w.state.data(CODEX);
+    let tags = arr(&initial["providers"])
+        .iter()
+        .take(2)
+        .map(|p| s(p, "sourceTag"))
+        .collect::<Vec<_>>();
+    let codes = tags.iter().map(|t| format!("[{t}]")).collect::<Vec<_>>();
+    assert!(tags.iter().all(|t| t.len() == 8) && tags[0] != tags[1]);
+    let preview = texts(&w.idle());
+    for (i, code) in codes.iter().enumerate() {
+        let matches = preview
+            .iter()
+            .filter(|(t, _)| t == code)
+            .map(|(_, r)| *r)
+            .collect::<Vec<_>>();
+        assert!(
+            matches.iter().any(|r| r.right() < 460.) && matches.iter().any(|r| r.left() > 460.),
+            "长名称导致编号隐藏"
+        );
+        assert!(
+            arr(&initial["models"])
+                .iter()
+                .filter(|m| m["sourceTag"] == tags[i])
+                .all(|m| s(m, "displayName").ends_with(code))
+        );
+    }
+    click(&mut w, "搜索供应商或客户端");
+    w.run(vec![Event::Text(tags[1].to_uppercase())]);
+    let filtered = texts(&w.idle());
+    assert!(
+        !filtered
+            .iter()
+            .any(|(t, r)| t == &codes[0] && r.right() < 460.)
+    );
+    assert!(
+        filtered
+            .iter()
+            .any(|(t, r)| t == &codes[1] && r.right() < 460.)
+    );
+    click(&mut w, "下一步");
+    for code in &codes {
+        locate(&mut w, code);
+    }
+    click(&mut w, "取消");
+    click(&mut w, "路由");
+    locate(&mut w, &codes[0]);
+    click(&mut w, "取消");
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn fixed_member_positions_survive_scroll_empty_filters_wait_and_refresh() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    let mut rows = (*w.state.data("providers")).clone();
+    rows.as_array_mut().unwrap().push(json!({"id":"extra","appType":"gpt-native","protocol":"openai-responses","name":"第四家来源","model":"extra-alpha","availableModels":["extra-alpha","extra-omega"],"baseUrl":"https://example.invalid/v1"}));
+    w.state.put("providers", rows);
+    click(&mut w, "聚合");
+    let origin = |w: &mut Window| {
+        [
+            locate(w, "Codex · 选择聚合成员").y,
+            locate(w, "下一步").y,
+            locate(w, "取消").y,
+        ]
+    };
+    let before = origin(&mut w);
+    let first = locate(&mut w, "第四家来源");
+    click_member(&mut w, "Claude · 工作区");
+    assert_eq!(locate(&mut w, "第四家来源"), first);
+    assert_eq!(origin(&mut w), before);
+    click_member(&mut w, "第四家来源");
+    assert!(seen(&mut w, "模型预览 · 8 个 · 可滚动"));
+    assert_eq!(origin(&mut w), before);
+    let wheel_pos = locate(&mut w, "模型预览 · 8 个 · 可滚动") + vec2(0., 100.);
+    w.run(vec![
+        Event::PointerMoved(wheel_pos),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -210.),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..20 {
+        w.idle();
+    }
+    assert!(locate(&mut w, "extra-omega").y < before[1] - 24.);
+    assert_eq!(origin(&mut w), before);
+    click(&mut w, "搜索模型或来源");
+    w.run(vec![Event::Text("无匹配模型".into())]);
+    click(&mut w, "搜索供应商或客户端");
+    w.run(vec![Event::Text("无匹配来源".into())]);
+    assert_eq!(
+        texts(&w.idle())
+            .iter()
+            .filter(|(t, _)| t == "没有匹配项")
+            .count(),
+        2
+    );
+    assert_eq!(origin(&mut w), before);
+    w.state.cache.get_mut(PREVIEW).unwrap().busy = true;
+    assert!(seen(&mut w, "正在读取模型"));
+    assert_eq!(origin(&mut w), before);
+    w.state.cache.get_mut(PREVIEW).unwrap().busy = false;
+    click(&mut w, "刷新");
+    assert_eq!(origin(&mut w), before);
+    click(&mut w, "取消");
+    click(&mut w, "Gemini CLI");
+    click(&mut w, "聚合");
+    assert!(
+        locate(&mut w, "下一步").y - locate(&mut w, "Gemini CLI · 选择聚合成员").y
+            < before[1] - before[0] - 150.
+    );
+    println!(
+        "920×620 编辑区：标题/下一步/取消 y={before:?}，增减、搜索、异步等待、刷新保持一致，滚轮能到第八项。"
+    );
+    w.state.core.close().await;
 }
 
 #[tokio::test]

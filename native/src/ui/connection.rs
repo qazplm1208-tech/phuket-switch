@@ -125,6 +125,7 @@ pub(super) fn aggregate(app: &Studio, client: &str) -> Option<Arc<Value>> {
 struct Draft {
     base: Arc<Value>,
     target: Mode,
+    rows: usize,
     ids: Vec<String>,
     removed: usize,
     provider_filter: String,
@@ -141,6 +142,12 @@ fn ids_of(data: &Value) -> impl Iterator<Item = &str> {
 
 impl Draft {
     fn new(base: Arc<Value>, target: Mode) -> Self {
+        // 以打开时所有可用模型为准，不跟随勾选和异步预览伸缩。
+        let rows = arr(&base["providers"])
+            .iter()
+            .map(|r| r["modelCount"].as_u64().unwrap_or_default().clamp(1, 7) as usize)
+            .sum::<usize>()
+            .clamp(1, 7);
         // 上次保存的成员可能已失效。只送可选 ID 预览，确认前明确显示移除数量。
         let available: HashSet<_> = arr(&base["providers"]).iter().map(|r| s(r, "id")).collect();
         let mut ids: Vec<_> = ids_of(&base)
@@ -158,6 +165,7 @@ impl Draft {
         Self {
             base,
             target,
+            rows,
             ids,
             removed,
             provider_filter: String::new(),
@@ -171,6 +179,7 @@ impl Draft {
 
     fn refresh(&mut self, latest: Arc<Value>) {
         let mut next = Self::new(latest, self.target);
+        next.rows = self.rows;
         if self.target == Mode::Aggregate {
             let available: HashSet<_> = arr(&next.base["providers"])
                 .iter()
@@ -253,6 +262,10 @@ impl Draft {
 
 fn open(app: &mut Studio, data: Arc<Value>, target: Mode) {
     if !app.busy(SAVE) && !app.connection.open() {
+        // 旧提示不能盖住下一次操作。错误由弹窗承接，不在这里清除。
+        if matches!(app.message, Some((_, false, _))) {
+            app.message = None;
+        }
         app.invalidate(PREVIEW);
         app.invalidate(SAVE);
         app.connection.draft = Some(Draft::new(data, target));
@@ -316,6 +329,12 @@ pub(super) fn dialog(app: &mut Studio, ctx: &egui::Context) {
         None
     };
     let mut done = false;
+    let notice = app
+        .message
+        .as_ref()
+        .filter(|(_, failed, _)| *failed)
+        .map(|(text, _, _)| text.clone());
+    let warning = issue.as_deref().or(notice.as_deref());
     let modal = panel::window(ctx).show(ctx, |ui| {
         let editing = !draft.review;
         ui.set_width(
@@ -327,18 +346,18 @@ pub(super) fn dialog(app: &mut Studio, ctx: &egui::Context) {
         ui.add_enabled_ui(!saving, |ui| {
             refresh = panel::title(ui, &draft);
             if editing {
-                changed = panel::editor(ui, &mut draft, &catalog, waiting);
+                changed = panel::editor(ui, &mut draft, &catalog, waiting, warning);
             } else {
                 panel::review(ui, &mut draft, &catalog, &app.data("providers"));
+                if let Some(error) = warning {
+                    ui.add(Label::new(RichText::new(error).color(palette(ui).warn)).truncate())
+                        .on_hover_text(error);
+                }
             }
         });
         if changed {
             draft.refreshed = None;
             app.invalidate(PREVIEW);
-        }
-        if let Some(error) = &issue {
-            ui.add(Label::new(RichText::new(error).color(palette(ui).warn)).truncate())
-                .on_hover_text(error);
         }
         if refresh {
             app.invalidate(&key(&client));

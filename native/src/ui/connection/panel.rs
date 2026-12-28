@@ -33,21 +33,55 @@ pub(super) fn title(ui: &mut Ui, draft: &Draft) -> bool {
     .inner
 }
 
-// 同名且同客户端的成员仍按 ID 操作。序号跟随原始快照，不随搜索、勾选或预览重排。
-fn name_for(base: &Value, id: &str) -> String {
-    let providers = arr(&base["providers"]);
-    let Some(row) = providers.iter().find(|r| r["id"] == id) else {
-        return "已失效的供应商".into();
-    };
-    let name = s(row, "name");
-    let mut matches = providers.iter().filter(|r| r["name"] == name);
-    if matches.clone().nth(1).is_none() {
-        return name.to_owned();
+// 成员与模型用目录同一份短码。短码仅作展示和搜索，实际提交仍只使用供应商 ID。
+fn name_for(row: &Value) -> String {
+    let name = row["name"]
+        .as_str()
+        .unwrap_or_else(|| s(row, "providerName"));
+    let tag = s(row, "sourceTag");
+    if tag.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name} [{tag}]")
     }
-    let index = matches.position(|r| r["id"] == id).unwrap_or_default() + 1;
-    format!("#{index}  {name}")
 }
 
+// 长名称只省略前半部分的尾字，固定为短码留位，避免截断后两行又变成同名。
+fn source_caption(ui: &Ui, at: Pos2, width: f32, row: &Value, font: FontId, color: Color32) {
+    let full = name_for(row);
+    let tag = s(row, "sourceTag");
+    if !tag.is_empty()
+        && ui
+            .painter()
+            .layout_no_wrap(full.clone(), font.clone(), color)
+            .size()
+            .x
+            > width
+    {
+        let suffix = format!("[{tag}]");
+        let badge = ui
+            .painter()
+            .layout_no_wrap(suffix.clone(), FontId::monospace(11.5), color);
+        let room = width - badge.size().x - 4.;
+        if room >= 16. {
+            caption(
+                ui,
+                at,
+                room,
+                full.trim_end_matches(&suffix).trim_end(),
+                font,
+                color,
+            );
+        }
+        ui.painter().galley(
+            at + vec2((room + 4.).max(0.), -badge.size().y / 2.),
+            badge,
+            color,
+        );
+    } else {
+        caption(ui, at, width, &full, font, color);
+    }
+}
 fn caption(ui: &Ui, at: Pos2, width: f32, text: &str, font: FontId, color: Color32) {
     let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
     job.wrap.max_width = width.max(10.);
@@ -76,7 +110,7 @@ fn lock(ui: &Ui, center: Pos2, ink: Color32) {
 
 fn member(ui: &mut Ui, base: &Value, row: &Value, checked: bool) -> bool {
     let id = s(row, "id");
-    let name = name_for(base, id);
+    let name = name_for(row);
     let p = palette(ui);
     let skin = glass::skin(ui.ctx());
     let main = base["currentProviderId"] == id;
@@ -93,7 +127,7 @@ fn member(ui: &mut Ui, base: &Value, row: &Value, checked: bool) -> bool {
                 if ui.visuals().dark_mode {
                     p.panel.lerp_to_gamma(p.text, 0.105)
                 } else {
-                    p.soft
+                    p.panel.lerp_to_gamma(p.text, 0.067)
                 }
             },
             |s| s.active_fill(),
@@ -109,7 +143,7 @@ fn member(ui: &mut Ui, base: &Value, row: &Value, checked: bool) -> bool {
         bg,
         if resp.has_focus() {
             Stroke::new(1.2_f32, p.accent)
-        } else if checked && skin.is_none() && ui.visuals().dark_mode {
+        } else if checked && skin.is_none() {
             Stroke::new(1_f32, p.strong_border())
         } else {
             Stroke::NONE
@@ -148,11 +182,11 @@ fn member(ui: &mut Ui, base: &Value, row: &Value, checked: bool) -> bool {
         FontId::proportional(11.8),
         if main { p.accent } else { p.muted },
     );
-    caption(
+    source_caption(
         ui,
         rect.min + vec2(33., 13.),
         badge.left() - rect.left() - 40.,
-        &name,
+        row,
         heading(13.),
         p.text,
     );
@@ -196,18 +230,41 @@ fn show_list(
     ui: &mut Ui,
     key: &str,
     rows: &[&Value],
-    height: f32,
+    visible_rows: usize,
+    empty_text: &str,
     mut paint: impl FnMut(&mut Ui, &Value),
 ) {
+    let height = visible_rows as f32 * (ROW + 3.) - 3.;
     if rows.is_empty() {
-        hint(ui, "没有匹配项");
-        ui.add_space((height - 25.).max(0.));
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        caption(
+            ui,
+            rect.left_top() + vec2(4., ROW * 0.5),
+            rect.width() - 8.,
+            empty_text,
+            FontId::proportional(12.5),
+            palette(ui).muted,
+        );
         return;
     }
     ui.spacing_mut().item_spacing.y = 3.;
+    let overflow = rows.len() > visible_rows;
+    let bar = if overflow {
+        // 仅在有溢出时保留可见的滚动轨道和滑块，不靠悬停来发现后续模型。
+        let p = palette(ui);
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        ui.spacing_mut().scroll.foreground_color = true;
+        ui.visuals_mut().widgets.inactive.fg_stroke.color = p.muted;
+        ui.visuals_mut().extreme_bg_color = p.soft;
+        egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+    } else {
+        egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+    };
     ScrollArea::vertical()
         .id_salt(key)
         .max_height(height)
+        .min_scrolled_height(height)
+        .scroll_bar_visibility(bar)
         .auto_shrink([false, false])
         .show_rows(ui, ROW, rows.len(), |ui, visible| {
             for row in &rows[visible] {
@@ -216,52 +273,72 @@ fn show_list(
         });
 }
 
-pub(super) fn editor(ui: &mut Ui, draft: &mut Draft, catalog: &Value, waiting: bool) -> bool {
+pub(super) fn editor(
+    ui: &mut Ui,
+    draft: &mut Draft,
+    catalog: &Value,
+    waiting: bool,
+    warning: Option<&str>,
+) -> bool {
     let p = palette(ui);
     let base = &draft.base;
     let providers = arr(&base["providers"]);
     let current = s(base, "currentProviderId");
-    if !providers.iter().any(|r| r["id"] == current) || !draft.ids.iter().any(|id| id == current) {
-        ui.label("当前主线路没有可聚合的模型。请先在供应商页更新模型或切换主线路。");
-        return false;
-    }
-    if draft.removed > 0 {
-        ui.colored_label(
+    let usable =
+        providers.iter().any(|r| r["id"] == current) && draft.ids.iter().any(|id| id == current);
+    let (message, ink) = if let Some(text) = warning {
+        (text.to_owned(), p.warn)
+    } else if !usable {
+        (
+            "当前主线路没有可聚合的模型。请先在供应商页更新模型或切换主线路。".to_owned(),
             p.warn,
+        )
+    } else if draft.removed > 0 {
+        (
             format!("{} 家原成员已不可用，确认后将移出聚合。", draft.removed),
-        );
+            p.warn,
+        )
     } else if let Some(message) = &draft.refreshed {
-        hint(ui, message);
+        (message.clone(), p.muted)
+    } else if providers.len() == 1 {
+        (
+            "目前只有主线路可用。可先在供应商页添加其他兼容来源。".to_owned(),
+            p.muted,
+        )
     } else if base["mode"] == "aggregate" {
-        hint(
-            ui,
-            "已勾选当前成员。主线路固定，取消勾选会移除该来源的模型。",
-        );
+        (
+            "已勾选当前成员。主线路固定，取消勾选会移除该来源的模型。".to_owned(),
+            p.muted,
+        )
     } else {
-        hint(
-            ui,
-            "已推荐同一客户端的可用线路。可再勾选其他兼容来源，不用重填密钥。",
-        );
-    }
+        (
+            "已推荐同一客户端的可用线路。可再勾选其他兼容来源，不用重填密钥。".to_owned(),
+            p.muted,
+        )
+    };
+    ui.add(Label::new(RichText::new(&message).size(13.).color(ink)).truncate())
+        .on_hover_text(&message);
     let mut changed = false;
     // 以完整行计算视口，避免最后一个来源只露半行；筛选时不挪动确认按钮。
     let capacity = ((ui.ctx().content_rect().height() - 310.) / (ROW + 3.))
         .floor()
         .clamp(2., 7.);
-    let selected: HashSet<_> = draft.ids.iter().map(String::as_str).collect();
-    let selected_count = providers
-        .iter()
-        .filter(|r| selected.contains(s(r, "id")))
-        .map(|r| r["modelCount"].as_u64().unwrap_or_default().min(7))
-        .sum::<u64>();
-    let height =
-        capacity.min((selected_count as f32).max(providers.len() as f32)) * (ROW + 3.) - 3.;
+    let visible = draft.rows.min(capacity as usize);
     let models = arr(&catalog["models"]);
     let line = ui.available_rect_before_wrap().center_top();
     ui.spacing_mut().item_spacing.x = 24.;
     ui.columns(2, |cols| {
         let left = &mut cols[0];
-        left.strong(format!("已选 {} / {} 家", draft.ids.len(), providers.len()));
+        left.strong(format!(
+            "已选 {} / {} 家{}",
+            draft.ids.len(),
+            providers.len(),
+            if providers.len() > visible {
+                " · 可滚动"
+            } else {
+                ""
+            }
+        ));
         search(left, &mut draft.provider_filter, "搜索供应商或客户端");
         let term = draft.provider_filter.trim().to_lowercase();
         let rows = providers
@@ -270,6 +347,7 @@ pub(super) fn editor(ui: &mut Ui, draft: &mut Draft, catalog: &Value, waiting: b
                 term.is_empty()
                     || [
                         s(r, "name"),
+                        s(r, "sourceTag"),
                         app_name(s(r, "appType")),
                         protocol_name(s(r, "protocol")),
                     ]
@@ -277,70 +355,88 @@ pub(super) fn editor(ui: &mut Ui, draft: &mut Draft, catalog: &Value, waiting: b
                     .any(|value| value.to_lowercase().contains(&term))
             })
             .collect::<Vec<_>>();
-        show_list(left, "聚合来源", &rows, height, |ui, row| {
-            let id = s(row, "id");
-            let checked = draft.ids.iter().any(|v| v == id);
-            if member(ui, base, row, checked) {
-                if checked {
-                    draft.ids.retain(|v| v != id);
-                } else {
-                    draft.ids.push(id.to_owned());
+        show_list(
+            left,
+            "聚合来源",
+            &rows,
+            visible,
+            "没有匹配项",
+            |ui, row| {
+                let id = s(row, "id");
+                let checked = draft.ids.iter().any(|v| v == id);
+                if member(ui, base, row, checked) && usable {
+                    if checked {
+                        draft.ids.retain(|v| v != id);
+                    } else {
+                        draft.ids.push(id.to_owned());
+                    }
+                    changed = true;
                 }
-                changed = true;
-            }
-        });
+            },
+        );
         let right = &mut cols[1];
         if changed || waiting {
             right.strong("正在更新模型目录…");
         } else {
-            right.strong(format!("模型预览 · {} 个", models.len()));
+            right.strong(format!(
+                "模型预览 · {} 个{}",
+                models.len(),
+                if models.len() > visible {
+                    " · 可滚动"
+                } else {
+                    ""
+                }
+            ));
         }
         search(right, &mut draft.model_filter, "搜索模型或来源");
-        if changed || waiting {
-            right.spinner();
-            return;
-        }
-        if models.is_empty() {
-            hint(right, "暂时没有可用模型，请调整成员或刷新。");
-            return;
-        }
+        let models = if changed || waiting { &[][..] } else { models };
         let query = draft.model_filter.trim().to_lowercase();
         let rows = models
             .iter()
             .filter(|r| {
                 query.is_empty()
-                    || ["displayName", "id", "model", "providerName"]
+                    || ["displayName", "id", "model", "providerName", "sourceTag"]
                         .iter()
                         .any(|k| s(r, k).to_lowercase().contains(&query))
             })
             .collect::<Vec<_>>();
-        show_list(right, "聚合模型", &rows, height, |ui, row| {
+        let empty = if changed || waiting {
+            "正在读取模型…"
+        } else if models.is_empty() {
+            "暂时没有可用模型，请调整成员或刷新。"
+        } else {
+            "没有匹配项"
+        };
+        show_list(right, "聚合模型", &rows, visible, empty, |ui, row| {
             let (rect, response) =
                 ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
             let provider = s(row, "providerId");
             let main = provider == current;
-            let label = name_for(base, provider);
-            let origin = if main {
-                format!("{label} · 主线路")
-            } else {
-                label
-            };
             let color = if main { p.accent } else { p.muted };
             ui.painter()
                 .circle_filled(rect.left_center() + vec2(10., 0.), 2.7, color);
+            if main {
+                ui.painter().text(
+                    rect.right_top() + vec2(-7., 13.),
+                    Align2::RIGHT_CENTER,
+                    "主线路",
+                    FontId::proportional(11.5),
+                    p.accent,
+                );
+            }
             caption(
                 ui,
                 rect.min + vec2(22., 13.),
-                rect.width() - 30.,
+                rect.width() - if main { 76. } else { 30. },
                 s(row, "model"),
                 FontId::monospace(13.),
                 p.text,
             );
-            caption(
+            source_caption(
                 ui,
                 rect.min + vec2(22., 31.),
                 rect.width() - 30.,
-                &origin,
+                row,
                 FontId::proportional(12.),
                 p.muted,
             );
@@ -363,13 +459,13 @@ pub(super) fn editor(ui: &mut Ui, draft: &mut Draft, catalog: &Value, waiting: b
             },
         ),
     );
-    if providers.len() == 1 {
-        hint(ui, "目前只有主线路可用。可先在供应商页添加其他兼容来源。");
-    }
     changed
 }
 
-fn review_row(ui: &mut Ui, status: &str, name: &str, client: &str, count: &str) {
+fn review_row(ui: &mut Ui, status: &str, row: &Value) {
+    let name = name_for(row);
+    let client = app_name(s(row, "appType"));
+    let count = display(&row["modelCount"]);
     let p = palette(ui);
     let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::hover());
     let ink = match status {
@@ -391,7 +487,7 @@ fn review_row(ui: &mut Ui, status: &str, name: &str, client: &str, count: &str) 
     let provider_width = width * 0.44;
     let client_width = width * 0.34;
     let start = r.left_center() + vec2(64., 0.);
-    caption(ui, start, provider_width - 6., name, heading(13.), p.text);
+    source_caption(ui, start, provider_width - 6., row, heading(13.), p.text);
     caption(
         ui,
         start + vec2(provider_width, 0.),
@@ -452,13 +548,7 @@ pub(super) fn review(ui: &mut Ui, draft: &mut Draft, catalog: &Value, all: &Valu
                     } else {
                         "保留"
                     };
-                    review_row(
-                        ui,
-                        status,
-                        &name_for(base, id),
-                        app_name(s(row, "appType")),
-                        &display(&row["modelCount"]),
-                    );
+                    review_row(ui, status, row);
                 }
             });
         if draft.removed > 0 {
@@ -473,8 +563,24 @@ pub(super) fn review(ui: &mut Ui, draft: &mut Draft, catalog: &Value, all: &Valu
             .chain(arr(all))
             .find(|r| r["id"] == current && r["appType"] == draft.client())
         {
-            let label = format!("当前供应商：{}", s(row, "name"));
-            ui.add(Label::new(&label).truncate()).on_hover_text(label);
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 23.), Sense::hover());
+            let start = ui.painter().text(
+                rect.left_center(),
+                Align2::LEFT_CENTER,
+                "当前供应商：",
+                FontId::proportional(13.5),
+                palette(ui).muted,
+            );
+            source_caption(
+                ui,
+                start.right_center(),
+                rect.right() - start.right(),
+                row,
+                heading(13.),
+                palette(ui).text,
+            );
+            response.on_hover_text(name_for(row));
         }
         if base["mode"] == "aggregate" {
             ui.label("将移除聚合专用模型。供应商配置和已有路由规则保留。");
