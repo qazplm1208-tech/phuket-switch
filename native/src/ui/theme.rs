@@ -696,6 +696,24 @@ pub(super) fn select(
         ui.available_width().clamp(112., 320.),
     )
 }
+// 下拉框共用一枚细线箭头，展开后反向，点击热区仍由原生控件负责。
+pub(super) fn combo_indicator(ui: &Ui, rect: Rect, _: &egui::style::WidgetVisuals, open: bool) {
+    let direction = if open { -1. } else { 1. };
+    let c = rect.center();
+    let p = palette(ui);
+    let ink = if open { p.accent } else { p.muted };
+    let end = vec2(4., -1.8 * direction);
+    let right = c + end;
+    let left = c + vec2(-end.x, end.y);
+    for point in [left, right] {
+        ui.painter().circle_filled(point, 0.72, ink);
+    }
+    ui.painter().add(egui::Shape::line(
+        vec![left, c + vec2(0., 2. * direction), right],
+        Stroke::new(1.45_f32, ink),
+    ));
+}
+
 pub(super) fn select_width(
     ui: &mut Ui,
     key: impl std::hash::Hash,
@@ -718,23 +736,7 @@ pub(super) fn select_width(
         .width(w)
         .truncate()
         .selected_text(value.to_owned())
-        .icon(|ui, rect, _, open| {
-            let v = if open { -1. } else { 1. };
-            let c = rect.center();
-            let ink = if open {
-                palette(ui).accent
-            } else {
-                palette(ui).muted
-            };
-            ui.painter().add(egui::Shape::line(
-                vec![
-                    c + vec2(-4., -1.8 * v),
-                    c + vec2(0., 2. * v),
-                    c + vec2(4., -1.8 * v),
-                ],
-                Stroke::new(1.45_f32, ink),
-            ));
-        })
+        .icon(combo_indicator)
         .show_ui(ui, |ui| {
             ui.set_min_width((w - 18.).max(0.));
             for (v, t) in items {

@@ -24,6 +24,38 @@ fn type_in(w: &mut Panel, label: &str, text: &str) {
     w.render(vec![Event::Text(text.to_owned())]);
 }
 
+// 直接找该名称右边实际绘出的独立叉号，不以整个列表项中心替代移除动作。
+fn remove_mark(rows: &[(String, Rect)], label: &str) -> Option<Rect> {
+    let name = visible(rows, label);
+    rows.iter().find_map(|(text, rect)| {
+        (text == "×"
+            && (rect.center().y - name.center().y).abs() < 2.
+            && (0. ..32.).contains(&(rect.center().x - name.right())))
+        .then_some(*rect)
+    })
+}
+
+fn key(w: &mut Panel, key: egui::Key) {
+    for pressed in [true, false] {
+        w.render(vec![Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    w.idle();
+}
+
+fn focus_at(w: &Panel, pos: Pos2) -> bool {
+    w.app
+        .ctx
+        .memory(|m| m.focused())
+        .and_then(|id| w.app.ctx.read_response(id))
+        .is_some_and(|r| r.rect.contains(pos))
+}
+
 #[tokio::test]
 async fn add_form_aligns_fits_and_keeps_manual_credentials_private() {
     let mut w = Panel::new();
@@ -117,7 +149,7 @@ async fn edit_uses_a_single_default_model_and_preserves_the_saved_key() {
     for label in [
         "配置来源",
         "备注",
-        "全选分组全部模型",
+        "加入分组全部模型",
         "刷新模型",
         "留空保留已保存的密钥",
         "优先级",
@@ -131,14 +163,124 @@ async fn edit_uses_a_single_default_model_and_preserves_the_saved_key() {
     assert!(state.save_enabled(None, false));
     assert!(state.form(None).get("apiKey").is_none());
     hit(&mut w, "可用模型 · 3");
-    hit(&mut w, "gpt-6-astra  ×");
+    let before = w.app.providers.editor.as_ref().unwrap().models.clone();
+    assert_eq!(before.len(), 3);
+    hit(&mut w, "gpt-6.2-astra");
+    let state = w.app.providers.editor.as_ref().unwrap();
+    assert_eq!(state.models, before, "点当前模型的文字不能移除");
+    assert_eq!(state.model, "gpt-6.2-astra");
+    let rows = w.idle();
+    assert!(remove_mark(&rows, "gpt-6.2-astra").is_none());
+    let previous_cross = remove_mark(&rows, "gpt-6-astra").unwrap().center();
+    hit(&mut w, "gpt-6-astra");
+    assert_eq!(
+        w.app.providers.editor.as_ref().unwrap().model,
+        "gpt-6-astra"
+    );
+    let rows = w.idle();
+    assert!(remove_mark(&rows, "gpt-6-astra").is_none());
+    w.press_at(previous_cross);
+    let state = w.app.providers.editor.as_ref().unwrap();
+    assert_eq!(state.models, before, "切成默认后原叉号位置必须受保护");
+    assert_eq!(state.model, "gpt-6-astra");
+    hit(&mut w, "gpt-6.2-astra");
+    let cross = remove_mark(&w.idle(), "gpt-6-astra").unwrap().center();
+    assert!(cross.distance(previous_cross) < 1.);
+    w.press_at(cross);
     let draft = w.app.providers.editor.as_ref().unwrap();
     assert_eq!(draft.models.len(), 2);
+    assert_eq!(draft.models, ["gpt-6.3-astra", "gpt-6.2-astra"]);
     assert_eq!(draft.form(None)["model"], "gpt-6.2-astra");
     hit(&mut w, "关闭");
     assert!(w.app.providers.editor.is_none());
     w.click("编辑");
-    assert_eq!(w.app.providers.editor.as_ref().unwrap().models.len(), 3);
+    assert_eq!(w.app.providers.editor.as_ref().unwrap().models, before);
+    assert_eq!(
+        w.app.providers.editor.as_ref().unwrap().model,
+        "gpt-6.3-astra"
+    );
+    w.app.core.close().await;
+}
+
+#[tokio::test]
+async fn keyboard_selects_independently_and_skips_removing_the_default() {
+    let mut w = Panel::new();
+    w.click("编辑");
+    hit(&mut w, "可用模型 · 3");
+    let rows = w.idle();
+    let name = visible(&rows, "gpt-6.2-astra").center();
+    let next = visible(&rows, "gpt-6-astra").center();
+    let remove = remove_mark(&rows, "gpt-6-astra").unwrap().center();
+    for _ in 0..25 {
+        if focus_at(&w, name) {
+            break;
+        }
+        key(&mut w, egui::Key::Tab);
+    }
+    assert!(focus_at(&w, name), "Tab 必须可以独立聚焦名称");
+    key(&mut w, egui::Key::Enter);
+    key(&mut w, egui::Key::Space);
+    let state = w.app.providers.editor.as_ref().unwrap();
+    assert_eq!(state.model, "gpt-6.2-astra");
+    assert_eq!(state.models.len(), 3);
+    key(&mut w, egui::Key::Tab);
+    assert!(focus_at(&w, next), "默认项的勾不能是删除按钮");
+    key(&mut w, egui::Key::Tab);
+    assert!(focus_at(&w, remove), "非默认项的叉号可以单独聚焦");
+    key(&mut w, egui::Key::Space);
+    let state = w.app.providers.editor.as_ref().unwrap();
+    assert_eq!(state.model, "gpt-6.2-astra");
+    assert_eq!(state.models, ["gpt-6.3-astra", "gpt-6.2-astra"]);
+    w.app.core.close().await;
+}
+
+#[tokio::test]
+async fn model_actions_trim_input_keep_similar_ids_distinct_and_fit_short_window() {
+    let mut w = Panel::new();
+    w.app.edit_provider(None);
+    hit(&mut w, "加入列表");
+    assert!(w.app.providers.editor.as_ref().unwrap().models.is_empty());
+    type_in(&mut w, "输入模型 ID 或留空跟随客户端", "  tiny  ");
+    hit(&mut w, "加入列表");
+    hit(&mut w, "加入列表");
+    let state = w.app.providers.editor.as_mut().unwrap();
+    assert_eq!(state.models, ["tiny"]);
+    let shared = "family".repeat(24);
+    let ending = "version".repeat(20);
+    let a = format!("{shared}a{ending}");
+    let b = format!("{shared}b{ending}");
+    let c = format!("{shared}-hangzhou");
+    state.models.extend([a.clone(), b.clone(), c.clone()]);
+    hit(&mut w, "选择模型");
+    let menu = w.idle();
+    let (title, rect) = menu
+        .iter()
+        .find(|(t, _)| t.ends_with("hangzhou") && t.contains('…'))
+        .expect("菜单中应保留模型末尾");
+    assert!(title.starts_with("family") && rect.width() < 270.);
+    w.press_at(rect.center());
+    assert_eq!(w.app.providers.editor.as_ref().unwrap().model, c);
+    hit(&mut w, "可用模型 · 4");
+    let rows = w.idle();
+    let right = visible(&rows, "加入列表").right() + 7.;
+    let mut marks = Vec::new();
+    for suffix in ["#2", "#3"] {
+        let (name, rect) = rows
+            .iter()
+            .find(|(t, _)| t.ends_with(suffix) && t.contains('…'))
+            .expect("缩写相同的模型需可区分");
+        let mark = remove_mark(&rows, name).expect("叉号不能换到下一行");
+        assert!(name.starts_with("family") && name.contains("version"));
+        assert!(rect.right() < mark.left() && mark.right() <= right);
+        marks.push(mark.center());
+    }
+    assert!(marks[0].y < marks[1].y);
+    w.press_at(marks[1]);
+    let state = w.app.providers.editor.as_ref().unwrap();
+    assert_eq!(state.models, ["tiny".to_owned(), a, c.clone()]);
+    assert_eq!(state.model, c);
+    hit(&mut w, "可用模型 · 3");
+    assert!(!w.app.providers.editor.as_ref().unwrap().models_open);
     w.app.core.close().await;
 }
 

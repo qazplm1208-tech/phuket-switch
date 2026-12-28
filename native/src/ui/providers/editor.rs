@@ -85,6 +85,210 @@ fn select_field(
     .inner
 }
 
+// 截短只影响显示。若中间省略后仍有同名项，给这些项补上目录序号。
+fn model_labels(ui: &Ui, models: &[String], width: f32, font: FontId) -> Vec<Arc<egui::Galley>> {
+    let layout = |name: &str, w| {
+        connection::Source::plain(name).layout(ui, w, font.clone(), Color32::PLACEHOLDER)
+    };
+    let labels: Vec<_> = models.iter().map(|name| layout(name, width)).collect();
+    let mut seen = HashSet::new();
+    let mut same = HashSet::new();
+    for label in &labels {
+        if !seen.insert(label.text()) {
+            same.insert(label.text());
+        }
+    }
+    if same.is_empty() {
+        return labels;
+    }
+    labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            if !same.contains(label.text()) {
+                return label.clone();
+            }
+            let suffix = format!("  #{}", i + 1);
+            let reserve = layout(&suffix, width).size().x + 1.;
+            let name = layout(&models[i], width - reserve);
+            layout(&format!("{}{suffix}", name.text()), width)
+        })
+        .collect()
+}
+
+fn model_menu(ui: &mut Ui, state: &mut Editor) {
+    ComboBox::from_id_salt("已发现模型")
+        .width(108.)
+        .truncate()
+        .icon(combo_indicator)
+        .selected_text("选择模型")
+        .show_ui(ui, |ui| {
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let text_width = state
+                .models
+                .iter()
+                .map(|name| {
+                    ui.painter()
+                        .layout_no_wrap(name.clone(), font.clone(), Color32::PLACEHOLDER)
+                        .size()
+                        .x
+                })
+                .fold(0_f32, f32::max);
+            let margin = ui.spacing().menu_margin.sum().x;
+            let pad = 2. * ui.spacing().button_padding.x + 2.;
+            let width = (text_width + pad + margin).clamp(155., 270.) - margin;
+            ui.set_width(width);
+            let labels = model_labels(ui, &state.models, width - pad, font);
+            for (name, label) in state.models.iter().zip(labels) {
+                if ui
+                    .selectable_label(state.model.trim() == name.trim(), label.text())
+                    .on_hover_text(name)
+                    .clicked()
+                {
+                    state.model.clone_from(name);
+                }
+            }
+        });
+}
+
+enum ModelAction {
+    Select(usize),
+    Remove(usize),
+}
+
+// 一项作为整体换行，但只登记两个互不重叠的控件。选中前后保留相同宽度，
+// 不让勾和移除按钮改变相邻项的位置。事件使用完整 ID 和原下标，不匹配省略文字。
+fn model_item(
+    ui: &mut Ui,
+    index: usize,
+    name: &str,
+    text: Arc<egui::Galley>,
+    current: bool,
+) -> Option<ModelAction> {
+    let p = palette(ui);
+    let id = ui.make_persistent_id(("可用模型", name, index));
+    let (_, all) = ui.allocate_space(vec2(text.size().x + MODEL_PAD, 28.));
+    let end = Rect::from_min_max(all.right_top() - vec2(MODEL_END, 0.), all.max);
+    let title = Rect::from_min_max(all.min, end.left_bottom() - vec2(2., 0.));
+    let select = ui
+        .interact(title, id.with("选为默认"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    select.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::RadioButton,
+            select.enabled(),
+            current,
+            name,
+        )
+    });
+    let control = if current {
+        ui.interact(end, id.with("默认标记"), Sense::hover())
+    } else {
+        let r = ui
+            .interact(end, id.with("移除"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        r.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                r.enabled(),
+                format!("移除 {name}"),
+            )
+        });
+        r
+    };
+    let radius = glass::skin(ui.ctx()).map_or(7., |s| s.control_radius());
+    if current {
+        ui.painter().rect_filled(all, radius, wash(ui));
+    } else if select.hovered() {
+        ui.painter().rect_filled(title, radius, p.faint);
+    }
+    let ink = if current || select.hovered() {
+        accent(ui)
+    } else {
+        p.text
+    };
+    centered_line(ui, title.left_center() + vec2(7., 0.), text, ink);
+    if current {
+        draw_icon(ui, end.center(), 15., Icon::Check, ink);
+    } else {
+        let hover = control.hovered();
+        if hover {
+            ui.painter()
+                .rect_filled(end, radius, p.bad.gamma_multiply(0.1));
+        }
+        ui.painter().text(
+            end.center(),
+            Align2::CENTER_CENTER,
+            "×",
+            FontId::proportional(16.),
+            if hover { p.bad } else { p.muted },
+        );
+    }
+    for r in [&select, &control] {
+        if r.gained_focus() {
+            r.scroll_to_me(None);
+        }
+        if r.has_focus() {
+            ui.painter().rect_stroke(
+                r.rect,
+                radius,
+                Stroke::new(1_f32, p.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+    if current {
+        let tip = format!("{name}\n当前默认模型，请先切换默认模型再移除。");
+        select.on_hover_text(&tip);
+        control.on_hover_text(tip);
+        return None;
+    }
+    let select = select.on_hover_text(format!("{name}\n设为默认模型"));
+    let control = control.on_hover_text(format!("{name}\n从可用模型中移除"));
+    // 排除 egui 的外围吸附点击，仍允许聚焦后的 Enter 和空格触发。
+    if control.clicked()
+        && (!control.clicked_by(egui::PointerButton::Primary)
+            || control
+                .interact_pointer_pos()
+                .is_some_and(|at| end.contains(at)))
+    {
+        Some(ModelAction::Remove(index))
+    } else if select.clicked() {
+        Some(ModelAction::Select(index))
+    } else {
+        None
+    }
+}
+
+const MODEL_END: f32 = 26.;
+const MODEL_PAD: f32 = MODEL_END + 16.;
+
+fn model_list(ui: &mut Ui, state: &mut Editor) {
+    ui.horizontal(|ui| {
+        ui.add_space(LABEL + GAP - 7.);
+        let width = ui.available_width() - MODEL_PAD;
+        let labels = model_labels(ui, &state.models, width, FontId::proportional(12.5));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(5., 3.);
+            ui.spacing_mut().interact_size.y = 28.;
+            let mut change = None;
+            for (index, (name, text)) in state.models.iter().zip(labels).enumerate() {
+                let current = state.model.trim() == name.trim();
+                if let Some(action) = model_item(ui, index, name, text, current) {
+                    change = Some(action);
+                }
+            }
+            match change {
+                Some(ModelAction::Select(i)) => state.model.clone_from(&state.models[i]),
+                Some(ModelAction::Remove(i)) => {
+                    state.models.remove(i);
+                }
+                None => {}
+            }
+        });
+    });
+}
+
 fn choose_group(app: &mut Studio, ui: &mut Ui, state: &mut Editor, groups: &Value, auth: &Value) {
     let new = state.id.is_empty();
     let mut options = vec![("".to_string(), "自定义供应商".into())];
@@ -333,23 +537,24 @@ impl Studio {
             );
             // 两种输入方式共用同一个默认模型，不再将同一 ID 连续显示两遍。
             if has_choices {
-                ComboBox::from_id_salt("已发现模型")
-                    .width(108.)
-                    .truncate()
-                    .selected_text("选择模型")
-                    .show_ui(ui, |ui| {
-                        ui.set_width(308.);
-                        for name in &state.models {
-                            ui.selectable_value(&mut state.model, name.clone(), name);
-                        }
-                    });
+                model_menu(ui, state);
             }
             right(ui, |ui| {
-                if action(ui, None, "加入列表", Tone::Neutral).clicked()
-                    && !state.model.trim().is_empty()
-                    && !state.models.contains(&state.model)
+                let model = state.model.trim();
+                let can_add =
+                    !model.is_empty() && !state.models.iter().any(|name| name.trim() == model);
+                let add = ui
+                    .add_enabled_ui(can_add, |ui| action(ui, None, "加入列表", Tone::Neutral))
+                    .inner;
+                if add
+                    .on_disabled_hover_text(if model.is_empty() {
+                        "请先输入模型 ID"
+                    } else {
+                        "模型已在列表中"
+                    })
+                    .clicked()
                 {
-                    state.models.push(state.model.trim().into());
+                    state.models.push(model.to_owned());
                 }
             });
         });
@@ -367,46 +572,43 @@ impl Studio {
                     state.models_open = !state.models_open;
                 }
                 if saved || state.group.is_some() {
-                    if ui
-                        .add_enabled_ui(
-                            !self.busy(fetch) && !self.busy("编辑器.刷新分组"),
-                            |ui| action(ui, Some(Icon::Refresh), "刷新模型", Tone::Plain),
-                        )
-                        .inner
-                        .clicked()
-                    {
-                        if saved {
-                            self.action(
-                                fetch,
-                                "POST",
-                                "/api/providers/refresh-models",
-                                json!({"providerId":state.id}),
-                                "",
-                                &["providers", "overview"],
-                            );
-                        } else {
-                            self.request("编辑器.刷新分组", "GET", "/api/phuket/groups", json!({}));
+                    right(ui, |ui| {
+                        if !source_models.is_empty()
+                            && action(ui, None, "加入分组全部模型", Tone::Plain).clicked()
+                        {
+                            state.merge_models(source_models);
                         }
-                    }
-                    if !source_models.is_empty()
-                        && action(ui, None, "全选分组全部模型", Tone::Plain).clicked()
-                    {
-                        state.merge_models(source_models);
-                    }
+                        if ui
+                            .add_enabled_ui(
+                                !self.busy(fetch) && !self.busy("编辑器.刷新分组"),
+                                |ui| action(ui, Some(Icon::Refresh), "刷新模型", Tone::Plain),
+                            )
+                            .inner
+                            .clicked()
+                        {
+                            if saved {
+                                self.action(
+                                    fetch,
+                                    "POST",
+                                    "/api/providers/refresh-models",
+                                    json!({"providerId":state.id}),
+                                    "",
+                                    &["providers", "overview"],
+                                );
+                            } else {
+                                self.request(
+                                    "编辑器.刷新分组",
+                                    "GET",
+                                    "/api/phuket/groups",
+                                    json!({}),
+                                );
+                            }
+                        }
+                    });
                 }
             });
             if state.models_open && !state.models.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.add_space(LABEL + GAP - 6.);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(5., 3.);
-                        state.models.retain(|name| {
-                            !action(ui, None, &format!("{}  ×", short(name, 32)), Tone::Remove)
-                                .on_hover_text(format!("{name}\n从列表移除"))
-                                .clicked()
-                        });
-                    });
-                });
+                model_list(ui, state);
             }
         }
         self.feedback(ui, fetch);

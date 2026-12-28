@@ -188,7 +188,7 @@ impl Form {
                         ui.horizontal(|ui|{
                             ui.label("测试轮数");
                             right(ui,|ui|{
-                                ComboBox::from_id_salt("测速.轮次").width(68.0).selected_text(self.runs.to_string()).show_ui(ui,|ui|{
+                                ComboBox::from_id_salt("测速.轮次").icon(combo_indicator).width(68.0).selected_text(self.runs.to_string()).show_ui(ui,|ui|{
                                     for n in 1..=3 {ui.selectable_value(&mut self.runs,n,n.to_string());}
                                 });
                             });
