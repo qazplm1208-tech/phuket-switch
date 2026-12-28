@@ -129,6 +129,17 @@ const SHORTCUTS: &[(&str, &str, Destination)] = &[
 ];
 
 fn nav(ui: &mut Ui, icon: Icon, text: &str, selected: bool, detail: &str) -> bool {
+    nav_item(ui, icon, text, selected, false, detail)
+}
+
+fn nav_item(
+    ui: &mut Ui,
+    icon: Icon,
+    text: &str,
+    selected: bool,
+    pressed: bool,
+    detail: &str,
+) -> bool {
     let p = palette(ui);
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 35.), Sense::click());
     let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -136,12 +147,14 @@ fn nav(ui: &mut Ui, icon: Icon, text: &str, selected: bool, detail: &str) -> boo
     let material = glass::skin(ui.ctx());
     if let Some(skin) = material {
         let radius = skin.control_radius();
-        if selected || r.hovered() || r.has_focus() {
+        if selected || pressed || r.hovered() || r.has_focus() {
             painter.rect_filled(
                 rect,
                 radius,
                 if selected {
                     skin.active_fill()
+                } else if pressed {
+                    p.text.gamma_multiply(0.07)
                 } else {
                     p.border
                 },
@@ -172,15 +185,17 @@ fn nav(ui: &mut Ui, icon: Icon, text: &str, selected: bool, detail: &str) -> boo
             Stroke::new(1_f32, p.strong_border()),
             egui::StrokeKind::Inside,
         );
-    } else if r.hovered() || r.has_focus() {
+    } else if pressed || r.hovered() || r.has_focus() {
         painter.rect_filled(rect, 6., p.border);
     }
     let c = if let Some(skin) = material
         && selected
     {
         skin.active_ink()
-    } else if selected || r.hovered() {
+    } else if selected || r.hovered() || pressed {
         p.text
+    } else if let Some(skin) = material {
+        skin.nav_ink()
     } else {
         p.secondary()
     };
@@ -647,14 +662,15 @@ impl Studio {
                         Stroke::new(1_f32, p.strong_border()),
                     );
                     ui.add_space(5.);
-                    if nav(ui, Icon::Book, "使用教程", false, "") {
+                    if nav_item(ui, Icon::Book, "使用教程", false, self.tutorial, "") {
                         self.tutorial = true;
                         self.guide = 0;
                     }
-                    if nav(
+                    if nav_item(
                         ui,
                         Icon::Feedback,
                         "反馈与建议",
+                        false,
                         self.feedback_box.visible,
                         "",
                     ) {

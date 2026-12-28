@@ -115,6 +115,32 @@ fn compact_label(ui: &Ui, text: &str, max: f32, font: FontId, c: Color32) -> Arc
     job.wrap.break_anywhere = true;
     ui.painter().layout_job(job)
 }
+fn client_hint(response: &Response, title: &str, state: &str, provider: &str, model: &str) {
+    use egui::emath::RectAlign;
+    let screen = response.ctx.content_rect();
+    let left = response.rect.left() - screen.left();
+    let right = screen.right() - response.rect.right();
+    // 只占用卡片所在行的侧面空间。长标题向上换行，不落到下一行的操作按钮上。
+    let side = if right >= left {
+        RectAlign::RIGHT_END
+    } else {
+        RectAlign::LEFT_END
+    };
+    let room = left.max(right);
+    let width = (room - 30.).clamp(140., response.ctx.style().spacing.tooltip_width.max(140.));
+    let mut tip = egui::Tooltip::for_enabled(response).width(width).gap(6.);
+    tip.popup = tip
+        .popup
+        .align(if room >= 170. { side } else { RectAlign::TOP })
+        .align_alternatives(&[]);
+    tip.show(|ui| {
+        // 不让已遮住下层的提示停在半透明字的过渡状态。其它动画照旧。
+        ui.set_opacity(1.);
+        ui.set_max_width(width);
+        ui.add(Label::new(format!("{title} · {state}\n{provider} / {model}")).wrap());
+    });
+}
+
 fn client_cards(
     app: &mut Studio,
     ui: &mut Ui,
@@ -177,12 +203,8 @@ fn client_cards(
                 };
                 let (state, color) = local_state(client, live, status["running"] == true, p);
                 let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-                let response = response
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(format!(
-                        "{} · {state}\n{provider} / {model}",
-                        app_name(client)
-                    ));
+                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                client_hint(&response, app_name(client), state, provider, model);
                 if response.clicked() && !selected {
                     app.client = client.into();
                     app.providers.select_client();

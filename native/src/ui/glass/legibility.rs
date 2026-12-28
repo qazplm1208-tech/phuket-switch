@@ -53,10 +53,62 @@ impl Samples {
         let raw = (level as f32 * state.prefs.brightness / 255.).min(1.);
         egui::lerp(raw..=state.palette.panel.intensity(), state.prefs.opacity)
     }
+}
 
-    pub(super) fn shade(&self, shape: &mut Shape, state: Skin, clip: Rect, controls: &[Rect]) {
+// 所有可见文字共享一张低分辨率光场。只存位置和明暗需求，不按字形画矩形。
+// 相邻信息共用平缓的保护区，采用最大需求而非层层叠加，以免密集处过暗。
+pub(super) struct Field<'a> {
+    state: Skin,
+    samples: &'a Samples,
+    lights: &'a LightMap,
+    pitch: Vec2,
+    cols: usize,
+    rows: usize,
+    weights: Vec<f32>,
+    zones: Vec<Zone>,
+}
+
+struct Zone {
+    frame: Rect,
+    content: Rect,
+    unit: f32,
+    demand: f32,
+}
+
+impl<'a> Field<'a> {
+    pub(super) fn new(state: Skin, samples: &'a Samples, lights: &'a LightMap) -> Self {
+        let cols = (state.screen.width() / 10.).ceil().clamp(8., 196.) as usize + 1;
+        let rows = (state.screen.height() / 10.).ceil().clamp(8., 156.) as usize + 1;
+        Self {
+            state,
+            samples,
+            lights,
+            cols,
+            rows,
+            pitch: state.screen.size() / vec2((cols - 1) as f32, (rows - 1) as f32),
+            weights: vec![0.; cols * rows],
+            zones: Vec::new(),
+        }
+    }
+
+    pub(super) fn collect(&mut self, shape: &Shape, clip: Rect, controls: &[Rect]) {
+        if let Shape::Rect(r) = shape
+            && self.state.is_card(r)
+            && clip.intersects(r.rect)
+        {
+            self.zones.push(Zone {
+                frame: r.rect,
+                content: Rect::NOTHING,
+                unit: 0.,
+                demand: 0.,
+            });
+            return;
+        }
         let Shape::Text(t) = shape else { return };
-        let rect = t.visual_bounding_rect().intersect(clip);
+        let rect = t
+            .visual_bounding_rect()
+            .intersect(clip)
+            .intersect(self.state.screen);
         if !rect.is_positive() || controls.iter().rev().any(|r| r.contains(rect.center())) {
             return;
         }
@@ -71,69 +123,131 @@ impl Samples {
                     .filter(|c| *c != Color32::PLACEHOLDER)
             })
             .unwrap_or(t.fallback_color);
-        if ink.a() < 180 || state.dark != (ink.intensity() > 0.51) {
+        if ink.a() < 180 || self.state.dark != (ink.intensity() > 0.51) {
             return;
         }
-        let target = target_grey(ink, state.dark);
-        let fade = (1. - state.prefs.opacity / 0.55).clamp(0., 1.)
-            * (1. - state.prefs.blur / 0.58).clamp(0., 1.);
-        let n = ((rect.width() / 16.).ceil() as usize).clamp(1, 96);
-        let step = rect.width() / n as f32;
-        let mut weights = Vec::with_capacity(n + 2);
-        weights.push(0.);
-        for i in 0..n {
+        let target = target_grey(ink, self.state.dark);
+        let unit = rect.height().clamp(13., 22.);
+        // 短卡片内的标题、图标、状态和几行附注按同一个内容区保护。
+        // 不把远处无关的文字或大卡片两侧的空白连成一整块板。
+        if let Some(i) = self
+            .zones
+            .iter()
+            .rposition(|z| z.frame.contains(rect.center()))
+            && self.zones[i].frame.height() <= 9. * unit
+            && self.zones[i].frame.width() <= 30. * unit
+        {
+            let demand = self.demand(rect, target);
+            let zone = &mut self.zones[i];
+            zone.content = zone.content.union(rect);
+            zone.unit = zone.unit.max(unit);
+            zone.demand = zone.demand.max(demand);
+            return;
+        }
+        let sections = (rect.width() / (unit * 3.5)).ceil().clamp(1., 64.) as usize;
+        let step = rect.width() / sections as f32;
+        for i in 0..sections {
             let cell = Rect::from_min_size(
                 rect.min + vec2(step * i as f32, 0.),
                 vec2(step, rect.height()),
             );
-            let grey = self.range(state, cell);
-            let deficit = if state.dark {
-                (grey - target) / grey.max(0.01)
-            } else {
-                (target - grey) / (1. - grey).max(0.01)
-            };
-            weights.push(deficit.clamp(0., 0.91) * fade);
+            let strength = self.demand(cell, target);
+            if strength > 0.015 {
+                self.merge(cell, unit, strength);
+            }
         }
-        if weights.iter().all(|&a| a < 0.02) {
-            return;
+    }
+
+    fn demand(&self, cell: Rect, target: f32) -> f32 {
+        let state = self.state;
+        let raw = self.samples.range(state, cell);
+        let at = (cell.center() - state.screen.min) / state.screen.size();
+        let uv = state.crop.min + at * state.crop.size();
+        let local = local_light(self.lights, uv) * state.prefs.brightness;
+        // 原有的环境光也在同一块底图上，先扣除它已经提供的对比，再补差额。
+        let base = state.ambient_ink().intensity();
+        let grey = egui::lerp(raw..=base, state.ambient_weight(at.x, local));
+        let deficit = if state.dark {
+            (grey - target) / (grey - 0.064).max(0.01)
+        } else {
+            (target - grey) / (1. - grey).max(0.01)
+        };
+        deficit.clamp(0., if state.dark { 0.47 } else { 0.70 })
+    }
+
+    fn merge(&mut self, area: Rect, unit: f32, strength: f32) {
+        let core = area.expand2(vec2(1.3 * unit, 0.65 * unit));
+        let spread = vec2(8.2 * unit, 5.3 * unit);
+        let min = (core.min - self.state.screen.min - spread) / self.pitch;
+        let max = (core.max - self.state.screen.min + spread) / self.pitch;
+        for y in min.y as usize..=(max.y.ceil() as usize).min(self.rows - 1) {
+            for x in min.x as usize..=(max.x.ceil() as usize).min(self.cols - 1) {
+                let pos = self.state.screen.min + vec2(x as f32, y as f32) * self.pitch;
+                let d = ((pos - core.clamp(pos)) / spread).length_sq().min(1.);
+                // 中心和边缘的斜率都收至零；纵向留给同组上下行相连的范围。
+                let falloff = (1. - d).powi(2);
+                let value = &mut self.weights[y * self.cols + x];
+                *value = value.max(strength * falloff);
+            }
         }
-        weights.push(0.);
-        // 连续淡出至字形边界外，避免整卡抬亮、逐行胶囊和生硬描边。
-        let shade = if state.dark {
-            Color32::from_rgb(8, 12, 32)
+    }
+
+    pub(super) fn finish(mut self) -> Shape {
+        for zone in std::mem::take(&mut self.zones) {
+            if zone.demand > 0.015 && zone.content.is_positive() {
+                self.merge(zone.content, zone.unit, zone.demand);
+            }
+        }
+        if self.weights.iter().all(|&w| w < 0.01) {
+            return Shape::Noop;
+        }
+        // 低通消除两团保护区相接时的细小折痕。固定网格上执行，不逐像素处理壁纸。
+        let mut scratch = vec![0.; self.weights.len()];
+        for stride in [1, self.cols] {
+            for (i, out) in scratch.iter_mut().enumerate() {
+                let first = if stride == 1 {
+                    i % self.cols == 0
+                } else {
+                    i < self.cols
+                };
+                let last = if stride == 1 {
+                    i % self.cols + 1 == self.cols
+                } else {
+                    i + stride >= self.weights.len()
+                };
+                let a = self.weights[if first { i } else { i - stride }];
+                let b = self.weights[if last { i } else { i + stride }];
+                *out = (a + self.weights[i] * 2. + b) * 0.25;
+            }
+            std::mem::swap(&mut self.weights, &mut scratch);
+        }
+        let ink = if self.state.dark {
+            Color32::from_rgb(12, 17, 39)
         } else {
             Color32::WHITE
         };
         let mut mesh = egui::Mesh::default();
-        let rows = [
-            rect.top() - 8.,
-            rect.top() - 2.,
-            rect.bottom() + 3.,
-            rect.bottom() + 9.,
-        ];
-        for col in 0..=n + 2 {
-            let (x, alpha) = if col == 0 {
-                (rect.left() - 9., 0.)
-            } else if col == n + 2 {
-                (rect.right() + 9., 0.)
-            } else {
-                (
-                    rect.left() + (col - 1) as f32 * step,
-                    weights[col - 1].max(weights[col]),
-                )
-            };
-            for (row, &y) in rows.iter().enumerate() {
-                let value = if row == 0 || row == 3 { 0. } else { alpha };
-                mesh.colored_vertex(pos2(x, y), shade.gamma_multiply(value));
-                if col > 0 && row > 0 {
-                    let j = (col * 4 + row) as u32;
-                    mesh.add_triangle(j - 5, j - 1, j - 4);
-                    mesh.add_triangle(j - 4, j - 1, j);
-                }
+        mesh.vertices.reserve(self.weights.len());
+        for (i, &value) in self.weights.iter().enumerate() {
+            let x = i % self.cols;
+            let y = i / self.cols;
+            let pos = self.state.screen.min + vec2(x as f32, y as f32) * self.pitch;
+            mesh.colored_vertex(pos, ink.gamma_multiply(value));
+            if x > 0
+                && y > 0
+                && value
+                    .max(self.weights[i - 1])
+                    .max(self.weights[i - self.cols])
+                    .max(self.weights[i - self.cols - 1])
+                    >= 0.002
+            {
+                let k = i as u32;
+                let j = k - self.cols as u32;
+                mesh.add_triangle(j - 1, j, k - 1);
+                mesh.add_triangle(k - 1, j, k);
             }
         }
-        let original = std::mem::replace(shape, Shape::Noop);
-        *shape = Shape::Vec(vec![Shape::mesh(mesh), original]);
+        Shape::mesh(mesh)
     }
 }
 

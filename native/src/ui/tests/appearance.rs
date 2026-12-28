@@ -337,7 +337,7 @@ async fn r2_panel_keeps_complete_rows_equal_right_edges_and_square_zero() {
 }
 
 // 顺着真正的 egui 悬停计时器检查每一帧，不直接构造提示或改变动画时长。
-fn tooltip_paint(frame: &egui::FullOutput, name: &str) -> Option<(u8, f32)> {
+fn tooltip_paint(frame: &egui::FullOutput, name: &str) -> Option<(u8, f32, Rect)> {
     fn scan<'a>(shape: &'a egui::Shape, entries: &mut Vec<&'a egui::Shape>) {
         if let egui::Shape::Vec(items) = shape {
             for item in items {
@@ -360,7 +360,7 @@ fn tooltip_paint(frame: &egui::FullOutput, name: &str) -> Option<(u8, f32)> {
             continue;
         }
         let bounds = text.visual_bounding_rect();
-        let alpha = entries[..index]
+        let (alpha, plate) = entries[..index]
             .iter()
             .rev()
             .find_map(|part| {
@@ -372,12 +372,13 @@ fn tooltip_paint(frame: &egui::FullOutput, name: &str) -> Option<(u8, f32)> {
                     _ => return None,
                 };
                 (rect.contains_rect(bounds) && rect.height() < bounds.height() + 32.)
-                    .then_some(fill.a())
+                    .then_some((fill.a(), rect))
             })
             .expect("提示文字出现时没有可识别的底板");
         return Some((
             alpha,
             text.opacity_factor * text.fallback_color.a() as f32 / 255.,
+            plate,
         ));
     }
     None
@@ -404,28 +405,41 @@ async fn r3_hover_keeps_the_backplate_opaque_before_text_on_every_frame() {
         glass_store::apply_prefs(&w.state.core.data, &prefs, None, false).unwrap();
         w.state.appearance = glass::Appearance::new(&w.state.ctx, &w.state.core.data, false);
         wait_ready(&mut w).await;
-        for name in ["Codex", "Antigravity CLI"] {
-            let center = label(&w.idle(), name).center();
-            w.run(vec![Event::PointerMoved(center)]);
-            let mut observed = Vec::new();
-            for _ in 0..80 {
-                let frame = w.run(Vec::new());
-                if let Some((alpha, text)) = tooltip_paint(&frame, name) {
-                    assert_eq!(alpha, 255, "{name} 提示底板透出了下方文字");
-                    observed.push(text);
-                    if observed.len() >= 10 {
-                        break;
+        for size in [vec2(920., 620.), vec2(1280., 820.)] {
+            w.size = size;
+            for name in ["Codex", "Antigravity CLI", "DeepSeek Harness"] {
+                let idle = w.idle();
+                let center = label(&idle, name).center();
+                let account = label(&idle, "账号与对话").expand2(vec2(16., 7.));
+                let mut plate_bounds = Rect::NOTHING;
+                w.run(vec![Event::PointerMoved(center)]);
+                let mut observed = Vec::new();
+                for _ in 0..80 {
+                    let frame = w.run(Vec::new());
+                    if let Some((alpha, text, plate)) = tooltip_paint(&frame, name) {
+                        assert_eq!(alpha, 255, "{name} 提示底板透出了下方文字");
+                        assert!(text >= 0.99, "{name} 字色第一帧不清楚");
+                        assert!(
+                            !plate.intersects(account),
+                            "{name} 截断账号入口：{plate:?} 与 {account:?}"
+                        );
+                        assert!(!plate.contains(center), "{name} 提示挡住了指针所在位置");
+                        assert!(Rect::from_min_size(Pos2::ZERO, size).contains_rect(plate));
+                        plate_bounds = plate;
+                        observed.push(text);
+                        if observed.len() >= 10 {
+                            break;
+                        }
                     }
                 }
+                println!(
+                    "悬停 {name}，窗口={size:?}，玻璃={glass}，深色={dark}，背景={wallpaper:?}，底板={plate_bounds:?}，账号入口={account:?}；底板全程不透明，文字：{observed:.2?}"
+                );
+                assert_eq!(observed.len(), 10);
+                assert!(observed.iter().all(|&t| t >= 0.99));
+                w.run(vec![Event::PointerGone]);
+                assert!(tooltip_paint(&w.idle(), name).is_none());
             }
-            println!(
-                "悬停 {name}，玻璃={glass}，深色={dark}，背景={wallpaper:?}；底板全程不透明，文字过渡：{observed:.2?}"
-            );
-            assert_eq!(observed.len(), 10);
-            assert!(observed.iter().any(|&t| t > 0. && t < 0.99));
-            assert!(observed.last().unwrap() > &0.99);
-            w.run(vec![Event::PointerGone]);
-            assert!(tooltip_paint(&w.idle(), name).is_none());
         }
     }
     w.state.core.close().await;
