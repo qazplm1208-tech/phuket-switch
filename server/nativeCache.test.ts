@@ -76,9 +76,9 @@ async function fixture(t: TestContext) {
   }
   const check = () => api<NativeCacheProfile>('POST', target, 200, '/check');
   const configure = (diagnostics: boolean, breakpoints: boolean, expected = 200) => api<NativeCacheProfile>('PUT', { ...target, diagnostics, breakpoints }, expected);
-  async function request(more: Wire = {}, sid = 'private-session', expected = 200) {
+  async function request(more: Wire = {}, sid = 'private-session', expected = 200, headers: Record<string, string> = {}) {
     const res = await fetch('http://127.0.0.1:' + local + '/v1/responses', {
-      method: 'POST', headers: { 'content-type': 'application/json', ...(sid && { session_id: sid }) },
+      method: 'POST', headers: { 'content-type': 'application/json', ...(sid && { session_id: sid }), ...headers },
       body: JSON.stringify({ ...body, ...more }),
     });
     const raw = await res.text();
@@ -155,6 +155,28 @@ test('原生断点仅标记稳定文本，自动对照使用最后成功的响�
   await request({ input: changed, tools: [{ type: 'web_search' }] });
   assert.ok(db.logs().items[0].nativeCache?.signals.includes('tools'));
   assert.deepEqual(received[4].input, changed);
+});
+
+test('HTTP 仅请求头切换窗口也要重建缓存基线，不能沿用旧编号或断点', async t => {
+  const { received, db, request } = await fixture(t);
+  const send = (header: string, meta?: string) => request(
+    meta ? { client_metadata: { 'x-codex-window-id': meta } } : {}, 'group', 200, { 'x-codex-window-id': header });
+  await send('group:0');
+  await send('group:0');
+  await send('group:1');
+  assert.ok(db.logs().items[0].nativeCache?.signals.includes('compacted'));
+  await send('group:1', 'group:1');
+  await send('group:2', 'group:1');
+  await send('group:2', 'group:2');
+  assert.equal(received.length, 6);
+  for (const [i, req] of received.entries()) {
+    const reuse = i === 1 || i === 3;
+    assert.equal(req.prompt_cache_options?.comparison_response_id, reuse ? 'resp_sensitive_' + i : undefined);
+    assert.equal(!!req.input[1].content[0].prompt_cache_breakpoint, reuse);
+    assert.equal(req.prompt_cache_key, body.prompt_cache_key);
+    if (i < 3) assert.equal(req.client_metadata, undefined);
+  }
+  assert.doesNotMatch(JSON.stringify(db.logs()), /group:[012]|resp_sensitive_/);
 });
 
 test('显式关闭断点无需预检。上游无结论时仍记录实际缓存读取', async t => {
@@ -246,6 +268,82 @@ test('流式对照保持事件内容，提前结束不保存，交付后参数�
   assert.equal(received.length, 4); assert.equal((await api())[0].diagnostics, false);
   assert.equal(db.logs().items[0].nativeCache?.diagnostic, 'rejected');
   await request({ stream: true, max_output_tokens: 512 }); assert.equal(received[4].prompt_cache_options, undefined);
+});
+
+test('仅完整结果推进缓存基线，空对象、后台任务与残帧原样交付且不重发', async t => {
+  const { request, set, received, db } = await fixture(t);
+  const pad = '大帧'.repeat(50_000);
+  const rows: [Wire, string | undefined, string | undefined][] = [
+    [answer(1), undefined, 'completed'],
+    [{}, 'resp_sensitive_1', 'truncated'],
+    [{ id: 'pending', status: 'in_progress', output_text: pad, usage: { input_tokens: 2300 } }, 'resp_sensitive_1', undefined],
+    [{ status: 'queued', id: 'later' }, 'resp_sensitive_1', undefined],
+    [{ id: 'cancel', status: 'cancelled' }, 'resp_sensitive_1', 'cancelled'],
+    [{ id: 'empty', output: [], usage: {} }, 'resp_sensitive_1', undefined],
+    [{ id: 'plain', output_text: pad }, 'resp_sensitive_1', undefined],
+    [{ id: 'counts', usage: { input_tokens: 2048 } }, 'plain', undefined],
+    [{ id: 'tool', output: [{ type: 'function_call', name: 'demo', arguments: '{}' }] }, 'counts', undefined],
+    [answer(10, { usage: undefined }), 'tool', 'completed'],
+    [answer(11), 'resp_sensitive_10', 'completed'],
+  ];
+  set((n, _, res) => respond(res, rows[n - 1][0]));
+  for (const [i, [reply, expected, outcome]] of rows.entries()) {
+    assert.equal(await request(), JSON.stringify(reply));
+    assert.equal(received.length, i + 1);
+    assert.equal(received[i].prompt_cache_options?.comparison_response_id, expected);
+    const log = db.logs().items[0];
+    assert.equal(log.outcome, outcome);
+    assert.equal(log.statusCode, i === 1 ? 502 : 200);
+    if (i === 1) assert.equal(log.retryBlocked, 'uncertain');
+  }
+  const damaged = 'data: {"type":\n\ndata: ' + JSON.stringify({ type: 'response.completed', response: answer(12) }) + '\n\n';
+  const pending = 'data: {"id":"pending","status":"in_progress","output_text":"尚在生成"}\n\ndata: [DONE]\n\n';
+  for (const raw of [damaged, pending]) {
+    set((_, __, res) => res.writeHead(200, { 'content-type': 'text/event-stream' }).end(raw));
+    assert.equal(await request({ stream: true }), raw);
+  }
+  set((n, _, res) => respond(res, answer(n)));
+  await request();
+  assert.equal(received[13].prompt_cache_options.comparison_response_id, 'resp_sensitive_11');
+  assert.equal(received.length, 14);
+});
+
+test('外置会话和压缩边界只限制自动附加，关闭日志亦生效', async t => {
+  const { request, received, db, proxy, configure } = await fixture(t);
+  const compact = (text: string) => ({ input: [...fixtureInput,
+    { type: 'compaction', id: 'same', encrypted_content: text }] });
+  const options = { comparison_response_id: 'client', ttl: '30m' };
+  for (const logging of [true, false]) {
+    if (!logging) await proxy.updateSettings({ ...db.state('proxySettings'), logRequests: false });
+    const send = async (extra: Wire, compare = false, mark = false) => {
+      const n = received.length;
+      await request(extra);
+      assert.equal(received.length, n + 1);
+      const wire = received[n];
+      assert.equal(wire.prompt_cache_key, body.prompt_cache_key);
+      assert.deepEqual(wire.conversation, extra.conversation);
+      assert.equal(wire.previous_response_id, extra.previous_response_id);
+      assert.equal(wire.prompt_cache_options?.comparison_response_id,
+        compare ? 'resp_sensitive_' + n : extra.prompt_cache_options?.comparison_response_id);
+      assert.equal(!!wire.input[1].content[0].prompt_cache_breakpoint, mark);
+      if (!mark) assert.deepEqual(wire.input, extra.input ?? fixtureInput);
+    };
+    await send({}); await send({}, true, true);
+    await send({ conversation: 'conv_a' }); await send({ conversation: { id: 'conv_a' } }, true);
+    await send({ conversation: 'conv_b' }); await send({ conversation: {} });
+    await send({ conversation: 'conv_b', prompt_cache_options: options });
+    await send({}); await send({ prompt: { id: 'pmpt_ref' } }); await send({});
+    await send(compact('甲')); await send(compact('甲'), true, true);
+    await send(compact('乙')); await send({ previous_response_id: 'resp_sensitive_' + received.length }, true);
+    await send({}); await send({}, true, true);
+    await send(compact('x'.repeat(2 * 1024 * 1024 + 1))); await send({});
+    if (!logging) {
+      await configure(false, true);
+      await send({}); await send({}, false, true);
+      await send({ conversation: 'conv_a' }); await send({}); await send({}, false, true);
+    }
+  }
+  assert.doesNotMatch(JSON.stringify(db.logs()), /conv_[ab]|resp_sensitive_|pmpt_ref/);
 });
 
 test('仅追加新消息不算前缀变化，编辑历史、对话分支、超大请求和关闭日志各自独立处理', async t => {
@@ -451,6 +549,40 @@ test('仅 Astra 缺键时按可靠会话补齐，跨重启稳定，绝不覆盖�
   assert.equal(create(sid).prepare(main, { ...data, generate:false }).prompt_cache_key, undefined);
   assert.equal(create(sid).prepare(main, { ...data, model:'gpt-6.2-sol' }).prompt_cache_key, undefined);
   assert.deepEqual(await api(), []);
+});
+
+test('显式会话和线程换来源不换键；缺失不同标识、冲突、匿名及 UltraFast 不推断', async t => {
+  const { p, db, request, received } = await fixture(t);
+  await request({ client_metadata: { thread_id: 't' } }, 's');
+  await request({ client_metadata: { session_id: 's' } }, '', 200, { 'thread-id': 't' });
+  await request({ client_metadata: { session_id: 's' } }, '', 200, { 'thread-id': 'other' });
+  assert.equal(received[1].prompt_cache_options?.comparison_response_id, 'resp_sensitive_1');
+  assert.equal(received[2].prompt_cache_options, undefined);
+
+  // 仅构造待发副本，不向真实站点发请求。
+  const provider = { ...p, baseUrl: 'https://ai.pukitcore.com/v1' };
+  const key = (sid?: string, tid?: string, meta = {}, patch = {}, group = 155) => {
+    const log = { appType: 'codex', statusCode: 200 } as ProxyRequestLog;
+    const monitor = new CacheMonitor(db, log, sessionFingerprint(sid, tid, meta), true);
+    return monitor.prepare({ ...provider, phuketGroupId: group }, { model, input: '合成请求', ...patch }).prompt_cache_key;
+  };
+  const pair = key('s', 't');
+  assert.match(pair, /^ps_[a-f0-9]{32}$/);
+  assert.equal(key('s', undefined, { thread_id: 't' }), pair);
+  assert.equal(key(undefined, 't', { session_id: 's' }), pair);
+  assert.equal(key('s', 't', { session_id: 's', thread_id: 't' }), pair);
+  assert.equal(key('s', 's'), key('s'));
+  assert.equal(key('s'), key(undefined, undefined, { thread_id: 's' }));
+  assert.notEqual(key('s'), pair);
+  assert.notEqual(key(undefined, 't'), pair);
+  assert.notEqual(key('s', 'other'), pair);
+  assert.notEqual(key('other', 't'), pair);
+  assert.notEqual(key('s', 't', { thread_id: 's' }), pair);
+  assert.equal(key(), undefined);
+  assert.equal(key('s', 't', {}, { prompt_cache_key: 'client' }), 'client');
+  assert.equal(key('s', 't', {}, { service_tier: 'ultrafast' }), undefined);
+  for (const group of [49, 142, 153, 154]) assert.equal(key('s', 't', {}, {}, group), undefined);
+  assert.equal(received.length, 3);
 });
 
 test('恢复请求保留已被接受的同一会话键，键本身被拒时才移除，不输出任何缓存键', async t => {

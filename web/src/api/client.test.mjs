@@ -66,3 +66,18 @@ test('an HTML fallback is not silently accepted as a successful read', async (t)
   t.mock.method(globalThis, 'fetch', async () => new Response('<!DOCTYPE html>'));
   await assert.rejects(api.proxy(), (e) => e instanceof ApiFailure && e.code === 'INVALID_JSON');
 });
+
+test('跳过教程可以中断正在等待的设置读写，不发起第二次请求', async (t) => {
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', (url, init) => new Promise((_, reject) => {
+    seen.push(init.method + ' ' + url);
+    init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+  }));
+  for (const request of [s => api.settings(s), s => api.updateSettings({ seenTutorialVersion: '1.2.3' }, s)]) {
+    const controller = new AbortController();
+    const pending = request(controller.signal);
+    controller.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+  }
+  assert.deepEqual(seen, ['GET /api/settings', 'PUT /api/settings']);
+});

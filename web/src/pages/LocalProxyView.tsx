@@ -8,6 +8,7 @@ import { copyText, useAction, useFeedback } from '../lib/feedback';
 import { usePoll, useResource } from '../lib/resource';
 import { useStudio } from '../lib/studio';
 import DiagnosticExport from '../components/DiagnosticExport';
+import { FeedbackEntry } from '../components/FeedbackCenter';
 import { DirectBypassBadge } from '../components/DirectBypassPanel';
 import FastModeBar from '../components/FastModeBar';
 import RouteManager from '../components/RouteManager';
@@ -129,6 +130,7 @@ function Logs() {
               自动刷新
             </label>
             <DiagnosticExport />
+            <FeedbackEntry kind="network" />
             <IconBtn label="刷新记录" icon={RefreshCw} onClick={r.reload} />
             <IconBtn
               label="清空记录"

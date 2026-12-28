@@ -43,7 +43,10 @@ export default function SwitchHub() {
   const canImport = imports.data?.providers.some(p => p.appType === a);
   return <div className="hub">
     <section className="hub-section" aria-label="客户端切换">
-      <Section title="客户端总览" actions={<Btn icon={Route} onClick={() => s.navigate('/proxy', 'routes')}>跨协议路由</Btn>} />
+      <Section title="客户端总览" actions={<>
+        {window.phuketDesktop?.isElectron && <Btn icon={UsersRound} onClick={() => s.navigate('/usage', 'codex')}>接续 Codex 对话</Btn>}
+        <Btn icon={Route} onClick={() => s.navigate('/proxy', 'routes')}>跨协议路由</Btn>
+      </>} />
       <ClientOverview />
     </section>
     <section className="active-summary" aria-label="当前供应商">
@@ -51,7 +54,7 @@ export default function SwitchHub() {
       <div><small>默认模型</small><code>{live?.codexOfficial ? live.model || '官方默认' : providerModel(current) || '—'}</code></div>
       <div title={[...(live?.configPaths ?? []), ...(live?.warnings ?? [])].join('\n')}><small>本地状态</small>
         <span className="inline"><i className={`dot ${status.tone}`} />{status.text}</span></div>
-      {a === 'codex' ? <Btn icon={UsersRound} onClick={() => s.navigate('/usage', 'codex')}>官方账号与额度</Btn> : current && <Badge>{protocolName(current.protocol)}</Badge>}
+      {a === 'codex' ? <Btn icon={UsersRound} onClick={() => s.navigate('/usage', 'codex')}>账号与对话</Btn> : current && <Badge>{protocolName(current.protocol)}</Badge>}
     </section>
     {live?.warnings.map((w, i) => <Notice key={i}>{w}</Notice>)}
     {s.overview.error && <Notice retry={s.overview.reload}>{s.overview.error}</Notice>}

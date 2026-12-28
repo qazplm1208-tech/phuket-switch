@@ -11,7 +11,7 @@ const asset = (name: string) => ({ name, browser_download_url: `${repoUrl}/relea
 const setup = asset('Phuket.Switch.Setup.1.0.1.exe'), portable = asset('Phuket.Switch.1.0.1.exe');
 const release = { tag_name: 'v1.0.1', name: 'Maintenance', published_at: '2026-11-24T00:00:00Z', body: 'First\r\nSecond',
   html_url: `${repoUrl}/releases/tag/v1.0.1`, assets: [asset('latest.yml'), setup, portable] };
-const opts = { owner, repo, platform: 'win32', currentVersion: version, app: { isPackaged: false }, request: async () => ({}),
+const opts = { owner, repo, platform: 'win32', arch: 'x64', currentVersion: version, app: { isPackaged: false }, request: async () => ({}),
   notify() {}, prepareQuit: async () => {}, net: { fetch: async () => Response.json(release) } };
 
 test('stable release configuration agrees with the lockfile, updater feed and Windows identity', () => {
@@ -37,32 +37,40 @@ test('release notes normalize GitHub Markdown, Atom HTML and native changelog ar
   assert.ok(normalizeReleaseNotes('a'.repeat(50000)).length <= 16000);
 });
 
-test('GitHub release parsing ignores missing, old, equal, draft and prerelease tags', () => {
+test('1.x 只显示更高的正式版本，便携版不回退到安装版、原生版或错误架构', () => {
   for (const value of [null, {}, { tag_name: 'v0.9.9' }, { tag_name: 'v1.0.0' }, { ...release, prerelease: true }, { ...release, draft: true },
-    { tag_name: 'v3.0.0-beta.1' }, { tag_name: 'release-latest' }]) assert.equal(parseGithubRelease(value, version, repoUrl).status, 'not-available');
-  assert.deepEqual(parseGithubRelease(release, version, repoUrl), { status: 'available', latestVersion: '1.0.1', releaseName: 'Maintenance',
+    { tag_name: 'v3.0.0-beta.1' }, { tag_name: 'release-latest' }, { ...release, tag_name: 'v2.0.0' },
+    { ...release, tag_name: 'v1.5.14-preview.1' }]) assert.equal(parseGithubRelease(value, version, repoUrl).status, 'not-available');
+  assert.deepEqual(parseGithubRelease(release, version, repoUrl, 'portable', 'x64'), { status: 'available', latestVersion: '1.0.1', releaseName: 'Maintenance',
     releaseDate: release.published_at, releaseNotes: 'First\nSecond', releaseUrl: release.html_url, downloadUrl: portable.browser_download_url });
-  assert.equal(parseGithubRelease({ ...release, assets: [portable, setup] }, version, repoUrl, 'nsis').downloadUrl, setup.browser_download_url);
-  assert.equal(parseGithubRelease({ ...release, assets: [setup] }, version, repoUrl).downloadUrl, setup.browser_download_url);
+  assert.equal(parseGithubRelease({ ...release, assets: [portable, setup] }, version, repoUrl, 'nsis', 'x64').downloadUrl, setup.browser_download_url);
+  for (const assets of [[setup], [asset('Phuket.Switch.Native.2.0.0.exe')], [asset('Phuket.Switch.1.0.1-arm64.exe')],
+    [{ ...portable, browser_download_url: setup.browser_download_url }], [{ ...portable, browser_download_url: portable.browser_download_url.replace('v1.0.1', 'v2.0.0') }]]) {
+    assert.equal(parseGithubRelease({ ...release, assets }, version, repoUrl, 'portable', 'x64').downloadUrl, undefined);
+  }
+  assert.equal(parseGithubRelease(release, version, repoUrl, 'portable', 'arm64').downloadUrl, undefined);
   const unsafe = parseGithubRelease({ ...release, html_url: 'https://example.invalid/tag', assets: [{ ...portable, browser_download_url: 'file:///bad.exe' }] }, version, repoUrl);
   assert.equal(unsafe.downloadUrl, undefined); assert.equal(unsafe.releaseUrl, release.html_url);
 });
 
-test('Mac releases prefer a verified architecture DMG, then any DMG, then the matching ZIP', () => {
+test('macOS 只选当前架构的 DMG 或 ZIP，缺包时只提供对应版本发布页', () => {
   const dmg = (arch: string) => asset(`Phuket.Switch-1.0.1-${arch}.dmg`), zip = (arch: string) => asset(`Phuket.Switch-1.0.1-${arch}.zip`);
   for (const [arch, other] of [['x64', 'arm64'], ['arm64', 'x64']]) {
     const pick = (assets: ReturnType<typeof asset>[]) => parseGithubRelease({ ...release, assets }, version, repoUrl, 'dmg', arch, 'darwin').downloadUrl;
     const invalid = { ...dmg(arch), browser_download_url: 'https://example.invalid/foreign.dmg' };
     assert.equal(pick([invalid, setup, dmg(other), zip(arch), dmg(arch)]), dmg(arch).browser_download_url);
-    assert.equal(pick([zip(arch), dmg(other), invalid]), dmg(other).browser_download_url);
+    assert.equal(pick([zip(arch), dmg(other), invalid]), zip(arch).browser_download_url);
     assert.equal(pick([setup, invalid, zip(other), zip(arch)]), zip(arch).browser_download_url);
-    assert.equal(pick([zip(other)]), zip(other).browser_download_url);
+    assert.equal(pick([zip(other)]), undefined);
+    assert.equal(pick([dmg(other), asset(`Phuket.Switch.Native.2.0.0-${arch}.dmg`)]), undefined);
+    const current = asset(`Phuket.Switch.1.0.1-${arch}.zip`);
+    assert.equal(pick([dmg(other), current]), current.browser_download_url);
     assert.equal(pick([setup, invalid]), undefined);
   }
 });
 
-test('packaged and development Mac updates use the architecture-specific manual download only', async () => {
-  const arm = asset('Switch-arm64.dmg'), intel = asset('Switch-x64.dmg');
+test('macOS 安装版和开发版均按实际产物命名匹配架构，只允许手动下载', async () => {
+  const arm = asset('Phuket.Switch.1.0.1-arm64.dmg'), intel = asset('Phuket.Switch.1.0.1-x64.dmg');
   for (const isPackaged of [false, true]) {
     const u = createUpdater({ ...opts, platform: 'darwin', arch: 'arm64', app: { isPackaged },
       net: { fetch: async () => Response.json({ ...release, assets: [setup, intel, arm] }) } });
@@ -250,7 +258,7 @@ test('NSIS silent failure restores the exact offer; a manual retry reports a san
   assert.ok(!u.getState().error.includes('private')); assert.equal(statuses.filter(s => s === 'error').length, 1);
 });
 
-test('periodic checks refresh both preferences, retry a silent rejection, and skip busy/ready updates', async t => {
+test('周期检查跳过忙碌任务，已下载时仍查新但不重复下载', async t => {
   t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
   const native = nativeFixture(t);
   const prefs = { autoCheckUpdates: true, autoSilentUpdate: false };
@@ -268,10 +276,12 @@ test('periodic checks refresh both preferences, retry a silent rejection, and sk
   await tick(); assert.equal(native.autoInstallOnAppQuit, true); assert.equal(u.getState().status, 'available');
   await tick(); assert.equal(native.downloadUpdate.mock.callCount(), 2); assert.equal(u.getState().status, 'downloading');
   await tick(); native.emit('update-downloaded', patchInfo); await tick();
-  assert.equal(request.mock.callCount(), 3); assert.equal(native.quitAndInstall.mock.callCount(), 0);
+  assert.equal(request.mock.callCount(), 4); assert.equal(native.checkForUpdates.mock.callCount(), 4);
+  assert.equal(native.downloadUpdate.mock.callCount(), 2); assert.equal(u.getState().status, 'downloaded');
+  assert.equal(native.quitAndInstall.mock.callCount(), 0);
 });
 
-test('live opt-out stops periodic checks, enabling starts just one interval, cancellation clears both timers', async t => {
+test('重新启用自动检查会立即补查一次，不重复注册定时器，退出时取消待补查任务', async t => {
   t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
   const prefs = { autoCheckUpdates: true }, request = t.mock.fn(async () => ({ ...prefs }));
   const fetch = t.mock.fn(async () => Response.json(release));
@@ -281,10 +291,11 @@ test('live opt-out stops periodic checks, enabling starts just one interval, can
   prefs.autoCheckUpdates = false; await tick(100); assert.equal(fetch.mock.callCount(), 0);
   await tick(300); assert.equal(request.mock.callCount(), 1);
   prefs.autoCheckUpdates = true; u.syncPreferences(prefs); u.syncPreferences(prefs);
-  await tick(99); assert.equal(fetch.mock.callCount(), 0); await tick(1); assert.equal(fetch.mock.callCount(), 1);
-  u.syncPreferences({ autoCheckUpdates: false }); await tick(300); assert.equal(request.mock.callCount(), 2);
+  await nextTurn(); assert.equal(fetch.mock.callCount(), 1);
+  await tick(99); assert.equal(fetch.mock.callCount(), 1); await tick(1); assert.equal(fetch.mock.callCount(), 2);
+  u.syncPreferences({ autoCheckUpdates: false }); await tick(300); assert.equal(request.mock.callCount(), 3);
   u.syncPreferences(prefs); u.cancelStartupCheck(); await tick(9000);
-  assert.equal(fetch.mock.callCount(), 1); assert.equal(request.mock.callCount(), 2);
+  assert.equal(fetch.mock.callCount(), 2); assert.equal(request.mock.callCount(), 3);
 });
 
 test('cancel or live opt-out during a settings read prevents a stale background check', async t => {
@@ -319,7 +330,8 @@ test('NSIS manual native events drive download state and explicit silent restart
   native.downloadUpdate.mock.mockImplementation(async () => { native.emit('download-progress', { percent: 42, transferred: 42, total: 100, bytesPerSecond: 3 }); });
   await u.download(); assert.equal(u.getState().progress.percent, 42); assert.equal((await u.check()).status, 'downloading');
   await assert.rejects(u.install()); native.emit('update-downloaded', info); assert.equal((await u.check()).status, 'downloaded');
-  const installing = u.install(); await assert.rejects(u.install()); assert.equal(native.quitAndInstall.mock.callCount(), 0);
+  await assert.rejects(u.install('1.0.9999'), /重新确认/);
+  const installing = u.install(info.version); await assert.rejects(u.install()); assert.equal(native.quitAndInstall.mock.callCount(), 0);
   finishCleanup(); await installing; assert.deepEqual(native.quitAndInstall.mock.calls[0].arguments, [true, true]);
   assert.ok(states.includes('downloading') && states.includes('downloaded')); assert.equal(u.getState().releaseNotes, 'Fix');
 });
@@ -350,6 +362,87 @@ test('网络检查失败按 30 秒、2 分钟退避，重连可提前恢复，�
   assert.equal(u.getState().status,'not-available');
   assert.equal(u.getState().retryAt,undefined);
   await tick(200000);assert.equal(native.checkForUpdates.mock.callCount(),3);
+});
+
+test('已就绪版本可手动和自动复查，失败或清单倒退不丢安装许可，新版本才开始下载', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: Date.now() });
+  const native = nativeFixture(t);
+  const u = createUpdater({ ...opts, app: { isPackaged: true }, nativeUpdater: native });
+  const tick = async (ms: number) => { t.mock.timers.tick(ms); await nextTurn(); };
+  const ready = { ...patchInfo, version: '1.0.2', sha512: '已校验' };
+  native.emit('update-downloaded', ready);
+  u.scheduleStartupCheck(); t.after(u.cancelStartupCheck);
+  native.checkForUpdates.mock.mockImplementationOnce(async () => {
+    native.emit('checking-for-update');
+    const err = Error('不得出现在界面上的地址');
+    native.emit('error', err); throw err;
+  });
+  native.checkForUpdates.mock.mockImplementation(async () => {
+    native.emit('checking-for-update');
+    native.emit('update-available', patchInfo);
+  });
+  const failed = await u.check();
+  assert.equal(failed.status, 'downloaded'); assert.equal(failed.latestVersion, '1.0.2');
+  assert.equal(failed.retryOperation, 'check'); assert.doesNotMatch(failed.error, /不得出现/);
+  assert.equal(native.autoInstallOnAppQuit, true);
+  await tick(30_000);
+  assert.equal(native.checkForUpdates.mock.callCount(), 2);
+  assert.equal(u.getState().retryAt, undefined);
+  assert.equal(u.getState().latestVersion, '1.0.2');
+  native.emit('update-not-available', { version });
+  native.emit('update-available', { ...ready, sha512: '替换过的包' });
+  assert.match(u.getState().error, /清单已变化/);
+  assert.equal(native.downloadUpdate.mock.callCount(), 0);
+  const newer = { ...patchInfo, version: '1.0.3' };
+  native.checkForUpdates.mock.mockImplementation(async () => { native.emit('update-available', newer); });
+  native.downloadUpdate.mock.mockImplementationOnce(async () => { throw Error('断网'); });
+  native.downloadUpdate.mock.mockImplementation(async () => { native.emit('update-downloaded', newer); });
+  await u.check(); await nextTurn();
+  assert.equal(u.getState().latestVersion, '1.0.3');
+  assert.equal(u.getState().readyVersion, '1.0.2');
+  assert.equal(u.getState().retryOperation, 'download');
+  await tick(30_000);
+  assert.equal(u.getState().status, 'downloaded'); assert.equal(u.getState().latestVersion, '1.0.3');
+  assert.equal(u.getState().readyVersion, undefined);
+  assert.equal(native.quitAndInstall.mock.callCount(), 0);
+});
+
+test('自动检查重新启用时丢弃还在读取的旧偏好，只按新偏好补查一次', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  const native = nativeFixture(t);
+  let finish!: (value: object) => void;
+  let reads = 0;
+  const request = async () => ++reads === 1 ? new Promise(resolve => { finish = resolve; }) : { autoCheckUpdates: true, autoSilentUpdate: false };
+  const u = createUpdater({ ...opts, request, app: { isPackaged: true }, nativeUpdater: native });
+  u.scheduleStartupCheck(); t.after(u.cancelStartupCheck);
+  t.mock.timers.tick(8_000);
+  u.syncPreferences({ autoCheckUpdates: false });
+  u.syncPreferences({ autoCheckUpdates: true });
+  finish({ autoCheckUpdates: false }); await nextTurn();
+  assert.equal(reads, 2);
+  assert.equal(native.checkForUpdates.mock.callCount(), 1);
+  assert.equal(native.autoInstallOnAppQuit, false);
+});
+
+test('下载中重开自动检查不打断传输，完成后查新一次，不重下原包', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  const native = nativeFixture(t);
+  const u = createUpdater({ ...opts, app: { isPackaged: true }, nativeUpdater: native });
+  u.syncPreferences({ autoCheckUpdates:false });
+  u.scheduleStartupCheck(); t.after(u.cancelStartupCheck);
+  let flushed!: () => void;
+  native.downloadUpdate.mock.mockImplementationOnce(() => new Promise<void>(resolve => { flushed = resolve; }));
+  native.checkForUpdates.mock.mockImplementation(async () => { native.emit('update-available', patchInfo); });
+  await u.check();
+  assert.equal(u.getState().status, 'downloading');
+  u.syncPreferences({ autoCheckUpdates:true }); await nextTurn();
+  assert.equal(native.checkForUpdates.mock.callCount(), 1);
+  native.emit('update-downloaded', patchInfo); await nextTurn();
+  assert.equal(native.checkForUpdates.mock.callCount(), 1);
+  flushed(); await nextTurn();
+  assert.equal(native.checkForUpdates.mock.callCount(), 2);
+  assert.equal(native.downloadUpdate.mock.callCount(), 1);
+  assert.equal(u.getState().status, 'downloaded');
 });
 
 test('网络恢复也不提前越过上游限流；下载失败单独重试，不再次检查或启动安装程序',async t=>{

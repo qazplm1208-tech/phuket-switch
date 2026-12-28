@@ -110,7 +110,134 @@ for (const fallback of [false,true]) test('Codex 压缩后的新窗口不沿用�
   if(!fallback) assert.equal(upstreamBodies[3].previous_response_id,after.at(-1)!.response.id);
   assert.equal(db.logs().items.length,4);
   assert.ok(db.logs().items.every(l=>l.attempts===1&&l.statusCode===200));
+  assert.equal(new Set(db.logs().items.map(l=>l.conversationTag)).size,1);
   assert.doesNotMatch(encode(db.logs()),new RegExp(id+'|private-window-0'));
+});
+
+for (const fallback of [false, true]) test('无会话头时按完整请求切换握手，简写续接不串线 · ' + (fallback ? 'WS 转 HTTP' : 'WS'), async () => {
+  const u = await upstream({ reject: fallback ? 426 : undefined });
+  add(u.baseUrl);
+  const ws = await connect('/v1/responses', { 'x-codex-turn-state': 'state-a', 'x-codex-routing-hint': 'hint-a' });
+  const send = (id: string) => turn(ws, { input: '独立请求', prompt_cache_key: id, client_metadata: { session_id: id, thread_id: id } });
+  const first = await send('thread_a');
+  await turn(ws, { previous_response_id: first.at(-1)!.response.id, input: '简写续接' });
+  await send('thread_a');
+  const next = await send('thread_b');
+  await turn(ws, { previous_response_id: next.at(-1)!.response.id, input: '新会话续接' });
+  const requests = fallback ? u.posts : u.upgrades;
+  assert.deepEqual(requests.map(r => r.headers.session_id), fallback
+    ? ['thread_a', 'thread_a', 'thread_a', 'thread_b', 'thread_b'] : ['thread_a', 'thread_b']);
+  assert.equal(requests[0].headers['x-codex-routing-hint'], 'hint-a');
+  assert.equal(requests[0].headers['x-codex-turn-state'], 'state-a');
+  for (const r of requests.filter(r => r.headers.session_id === 'thread_b')) {
+    assert.equal(r.headers['x-codex-turn-state'], undefined);
+    assert.equal(r.headers['x-codex-routing-hint'], undefined);
+  }
+  const sent = fallback ? u.posts.map(r => r.body) : u.frames;
+  assert.equal(sent.length, 5);
+  assert.equal(sent[3].prompt_cache_options?.comparison_response_id, undefined);
+  assert.equal(sent[3].prompt_cache_key, 'thread_b');
+  assert.equal(sent[4].previous_response_id, next.at(-1)!.response.id);
+  await ws.close();
+});
+
+test('会话归属复用真实线程身份，跨协议、换窗和简写续接不串账，匿名握手不当作会话',async()=>{
+  const u=await upstream(); add(u.baseUrl);
+  const session_id='fixture-shared-session', prompt_cache_key='fixture-shared-cache';
+  for (const thread_id of ['private-a','private-b']) {
+    const res=await fetch(base+'/v1/responses',{method:'POST',
+      headers:{'content-type':'application/json','session-id':session_id,'thread-id':thread_id},
+      body:encode({model,input,stream:true,prompt_cache_key})});
+    assert.equal(res.status,200); await res.text();
+  }
+  const ws=await connect();
+  const identity=(thread_id:string)=>({prompt_cache_key,client_metadata:{session_id,thread_id}});
+  for(const body of [
+    identity('private-a'),{previous_response_id:'resp_ws_1'},
+    identity('private-b'),{previous_response_id:'resp_ws_3'},
+    {previous_response_id:'resp_ws_1'},
+    {client_metadata:{session_id,thread_id:'private-a','x-codex-window-id':'window-after'}},
+    {previous_response_id:'unowned'}, {prompt_cache_key}, {previous_response_id:'resp_ws_8'}, {},
+  ]) assert.equal((await turn(ws,body)).at(-1)?.type,'response.completed');
+  await ws.close();
+  const rows=db.logs().items.reverse(),tags=rows.map(r=>r.conversationTag);
+  const [a,b]=tags;
+  assert.match(a??'',/^[a-f0-9]{12}$/); assert.match(b??'',/^[a-f0-9]{12}$/);
+  assert.notEqual(a,b);
+  assert.deepEqual(tags,[a,b,a,a,b,b,a,a,undefined,undefined,undefined,undefined]);
+  assert.equal(u.posts.length,2); assert.equal(u.frames.length,10);
+  assert.equal(u.frames[4].previous_response_id,'resp_ws_1');
+  assert.equal(u.frames[7].prompt_cache_key,prompt_cache_key);
+  assert.ok(rows.every(r=>r.attempts===1));
+  assert.doesNotMatch(encode(rows),/fixture-shared|private-[ab]|resp_ws_|window-after|unowned/);
+});
+
+test('同一会话头和客户端键不能让不同线程共用 WS；预热及缺省字段按明确响应号续接', async () => {
+  const u = await upstream(); add(u.baseUrl);
+  const ws = await connect('/v1/responses', { session_id: 'group', 'x-codex-routing-hint': 'first-hint' });
+  const params = (thread_id: string) => ({ prompt_cache_key: 'shared-key', client_metadata: { session_id: 'group', thread_id } });
+  const warm = await turn(ws, { ...params('a'), generate: false, input: '预热' });
+  const first = await turn(ws, { previous_response_id: warm.at(-1)!.response.id, input: '第一条' });
+  await turn(ws, { previous_response_id: first.at(-1)!.response.id, client_metadata: { session_id: 'group' } });
+  assert.equal(u.upgrades.length, 1);
+  assert.equal(u.frames[0].prompt_cache_key, 'shared-key');
+  assert.equal(u.frames[0].previous_response_id, undefined);
+  assert.equal(u.frames[1].previous_response_id, first.at(-1)!.response.id);
+  await turn(ws, params('b'));
+  assert.equal(u.upgrades.length, 2);
+  assert.equal(u.upgrades[1].headers['x-codex-routing-hint'], undefined);
+  assert.equal(u.frames[2].prompt_cache_key, 'shared-key');
+  assert.equal(u.frames[2].prompt_cache_options?.comparison_response_id, undefined);
+  assert.equal(u.posts.length, 0);
+  const [b,again,a]=db.logs().items.map(row=>row.conversationTag);
+  assert.ok(a && b && a===again && a!==b);
+  await ws.close();
+});
+
+test('窗口元数据只参与隔离，匿名预热不盖过真实身份，线程冲突不拼接旧历史', async () => {
+  const u = await upstream(); enableComparison(u.baseUrl);
+  const ws = await connect('/v1/responses', { 'x-codex-routing-hint': 'warm-only' });
+  const warm = await turn(ws, { generate: false, input: [] });
+  const meta = (n: number) => ({ session_id: 'group', thread_id: 'thread', 'x-codex-window-id': 'group:' + n });
+  const first = await turn(ws, { previous_response_id: warm.at(-1)!.response.id, client_metadata: meta(0) });
+  const id = first.at(-1)!.response.id;
+  const second = await turn(ws, { previous_response_id: id, client_metadata: { thread_id: 'thread' } });
+  assert.equal(u.upgrades.length, 2);
+  assert.equal(u.upgrades[1].headers.session_id, 'group');
+  assert.equal(u.frames[0].previous_response_id, undefined);
+  assert.equal(u.frames[1].previous_response_id, id);
+  assert.equal(u.frames[1].prompt_cache_options?.comparison_response_id, id);
+  const conflict = await turn(ws, { previous_response_id: second.at(-1)!.response.id, client_metadata: { thread_id: 'other' } });
+  assert.equal(conflict[0].error?.code, 'previous_response_not_found');
+  await turn(ws, { client_metadata: meta(1) });
+  assert.equal(u.upgrades.length, 3);
+  assert.equal(u.frames.length, 3);
+  assert.equal(u.frames[2].prompt_cache_options?.comparison_response_id, undefined);
+  for (const req of u.upgrades.slice(1)) {
+    assert.equal(req.headers['x-codex-window-id'], undefined);
+    assert.equal(req.headers['x-codex-routing-hint'], undefined);
+  }
+  await ws.close();
+});
+
+test('仅有缓存键时真实续接保留握手，完整新轮次重新判断，超长线程不能折叠', async () => {
+  const u = await upstream(); add(u.baseUrl);
+  const ws = await connect();
+  const first = await turn(ws, { prompt_cache_key: 'key-a' });
+  await turn(ws, { previous_response_id: first.at(-1)!.response.id, prompt_cache_key: 'key-b' });
+  await turn(ws, { prompt_cache_key: 'key-b' });
+  for (const suffix of ['a', 'b']) {
+    await turn(ws, { client_metadata: { session_id: 'group', thread_id: 'x'.repeat(8192) + suffix } });
+  }
+  assert.deepEqual(u.upgrades.map(r => r.headers.session_id), ['key-a', 'key-b', 'group', 'group']);
+  assert.equal(u.frames.length, 5);
+  assert.equal(u.frames[1].prompt_cache_key, 'key-b');
+  assert.equal(u.frames[1].previous_response_id, first.at(-1)!.response.id);
+  assert.ok(u.frames.every(f => !f.prompt_cache_options?.comparison_response_id));
+  const [b,a,...anonymous]=db.logs().items.map(row=>row.conversationTag);
+  assert.ok(a && b && a!==b);
+  assert.deepEqual(anonymous,[undefined,undefined,undefined]);
+  await ws.close();
 });
 
 test('Codex 只接收同一会话的合法窗口编号，不复制嵌套元数据到请求头',async()=>{
@@ -211,6 +338,18 @@ test('WS 遇明确参数错误仅降级一次，已开始发送时禁止重放',
   assert.equal(delivered.length, 2); assert.deepEqual(delivered[1], failure);
   assert.equal(u.frames.length, 5); assert.equal(u.posts.length, 0);
   assert.equal(db.state('nativeCacheProfiles')[0].diagnostics, false);
+});
+
+test('WS 回退不能把进行中快照合成的结束事件当成缓存基线', async () => {
+  let n = 0;
+  const u = await upstream({ reject: 426, post: (_, res) => {
+    const item = { id: 'snapshot_' + ++n, output: [], usage, status: n === 2 ? 'in_progress' : 'completed' };
+    res.writeHead(200, { 'content-type': 'application/json' }).end(encode(item));
+  } });
+  enableComparison(u.baseUrl);
+  const ws = await connect('/v1/responses', { session_id: 'snapshot' });
+  for (let i = 0; i < 3; i++) await turn(ws);
+  assert.deepEqual(u.posts.map(p => p.body.prompt_cache_options?.comparison_response_id), [undefined, 'snapshot_1', 'snapshot_1']);
 });
 
 test('WS 回退不将本地生成的响应标识当成可比较的上游响应', async () => {
@@ -477,10 +616,12 @@ test('已返回部分内容的 WS 断线不重放，下一次 HTTP 续接只展�
 test('上游 1013 无可用账号且未回事件时允许同供应商退至 HTTP', async () => {
   const u = await upstream({frame: async ws => ws.close(1013, 'no available account')});
   add(u.baseUrl);
-  const client = await connect();
+  const client = await connect('/v1/responses', { 'x-codex-routing-hint': 'old-account', 'x-codex-turn-state': 'old-state' });
   assert.deepEqual(await turn(client), events('resp_http_1'));
   assert.equal(u.frames.length, 1);
   assert.equal(u.posts.length, 1);
+  assert.equal(u.posts[0].headers['x-codex-turn-state'], undefined);
+  assert.equal(u.posts[0].headers['x-codex-routing-hint'], undefined);
   const log = db.logs().items[0];
   assert.deepEqual([log.upstreamTransport, log.retryCount], ['http', 1]);
 });
@@ -755,6 +896,26 @@ function assertMediaRetry(kind: 'video' | 'audio', filePath: string, native: Wir
     assert.match(after[1].text, /pcm_s16le.*16000 Hz/);
   }
 }
+
+test('WS 已明确拒绝并切换路由后，简写续接复用实际成功的握手，不带回旧会话头', async context => {
+  context.after(clearMediaBridgeCaches);
+  const media = localMedia('audio');
+  const u = await upstream({ frame: async (socket, _frame, n) => {
+    const reply = n === 1 ? { type: 'error', status: 400, error: { message: 'Audio input is not supported by this model.' } }
+      : end('rotate-' + n);
+    await socket.sendText(encode(reply));
+  } });
+  add(u.baseUrl);
+  const ws = await connect('/v1/responses', { session_id: 'original', 'x-codex-routing-hint': 'original-hint' });
+  assert.deepEqual(await turn(ws, { input: media.input }), [end('rotate-2')]);
+  assert.deepEqual(await turn(ws, { previous_response_id: 'rotate-2' }), [end('rotate-3')]);
+  assert.equal(u.upgrades.length, 2);
+  assert.ok(u.upgrades[1].headers['session-id']);
+  assert.equal(u.upgrades[1].headers.session_id, undefined);
+  assert.equal(u.upgrades[1].headers['x-codex-routing-hint'], undefined);
+  assert.equal(u.frames[2].previous_response_id, 'rotate-2');
+  await ws.close();
+});
 
 for (const kind of ['video', 'audio'] as const) {
   const error = kind === 'video'

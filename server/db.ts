@@ -37,6 +37,7 @@ interface State {
   codexCatalogRouteSlugs: string[];
   codexResumeProxy: boolean;
   codexOfficialDefaults: Record<string, string | number | null> | null;
+  codexThreadCopies: Array<{ source: string; turn: string; target: string; id: string }>;
   imagePrompt: ImagePromptConfig & { apiKey: string };
   aiAssistant: AssistantConfig & { apiKey: string };
 }
@@ -52,7 +53,7 @@ const defaults: State = {
   nativeCacheProfiles: [],
   proxyTakeover: { claude: false, codex: false, 'gpt-native': false, 'claude-desktop': false, gemini: false, antigravity: false, 'deepseek-harness': false },
   phuketSession: null, proxyOriginalConfigs: {}, antigravityModelBindings: {}, codexIncludeRoutedModels: false, codexCatalogRouteSlugs: [],
-  codexResumeProxy: false, codexOfficialDefaults: null,
+  codexResumeProxy: false, codexOfficialDefaults: null, codexThreadCopies: [],
   imagePrompt: { enabled: false, codexNative: false, groupId: 32, groupName: '生图-image', baseUrl: PHUKET_GPT_BASE_URL, defaultModel: 'gpt-image-2', models: [], keyId: null, keyName: '', apiKey: '', maskedKey: '', targets: { codex: true, claude: false }, updatedAt: null },
   aiAssistant: { source: 'auto-deepseek', providerId: null, groupId: DEFAULT_ASSISTANT_GROUP_ID, groupName: DEFAULT_ASSISTANT_GROUP_NAME, protocol: 'openai-responses', wireApi: 'auto', baseUrl: PHUKET_GPT_BASE_URL, model: DEFAULT_ASSISTANT_MODEL, keyId: null, keyName: '', apiKey: '', maskedKey: '', hasKey: false, updatedAt: null },
 };

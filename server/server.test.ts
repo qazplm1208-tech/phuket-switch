@@ -358,7 +358,7 @@ test('Claude Code routes tools, images, instructions and JSON replies through GP
     { type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;base64,YWJj' }, { type: 'input_text', text: 'next' }] },
   ]);
   assert.equal(msg.role, 'assistant'); assert.equal(msg.type, 'message'); assert.equal(msg.model, 'custom-gpt'); assert.equal(msg.stop_reason, 'tool_use');
-  assert.deepEqual(msg.usage, { input_tokens: 9, output_tokens: 4 }); assert.equal(msg.content[0].thinking, 'summary');
+  assert.deepEqual(msg.usage, { input_tokens: 3, cache_read_input_tokens: 6, output_tokens: 4 }); assert.equal(msg.content[0].thinking, 'summary');
   assert.deepEqual(msg.content.slice(1), [{ type: 'text', text: 'answer' }, { type: 'tool_use', id: 'call_next', name: 'lookup', input: { n: 2 } }]);
   const log = (await api('proxy/logs')).items[0]; assert.equal(log.fastFallback, true); assert.equal(log.protocol, 'openai-responses'); assert.equal(log.translatedFrom, 'anthropic-messages'); assert.equal(log.totalTokens, 13);
   assert.deepEqual([log.inputTokens, log.cachedTokens, log.outputTokens, log.cacheHitRatePct], [9, 6, 4, 66.7]);
@@ -3383,6 +3383,57 @@ test('对账接口仅查当前用户账单，分页匹配、不返回私有字�
   runtime.db.setState('phuketSession',{token:'another-test',account:{...sessionAccount(),id:99}});
   assert.deepEqual((await api('proxy/billing')).items,[]);
   assert.equal(n,2);
+});
+
+test('账单分页按不同编号推进，重叠后补齐尾页再判唯一，失去进展不确认实扣',async()=>{
+  const createdAt = '2026-12-19T08:00:00.000Z';
+  runtime.db.addLog({id:'local',createdAt,protocol:'openai-responses',appType:'codex',
+    providerId:'test',phuketGroupId:37,model:'gpt-test',effectiveModel:'gpt-test',statusCode:200,
+    latencyMs:1200,failoverCount:0,inputTokens:1000,cachedTokens:900,outputTokens:55},38);
+  runtime.db.setState('phuketSession',{token:'fixture-user',account:sessionAccount()});
+  const bill = {id:1,group_id:37,model:'gpt-test',created_at:createdAt,cache_read_tokens:900,
+    input_tokens:100,output_tokens:55,actual_cost:0.002};
+  const repeat = {...bill,id:'1'}, other = {id:2,model:'other'};
+  const conflict = {...bill,id:3,actual_cost:0.006};
+  const run = async (pages: {items:object[];total?:number}[]) => {
+    let calls = 0;
+    upstream = (url,init) => {
+      assert.equal(init.method,'GET');
+      assert.equal(url.pathname,'/api/v1/usage');
+      assert.equal(url.searchParams.get('page'),String(++calls));
+      return json({data:pages[calls-1]});
+    };
+    const result = await api('proxy/billing');
+    assert.equal(calls,pages.length);
+    assert.deepEqual(result.eligible,['local']);
+    return result;
+  };
+  const start = {items:[bill],total:3}, overlap = {items:[repeat,other],total:3};
+  const restored = await run([start,overlap,{items:[conflict],total:3}]);
+  assert.deepEqual(restored.items,[]);
+  assert.deepEqual(restored.ambiguous,['local']);
+  assert.equal(restored.partial,false);
+  const unique = await run([start,{...overlap,total:2},{items:[{id:3}]}]);
+  assert.deepEqual(unique.items,[{logId:'local',actualCost:0.002}]);
+  assert.equal(unique.partial,false);
+  for (const pages of [
+    [start,overlap,{items:[],total:3}],
+    [start,{items:[repeat],total:3}],
+    [{items:Array.from({length:100},(_,i)=>i ? {id:i+1} : bill)},{items:[repeat]}],
+  ]) {
+    const incomplete = await run(pages);
+    assert.equal(incomplete.partial,true);
+    assert.deepEqual(incomplete.items,[]);
+    assert.deepEqual(incomplete.ambiguous,[]);
+  }
+  // 没有编号不能凭相同字段合并两笔费用。普通未取全的账单保留既有部分核对行为。
+  const anonymous = {...bill,id:undefined};
+  const independent = await run([{items:[anonymous,anonymous],total:2}]);
+  assert.deepEqual(independent.ambiguous,['local']);
+  assert.equal(independent.partial,false);
+  const limited = await run(Array.from({length:10},(_,i)=>({items:[i ? {id:i+1} : bill],total:20})));
+  assert.equal(limited.partial,true);
+  assert.deepEqual(limited.items,unique.items);
 });
 
 test('账单在读取中途切换账户时废弃旧结果。接口不可用时本地日志不受影响',async()=>{

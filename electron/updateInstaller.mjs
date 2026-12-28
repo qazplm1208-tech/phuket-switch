@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { closeSync, createReadStream, lstatSync, openSync, readSync } from 'node:fs';
 import { lstat, mkdir, open, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import pkg from 'electron-updater';
-import { installerName, UpdateError } from './updateFeed.mjs';
+import { DownloadedUpdateHelper } from 'electron-updater/out/DownloadedUpdateHelper.js';
+import semver from 'semver';
+import { installerName, legacyStable, UpdateError } from './updateFeed.mjs';
 
 class SwitchProvider extends pkg.Provider {
   constructor(options, updater, runtime) {
@@ -18,6 +20,88 @@ class SwitchProvider extends pkg.Provider {
   }
 }
 
+export function installerPresent(info) {
+  try {
+    const stat = lstatSync(info.downloadedFile);
+    const size = info.files?.[0]?.size;
+    return stat.isFile() && stat.nlink === 1 && stat.size > 0 && (size == null || stat.size === size);
+  } catch { return false; }
+}
+
+export async function verifyInstaller(info) {
+  if (!installerPresent(info)) return false;
+  try { return await verified(info.downloadedFile, info.sha512); }
+  catch { return false; }
+}
+
+// 原生退出钩子是同步的。分块复核实际即将运行的文件，不能只相信早先的就绪事件。
+function validAtQuit(filename, info) {
+  let fd;
+  try {
+    if (!legacyStable(info?.version) || path.basename(filename) !== installerName(info.version) ||
+        !installerPresent({ ...info, downloadedFile: filename })) return false;
+    fd = openSync(filename, 'r');
+    const hash = createHash('sha512'), chunk = Buffer.allocUnsafe(256 * 1024);
+    for (;;) {
+      const n = readSync(fd, chunk);
+      if (!n) break;
+      hash.update(chunk.subarray(0, n));
+    }
+    return hash.digest('base64') === info.sha512;
+  } catch { return false; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
+// 上游会在候选版本变化或下载失败时清空 pending。两槽交替，仅在签名校验通过后切换安装目标。
+// 每次使用新的校验器，避免同一进程再次命中缓存时上游只检查文件是否存在。
+class InstallerCache extends DownloadedUpdateHelper {
+  constructor(cache, slot, updater) {
+    super(cache);
+    this.slot = slot;
+    this.updater = updater;
+  }
+  get cacheDirForPendingUpdate() { return path.join(this.cacheDir, this.slot); }
+  async validateDownloadedPath(filename, info, file, logger) {
+    const cached = await super.validateDownloadedPath(filename, info, file, logger);
+    if (!cached) return null;
+    if (cached !== filename || !installerPresent({ ...info, downloadedFile: cached })) {
+      await this.clear();
+      return null;
+    }
+    if (await this.updater.verifySignature(cached) != null) {
+      await this.clear();
+      throw Object.assign(new UpdateError('signature'), { code: 'ERR_UPDATER_INVALID_SIGNATURE' });
+    }
+    return cached;
+  }
+}
+
+// 重启后内存中没有就绪记录，先查两个缓存槽，不能为一次可能失败的新下载清掉原包。
+async function selectSlot(current, version) {
+  const primary = 'pending', alternate = 'pending-next';
+  if (current.file) {
+    const active = path.basename(current.cacheDirForPendingUpdate);
+    if (path.basename(current.file) === installerName(version)) return active;
+    return active === primary ? alternate : primary;
+  }
+  async function cachedVersion(slot) {
+    const dir = path.join(current.cacheDir, slot);
+    try {
+      if (!(await lstat(dir)).isDirectory()) throw new UpdateError('storage');
+      const files = await readdir(dir, { withFileTypes: true });
+      for (const entry of files) {
+        const match = /^Phuket\.Switch\.Setup\.(1\.\d+\.\d+)\.exe$/.exec(entry.name);
+        if (entry.isFile() && match && legacyStable(match[1])) return match[1];
+      }
+    } catch (err) { if (err.code !== 'ENOENT') throw err; }
+  }
+  const first = await cachedVersion(primary);
+  if (first === version) return primary;
+  const second = await cachedVersion(alternate);
+  if (second === version) return alternate;
+  return first && (!second || semver.gt(first, second)) ? alternate : primary;
+}
+
 // 仍由 NSIS 负责已下载缓存校验、签名验证、原子就绪和退出安装。
 // 在它的差分下载扩展点统一准备安装文件。传输失败抛错，不触发第二个不支持续传的全包下载。
 export class SwitchUpdater extends pkg.NsisUpdater {
@@ -26,8 +110,35 @@ export class SwitchUpdater extends pkg.NsisUpdater {
     this.disableWebInstaller = true;
   }
   cancelTransfer() { this.transfer?.abort(); }
+  forgetInstaller() { this.downloadedUpdateHelper = null; this.readyOffer = undefined; }
+  restoreReadyOffer() {
+    if (this.readyOffer) this.updateInfoAndProvider = this.readyOffer;
+  }
+  install(silent, relaunch) {
+    if (!validAtQuit(this.installerPath, this.downloadedUpdateHelper?.versionInfo)) {
+      this.dispatchError(new UpdateError('integrity'));
+      return false;
+    }
+    return super.install(silent, relaunch);
+  }
+  async getOrCreateDownloadHelper() {
+    const current = await super.getOrCreateDownloadHelper();
+    if (!this.transfer) return current;
+    const slot = await selectSlot(current, this.targetVersion);
+    const stage = new InstallerCache(current.cacheDir, slot, this);
+    await mkdir(stage.cacheDirForPendingUpdate, { recursive: true, mode: 0o700 });
+    if (!(await lstat(stage.cacheDirForPendingUpdate)).isDirectory()) throw new UpdateError('storage');
+    this.candidate = stage;
+    return stage;
+  }
+  dispatchUpdateDownloaded(event) {
+    this.downloadedUpdateHelper = this.candidate;
+    this.readyOffer = this.updateInfoAndProvider;
+    super.dispatchUpdateDownloaded(event);
+  }
   async doDownloadUpdate(options) {
     const controller = this.transfer = new AbortController();
+    this.targetVersion = options.updateInfoAndProvider.info.version;
     const cancel = () => controller.abort();
     const token = options.cancellationToken;
     token.onCancel(cancel);
@@ -35,6 +146,8 @@ export class SwitchUpdater extends pkg.NsisUpdater {
       return await super.doDownloadUpdate(options);
     } finally {
       this.transfer = undefined;
+      this.candidate = undefined;
+      this.targetVersion = undefined;
       token.removeListener('cancel', cancel);
     }
   }
@@ -49,13 +162,15 @@ export class SwitchUpdater extends pkg.NsisUpdater {
   }
 }
 
-function blockMap(bytes, size) {
+function blockMap(bytes, size, previous) {
   const map = JSON.parse(gunzipSync(bytes, { maxOutputLength: 8 * 1024 * 1024 }).toString('utf8'));
   const data = map?.files?.[0];
-  if (map?.files?.length !== 1 || data?.offset !== 0 || !Array.isArray(data.sizes) || !Array.isArray(data.checksums) ||
+  if (typeof map?.version !== 'string' || !map.version.trim() || !Array.isArray(map.files) || map.files.length !== 1 ||
+      data?.offset !== 0 || !Array.isArray(data.sizes) || !Array.isArray(data.checksums) ||
       data.sizes.length > 100_000 || data.sizes.length !== data.checksums.length ||
       data.sizes.some(n => !Number.isSafeInteger(n) || n <= 0) || data.sizes.reduce((n, size) => n + size, 0) !== size ||
-      data.checksums.some(key => typeof key !== 'string' || !key)) throw new UpdateError('manifest');
+      data.checksums.some(key => typeof key !== 'string' || !key.trim() || key.length > 512) ||
+      (previous && (map.version !== previous.version || data.name !== previous.files[0].name))) throw new UpdateError('manifest');
   return map;
 }
 
@@ -74,16 +189,17 @@ async function deltaPlan({ cache, oldName, oldVersion, feed, version, file, dest
   try {
     const oldSize = await fileSize(path.join(cache, oldName));
     if (!oldSize) return;
-    const getMap = v => feed.asset(v, installerName(v) + '.blockmap', { signal });
+    // 新旧表均按各自安装包的实际长度校验。解析失败只重试同版本、同文件的另一可信入口。
+    const getMap = (v, size, base) => feed.asset(v, installerName(v) + '.blockmap', {
+      signal, decode: bytes => ({ bytes, table: blockMap(bytes, size, base) }),
+    });
     const cached = path.join(cache, 'current.blockmap');
     let previous;
     try {
       if (await fileSize(cached) <= 4 * 1024 * 1024) previous = blockMap(await readFile(cached), oldSize);
     } catch { /* 本地没有可用块表时按旧版本重新获取。 */ }
-    previous ??= blockMap(await getMap(oldVersion), oldSize);
-    const bytes = await getMap(version);
-    const target = blockMap(bytes, file.size);
-    if (target.version !== previous.version) return;
+    previous ??= (await getMap(oldVersion, oldSize)).table;
+    const { bytes, table: target } = await getMap(version, file.size, previous);
     // 仅差分路径使用现有版本的块计划器；打包时若其内部路径变化，仍可启动软件和下载整包。
     const { computeOperations, OperationKind } = await import('electron-updater/out/differentialDownloader/downloadPlanBuilder.js');
     const plan = computeOperations(previous, target, { info() {}, warn() {} });

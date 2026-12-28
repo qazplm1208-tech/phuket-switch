@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { ArrowLeftRight, Check, ChevronDown, Clock3, FileDiff, Gauge, KeyRound, Pencil, Trash2 } from 'lucide-react';
 import type { ProviderView } from '@shared/types';
 import { isUltraFastGroup } from '@shared/constants';
@@ -14,11 +14,22 @@ import { Badge, Btn, IconBtn, Modal, Toggle } from './ui';
 export default function ProviderCard({ p, syncHint, official }: { p: ProviderView; syncHint: string; official?: boolean }) {
   const s = useStudio(), { notify, confirm } = useFeedback(), { pending, run } = useAction();
   const [dialog, setDialog] = useState<'edit' | 'diff' | 'activate' | null>(null);
+  const [codexReturn, setCodexReturn] = useState<{ detail: string; warning: boolean }>();
+  const receipt = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    receipt.current?.scrollIntoView({ block: 'nearest' });
+  }, [codexReturn, official, p.isCurrent]);
   const writable = hasCliConfig(p.appType), [write, setWrite] = useState(writable);
   const activate = (apply: boolean) => void run('switch', async () => {
+    setCodexReturn(undefined);
     const r = await api.activateProvider(p.id, { applyToSystem: apply });
     s.refreshProviders(); setDialog(null);
     if (official && apply) s.proxyResource.reload();
+    // 回切成功只在当前卡片提示，避免浮层跟到对话列表并挡住后续操作。
+    if (p.appType === 'codex' && official && apply && r.system.applied) {
+      setCodexReturn({ detail: systemNote(r.system), warning: !!r.system.warnings?.length });
+      return;
+    }
     notify(r.system.applied ? '已同步写入客户端' : '已启用供应商', apply ? [systemNote(r.system), syncHint, official && '请完全退出并重启 Codex'].filter(Boolean).join(' · ') : p.name);
   });
   const split = !p.isCurrent && writable;
@@ -68,6 +79,11 @@ export default function ProviderCard({ p, syncHint, official }: { p: ProviderVie
         <IconBtn icon={Pencil} label="编辑" onClick={() => setDialog('edit')} />
         <IconBtn icon={Trash2} label={p.isCurrent ? '请先切换供应商再删除' : '删除'} className="danger-hover" disabled={!!pending || p.isCurrent} onClick={remove} /></div>
     </div>
+    {codexReturn && p.isCurrent && !official && <div ref={receipt} className={codexReturn.warning ? 'notice amber' : 'notice good'} role="status">
+      <span><strong>已同步写入客户端</strong> · {codexReturn.detail}<br />
+        已切回 API 供应商。请等任务结束后完全退出并重启 Codex。</span>
+      <Btn onClick={() => s.navigate('/usage', 'codex')}>接续旧对话</Btn>
+    </div>}
     {dialog === 'edit' && <ProviderFormModal provider={p} initialApp={p.appType} close={() => setDialog(null)} />}
     {dialog === 'diff' && <DiffPreviewModal provider={p} close={() => setDialog(null)} />}
     {dialog === 'activate' && <Modal title={p.isCurrent ? '同步写入客户端' : '切换供应商'} busy={!!pending} close={() => setDialog(null)}>

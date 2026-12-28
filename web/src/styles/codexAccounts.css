@@ -31,3 +31,31 @@
   .cq-account { padding: 12px; }
   .cq-meters { grid-template-columns: minmax(0, 1fr); }
 }
+
+.cq-history, .cq-list, .cq-receipt { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 10px; overflow-wrap: anywhere; }
+.cq-history { padding: 15px 18px; }
+.cq-history .spread, .cq-find, .cq-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.cq-history .spread { justify-content: space-between; }
+.cq-find input { flex: 1 1 205px; min-width: 0; }
+.cq-search-hint:empty { display: none; }
+.cq-list { max-height: 290px; overflow: auto; gap: 0; }
+.cq-row { border-top: 1px solid var(--divider); padding: 10px 2px; }
+.cq-row .grow { display: grid; min-width: 0; flex: 1 1 228px; gap: 4px; }
+.cq-row .actions { margin-inline-start: auto; }
+.cq-row strong, .cq-confirm strong { unicode-bidi: isolate; overflow-wrap: anywhere; }
+.cq-confirm .form-stack { overflow-wrap: anywhere; }
+.cq-confirm .modal-footer { flex-wrap: wrap; }
+.cq-history .btn, .cq-confirm .btn { min-height: 32px; height: auto; padding-block: 5px; white-space: normal; }
+.cq-receipt { background: var(--soft); padding: 12px; border-radius: 8px; }
+.cq-receipt textarea { width: 100%; min-width: 0; resize: vertical; }
+.cq-history .muted, .cq-receipt p { line-height: 1.55; font-size: 12px; }
+@container (max-width: 620px) {
+  /* 长标题可能占多行，窄屏先露出可核对的短 ID。 */
+  .cq-row .grow > small { order: -1; }
+}
+@container (max-width: 455px) {
+  .cq-history { padding-inline: 12px; }
+  .cq-row .grow { flex-basis: 100%; }
+  .cq-find input { flex-basis: 100%; }
+  .cq-find .btn { margin-inline-start: auto; }
+}

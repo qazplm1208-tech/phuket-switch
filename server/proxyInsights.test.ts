@@ -45,6 +45,21 @@ test('会话对账只认双方唯一、时间重叠、分组模型和完整用�
   assert.equal(reconcileBilling([a],[{...delayed,duration_ms:45000}]).items.length,0);
 });
 
+test('会话对账只按行解析时间，同组同用量的跨日延迟账单仍按原顺序唯一匹配',t=>{
+  const start = Date.parse('2026-12-19T23:59:59.500+08:00');
+  const time = (i:number, offset=0) => new Date(start + i*10_000 + offset).toISOString();
+  const rows = Array.from({length:32},(_,i)=>record(String(i),{createdAt:time(i)}));
+  // 到达时间恰好晚于本地结束 5 秒，服务端起点恰好等于本地结束时间。
+  const ledger = rows.map((_,i)=>({...bill,id:i,created_at:time(i,7000),duration_ms:'5000'})).reverse();
+  const parse = t.mock.method(Date,'parse');
+  const result = reconcileBilling(rows,ledger);
+  assert.deepEqual(result.eligible,rows.map(row=>row.id));
+  assert.deepEqual(result.items.map(item=>item.logId),ledger.map(row=>String(row.id)));
+  assert.deepEqual(result.ambiguous,[]);
+  assert.ok(parse.mock.callCount()<=rows.length+ledger.length,
+    '解析时间不应随候选组合数增长，实际次数：'+parse.mock.callCount());
+});
+
 test('分组健康度按最终分组统计。排除未发送和取消、无首字与未上报缓存，断流和失败分开',()=>{
   const [a,b] = groupHealth([
     record('1',{firstTokenMs:300}),record('2',{providerId:'other',firstTokenMs:100,inputTokens:200,cachedTokens:0}),

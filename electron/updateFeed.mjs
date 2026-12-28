@@ -24,6 +24,8 @@ async function* updateChunks(response, signal) {
 
 const maxMetadata = 1024 * 1024;
 const stable = v => typeof v === 'string' && /^\d+\.\d+\.\d+$/.test(v) && semver.valid(v) === v;
+// 1.x 只接收本通道的正式版。即使 GitHub 的 latest 指到原生版，也不能取它的附件。
+export const legacyStable = v => stable(v) && v.startsWith('1.');
 export const installerName = version => 'Phuket.Switch.Setup.' + version + '.exe';
 const assetHosts = new Set(['release-assets.githubusercontent.com', 'objects.githubusercontent.com', 'github-releases.githubusercontent.com']);
 
@@ -59,9 +61,10 @@ function manifest(bytes, expectedVersion) {
   let data;
   try { data = load(bytes.toString('utf8'), { schema: JSON_SCHEMA }); } catch { throw new UpdateError('manifest'); }
   const version = data?.version;
-  if (!stable(version) || (expectedVersion && expectedVersion !== version)) throw new UpdateError('manifest');
+  if (!legacyStable(version) || data.draft || data.prerelease || (expectedVersion && expectedVersion !== version)) throw new UpdateError('manifest');
   const name = installerName(version);
-  const file = Array.isArray(data.files) && data.files.find(f => f?.url === name);
+  const matches = Array.isArray(data.files) ? data.files.filter(f => f?.url === name) : [];
+  const file = matches.length === 1 && matches[0];
   if (!file || !Number.isSafeInteger(file.size) || file.size <= 0 || file.size > 1024 ** 3 ||
       typeof file.sha512 !== 'string' || !/^[a-zA-Z0-9+/]{86}==$/.test(file.sha512) ||
       Buffer.from(file.sha512, 'base64').toString('base64') !== file.sha512 ||
@@ -149,7 +152,8 @@ export function createUpdateFeed({ net, owner, repo, currentVersion, checkTimeou
     let row;
     try { row = JSON.parse(bytes.toString('utf8')); } catch { throw new UpdateError('manifest'); }
     const tag = typeof row?.tag_name === 'string' && row.tag_name.replace(/^v/, '');
-    if (!stable(tag) || (version && tag !== version) || row.draft || row.prerelease || !Array.isArray(row.assets)) {
+    if (row?.draft || row?.prerelease || (semver.valid(tag) && !legacyStable(tag))) throw new UpdateError('channel');
+    if (!legacyStable(tag) || (version && tag !== version) || !Array.isArray(row.assets)) {
       throw new UpdateError('manifest');
     }
     if (knownReleases.size > 3) knownReleases.clear();
@@ -191,6 +195,7 @@ export function createUpdateFeed({ net, owner, repo, currentVersion, checkTimeou
   async function manual() {
     try { return await release(); }
     catch (err) {
+      if (err?.kind === 'channel') return null;
       // 便携版和 Mac 的安装包列表以正式发布页为准，不能从 Windows 清单猜架构和链接。
       try {
         const info = await latest();
@@ -203,14 +208,19 @@ export function createUpdateFeed({ net, owner, repo, currentVersion, checkTimeou
   }
 
   async function asset(version, name, options, consume) {
-    if (!stable(version) || ![installerName(version), installerName(version) + '.blockmap'].includes(name)) {
+    if (!legacyStable(version) || ![installerName(version), installerName(version) + '.blockmap'].includes(name)) {
       throw new UpdateError('manifest');
     }
     // 交付首字节前可换入口。正文中断后下轮按落盘进度重算 Range，优先换用另一入口。
     let started = false;
     async function attempt(useApi) {
       const url = useApi ? await assetUrl(version, name, options.signal) : pinned(version, name);
-      if (!consume) return smallFile(url, options, 4 * maxMetadata);
+      if (!consume) {
+        const bytes = await smallFile(url, options, 4 * maxMetadata);
+        options.signal?.throwIfAborted();
+        // 块表返回 200 也可能是网页或损坏数据。解码通过才选定入口，未开始写入安装包。
+        return options.decode ? options.decode(bytes) : bytes;
+      }
       return fetchFile(url, { ...options, streaming: true }, async (response, body, touch) => {
         if (/text\/|json|xml/i.test(response.headers.get('content-type') || '')) throw new UpdateError('content');
         started = true;

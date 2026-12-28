@@ -22,6 +22,7 @@ interface Frame {
   input?: number;
   cached?: number;
   cacheKey: string;
+  context?: string;
   windowHash?: string;
   filledKey?: boolean;
   tools: string;
@@ -43,10 +44,17 @@ export function clearCacheMonitor(db: SwitchDb) { sessions.delete(db); }
 // 会话标识只用于进程内关联，不能用可能跨用户共享的 prompt_cache_key 猜测上轮响应。
 export function sessionFingerprint(header: string | undefined, thread: string | undefined, metadata: unknown) {
   const meta = own(metadata);
-  const ids = [header, thread, meta.session_id, meta.thread_id].flatMap(v =>
-    typeof v === 'string' && v.trim() ? [v.trim()] : []);
-  // 只用客户端明确提供的会话标识。跨重启保持一致，不能从消息文字猜测对话归属。
-  return ids.length ? createHash('sha256').update(JSON.stringify([...new Set(ids)])).digest('hex') : undefined;
+  const id = (v: unknown) => typeof v === 'string' ? v.trim() : '';
+  const sid = id(header), tid = id(thread), ms = id(meta.session_id), mt = id(meta.thread_id);
+  // 来源可变，角色不变。冲突时保留各自位置，不把两个线程折叠到共享的会话上。
+  const ids = (sid && ms && sid !== ms) || (tid && mt && tid !== mt)
+    ? [sid, ms, tid, mt] : [...new Set([sid || ms, tid || mt].filter(Boolean))];
+  return ids.length ? createHash('sha256').update(JSON.stringify(ids)).digest('hex') : undefined;
+}
+
+// 仅用于本地历史和脱敏日志。上游缓存键仍使用原始会话指纹。
+export function responseHistoryKey(client: string, session: string | undefined) {
+  return session && client + ':' + session;
 }
 
 function astraSessionKey(provider: Provider, model: string, client: string, session: string) {
@@ -55,9 +63,32 @@ function astraSessionKey(provider: Provider, model: string, client: string, sess
   return 'ps_' + createHash('sha256').update(JSON.stringify(scope)).digest('hex').slice(0, 32);
 }
 
-function hasBreakpoint(input: unknown) {
-  return Array.isArray(input) && input.some(v => isRecord(v) && (v.prompt_cache_breakpoint != null ||
-    (Array.isArray(v.content) && v.content.some((part: unknown) => isRecord(part) && part.prompt_cache_breakpoint != null))));
+// 空串表示本地上下文；外置会话只留加盐摘要。无法确定范围时，当前轮和下一轮均不自动跨界比较。
+function inputHints(body: Body, identified: boolean) {
+  const { input, conversation } = body;
+  let context: string | undefined;
+  if (conversation == null) context = '';
+  else if (body.previous_response_id == null) {
+    const id = isRecord(conversation) && Object.keys(conversation).length === 1 ? conversation.id : conversation;
+    if (typeof id === 'string' && /^[A-Za-z0-9._:-]{1,512}$/.test(id)) context = fingerprint(id);
+  }
+  if (body.prompt != null || (Array.isArray(input) ? input.length > 50_000 : input != null && typeof input !== 'string')) context = undefined;
+  let marked = false;
+  const compacted: Body[] = [];
+  // 与客户端断点共用一次顶层遍历，不为判定压缩边界再次序列化整份输入。
+  if (Array.isArray(input)) for (const item of input) {
+    if (!isRecord(item)) { context = undefined; continue; }
+    if (item.type === 'item_reference') context = undefined;
+    if (context !== undefined && (item.type === 'compaction' || item.type === 'context_compaction')) {
+      if ((typeof item.encrypted_content === 'string' && item.encrypted_content) || (typeof item.id === 'string' && item.id)) compacted.push(item);
+      else context = undefined;
+    }
+    marked ||= item.prompt_cache_breakpoint != null ||
+      (Array.isArray(item.content) && item.content.some((part: unknown) => isRecord(part) && part.prompt_cache_breakpoint != null));
+  }
+  const comparable = identified && context === '' && body.previous_response_id == null && withinBudget(body);
+  if (compacted.length && !comparable) context = undefined;
+  return { context, comparable, marked, compaction: comparable && compacted.length ? fingerprint(compacted) : undefined };
 }
 
 // Codex 压缩后会为同一份工具清单重新分配外层编号。只在本地比较时忽略它，
@@ -147,12 +178,23 @@ function withinBudget(input: unknown) {
 export class CacheMonitor {
   private readonly ordinal = ++next;
   private readonly history: Map<string, Frame>;
+  private readonly historyKey?: string;
   private frame?: Frame;
   private previous?: Frame;
   private trackId = false;
   private blocked = new Set<string>();
 
-  constructor(private readonly db: SwitchDb, private readonly log: ProxyRequestLog, private readonly session: string | undefined, private readonly logging: boolean) {
+  static windowHash(header: string | undefined, metadata: unknown) {
+    const valid = (v: unknown) => typeof v === 'string' && v.length > 0 && v.length <= 192 ? v : undefined;
+    const h = valid(header), m = valid(own(metadata)['x-codex-window-id']);
+    // 两处不一致也要识别边界，不能让旧的正文遮住新请求头，反之亦然。
+    return h && m && h !== m ? fingerprint([h, m]) : h || m ? fingerprint(h || m) : undefined;
+  }
+
+  constructor(private readonly db: SwitchDb, private readonly log: ProxyRequestLog, private readonly session: string | undefined,
+    private readonly logging: boolean, private readonly window?: string) {
+    // HTTP 与 WS 都在选择供应商前构造，此时是固定入口。后续 prepare 可能改写日志中的 appType。
+    this.historyKey = responseHistoryKey(log.appType, session);
     this.history = sessions.get(db) ?? new Map();
     sessions.set(db, this.history);
   }
@@ -179,24 +221,30 @@ export class CacheMonitor {
       !this.blocked.has('sessionKey') && !Object.hasOwn(body, 'prompt_cache_key')
       ? astraSessionKey(provider, model, this.log.appType, this.session) : undefined;
     if (!this.logging && !diagnostic && !breakpoint && !candidate && !this.blocked.size) return body;
-    const last = this.session ? this.history.get(this.session) : undefined;
-    const previous = this.previous = last && Date.now() - last.time < lifetime && last.ordinal < this.ordinal ? last : undefined;
+    const last = this.historyKey ? this.history.get(this.historyKey) : undefined;
+    const prior = last && Date.now() - last.time < lifetime && last.ordinal < this.ordinal ? last : undefined;
     // 压缩后的窗口从新基线开始。只保留本次进程内的摘要，不改会话键。
-    const windowId = body.client_metadata?.['x-codex-window-id'];
-    const windowHash = typeof windowId === 'string' && windowId.length > 0 && windowId.length <= 192 ? fingerprint(windowId) : undefined;
-    const changedWindow = previous?.windowHash !== undefined && windowHash !== undefined && previous.windowHash !== windowHash;
-    const sameRoute = previous && !changedWindow && previous.scope === scope && previous.model === model;
-    // 若上轮已接受同一自动键，只撤掉被拒的附加选项，避免恢复时丢失已复用的会话前缀。
-    const key = candidate && (!this.blocked.size || sameRoute && previous.filledKey && previous.cacheKey === fingerprint(candidate))
+    const windowHash = this.window ?? CacheMonitor.windowHash(undefined, body.client_metadata);
+    const changedWindow = !!prior && prior.windowHash !== windowHash;
+    const route = prior && !changedWindow && prior.scope === scope && prior.model === model;
+    // 已接受的会话键仍按原线路判断，不随自动诊断的范围变化。
+    const key = candidate && (!this.blocked.size || route && prior.filledKey && prior.cacheKey === fingerprint(candidate))
       ? candidate : undefined;
+    if (key) body = { ...body, prompt_cache_key: key };
+    const hints = inputHints(body, !!this.session);
+    const previous = this.previous = prior && hints.context !== undefined && prior.context === hints.context ? prior : undefined;
+    const sameRoute = previous && route;
+    // 简写续接只携带增量，未重发压缩项不表示换窗；主动提交新压缩项时不能继承旧摘要。
+    const compaction = sameRoute && previous.responseId && previous.responseId === body.previous_response_id
+      ? previous.compaction : hints.compaction;
+    const changedCompaction = compaction !== previous?.compaction;
+    const reusable = sameRoute && !changedCompaction;
     const trace: NativeCacheTrace = { diagnostic: 'off', breakpoint: 'off', signals: [],
       continuity: !this.session ? 'anonymous' : previous ? 'same' : last && Date.now() - last.time >= lifetime ? 'expired' : 'first' };
     this.log.nativeCache = trace;
-    if (changedWindow) add(trace, 'compacted');
-    if (key) {
-      body = { ...body, prompt_cache_key: key };
-      trace.sessionKey = 'added';
-    } else if (Object.hasOwn(body, 'prompt_cache_key')) trace.sessionKey = 'client';
+    if (changedWindow || changedCompaction) add(trace, 'compacted');
+    if (key) trace.sessionKey = 'added';
+    else if (Object.hasOwn(body, 'prompt_cache_key')) trace.sessionKey = 'client';
     if (this.blocked.has('sessionKey')) trace.sessionKey = 'rejected';
     if (previous?.responseHash && typeof body.previous_response_id === 'string') {
       if (fingerprint(body.previous_response_id) === previous.responseHash) trace.continuity = 'linked';
@@ -204,14 +252,13 @@ export class CacheMonitor {
     }
     if (previous && previous.scope !== scope) add(trace, 'provider');
     if (previous && previous.model !== model) add(trace, 'model');
-    const comparable = !body.previous_response_id && !body.conversation && !body.prompt &&
-      !!this.session && withinBudget(body);
-    const clientMark = hasBreakpoint(body.input) || opts.mode === 'explicit';
+    const { comparable, context } = hints;
+    const clientMark = hints.marked || opts.mode === 'explicit';
     const comparison = comparable ? inputForComparison(body.input) : undefined;
     const parts = Array.isArray(comparison) ? comparison : [];
     const frame: Frame = {
       providerId: provider.id, scope, model, time: Date.now(), ordinal: this.ordinal,
-      cacheKey: fingerprint(body.prompt_cache_key), filledKey: !!key, windowHash,
+      cacheKey: fingerprint(body.prompt_cache_key), filledKey: !!key, windowHash, context, compaction,
       tools: comparable ? fingerprint([body.tools, ...parts.filter((v: unknown) => isRecord(v) && v.type === 'additional_tools')]) : '',
       points: breakpoint && comparable && !clientMark ? prefixPoints(comparison) : [],
     };
@@ -225,11 +272,6 @@ export class CacheMonitor {
       // 计数异常仍只在原始输入完全相同的请求之间判断。
       frame.request = fingerprint([model, body.instructions, body.input, body.tools, body.tool_choice,
         body.reasoning, body.text, body.parallel_tool_calls, body.service_tier, body.prompt_cache_key]);
-      const compacted = parts.filter((v: unknown) => isRecord(v) && ['compaction','context_compaction'].includes(v.type));
-      if (compacted.length) {
-        frame.compaction = fingerprint(compacted);
-        if (frame.compaction !== previous?.compaction) add(trace, 'compacted');
-      }
       // 新增的尾部消息不是历史变动。只对照上一轮已发送的输入范围。
       if (sameRoute && previous.inputHash && frame.inputHash !== previous.inputHash) {
         const n = previous.inputCount;
@@ -244,16 +286,16 @@ export class CacheMonitor {
     if (Object.hasOwn(opts,'comparison_response_id')) trace.diagnostic = 'client';
     else if (diagnostic && !this.blocked.size) {
       if (!this.session) trace.diagnostic = 'anonymous';
-      else if (sameRoute && previous.cacheKey === frame.cacheKey && previous.responseId &&
+      else if (reusable && previous.cacheKey === frame.cacheKey && previous.responseId &&
           (body.prompt_cache_options === undefined || isRecord(body.prompt_cache_options))
-          && (!body.previous_response_id || body.previous_response_id === previous.responseId)) {
+          && (body.previous_response_id == null || body.previous_response_id === previous.responseId)) {
         outgoing = { ...outgoing, prompt_cache_options: { ...opts, comparison_response_id: previous.responseId } };
         trace.diagnostic = 'sent';
       } else trace.diagnostic = 'baseline';
     }
     if (clientMark) trace.breakpoint = 'client';
     else if (breakpoint && !this.blocked.size) {
-      const point = sameRoute && (previous.input ?? 0) >= 1024
+      const point = reusable && (previous.input ?? 0) >= 1024
         ? frame.points.findLast(p => previous.points.some(old => old.hash === p.hash)) : undefined;
       if (!this.session || !frame.points.length || (opts.mode && opts.mode !== 'implicit') ||
           (opts.ttl && opts.ttl !== '30m') || (body.prompt_cache_options !== undefined && !isRecord(body.prompt_cache_options))) {
@@ -345,7 +387,7 @@ export class CacheMonitor {
     if (this.log.fallbackReason?.startsWith('ws_')) add(trace, 'ws_fallback');
     const actual = metrics.actualServiceTier, requested = this.log.serviceTier;
     if (requested && actual && requested !== actual && !(requested === 'priority' && actual === 'fast')) add(trace, 'tier_mismatch');
-    if (metrics.failed || this.log.statusCode < 200 || this.log.statusCode >= 300 || (metrics.terminal && metrics.terminal !== 'completed') ||
+    if (!metrics.cacheComplete || this.log.statusCode < 200 || this.log.statusCode >= 300 ||
         (this.log.outcome && this.log.outcome !== 'completed')) return;
     frame.input = metrics.inputTokens ?? undefined;
     frame.cached = metrics.cachedTokens ?? undefined;
@@ -353,7 +395,7 @@ export class CacheMonitor {
     frame.tier = actual;
     frame.reportedModel = metrics.reportedModel;
     frame.time = Date.now();
-    if (metrics.terminal === 'completed' && metrics.responseId) {
+    if (frame.context !== undefined && metrics.responseId) {
       if (this.trackId) frame.responseId = metrics.responseId;
       if (this.logging) frame.responseHash = fingerprint(metrics.responseId);
     }
@@ -368,10 +410,13 @@ export class CacheMonitor {
       if (frame.request && frame.request === previous.request && frame.input && previous.input && frame.input !== previous.input) add(trace, 'metering');
       if (previous.cached && frame.cached === 0) add(trace, 'lost_read');
     }
-    if (!this.session || (!this.logging && !this.trackId && !frame.points.length && !frame.filledKey)) return;
-    if ((this.history.get(this.session)?.ordinal ?? 0) > this.ordinal) return;
-    this.history.delete(this.session);
-    this.history.set(this.session, frame);
+    if (!this.historyKey) return;
+    const current = this.history.get(this.historyKey);
+    // 仅开启断点时，跨到无可标记输入的已完成轮次也要隔开旧断点，不能让下一轮跨过去复用。
+    if (!current && !this.logging && !this.trackId && !frame.points.length && !frame.filledKey) return;
+    if (current && current.ordinal > this.ordinal) return;
+    this.history.delete(this.historyKey);
+    this.history.set(this.historyKey, frame);
     if (this.history.size > 512) this.history.delete(this.history.keys().next().value!);
   }
 }

@@ -277,6 +277,8 @@ export function Modal({
       className={`modal ${wide ? 'wide' : ''} ${className}`}
       aria-labelledby={id}
       onCancel={(e) => {
+        // React 会沿组件树转发嵌套弹窗的取消事件。Esc 只应关闭当前确认框。
+        if (e.target !== e.currentTarget) return;
         e.preventDefault();
         if (!busy) close();
       }}
