@@ -115,29 +115,59 @@ fn compact_label(ui: &Ui, text: &str, max: f32, font: FontId, c: Color32) -> Arc
     job.wrap.break_anywhere = true;
     ui.painter().layout_job(job)
 }
+const CLIENT_GAP: f32 = 9.;
+const CLIENT_TITLE_Y: f32 = 23.;
+const CLIENT_LINE_Y: f32 = 48.;
+
 fn client_hint(response: &Response, title: &str, state: &str, provider: &str, model: &str) {
     use egui::emath::RectAlign;
     let screen = response.ctx.content_rect();
     let left = response.rect.left() - screen.left();
     let right = screen.right() - response.rect.right();
-    // 只占用卡片所在行的侧面空间。长标题向上换行，不落到下一行的操作按钮上。
     let side = if right >= left {
         RectAlign::RIGHT_END
     } else {
         RectAlign::LEFT_END
     };
-    let room = left.max(right);
-    let width = (room - 30.).clamp(140., response.ctx.style().spacing.tooltip_width.max(140.));
-    let mut tip = egui::Tooltip::for_enabled(response).width(width).gap(6.);
+    let frame = Frame::popup(&response.ctx.style()).inner_margin(Margin::symmetric(10, 8));
+    let margins = frame.total_margin().sum();
+    let card = response.rect.size();
+    // 宽度跟随卡片，短提示的顶边放在标题与正文之间。长内容占满邻卡后继续向上展开。
+    let lateral = left.max(right) >= card.x + CLIENT_GAP;
+    let width = (card.x - margins.x).max(1.);
+    let mut tip = egui::Tooltip::for_enabled(response)
+        .width(width)
+        .gap(CLIENT_GAP);
     tip.popup = tip
         .popup
-        .align(if room >= 170. { side } else { RectAlign::TOP })
+        .frame(frame)
+        .align(if lateral { side } else { RectAlign::TOP })
         .align_alternatives(&[]);
     tip.show(|ui| {
-        // 不让已遮住下层的提示停在半透明字的过渡状态。其它动画照旧。
         ui.set_opacity(1.);
-        ui.set_max_width(width);
-        ui.add(Label::new(format!("{title} · {state}\n{provider} / {model}")).wrap());
+        ui.set_width(width);
+        let content = ui.painter().layout(
+            format!("{title} · {state}\n{provider} / {model}"),
+            egui::TextStyle::Body.resolve(ui.style()),
+            palette(ui).text,
+            width,
+        );
+        let body = card.y - (CLIENT_TITLE_Y + CLIENT_LINE_Y) * 0.5;
+        let required = content.size().y + margins.y;
+        let height = if !lateral {
+            required
+        } else if required <= body {
+            body
+        } else {
+            card.y.max(required)
+        };
+        ui.allocate_ui_with_layout(
+            vec2(width, height - margins.y),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add(Label::new(content).wrap());
+            },
+        );
     });
 }
 
@@ -160,10 +190,10 @@ fn client_cards(
     } else {
         3
     };
-    let size = vec2((width - 9. * (cols as f32 - 1.)) / cols as f32, 97.);
+    let size = vec2((width - CLIENT_GAP * (cols as f32 - 1.)) / cols as f32, 97.);
     for group in APPS.chunks(cols) {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 9.;
+            ui.spacing_mut().item_spacing.x = CLIENT_GAP;
             for &client in group {
                 let selected = app.client == client;
                 let current = arr(providers)
@@ -266,7 +296,7 @@ fn client_cards(
                     p.text,
                 );
                 painter.galley(
-                    left + vec2(indent, 23. - label.size().y * 0.5),
+                    left + vec2(indent, CLIENT_TITLE_Y - label.size().y * 0.5),
                     label,
                     p.text,
                 );
@@ -279,7 +309,7 @@ fn client_cards(
                     p.secondary(),
                 );
                 painter.galley(
-                    left + vec2(14., 48. - label.size().y * 0.5),
+                    left + vec2(14., CLIENT_LINE_Y - label.size().y * 0.5),
                     label,
                     p.secondary(),
                 );
@@ -1939,6 +1969,81 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_hint_covers_adjacent_rows_without_cutting_text() {
+        // 从左右两侧真正悬停，按提示窗口的实际边界检查短内容和换行内容。
+        for (w, h) in [(920., 620.), (1280., 820.)] {
+            for from_left in [false, true] {
+                for model in [
+                    "示例",
+                    "这一条是需要换行的服务模型说明，用来检查较长标题与相邻卡片的边缘是否对齐。",
+                ] {
+                    let ctx = egui::Context::default();
+                    load_fonts(&ctx);
+                    set_style(&ctx, false);
+                    let card_w = (w - 244. - CLIENT_GAP * 2.) / 3.;
+                    let x = if from_left {
+                        192.
+                    } else {
+                        192. + (card_w + CLIENT_GAP) * 2.
+                    };
+                    let card = Rect::from_min_size(pos2(x, h * 0.4), vec2(card_w, 97.));
+                    let neighbor = card.translate(vec2(
+                        (card_w + CLIENT_GAP) * if from_left { 1. } else { -1. },
+                        0.,
+                    ));
+                    for step in 0..47 {
+                        let raw = egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, h))),
+                            time: Some(step as f64 / 60.),
+                            events: if step == 2 {
+                                vec![egui::Event::PointerMoved(card.center())]
+                            } else {
+                                vec![]
+                            },
+                            focused: true,
+                            ..Default::default()
+                        };
+                        let _ = ctx.run(raw, |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                let r = ui.interact(card, Id::new("相邻行悬停"), Sense::click());
+                                client_hint(&r, "测试客户端", "未启用", "参考服务", model);
+                            });
+                            glass::finish_frame(ctx);
+                        });
+                    }
+                    let panel = ctx
+                        .memory(|m| {
+                            m.layer_ids()
+                                .find(|id| id.order == egui::Order::Tooltip)
+                                .and_then(|id| m.area_rect(id.id))
+                        })
+                        .expect("没有出现悬停提示");
+                    assert!(
+                        (panel.left() - neighbor.left()).abs() <= 1.
+                            && (panel.right() - neighbor.right()).abs() <= 1.,
+                        "相邻卡片横向未对齐：{panel:?} / {neighbor:?}"
+                    );
+                    assert!(panel.bottom() <= neighbor.bottom() + 1.);
+                    assert!(
+                        panel.top() <= neighbor.top() + 1.
+                            || (panel.top()
+                                - neighbor.top()
+                                - (CLIENT_TITLE_Y + CLIENT_LINE_Y) * 0.5)
+                                .abs()
+                                <= 1.,
+                        "提示顶边切入文字行：{panel:?} / {neighbor:?}"
+                    );
+                    println!(
+                        "窗口 {w}，从左侧悬停={from_left}，模型字数={}，邻卡={neighbor:?}，提示={panel:?}",
+                        model.chars().count()
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn moving_group_keeps_identity_and_replaces_caps_model_and_key_together() {
         let mut state = Editor {

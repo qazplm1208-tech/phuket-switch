@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct Palette {
     pub text: Color32,
     pub muted: Color32,
+    pub secondary_weight: f32,
     pub accent: Color32,
     pub soft: Color32,
     pub border: Color32,
@@ -25,6 +26,7 @@ pub(super) fn colors(dark: bool) -> Palette {
         Palette {
             text: rgb(0xfafafa),
             muted: rgb(0xc2c2cb),
+            secondary_weight: 0.73,
             accent: rgb(0xfafafa),
             soft: rgb(0x1f1f24),
             border: rgb(0x2a2a2e),
@@ -41,6 +43,7 @@ pub(super) fn colors(dark: bool) -> Palette {
         Palette {
             text: rgb(0x09090b),
             muted: rgb(0x4c4c57),
+            secondary_weight: 0.73,
             accent: rgb(0x09090b),
             soft: rgb(0xf4f4f5),
             border: rgb(0xdcdce1),
@@ -67,7 +70,7 @@ impl Palette {
         self.panel.lerp_to_gamma(self.text, 0.21)
     }
     pub(super) fn secondary(self) -> Color32 {
-        self.panel.lerp_to_gamma(self.text, 0.73)
+        self.panel.lerp_to_gamma(self.text, self.secondary_weight)
     }
     pub(super) fn live(self) -> Color32 {
         rgb(0x22c55e)
@@ -106,7 +109,7 @@ pub(super) fn set_style(ctx: &egui::Context, dark: bool) {
     v.error_fg_color = p.bad;
     v.selection.bg_fill = p.strong_border();
     v.selection.stroke = Stroke::new(1.5_f32, p.text);
-    v.hyperlink_color = p.accent;
+    v.hyperlink_color = material.map_or(p.accent, |s| s.link_ink());
     v.window_corner_radius =
         CornerRadius::same(material.map_or(14, |s| s.outer_radius().round() as u8));
     v.menu_corner_radius = CornerRadius::same(material.map_or(10, |s| s.radius().round() as u8));

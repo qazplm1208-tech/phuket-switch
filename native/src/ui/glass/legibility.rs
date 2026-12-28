@@ -1,271 +1,163 @@
-//! 只在高透明、低模糊且文字与其下壁纸对比不足时补局部底光。
-//! 亮度摘要跟随贴图生命周期，既不保存文字，也不下载或持久化额外图片。
+//! 将壁纸的局部动态范围压缩成低分辨率光度表。玻璃取样只发生在各自的连续
+//! 轮廓内，不读文字、不从字形向外投光，也不铺设跨越卡片间隙的保护层。
 use super::*;
 
-const COLS: usize = 112;
-const ROWS: usize = 72;
-const SIZE: usize = COLS * ROWS;
+const COLS: usize = 12;
+const ROWS: usize = 8;
+const CELLS: usize = COLS * ROWS;
 
-pub(super) struct Samples(Box<[[u8; 2]]>);
+#[derive(Clone, Copy)]
+struct Band {
+    low: f32,
+    high: f32,
+    scattered: f32,
+}
+
+pub(super) struct Samples(Box<[Band]>);
 
 impl Samples {
-    pub(super) fn read(image: &image::RgbaImage) -> Self {
-        // 每格取 3×3 个样点，保留局部亮度范围而非整图均值。
-        let mut values = vec![[255, 0]; SIZE].into_boxed_slice();
-        for (index, band) in values.iter_mut().enumerate() {
-            for oy in [1, 3, 5] {
-                for ox in [1, 3, 5] {
-                    let x = (index % COLS * 6 + ox) * image.width() as usize / (COLS * 6);
-                    let y = (index / COLS * 6 + oy) * image.height() as usize / (ROWS * 6);
+    pub(super) fn read(source: &Wallpaper) -> Self {
+        let mut ranges = Vec::with_capacity(CELLS);
+        for cell in 0..CELLS {
+            let mut values = [0u8; 144];
+            let mut blurred = 0.;
+            for (i, value) in values.iter_mut().enumerate() {
+                let u = (cell % COLS * 12 + i % 12) as f32 + 0.5;
+                let v = (cell / COLS * 12 + i / 12) as f32 + 0.5;
+                let sample = |image: &image::RgbaImage| {
+                    let x = u * image.width() as f32 / (COLS * 12) as f32;
+                    let y = v * image.height() as f32 / (ROWS * 12) as f32;
                     let [r, g, b, a] = image.get_pixel(x as u32, y as u32).0;
-                    if a > 64 {
-                        let grey = ((54 * r as u32 + 183 * g as u32 + 19 * b as u32) / 256) as u8;
-                        band[0] = band[0].min(grey);
-                        band[1] = band[1].max(grey);
-                    }
-                }
-            }
-        }
-        Self(values)
-    }
-
-    fn range(&self, state: Skin, region: Rect) -> f32 {
-        let at = |p: Pos2| {
-            let uv =
-                state.crop.min + (p - state.screen.min) / state.screen.size() * state.crop.size();
-            let col = ((uv.x * COLS as f32) as usize).min(COLS - 1);
-            let row = ((uv.y * ROWS as f32) as usize).min(ROWS - 1);
-            (col, row)
-        };
-        let (x1, y1) = at(region.min);
-        let (x2, y2) = at(region.max);
-        let mut level = if state.dark { 0 } else { 255 };
-        for y in y1..=y2 {
-            for x in x1..=x2 {
-                let [lo, hi] = self.0[y * COLS + x];
-                level = if state.dark {
-                    level.max(hi)
-                } else {
-                    level.min(lo)
+                    let intensity = color([r, g, b]).intensity();
+                    egui::lerp(0.5..=intensity, a as f32 / 255.)
                 };
+                *value = (sample(&source.sharp) * 255.).round() as u8;
+                blurred += sample(&source.blurred);
             }
-        }
-        let raw = (level as f32 * state.prefs.brightness / 255.).min(1.);
-        egui::lerp(raw..=state.palette.panel.intensity(), state.prefs.opacity)
-    }
-}
-
-// 所有可见文字共享一张低分辨率光场。只存位置和明暗需求，不按字形画矩形。
-// 相邻信息共用平缓的保护区，采用最大需求而非层层叠加，以免密集处过暗。
-pub(super) struct Field<'a> {
-    state: Skin,
-    samples: &'a Samples,
-    lights: &'a LightMap,
-    pitch: Vec2,
-    cols: usize,
-    rows: usize,
-    weights: Vec<f32>,
-    zones: Vec<Zone>,
-}
-
-struct Zone {
-    frame: Rect,
-    content: Rect,
-    unit: f32,
-    demand: f32,
-}
-
-impl<'a> Field<'a> {
-    pub(super) fn new(state: Skin, samples: &'a Samples, lights: &'a LightMap) -> Self {
-        let cols = (state.screen.width() / 10.).ceil().clamp(8., 196.) as usize + 1;
-        let rows = (state.screen.height() / 10.).ceil().clamp(8., 156.) as usize + 1;
-        Self {
-            state,
-            samples,
-            lights,
-            cols,
-            rows,
-            pitch: state.screen.size() / vec2((cols - 1) as f32, (rows - 1) as f32),
-            weights: vec![0.; cols * rows],
-            zones: Vec::new(),
-        }
-    }
-
-    pub(super) fn collect(&mut self, shape: &Shape, clip: Rect, controls: &[Rect]) {
-        if let Shape::Rect(r) = shape
-            && self.state.is_card(r)
-            && clip.intersects(r.rect)
-        {
-            self.zones.push(Zone {
-                frame: r.rect,
-                content: Rect::NOTHING,
-                unit: 0.,
-                demand: 0.,
+            // 使用两端的分位数，避免少数孤立的噪点决定一整片底色。
+            values.sort_unstable();
+            ranges.push(Band {
+                low: values[7] as f32 / 255.,
+                high: values[136] as f32 / 255.,
+                scattered: blurred / values.len() as f32,
             });
-            return;
         }
-        let Shape::Text(t) = shape else { return };
-        let rect = t
-            .visual_bounding_rect()
-            .intersect(clip)
-            .intersect(self.state.screen);
-        if !rect.is_positive() || controls.iter().rev().any(|r| r.contains(rect.center())) {
-            return;
-        }
-        let ink = t
-            .override_text_color
-            .or_else(|| {
-                t.galley
-                    .job
-                    .sections
-                    .first()
-                    .map(|s| s.format.color)
-                    .filter(|c| *c != Color32::PLACEHOLDER)
-            })
-            .unwrap_or(t.fallback_color);
-        if ink.a() < 180 || self.state.dark != (ink.intensity() > 0.51) {
-            return;
-        }
-        let target = target_grey(ink, self.state.dark);
-        let unit = rect.height().clamp(13., 22.);
-        // 短卡片内的标题、图标、状态和几行附注按同一个内容区保护。
-        // 不把远处无关的文字或大卡片两侧的空白连成一整块板。
-        if let Some(i) = self
-            .zones
-            .iter()
-            .rposition(|z| z.frame.contains(rect.center()))
-            && self.zones[i].frame.height() <= 9. * unit
-            && self.zones[i].frame.width() <= 30. * unit
-        {
-            let demand = self.demand(rect, target);
-            let zone = &mut self.zones[i];
-            zone.content = zone.content.union(rect);
-            zone.unit = zone.unit.max(unit);
-            zone.demand = zone.demand.max(demand);
-            return;
-        }
-        let sections = (rect.width() / (unit * 3.5)).ceil().clamp(1., 64.) as usize;
-        let step = rect.width() / sections as f32;
-        for i in 0..sections {
-            let cell = Rect::from_min_size(
-                rect.min + vec2(step * i as f32, 0.),
-                vec2(step, rect.height()),
-            );
-            let strength = self.demand(cell, target);
-            if strength > 0.015 {
-                self.merge(cell, unit, strength);
-            }
-        }
-    }
-
-    fn demand(&self, cell: Rect, target: f32) -> f32 {
-        let state = self.state;
-        let raw = self.samples.range(state, cell);
-        let at = (cell.center() - state.screen.min) / state.screen.size();
-        let uv = state.crop.min + at * state.crop.size();
-        let local = local_light(self.lights, uv) * state.prefs.brightness;
-        // 原有的环境光也在同一块底图上，先扣除它已经提供的对比，再补差额。
-        let base = state.ambient_ink().intensity();
-        let grey = egui::lerp(raw..=base, state.ambient_weight(at.x, local));
-        let deficit = if state.dark {
-            (grey - target) / (grey - 0.064).max(0.01)
-        } else {
-            (target - grey) / (1. - grey).max(0.01)
-        };
-        deficit.clamp(0., if state.dark { 0.47 } else { 0.70 })
-    }
-
-    fn merge(&mut self, area: Rect, unit: f32, strength: f32) {
-        let core = area.expand2(vec2(1.3 * unit, 0.65 * unit));
-        let spread = vec2(8.2 * unit, 5.3 * unit);
-        let min = (core.min - self.state.screen.min - spread) / self.pitch;
-        let max = (core.max - self.state.screen.min + spread) / self.pitch;
-        for y in min.y as usize..=(max.y.ceil() as usize).min(self.rows - 1) {
-            for x in min.x as usize..=(max.x.ceil() as usize).min(self.cols - 1) {
-                let pos = self.state.screen.min + vec2(x as f32, y as f32) * self.pitch;
-                let d = ((pos - core.clamp(pos)) / spread).length_sq().min(1.);
-                // 中心和边缘的斜率都收至零；纵向留给同组上下行相连的范围。
-                let falloff = (1. - d).powi(2);
-                let value = &mut self.weights[y * self.cols + x];
-                *value = value.max(strength * falloff);
-            }
-        }
-    }
-
-    pub(super) fn finish(mut self) -> Shape {
-        for zone in std::mem::take(&mut self.zones) {
-            if zone.demand > 0.015 && zone.content.is_positive() {
-                self.merge(zone.content, zone.unit, zone.demand);
-            }
-        }
-        if self.weights.iter().all(|&w| w < 0.01) {
-            return Shape::Noop;
-        }
-        // 低通消除两团保护区相接时的细小折痕。固定网格上执行，不逐像素处理壁纸。
-        let mut scratch = vec![0.; self.weights.len()];
-        for stride in [1, self.cols] {
-            for (i, out) in scratch.iter_mut().enumerate() {
-                let first = if stride == 1 {
-                    i % self.cols == 0
-                } else {
-                    i < self.cols
-                };
-                let last = if stride == 1 {
-                    i % self.cols + 1 == self.cols
-                } else {
-                    i + stride >= self.weights.len()
-                };
-                let a = self.weights[if first { i } else { i - stride }];
-                let b = self.weights[if last { i } else { i + stride }];
-                *out = (a + self.weights[i] * 2. + b) * 0.25;
-            }
-            std::mem::swap(&mut self.weights, &mut scratch);
-        }
-        let ink = if self.state.dark {
-            Color32::from_rgb(12, 17, 39)
-        } else {
-            Color32::WHITE
-        };
-        let mut mesh = egui::Mesh::default();
-        mesh.vertices.reserve(self.weights.len());
-        for (i, &value) in self.weights.iter().enumerate() {
-            let x = i % self.cols;
-            let y = i / self.cols;
-            let pos = self.state.screen.min + vec2(x as f32, y as f32) * self.pitch;
-            mesh.colored_vertex(pos, ink.gamma_multiply(value));
-            if x > 0
-                && y > 0
-                && value
-                    .max(self.weights[i - 1])
-                    .max(self.weights[i - self.cols])
-                    .max(self.weights[i - self.cols - 1])
-                    >= 0.002
-            {
-                let k = i as u32;
-                let j = k - self.cols as u32;
-                mesh.add_triangle(j - 1, j, k - 1);
-                mesh.add_triangle(k - 1, j, k);
-            }
-        }
-        Shape::mesh(mesh)
+        Self(ranges.into_boxed_slice())
     }
 }
 
-// 把当前字色所需的邻底亮度换回伽马空间，以便在绘制时估算补光量。
-fn target_grey(ink: Color32, dark: bool) -> f32 {
-    let linear = |c: u8| {
-        let c = c as f32 / 255.;
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
+// 只传递光度，不复制图像；亮度、模糊和明暗模式改变时仅重算这一小张表。
+#[derive(Clone, Copy)]
+pub(super) struct Exposure([u8; CELLS]);
+
+impl Exposure {
+    pub(super) fn new(samples: Option<&Samples>, prefs: GlassPrefs, dark: bool, mean: f32) -> Self {
+        let sharp = sharp_weight(prefs.blur);
+        let cells = std::array::from_fn(|i| {
+            let lum = if let Some(samples) = samples {
+                let band = samples.0[i];
+                let bound = if dark { band.high } else { band.low };
+                egui::lerp(band.scattered..=bound, sharp)
+            } else {
+                mean
+            };
+            let lum = expose(lum, prefs.brightness);
+            let mismatch = if dark { lum } else { 1. - lum };
+            // 明暗相合时不补底。反差越大越接近可读阈值，但不压成不透明色板。
+            let min_contrast = if dark { 0.35 } else { 0.29 };
+            let need = ((mismatch - min_contrast) / (mismatch - 0.055).max(0.01)).clamp(0., 0.70);
+            (need * 255.).round() as u8
+        });
+        Self(cells)
+    }
+
+    pub(super) fn demand(self, uv: Pos2) -> f32 {
+        let x = (uv.x * COLS as f32 - 0.5).clamp(0., (COLS - 1) as f32);
+        let y = (uv.y * ROWS as f32 - 0.5).clamp(0., (ROWS - 1) as f32);
+        let (ix, iy) = (x as usize, y as usize);
+        let row = |j: usize| {
+            let get = |i: usize| self.0[j * COLS + i] as f32;
+            egui::lerp(get(ix)..=get((ix + 1).min(COLS - 1)), x.fract())
+        };
+        egui::lerp(row(iy)..=row((iy + 1).min(ROWS - 1)), y.fract()) / 255.
+    }
+
+    pub(super) fn profile(self, uv: Rect) -> Profile {
+        let mut mean = 0.;
+        let mut peak = 0.0_f32;
+        for y in 0..4 {
+            for x in 0..6 {
+                let point = uv.min + uv.size() * vec2((x as f32 + 0.5) / 6., (y as f32 + 0.5) / 4.);
+                let strength = self.demand(point);
+                mean += strength;
+                peak = peak.max(strength);
+            }
         }
-    };
-    let y = 0.2126 * linear(ink.r()) + 0.7152 * linear(ink.g()) + 0.0722 * linear(ink.b());
-    let target = if dark {
-        (y + 0.05) / 5. - 0.05
+        Profile {
+            peak,
+            mean: mean / 24.,
+            bounds: uv,
+        }
+    }
+}
+
+// 提亮端采用逐通道的高光滚降。白点保持白，暗端保持黑，不把浅色纹理截成大片纯白。
+pub(super) fn expose(value: f32, brightness: f32) -> f32 {
+    if brightness <= 1. {
+        value * brightness
     } else {
-        (y + 0.05) * 5. - 0.05
-    };
-    (1.055 * target.clamp(0., 1.).powf(1. / 2.4) - 0.055).clamp(0., 1.)
+        value + (brightness - 1.) * value * (1. - value) * 2.
+    }
+}
+
+pub(super) struct Profile {
+    peak: f32,
+    mean: f32,
+    bounds: Rect,
+}
+
+impl Profile {
+    // 用同一表面的主色和高反差部分作为公共基准，只让光线在材质内缓慢变化。
+    pub(super) fn protection(&self, exposure: Exposure, at: Vec2, opacity: f32) -> f32 {
+        let local = exposure.demand(self.bounds.min + at * self.bounds.size());
+        let shared = egui::lerp(self.mean..=self.peak, 0.84);
+        let need = egui::lerp(shared..=local, 0.13);
+        transmittance_guard(need, opacity)
+    }
+}
+
+fn transmittance_guard(need: f32, opacity: f32) -> f32 {
+    // 总透射率单调，染色本身已经能承担的部分不重复叠加到底衬上。
+    let trans = 1. - opacity;
+    if need <= 0. || trans <= 0. {
+        return 0.;
+    }
+    (1. - (1. - need) / trans.powf(1.1 * need)).clamp(0., 0.70)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tint_and_exposure_remain_continuous_and_monotone() {
+        for need in [0., 0.12, 0.37, 0.65, 0.70] {
+            let mut last = -1.;
+            for pct in 0..=100 {
+                let t = pct as f32 / 100.;
+                let effective = t * (1. - transmittance_guard(need, 1. - t));
+                assert!(effective > last && effective <= t);
+                last = effective;
+            }
+            assert!(last >= 0.299);
+        }
+        for step in 0..=150 {
+            let b = step as f32 / 100.;
+            assert!(expose(0.35, b) <= expose(0.8, b));
+            assert!(expose(0.95, b) <= 1.);
+            if b > 0. {
+                assert!(expose(0.42, b) > expose(0.42, b - 0.01));
+            }
+        }
+    }
 }

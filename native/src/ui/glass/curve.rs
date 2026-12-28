@@ -96,10 +96,8 @@ impl Outline {
         Shape::convex_polygon(path, fill, stroke)
     }
 
-    pub(super) fn reflection(&self, light: Color32) -> Shape {
-        if light.a() == 0 {
-            return Shape::Noop;
-        }
+    // 同一条超椭圆既裁切玻璃，也裁切透射补偿和反射。场只随容器变化，不会溢出边缘。
+    pub(super) fn coating(&self, color: impl Fn(Vec2) -> Color32) -> Shape {
         let rect = self.rect;
         let corner = [
             rect.left_top(),
@@ -115,11 +113,10 @@ impl Outline {
         let mut mesh = Mesh::default();
         mesh.vertices.reserve(1 + rim.len());
         mesh.indices.reserve(3 * rim.len());
-        mesh.colored_vertex(rect.center(), light.gamma_multiply(0.18));
+        mesh.colored_vertex(rect.center(), color(Vec2::splat(0.5)));
         for (i, &point) in rim.iter().enumerate() {
             let uv = (point - rect.min) / rect.size();
-            let weight = (1. - uv.x * 0.4 - uv.y * 0.6).clamp(0., 1.).powi(2);
-            mesh.colored_vertex(point, light.gamma_multiply(weight));
+            mesh.colored_vertex(point, color(uv));
             mesh.add_triangle(0, 1 + i as u32, 1 + ((i + 1) % rim.len()) as u32);
         }
         Shape::mesh(mesh)
