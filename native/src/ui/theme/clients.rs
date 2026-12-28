@@ -70,22 +70,26 @@ impl Mark<'_> {
         self.line(&[(12.8, 15.5), (17.9, 15.5)], 1.95, Color32::WHITE);
     }
 
-    // 六段回环共用中心六边形的切线，避免小尺寸下叠出实心黑点。
+    // 六瓣共用同一条折线和相切圆弧，内圈在小尺寸下也留得出完整的六边形。
     fn gpt(&self) {
         let ink = self.ink(0x262b36, 0xe4e9f5);
-        let stroke = Stroke::new((1.52 * self.unit).max(1.05), ink);
+        let stroke = Stroke::new((1.51 * self.unit).max(1.05), ink);
+        let inset = 2.66_f32;
+        let offset = inset * 3_f32.sqrt();
         for k in 0..6 {
             let a = k as f32 * PI / 3. - FRAC_PI_2;
-            let axis = Vec2::angled(a);
-            let tangent = Vec2::angled(a + FRAC_PI_2);
-            let at = |r: f32, t: f32| self.center + (axis * r + tangent * t) * self.unit;
-            let mut path = vec![at(3.12, 1.8), at(3.12, -4.23)];
-            // 从内圈的一条边进入外圈花瓣，末端与相邻弧相切。
-            for i in 0..=15 {
-                let theta = PI + i as f32 * (PI / 15.);
-                path.push(at(6.5 + 3.38 * theta.cos(), -4.23 + 3.38 * theta.sin()));
+            let x = Vec2::angled(a);
+            let y = Vec2::angled(a + FRAC_PI_2);
+            let at = |u: f32, v: f32| self.center + (x * u + y * v) * self.unit;
+            let mut path = Vec::with_capacity(20);
+            path.push(at(inset, -offset / 3.));
+            for i in 0..=18 {
+                let theta = PI * i as f32 / 18.;
+                path.push(at(
+                    inset * (2. * theta.cos() - 1.),
+                    offset + 2. * inset * theta.sin(),
+                ));
             }
-            path.push(at(9.88, 0.1));
             self.painter.add(egui::Shape::line(path, stroke));
         }
     }

@@ -212,13 +212,6 @@ fn overview(app: &mut Studio, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             let c = if running { p.good } else { p.muted };
             let (badge, _) = ui.allocate_exact_size(vec2(63., 22.), Sense::hover());
-            ui.painter().rect(
-                badge,
-                11.,
-                p.faint,
-                Stroke::new(1_f32, p.border),
-                egui::StrokeKind::Inside,
-            );
             ui.painter().circle_filled(
                 badge.left_center() + vec2(12., 0.),
                 3.,
@@ -301,10 +294,7 @@ fn overview(app: &mut Studio, ui: &mut Ui) {
             for (key, title) in [("failoverEnabled", "故障转移"), ("logRequests", "记录请求")]
             {
                 let mut flag = draft[key] == true;
-                if ui
-                    .checkbox(&mut flag, RichText::new(title).size(12.))
-                    .changed()
-                {
+                if toggle(ui, &mut flag, title) {
                     draft[key] = flag.into();
                 }
             }
@@ -334,19 +324,18 @@ fn overview(app: &mut Studio, ui: &mut Ui) {
             }
             if n>0&&button(ui,"清除目录限制").clicked(){app.proxy.roots.clear();draft["mediaAllowedRoots"]=json!([]);}
         });
-        ui.horizontal(|ui| {
-            right(ui, |ui| {
-                save = ui
-                    .add_enabled_ui(*saved != draft && !app.busy("保存代理"), |ui| {
-                        button(ui, "保存")
-                    })
-                    .inner
-                    .clicked();
-                if *saved != draft {
+        if *saved != draft {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("设置尚未保存").size(12.).color(p.muted));
+                right(ui, |ui| {
+                    save = ui
+                        .add_enabled_ui(!app.busy("保存代理"), |ui| primary(ui, "保存"))
+                        .inner
+                        .clicked();
                     cancel = button(ui, "撤销修改").clicked();
-                }
-            })
-        });
+                });
+            });
+        }
     });
     if cancel || draft == *saved {
         if !app.busy("保存代理") && app.error("保存代理").is_some() {

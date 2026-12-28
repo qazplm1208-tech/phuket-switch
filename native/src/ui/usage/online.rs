@@ -34,13 +34,15 @@ fn summary(ui: &mut Ui, account: &Value, dashboard: &Value, costs: &data::Accoun
         ),
         ("缓存读取", count(&stats["total_cache_read_tokens"]), share),
     ];
-    let columns = if ui.available_width() >= 1060. { 6 } else { 3 };
+    let columns = if ui.available_width() >= 1060. {
+        6
+    } else if ui.available_width() >= 500. {
+        3
+    } else {
+        2
+    };
     for row in metrics.chunks(columns) {
-        ui.columns(row.len(), |cols| {
-            for (col, (name, value, note)) in cols.iter_mut().zip(row) {
-                metric(col, name, value, note);
-            }
-        });
+        metric_row(ui, row);
     }
     if costs.fallback {
         hint(
@@ -94,7 +96,7 @@ fn trend(
                 0.
             };
             let x = r.left() + span * (i as f32 + 0.5);
-            let w = (span * 0.63).clamp(2., 46.);
+            let w = (span * 0.52).clamp(2., 28.);
             let bar = Rect::from_min_max(
                 pos2(x - w / 2., r.bottom() - h),
                 pos2(x + w / 2., r.bottom()),
@@ -107,15 +109,7 @@ fn trend(
             let target = Rect::from_min_size(pos2(x - span / 2., r.top()), vec2(span, r.height()));
             let response = ui.interact(target, ui.id().with(("网站消耗", i)), Sense::hover());
             if h > 0. {
-                ui.painter().rect_filled(
-                    bar,
-                    3.,
-                    if response.hovered() {
-                        p.accent
-                    } else {
-                        p.primary.gamma_multiply(0.82)
-                    },
-                );
+                chart_column(ui, bar, response.hovered(), false);
             }
             response.on_hover_text(format!(
                 "{label}　{} 点　{} 次",

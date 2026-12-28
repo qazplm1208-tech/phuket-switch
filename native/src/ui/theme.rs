@@ -38,7 +38,7 @@ pub(super) fn colors(dark: bool) -> Palette {
             border: rgb(0x373c47),
             panel: rgb(0x21252e),
             bg: rgb(0x171a21),
-            good: rgb(0x65d7b1),
+            good: rgb(0x8ac6f9),
             warn: rgb(0xffbe6c),
             bad: rgb(0xff8988),
             faint: rgb(0x2a2f3a),
@@ -57,7 +57,7 @@ pub(super) fn colors(dark: bool) -> Palette {
             border: rgb(0xdfe4ec),
             panel: Color32::WHITE,
             bg: rgb(0xf6f7fa),
-            good: rgb(0x147354),
+            good: rgb(0x326596),
             warn: rgb(0xa65a15),
             bad: rgb(0xc4393f),
             faint: rgb(0xf1f4f8),
@@ -141,14 +141,8 @@ pub(super) fn set_style(ctx: &egui::Context, dark: bool) {
     v.widgets.hovered.fg_stroke = Stroke::new(1.4_f32, p.accent);
     v.widgets.hovered.bg_fill = p.soft;
     v.widgets.active.bg_stroke = Stroke::new(1.25_f32, p.accent);
-    v.widgets.active.fg_stroke = Stroke::new(
-        1.4_f32,
-        if dark {
-            material.map_or(p.accent, |s| s.link_ink())
-        } else {
-            p.accent
-        },
-    );
+    // egui 同时拿此色绘制所有 strong 正文，不能让普通标题看起来都像链接。
+    v.widgets.active.fg_stroke = Stroke::new(1.4_f32, p.text);
     v.widgets.active.weak_bg_fill = p.soft;
     v.widgets.open.weak_bg_fill = p.soft;
     for w in [
@@ -315,16 +309,33 @@ pub(super) fn chip(ui: &mut Ui, text: &str, color: Color32) {
             .lerp_to_gamma(color, if ui.visuals().dark_mode { 0.15 } else { 0.085 })
     };
     let ink = if plain { p.secondary() } else { color };
-    let text = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), FontId::proportional(11.6), ink);
-    let size = vec2(text.size().x + 14., text.size().y.max(14.) + 5.);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let space = if ui.layout().main_wrap() {
+        ui.max_rect().width()
+    } else {
+        ui.available_width()
+    };
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(text.into(), FontId::proportional(11.6), ink);
+    job.wrap.max_width = (space - 14.).max(1.);
+    job.wrap.break_anywhere = true;
+    job.wrap.max_rows = 1;
+    let line = ui.painter().layout_job(job);
+    let size = vec2(
+        (line.size().x + 14.).min(space.max(1.)),
+        line.size().y.max(14.) + 5.,
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), text));
+    if line.elided {
+        response.on_hover_text(text);
+    }
     if material.is_none() {
         ui.painter().rect_filled(rect, 5.5, fill);
     }
     ui.painter()
-        .galley(rect.center() - text.size() * 0.5, text, ink);
+        .with_clip_rect(rect)
+        .galley(rect.center() - line.size() * 0.5, line, ink);
 }
 pub(super) fn section(ui: &mut Ui, title: &str) {
     ui.label(
@@ -388,6 +399,11 @@ fn btn(ui: &mut Ui, label: String, kind: u8) -> Response {
     let (fg, bg) = match kind {
         1 => (p.contrast(), p.primary),
         2 => (p.bad, p.panel.lerp_to_gamma(p.bad, 0.085)),
+        3 => (
+            material.map_or(p.accent, |s| s.link_ink()),
+            p.panel
+                .lerp_to_gamma(p.accent, if ui.visuals().dark_mode { 0.14 } else { 0.08 }),
+        ),
         _ => (
             p.text,
             if material.is_some() {
@@ -446,6 +462,9 @@ pub(super) fn primary(ui: &mut Ui, label: impl Into<String>) -> Response {
 }
 pub(super) fn button(ui: &mut Ui, label: impl Into<String>) -> Response {
     btn(ui, label.into(), 0)
+}
+pub(super) fn soft_action(ui: &mut Ui, label: impl Into<String>) -> Response {
+    btn(ui, label.into(), 3)
 }
 pub(super) fn danger(ui: &mut Ui, label: impl Into<String>) -> Response {
     btn(ui, label.into(), 2)
@@ -546,45 +565,33 @@ pub(super) fn tabs(ui: &mut Ui, chosen: &mut usize, names: &[&str]) -> bool {
 }
 pub(super) fn login_prompt(ui: &mut Ui, title: &str) -> bool {
     let p = palette(ui);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 164.), Sense::hover());
-    let painter = ui.painter();
-    let center = rect.center();
-    painter.rect(
-        rect,
-        14.,
-        p.panel,
-        Stroke::new(0.75_f32, p.border),
-        egui::StrokeKind::Inside,
-    );
-    draw_icon(ui, center - vec2(0., 36.), 26., Icon::Person, p.accent);
-    painter.text(
-        center + vec2(0., 2.),
-        Align2::CENTER_CENTER,
-        title,
-        heading(13.),
-        p.text,
-    );
-    let submit = Rect::from_center_size(center + vec2(0., 39.), vec2(76., 32.));
-    let r = ui
-        .interact(submit, ui.id().with(("登录提示", title)), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    painter.rect_filled(
-        submit,
-        8.,
-        if r.hovered() {
-            p.primary.lerp_to_gamma(Color32::BLACK, 0.09)
-        } else {
-            p.primary
-        },
-    );
-    painter.text(
-        submit.center(),
-        Align2::CENTER_CENTER,
-        "登录",
-        heading(12.5),
-        p.contrast(),
-    );
-    r.clicked()
+    let text = RichText::new(title).font(heading(13.)).color(p.text);
+    let width = ui.available_width();
+    content_frame(ui)
+        .inner_margin(Margin::symmetric(17, 16))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width().max(1.));
+            if width < 415. {
+                return ui
+                    .vertical_centered(|ui| {
+                        ui.label(text);
+                        primary(ui, "登录").clicked()
+                    })
+                    .inner;
+            }
+            ui.horizontal(|ui| {
+                let (mark, _) = ui.allocate_exact_size(Vec2::splat(32.), Sense::hover());
+                ui.painter().circle_filled(mark.center(), 16., p.faint);
+                draw_icon(ui, mark.center(), 18., Icon::Person, p.secondary());
+                ui.add_sized(
+                    vec2((ui.available_width() - 86.).max(1.), 32.),
+                    Label::new(text).wrap().halign(Align::Min),
+                );
+                right(ui, |ui| primary(ui, "登录").clicked())
+            })
+            .inner
+        })
+        .inner
 }
 pub(super) fn toggle(ui: &mut Ui, v: &mut bool, label: &str) -> bool {
     let p = palette(ui);
@@ -609,9 +616,9 @@ pub(super) fn toggle(ui: &mut Ui, v: &mut bool, label: &str) -> bool {
     let center = rect.left_center() + vec2(18., 0.);
     let track = Rect::from_center_size(center, vec2(36., 20.));
     let base = if ui.visuals().dark_mode {
-        rgb(0x52525b)
+        rgb(0x545c6d)
     } else {
-        rgb(0xd4d4d8)
+        rgb(0xc2cad6)
     };
     ui.painter()
         .rect_filled(track, 10., base.lerp_to_gamma(p.primary, anim));
@@ -675,6 +682,23 @@ pub(super) fn select_width(
         .width(w)
         .truncate()
         .selected_text(value.to_owned())
+        .icon(|ui, rect, _, open| {
+            let v = if open { -1. } else { 1. };
+            let c = rect.center();
+            let ink = if open {
+                palette(ui).accent
+            } else {
+                palette(ui).muted
+            };
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    c + vec2(-4., -1.8 * v),
+                    c + vec2(0., 2. * v),
+                    c + vec2(4., -1.8 * v),
+                ],
+                Stroke::new(1.45_f32, ink),
+            ));
+        })
         .show_ui(ui, |ui| {
             ui.set_min_width((w - 18.).max(0.));
             for (v, t) in items {
@@ -801,14 +825,34 @@ pub(super) fn paint_icon(
     let scale = size / 24.;
     let pos = |x: f32, y: f32| center + vec2(x - 12., y - 12.) * scale;
     let stroke = Stroke::new((1.65 * scale).max(1.1), color);
+    let path = |mut points: Vec<Pos2>| {
+        if let (Some(&first), Some(&last)) = (points.first(), points.last()) {
+            if first == last {
+                points.pop();
+                painter.add(egui::Shape::closed_line(points, stroke));
+                return;
+            }
+            for end in [first, last] {
+                painter.circle_filled(end, stroke.width * 0.5, color);
+            }
+        }
+        painter.add(egui::Shape::line(points, stroke));
+    };
     let line = |points: &[(i8, i8)]| {
-        painter.add(egui::Shape::line(
+        path(
             points
                 .iter()
                 .map(|&(x, y)| pos(x.into(), y.into()))
                 .collect(),
-            stroke,
-        ));
+        );
+    };
+    let arc = |origin: Pos2, radius: f32, start: f32, end: f32| {
+        (0..=24)
+            .map(|i| {
+                let a = start + (end - start) * i as f32 / 24.;
+                origin + Vec2::angled(a.to_radians()) * (scale * radius)
+            })
+            .collect::<Vec<_>>()
     };
     let ring = |x, y, r: f32| {
         painter.circle_stroke(pos(x, y), r * scale, stroke);
@@ -818,27 +862,21 @@ pub(super) fn paint_icon(
     };
     match icon {
         Icon::Stack => {
-            line(&[(2, 7), (12, 1), (22, 7), (12, 13), (2, 7)]);
-            line(&[
-                (5, 12),
-                (2, 14),
-                (2, 16),
-                (12, 22),
-                (22, 16),
-                (22, 14),
-                (19, 12),
-            ])
+            line(&[(2, 7), (12, 2), (22, 7), (12, 12), (2, 7)]);
+            line(&[(2, 12), (12, 17), (22, 12)]);
+            line(&[(2, 17), (12, 22), (22, 17)]);
         }
         Icon::Wand => {
             painter.rect_stroke(
-                Rect::from_min_max(pos(4., 7.), pos(20., 20.)),
-                2.,
+                Rect::from_min_max(pos(3., 6.5), pos(21., 20.)),
+                4.4 * scale,
                 stroke,
                 egui::StrokeKind::Middle,
             );
-            line(&[(12, 7), (12, 3), (8, 3)]);
-            line(&[(4, 13), (1, 13)]);
-            line(&[(20, 13), (23, 13)]);
+            line(&[(12, 6), (12, 3)]);
+            dot(12., 2.5);
+            line(&[(3, 12), (1, 12)]);
+            line(&[(21, 12), (23, 12)]);
             line(&[(9, 12), (9, 15)]);
             line(&[(15, 12), (15, 15)]);
         }
@@ -1023,18 +1061,9 @@ pub(super) fn paint_icon(
             line(&[(21, 18), (21, 22)])
         }
         Icon::Speed => {
-            line(&[
-                (3, 18),
-                (2, 13),
-                (4, 8),
-                (8, 5),
-                (12, 4),
-                (16, 5),
-                (20, 8),
-                (22, 13),
-                (21, 18),
-                (3, 18),
-            ]);
+            let mut rim = arc(pos(12., 14.), 9.6, 149., 391.);
+            rim.push(rim[0]);
+            path(rim);
             line(&[(12, 14), (17, 9)]);
             dot(12., 14.)
         }
@@ -1058,21 +1087,10 @@ pub(super) fn paint_icon(
             }
         }
         Icon::Moon => {
-            line(&[
-                (12, 2),
-                (8, 4),
-                (4, 8),
-                (3, 13),
-                (6, 19),
-                (12, 22),
-                (18, 20),
-                (22, 14),
-                (17, 15),
-                (13, 13),
-                (10, 10),
-                (10, 6),
-                (12, 2),
-            ]);
+            let mut outer = arc(center, 9.5, 9., 261.);
+            let inner = arc(pos(19.9, 4.1), 9.5, 171., 81.);
+            outer.extend_from_slice(&inner[1..inner.len() - 1]);
+            painter.add(egui::Shape::closed_line(outer, stroke));
         }
         Icon::Search => {
             ring(10., 10., 7.);
@@ -1080,23 +1098,12 @@ pub(super) fn paint_icon(
         }
         Icon::Check => line(&[(3, 12), (9, 18), (21, 5)]),
         Icon::Refresh => {
-            line(&[
-                (21, 10),
-                (18, 5),
-                (13, 3),
-                (8, 4),
-                (4, 8),
-                (3, 12),
-                (5, 17),
-                (10, 21),
-                (15, 21),
-                (20, 17),
-            ]);
+            path(arc(center, 8.7, 31., 343.));
             line(&[(21, 3), (21, 10), (14, 10)])
         }
         Icon::Person => {
             ring(12., 7., 4.);
-            line(&[(4, 21), (5, 17), (9, 14), (15, 14), (19, 17), (20, 21)])
+            path(arc(pos(12., 21.5), 8., 184., 356.))
         }
         Icon::Eye | Icon::EyeOff => {
             line(&[

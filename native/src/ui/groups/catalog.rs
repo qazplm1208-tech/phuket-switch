@@ -447,8 +447,35 @@ fn group_card(app: &mut Studio, ui: &mut Ui, g: &Value, auth: &Value) {
     ui.push_id(("广场", id), |ui| {
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(short(name, 36)).strong().size(16.))
-                    .on_hover_text(name);
+                // 图标只指示分组声明的类别，不根据兼容接口推断真实厂商。
+                let category = match s(g, "adapterCategory") {
+                    "claude" => Some("claude"),
+                    "gemini" => Some("gemini"),
+                    "antigravity" => Some("antigravity"),
+                    "gpt" | "openai" => Some("gpt-native"),
+                    "domestic" if s(g, "platform").eq_ignore_ascii_case("deepseek") => {
+                        Some("deepseek-harness")
+                    }
+                    _ => None,
+                };
+                let (mark, _) = ui.allocate_exact_size(vec2(21., 24.), Sense::hover());
+                if let Some(client) = category {
+                    client_mark(ui, mark.center(), 20., client);
+                } else {
+                    draw_icon(
+                        ui,
+                        mark.center(),
+                        18.,
+                        if image { Icon::Star } else { Icon::Boxes },
+                        p.muted,
+                    );
+                }
+                ui.label(
+                    RichText::new(short(name, 36))
+                        .font(heading(15.))
+                        .color(p.text),
+                )
+                .on_hover_text(name);
                 hint(ui, &format!("#{id}"));
                 if let Some(rate) = sale.or_else(|| number(&g["rate_multiplier"])) {
                     if sale.is_some()
@@ -463,7 +490,7 @@ fn group_card(app: &mut Studio, ui: &mut Ui, g: &Value, auth: &Value) {
                     chip(
                         ui,
                         &format!("{}×", decimal(rate, 4)),
-                        if sale.is_some() { p.warn } else { p.accent },
+                        if sale.is_some() { p.warn } else { p.muted },
                     );
                 }
             });
@@ -474,7 +501,7 @@ fn group_card(app: &mut Studio, ui: &mut Ui, g: &Value, auth: &Value) {
                     "gemini" => "Gemini · 多协议",
                     _ => protocol_name(s(g, "protocol")),
                 };
-                chip(ui, adapter, p.accent);
+                ui.label(RichText::new(adapter).size(12.5).color(p.secondary()));
                 if g["is_exclusive"] == true {
                     chip(ui, "专属", p.accent);
                 }
@@ -485,7 +512,7 @@ fn group_card(app: &mut Studio, ui: &mut Ui, g: &Value, auth: &Value) {
                     chip(ui, "UltraFast 专属", p.warn);
                 }
                 if id == 155 || lower.contains("onlyastra") || lower.contains("仅astra") {
-                    chip(ui, "仅 Astra", p.accent);
+                    chip(ui, "仅 Astra", p.muted);
                 }
                 if blocked {
                     chip(ui, "账号受限", p.warn);
@@ -516,10 +543,10 @@ fn group_card(app: &mut Studio, ui: &mut Ui, g: &Value, auth: &Value) {
             ui.add_enabled_ui(!blocked, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if image {
-                        if primary(ui, "配置原生生图").clicked() {
+                        if soft_action(ui, "配置原生生图").clicked() {
                             image_settings(app);
                         }
-                    } else if primary(ui, "添加为供应商").clicked() {
+                    } else if soft_action(ui, "添加为供应商").clicked() {
                         bind(app, g, None);
                     }
                     if logged {

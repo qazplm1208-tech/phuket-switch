@@ -75,7 +75,12 @@ fn segments(ui: &mut Ui, width: f32, current: Option<Mode>, enabled: bool) -> Op
     if let Some(skin) = skin {
         ui.painter().add(skin.quiet(track));
     } else {
-        ui.painter().rect_filled(track, radius, p.soft);
+        let base = if ui.visuals().dark_mode {
+            p.faint
+        } else {
+            p.soft
+        };
+        ui.painter().rect_filled(track, radius, base);
     }
     let w = (width - 6.) / 3.;
     let mut picked = None;
@@ -103,13 +108,19 @@ fn segments(ui: &mut Ui, width: f32, current: Option<Mode>, enabled: bool) -> Op
         let hover = enabled && (r.hovered() || r.has_focus());
         let surface = rect.shrink2(vec2(0.5, 0.));
         let active = skin.map_or(p.accent, |s| s.active_ink());
-        let ink = if selected || hover { active } else { p.muted };
+        let ink = if selected && skin.is_none() && ui.visuals().dark_mode {
+            p.text
+        } else if selected || hover {
+            active
+        } else {
+            p.muted
+        };
         if selected || hover {
             let fill = if selected {
                 skin.map_or_else(
                     || {
                         if ui.visuals().dark_mode {
-                            p.panel.lerp_to_gamma(p.accent, 0.15)
+                            p.panel.lerp_to_gamma(p.accent, 0.24)
                         } else {
                             p.panel
                         }

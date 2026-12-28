@@ -324,10 +324,7 @@ fn top_bar(app: &mut Studio, ui: &mut Ui, status: &Value) {
     } else {
         ("需配置模型", p.warn)
     };
-    Frame::new()
-        .fill(p.panel)
-        .stroke(Stroke::new(1_f32, p.border))
-        .corner_radius(12.)
+    content_frame(ui)
         .inner_margin(Margin::symmetric(14, 11))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width().max(1.));
@@ -341,20 +338,11 @@ fn top_bar(app: &mut Studio, ui: &mut Ui, status: &Value) {
                         ui.set_width(info_width);
                         ui.spacing_mut().item_spacing = vec2(8., 5.);
                         chip(ui, name, color);
-                        Frame::new()
-                            .fill(p.faint)
-                            .stroke(Stroke::new(1_f32, p.border))
-                            .corner_radius(5.)
-                            .inner_margin(Margin::symmetric(7, 3))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("内置轻量 Harness").color(p.muted).size(11.5),
-                                );
-                            });
+                        ui.label(RichText::new("内置轻量 Harness").color(p.muted).size(11.5));
                         if !status.is_null() {
                             let name =
                                 format!("{} · {}", s(target, "sourceLabel"), s(target, "model"));
-                            ui.label(RichText::new(short(&name, 54)).strong().size(13.5))
+                            ui.label(RichText::new(short(&name, 54)).font(heading(13.)))
                                 .on_hover_text(format!(
                                     "{name}\n{}",
                                     protocol_name(s(target, "wireApi"))
@@ -502,14 +490,14 @@ fn welcome(app: &mut Studio, ui: &mut Ui, height: f32) {
     let estimated =
         if narrow { 98. } else { 82. } + (row_height + 8.) * (PROMPTS.len() / columns) as f32;
     ui.add_space(((height - estimated) / 2.).max(6.));
-    ui.horizontal_top(|ui|{
-        let (rect,_)=ui.allocate_exact_size(vec2(38.,38.),Sense::hover());
-        ui.painter().rect_filled(rect,9.,p.soft);
-        draw_icon(ui,rect.center(),19.,Icon::Wand,p.accent);
-        ui.vertical(|ui|{
-            ui.spacing_mut().item_spacing.y=4.;
-            ui.label(RichText::new("用大白话直接说，我帮你配好").size(15.5).strong());
-            hint(ui,"默认使用 DeepSeek 分组，可在上方切换。只读查询直接执行；写入配置或创建密钥前会先展示变更，等待你确认。");
+    ui.horizontal_top(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(38., 38.), Sense::hover());
+        ui.painter().rect_filled(rect, 9., p.soft);
+        draw_icon(ui, rect.center(), 19., Icon::Wand, p.accent);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.;
+            ui.label(RichText::new("用大白话直接说，我帮你配好").font(heading(15.5)));
+            hint(ui, "查询直接执行。改配置或创建密钥前，我会先请你确认。");
         });
     });
     ui.add_space(8.);
@@ -520,10 +508,28 @@ fn welcome(app: &mut Studio, ui: &mut Ui, height: f32) {
                     let response = cell.add_sized(
                         vec2(cell.available_width(), row_height),
                         Button::new(RichText::new(label).size(12.5))
-                            .corner_radius(7.)
+                            .fill(p.faint)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(9.)
                             .wrap(),
                     );
+                    if response.hovered() || response.has_focus() {
+                        cell.painter().rect_filled(
+                            response.rect,
+                            9.,
+                            p.accent.gamma_multiply(0.06),
+                        );
+                        if response.has_focus() {
+                            cell.painter().rect_stroke(
+                                response.rect,
+                                9.,
+                                Stroke::new(1.2_f32, p.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    }
                     if response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(format!("{prompt}\n填入草稿，确认发送后才会调用模型。"))
                         .clicked()
                     {

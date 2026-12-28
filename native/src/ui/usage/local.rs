@@ -54,40 +54,66 @@ impl View {
             ("websocket".into(), "WebSocket".into()),
         ];
         let mut changed = false;
-        ui.columns(2, |cols| {
-            changed |= select(
-                &mut cols[0],
-                "会话",
-                &mut self.filters.conversation,
-                &options.tags,
-                "全部会话",
-            );
-            changed |= select(
-                &mut cols[0],
-                "供应商",
-                &mut self.filters.provider,
-                &options.providers,
-                "全部供应商",
-            );
-            changed |= select(
-                &mut cols[1],
-                "模型",
-                &mut self.filters.model,
-                &options.models,
-                "全部模型",
-            );
-            changed |= select(
-                &mut cols[1],
-                "连接",
-                &mut self.filters.wire,
-                &wire,
-                "全部上游连接",
-            );
+        let count = if ui.available_width() >= 720. { 4 } else { 2 };
+        // 预留重置位置，筛选后下方的趋势图不因新增一行按钮而移动。
+        let has_space = ui.available_width() >= 410.;
+        let field_width = ui.available_width() - if has_space { 98. } else { 0. };
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(field_width);
+                ui.columns(count, |cols| {
+                    let fields = [
+                        (
+                            "会话",
+                            &mut self.filters.conversation,
+                            options.tags.as_slice(),
+                            "全部会话",
+                        ),
+                        (
+                            "模型",
+                            &mut self.filters.model,
+                            options.models.as_slice(),
+                            "全部模型",
+                        ),
+                        (
+                            "供应商",
+                            &mut self.filters.provider,
+                            options.providers.as_slice(),
+                            "全部供应商",
+                        ),
+                        (
+                            "连接",
+                            &mut self.filters.wire,
+                            wire.as_slice(),
+                            "全部上游连接",
+                        ),
+                    ];
+                    for (i, (name, value, choices, placeholder)) in fields.into_iter().enumerate() {
+                        let col = &mut cols[i % count];
+                        let w = col.available_width();
+                        changed |= select_width(col, name, value, choices, placeholder, w);
+                    }
+                });
+                if !has_space
+                    && self.filters != Filters::default()
+                    && button(ui, "清除筛选").clicked()
+                {
+                    self.filters = Filters::default();
+                    changed = true;
+                }
+            });
+            if has_space
+                && ui
+                    .add_enabled_ui(self.filters != Filters::default(), |ui| {
+                        button(ui, "清除筛选")
+                    })
+                    .inner
+                    .clicked()
+            {
+                self.filters = Filters::default();
+                changed = true;
+            }
         });
-        if self.filters != Filters::default() && button(ui, "清除筛选").clicked() {
-            self.filters = Filters::default();
-            changed = true;
-        }
         if changed {
             self.first_page();
             ui.ctx().request_repaint();
@@ -237,14 +263,32 @@ impl View {
             });
             let (bounds, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), 72.), Sense::hover());
-            let width = bounds.width() / report.trend.len() as f32;
+            // 保留整列命中区。最右一列是最近一次上报，横线是固定刻度而不是另一项统计。
+            let axis = if bounds.width() > 390. { 39. } else { 0. };
+            let mut plot = bounds;
+            plot.min.x += axis;
+            for (rate, label) in [(1., "100%"), (0.5, "50%"), (0., "0%")] {
+                let y = plot.bottom() - plot.height() * rate;
+                ui.painter()
+                    .hline(plot.x_range(), y, Stroke::new(0.75_f32, p.border));
+                if axis > 0. {
+                    ui.painter().text(
+                        pos2(plot.left() - 7., y),
+                        Align2::RIGHT_CENTER,
+                        label,
+                        FontId::proportional(10.5),
+                        p.muted,
+                    );
+                }
+            }
+            let width = plot.width() / report.trend.len() as f32;
             for (slot, &index) in report.trend.iter().enumerate() {
                 let row = &items[index];
                 let Some((read, input)) = data::cache_pair(row) else {
                     continue;
                 };
                 let tag = data::conversation(row);
-                let x = bounds.left() + slot as f32 * width;
+                let x = plot.left() + slot as f32 * width;
                 let hit = Rect::from_min_size(pos2(x, bounds.top()), vec2(width, bounds.height()));
                 let response = ui.interact(
                     hit,
@@ -258,20 +302,34 @@ impl View {
                 if response.clicked() && !tag.is_empty() {
                     selected = Some(tag);
                 }
-                let w = (width * 0.70).clamp(2., 40.);
+                let w = (width * 0.52).clamp(2., 24.);
+                let response = if tag.is_empty() {
+                    response
+                } else {
+                    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                };
+                let label = data::cache_label(row);
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        if tag.is_empty() {
+                            egui::WidgetType::Label
+                        } else {
+                            egui::WidgetType::Button
+                        },
+                        true,
+                        format!("第 {} 条，缓存命中率 {}", slot + 1, label),
+                    )
+                });
                 let height = (bounds.height() * read as f32 / input as f32).max(1.);
                 let rect = Rect::from_min_size(
                     pos2(hit.center().x - w / 2., bounds.bottom() - height),
                     vec2(w, height),
                 );
-                ui.painter().rect_filled(
+                chart_column(
+                    ui,
                     rect,
-                    3.,
-                    if response.hovered() {
-                        p.accent
-                    } else {
-                        p.primary.gamma_multiply(0.8)
-                    },
+                    response.hovered() || response.has_focus(),
+                    slot + 1 == report.trend.len(),
                 );
                 response.on_hover_text(format!(
                     "{} · {} · {} · {} · {}\n读取 {} / 输入 {} · {}",
@@ -279,7 +337,7 @@ impl View {
                     display(&row["providerName"]),
                     data::model(row),
                     display(&row["upstreamTransport"]),
-                    data::cache_label(row),
+                    label,
                     number(read),
                     number(input),
                     if tag.is_empty() {
@@ -291,7 +349,7 @@ impl View {
             }
             hint(
                 ui,
-                "趋势最多显示最近 20 个有效配对，加权值使用所选范围全部有效配对。点击带会话标记的柱形即可筛选。",
+                "点击柱形筛选对应会话。趋势最多展示 20 条，加权值按全部有效配对计算。",
             );
             if report.cold {
                 ui.colored_label(p.warn,"此会话最近 3 个有效配对的输入均不少于 5 万词元，命中率均低于 10%。可检查切源、上下文压缩和前缀变化。");
@@ -407,11 +465,7 @@ impl View {
 fn four_metrics(ui: &mut Ui, items: [(&str, String, String); 4]) {
     let columns = if ui.available_width() >= 635. { 4 } else { 2 };
     for row in items.chunks(columns) {
-        ui.columns(columns, |cols| {
-            for (col, (title, value, note)) in cols.iter_mut().zip(row) {
-                metric(col, title, value, note);
-            }
-        });
+        metric_row(ui, row);
     }
 }
 
@@ -424,7 +478,11 @@ fn cache_overview(ui: &mut Ui, report: &Report, history: &[Value]) {
     let paired = if stats.cache_reports == 0 {
         "没有有效配对".to_owned()
     } else {
-        format!("读取 {} / 输入 {}", stats.paired_read, stats.paired_input)
+        format!(
+            "读取 {} / 输入 {}",
+            number(stats.paired_read),
+            number(stats.paired_input)
+        )
     };
     let gap = if stats.successful == 0 {
         "没有成功请求".to_owned()
@@ -451,15 +509,11 @@ fn cache_overview(ui: &mut Ui, report: &Report, history: &[Value]) {
             }
         });
     } else {
-        ui.columns(3, |cols| {
-            for (col, (title, value, note)) in cols.iter_mut().zip(&rates) {
-                metric(col, title, value, note);
-            }
-        });
+        metric_row(ui, &rates);
     }
     hint(
         ui,
-        "加权 = 配对读取合计 ÷ 配对输入合计。最新有效上报不一定是最近一次请求；— 不是 0%。",
+        "加权命中率按读取总量 ÷ 输入总量计算，只统计配对完整的请求。— 表示未上报。",
     );
 }
 
@@ -676,10 +730,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
             app.usage.local.reconcile(ui, history, &bills);
         }
     } else {
-        hint(
-            ui,
-            "登录 PhuketAI 后可核对网站实扣。本地统计无需登录，不能按缓存命中率推算省下的金额。",
-        );
+        hint(ui, "登录后可核对网站实扣。缓存命中率不等于节省的费用。");
     }
     let view = &mut app.usage.local;
     view.trend(ui, history);

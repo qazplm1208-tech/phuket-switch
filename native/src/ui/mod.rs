@@ -982,6 +982,11 @@ fn window_error(_: eframe::Error) -> crate::Error {
     crate::Error::internal("无法初始化原生窗口，请检查显示驱动和 OpenGL 支持。")
 }
 impl eframe::App for Studio {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        // 缩放后相邻面板可能各自舍入一像素。用内容底色清屏，不让接缝露出默认黑底。
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.frame_count += 1;
         self.drain();

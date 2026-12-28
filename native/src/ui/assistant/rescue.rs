@@ -60,39 +60,49 @@ fn wide_button(ui: &mut Ui, title: &str, icon: Icon, main: bool) -> Response {
     let p = palette(ui);
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
     let r = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let bg = if main {
-        if r.hovered() {
-            p.secondary()
-        } else {
-            p.primary
-        }
-    } else if r.hovered() {
-        p.faint
+    let active = r.hovered() || r.has_focus();
+    let ink = if main {
+        p.contrast()
+    } else if active {
+        p.accent
     } else {
-        p.panel
+        p.text
     };
-    let ink = if main { p.contrast() } else { p.text };
-    ui.painter().rect(
-        rect,
-        6.,
-        bg,
-        Stroke::new(1_f32, if main { bg } else { p.strong_border() }),
-        egui::StrokeKind::Inside,
-    );
+    if main || active {
+        let bg = match (main, active) {
+            (true, true) => p.primary.lerp_to_gamma(Color32::BLACK, 0.09),
+            (true, false) => p.primary,
+            _ => p.faint,
+        };
+        ui.painter().rect_filled(rect, 8., bg);
+    }
+    if r.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.5),
+            9.,
+            Stroke::new(1.2_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
     draw_icon(
         ui,
         rect.left_center() + vec2(17., 0.),
-        14.,
+        15.,
         icon,
-        if main { ink } else { p.secondary() },
+        if main || active { ink } else { p.muted },
     );
     ui.painter().text(
-        rect.left_center() + vec2(31., 0.),
+        rect.left_center() + vec2(33., 0.),
         Align2::LEFT_CENTER,
         title,
-        heading(12.4),
+        if main {
+            heading(12.8)
+        } else {
+            FontId::proportional(12.8)
+        },
         ink,
     );
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), title));
     r
 }
 
@@ -100,8 +110,7 @@ fn pulse(ui: &mut Ui, proxy: &Value, direct: &Value) {
     let p = palette(ui);
     Frame::new()
         .fill(p.faint)
-        .stroke(Stroke::new(1_f32, p.border))
-        .corner_radius(7.)
+        .corner_radius(9.)
         .inner_margin(Margin::symmetric(10, 9))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width().max(1.));
@@ -126,7 +135,7 @@ fn pulse(ui: &mut Ui, proxy: &Value, direct: &Value) {
                 {
                     col.spacing_mut().item_spacing.y = 2.;
                     col.label(RichText::new(name).size(11.5).color(p.muted));
-                    col.label(RichText::new(value).size(12.5).strong());
+                    col.label(RichText::new(value).font(heading(12.5)));
                 }
             });
         });
@@ -148,83 +157,162 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         || app.assistant.approval.is_some()
         || app.assistant.form.is_some();
     let p = palette(ui);
-    let border = if app.assistant.highlight_rescue {
-        p.warn
-    } else {
-        p.border
-    };
-    Frame::new().fill(p.panel).stroke(Stroke::new(1_f32,border)).corner_radius(12.).inner_margin(14.).show(ui,|ui|{
+    let mut frame = content_frame(ui);
+    if app.assistant.highlight_rescue {
+        frame = frame.stroke(Stroke::new(1.2_f32, p.warn));
+    }
+    frame.inner_margin(14.).show(ui, |ui| {
         ui.set_min_width(ui.available_width().max(1.));
-        ui.spacing_mut().item_spacing.y=10.;
-        ui.horizontal(|ui|{
-            let (rect,_)=ui.allocate_exact_size(vec2(17.,17.),Sense::hover());
-            draw_icon(ui,rect.center(),16.,Icon::Shield,if app.assistant.highlight_rescue{p.warn}else{p.accent});
-            ui.label(RichText::new("离线救急工具箱").strong().size(14.5));
-            right(ui,|ui|chip(ui,"无需 AI",p.muted));
+        ui.spacing_mut().item_spacing.y = 10.;
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(17., 17.), Sense::hover());
+            draw_icon(
+                ui,
+                rect.center(),
+                16.,
+                Icon::Shield,
+                if app.assistant.highlight_rescue {
+                    p.warn
+                } else {
+                    p.accent
+                },
+            );
+            ui.label(RichText::new("离线救急工具箱").font(heading(14.5)));
+            right(ui, |ui| chip(ui, "无需 AI", p.muted));
         });
-        ui.label(RichText::new("体检会检查代理、最近的请求和网络入口。修复后发一条短消息，确认模型能正常回复。").size(12.5).color(p.muted));
-        pulse(ui,&proxy,&direct);
-        for key in ["status",DIRECT,RESCUE,REPORT]{app.feedback(ui,key);}
-        ui.scope(|ui|{
-            ui.spacing_mut().item_spacing.y=6.;
-            if ui.add_enabled_ui(!app.busy(REPORT),|ui|wide_button(ui,"导出脱敏报告",Icon::Stack,false)).inner
-                .on_hover_text("导出最近 100 条请求概要和已有网络检测结果，复制为 Markdown，不含对话或密钥。").clicked(){
-                app.reload(REPORT,"/api/desktop/report");
+        ui.label(
+            RichText::new("检查代理、最近的请求和网络入口。修复后发条消息，确认模型能回复。")
+                .size(12.5)
+                .color(p.muted),
+        );
+        pulse(ui, &proxy, &direct);
+        for key in ["status", DIRECT, RESCUE, REPORT] {
+            app.feedback(ui, key);
+        }
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.;
+            let bypass = if direct["config"]["enabled"] == true {
+                "disable_direct_bypass"
+            } else {
+                "enable_direct_bypass"
+            };
+            for (action, icon) in [
+                ("diagnose_all", Icon::Shield),
+                ("run_network_check", Icon::Pulse),
+                (bypass, Icon::Routes),
+                ("restart_proxy", Icon::Refresh),
+                ("disable_broken_takeover", Icon::Plug),
+                ("restore_latest_backup", Icon::Settings),
+            ] {
+                let readonly = matches!(action, "diagnose_all" | "run_network_check");
+                let enabled = !busy
+                    && (!app.busy(CHAT) || readonly)
+                    && (action != bypass || !direct.is_null());
+                let row = ui
+                    .add_enabled_ui(enabled, |ui| {
+                        wide_button(ui, label(action), icon, action == "diagnose_all")
+                    })
+                    .inner;
+                if row.clicked() {
+                    trigger(app, action, "", "");
+                }
             }
-            let bypass=if direct["config"]["enabled"]==true{"disable_direct_bypass"}else{"enable_direct_bypass"};
-            for (action,icon) in [
-                ("diagnose_all",Icon::Shield),("run_network_check",Icon::Pulse),(bypass,Icon::Refresh),
-                ("restart_proxy",Icon::Refresh),("disable_broken_takeover",Icon::Plug),("restore_latest_backup",Icon::Settings)
-            ]{
-                let readonly=matches!(action,"diagnose_all"|"run_network_check");
-                let enabled=!busy && (!app.busy(CHAT)||readonly) && (action!=bypass || !direct.is_null());
-                let row=ui.add_enabled_ui(enabled,|ui|wide_button(ui,label(action),icon,action=="diagnose_all")).inner;
-                if row.clicked(){trigger(app,action,"","");}
+            if ui
+                .add_enabled_ui(!app.busy(REPORT), |ui| {
+                    wide_button(ui, "导出脱敏报告", Icon::Update, false)
+                })
+                .inner
+                .on_hover_text(
+                    "导出最近 100 条请求概要和已有网络检测结果，复制为 Markdown，不含对话或密钥。",
+                )
+                .clicked()
+            {
+                app.reload(REPORT, "/api/desktop/report");
             }
         });
-        if let Some(done)=app.take_result(REPORT){
+        if let Some(done) = app.take_result(REPORT) {
             match done {
-                Ok(v) if v.is_string()=>{
-                    ui.ctx().copy_text(v.as_str().unwrap_or_default().to_owned());
+                Ok(v) if v.is_string() => {
+                    ui.ctx()
+                        .copy_text(v.as_str().unwrap_or_default().to_owned());
                     app.notice("已将脱敏报告以 Markdown 格式复制到剪贴板。");
                 }
-                Ok(_)=>app.warn("未生成有效的脱敏报告。"),
-                Err(e)=>app.warn(e.message)
+                Ok(_) => app.warn("未生成有效的脱敏报告。"),
+                Err(e) => app.warn(e.message),
             }
         }
-        if !result.is_null() && app.error(RESCUE).is_none(){
-            ui.separator();ui.strong(s(&result,"summary"));
-            if result["action"]=="restore_latest_backup"{
-                if let Some(detail)=result["findings"][0]["detail"].as_str().filter(|v|*v!=s(&result,"summary")){
-                    ui.collapsing("查看恢复详情",|ui|{ui.add(Label::new(detail).selectable(true).wrap());});
+        if !result.is_null() && app.error(RESCUE).is_none() {
+            ui.separator();
+            ui.strong(s(&result, "summary"));
+            if result["action"] == "restore_latest_backup" {
+                if let Some(detail) = result["findings"][0]["detail"]
+                    .as_str()
+                    .filter(|v| *v != s(&result, "summary"))
+                {
+                    ui.collapsing("查看恢复详情", |ui| {
+                        ui.add(Label::new(detail).selectable(true).wrap());
+                    });
                 }
-            }else{
-            for (index,item) in arr(&result["findings"]).iter().enumerate(){
-                ui.push_id((s(item,"id"),index),|ui|{
-                    let color=match s(item,"severity"){"error"=>p.bad,"warn"=>p.warn,_=>p.good};
-                    let panel=Frame::new().fill(p.bg).stroke(Stroke::new(1_f32,p.border)).corner_radius(7.).inner_margin(9.).show(ui,|ui|{
-                        ui.set_min_width(ui.available_width().max(1.));
-                        ui.spacing_mut().item_spacing.y=5.;
-                        ui.label(RichText::new(s(item,"title")).size(13.).strong());
-                        hint(ui,s(item,"detail"));
-                        let action=s(item,"recommendedAction");
-                        if !action.is_empty() && ui.add_enabled_ui(!busy&&!app.busy(CHAT),|ui|button(ui,label(action))).inner.clicked(){
-                            trigger(app,action,s(item,"recommendedAppType"),"");
-                        }
-                    }).response.rect;
-                    ui.painter().vline(panel.left()+1.,(panel.top()+5.)..=(panel.bottom()-5.),Stroke::new(2_f32,color));
-                });
-            }
-            steps(ui,arr(&result["steps"]));
+            } else {
+                for (index, item) in arr(&result["findings"]).iter().enumerate() {
+                    ui.push_id((s(item, "id"), index), |ui| {
+                        let color = match s(item, "severity") {
+                            "error" => p.bad,
+                            "warn" => p.warn,
+                            _ => p.good,
+                        };
+                        let panel = Frame::new()
+                            .fill(p.bg)
+                            .stroke(Stroke::new(1_f32, p.border))
+                            .corner_radius(7.)
+                            .inner_margin(9.)
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width().max(1.));
+                                ui.spacing_mut().item_spacing.y = 5.;
+                                ui.label(RichText::new(s(item, "title")).size(13.).strong());
+                                hint(ui, s(item, "detail"));
+                                let action = s(item, "recommendedAction");
+                                if !action.is_empty()
+                                    && ui
+                                        .add_enabled_ui(!busy && !app.busy(CHAT), |ui| {
+                                            button(ui, label(action))
+                                        })
+                                        .inner
+                                        .clicked()
+                                {
+                                    trigger(app, action, s(item, "recommendedAppType"), "");
+                                }
+                            })
+                            .response
+                            .rect;
+                        ui.painter().vline(
+                            panel.left() + 1.,
+                            (panel.top() + 5.)..=(panel.bottom() - 5.),
+                            Stroke::new(2_f32, color),
+                        );
+                    });
+                }
+                steps(ui, arr(&result["steps"]));
             }
         }
-        ui.collapsing("指定客户端、备份与连接方式",|ui|{
-            ui.add_enabled_ui(!busy&&!app.busy(CHAT),|ui|advanced(app,ui,&proxy));
+        ui.collapsing("指定客户端、备份与连接方式", |ui| {
+            ui.add_enabled_ui(!busy && !app.busy(CHAT), |ui| advanced(app, ui, &proxy));
         });
-        if let Some(text)=app.data(REPORT).as_str().filter(|_|app.error(REPORT).is_none()){
-            ui.collapsing("查看已导出的脱敏报告",|ui|{
-                if button(ui,"再次复制").clicked(){ui.ctx().copy_text(text.into());}
-                ScrollArea::vertical().id_salt("助手.报告内容").max_height(220.).show(ui,|ui|{ui.add(Label::new(text).selectable(true).wrap());});
+        if let Some(text) = app
+            .data(REPORT)
+            .as_str()
+            .filter(|_| app.error(REPORT).is_none())
+        {
+            ui.collapsing("查看已导出的脱敏报告", |ui| {
+                if button(ui, "再次复制").clicked() {
+                    ui.ctx().copy_text(text.into());
+                }
+                ScrollArea::vertical()
+                    .id_salt("助手.报告内容")
+                    .max_height(220.)
+                    .show(ui, |ui| {
+                        ui.add(Label::new(text).selectable(true).wrap());
+                    });
             });
         }
     });

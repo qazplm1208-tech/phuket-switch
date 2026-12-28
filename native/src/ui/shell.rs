@@ -187,7 +187,7 @@ fn nav_item(
                 .animate_bool_with_time(r.id.with("侧栏指向"), r.hovered() || pressed, 0.13);
         let wash = if selected {
             p.accent
-                .gamma_multiply(if ui.visuals().dark_mode { 0.17 } else { 0.105 })
+                .gamma_multiply(if ui.visuals().dark_mode { 0.15 } else { 0.082 })
         } else {
             p.text.gamma_multiply(fade * 0.055)
         };
@@ -207,9 +207,7 @@ fn nav_item(
         && selected
     {
         skin.active_ink()
-    } else if selected {
-        p.accent
-    } else if r.hovered() || pressed {
+    } else if selected || r.hovered() || pressed {
         p.text
     } else if let Some(skin) = material {
         skin.nav_ink()
@@ -258,8 +256,19 @@ pub(super) fn logo(ui: &mut Ui, center: Pos2, size: f32) {
     let p = palette(ui);
     let painter = ui.painter();
     painter.rect_filled(panel, size * 0.263, Color32::from_rgb(37, 94, 218));
+    bolt_mark(painter, panel, Color32::WHITE);
+    if ui.visuals().dark_mode {
+        painter.rect_stroke(
+            panel,
+            size * 0.263,
+            Stroke::new(0.8_f32, p.text.gamma_multiply(0.2)),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+fn bolt_mark(painter: &egui::Painter, panel: Rect, bolt: Color32) {
+    let size = panel.width();
     let v = |x: f32, y: f32| panel.min + vec2(x, y) * size;
-    let bolt = Color32::WHITE;
     let points = [
         v(0.5625, 0.167),
         v(0.7, 0.167),
@@ -281,15 +290,8 @@ pub(super) fn logo(ui: &mut Ui, center: Pos2, size: f32) {
         Stroke::NONE,
     ));
     painter.line_segment([points[2], points[5]], Stroke::new(1_f32, bolt));
-    if ui.visuals().dark_mode {
-        painter.rect_stroke(
-            panel,
-            size * 0.263,
-            Stroke::new(0.8_f32, p.text.gamma_multiply(0.2)),
-            egui::StrokeKind::Inside,
-        );
-    }
 }
+
 fn status_item(
     ui: &mut Ui,
     icon: Option<Icon>,
@@ -313,9 +315,7 @@ fn status_item(
     } else {
         10.
     };
-    let space = if flash {
-        21.
-    } else if !strong.is_empty() {
+    let space = if !text.is_empty() && !strong.is_empty() {
         5.
     } else {
         0.
@@ -366,7 +366,18 @@ fn status_item(
         );
     }
     let left = rect.left_center();
-    if let Some(icon) = icon {
+    if flash {
+        let tone = if ui.visuals().dark_mode {
+            Color32::from_rgb(255, 179, 87)
+        } else {
+            Color32::from_rgb(225, 119, 31)
+        };
+        bolt_mark(
+            &painter,
+            Rect::from_center_size(left + vec2(17., 0.), vec2(20., 20.)),
+            tone,
+        );
+    } else if let Some(icon) = icon {
         draw_icon(
             ui,
             left + vec2(17., 0.),
@@ -379,21 +390,6 @@ fn status_item(
         painter.circle_filled(left + vec2(14., 0.), 3.1, c);
     }
     painter.galley(left + vec2(pad, -title.size().y * 0.5), title, muted);
-    if flash {
-        let pivot = left + vec2(before + 10.5, 0.);
-        painter.add(egui::Shape::convex_polygon(
-            vec![
-                pivot + vec2(1., -6.),
-                pivot + vec2(-3., 0.),
-                pivot + vec2(0., 1.),
-                pivot + vec2(-1., 6.),
-                pivot + vec2(3., -1.),
-                pivot + vec2(0., -1.),
-            ],
-            Color32::from_rgb(249, 115, 22),
-            Stroke::NONE,
-        ));
-    }
     if !tail.is_empty() {
         painter.galley(
             left + vec2(before + space + value.size().x + 5., -after.size().y / 2.),
@@ -596,10 +592,11 @@ impl Studio {
                     let rail = ui.max_rect().expand2(vec2(5., -7.));
                     glass::plate(ui, rail, skin.outer_radius());
                 } else {
+                    let hairline = ctx.pixels_per_point().recip();
                     ui.painter().vline(
-                        ui.max_rect().right() + 10.,
+                        ui.max_rect().right() + 11. - hairline * 0.5,
                         ui.max_rect().y_range(),
-                        Stroke::new(0.75_f32, p.border),
+                        Stroke::new(hairline, p.border),
                     );
                 }
                 ui.spacing_mut().item_spacing.y = 3.;
@@ -833,7 +830,7 @@ impl Studio {
                                 if tight { "" } else { "极速模式" },
                                 speed,
                                 "",
-                                !tight && speed != "标准",
+                                speed != "标准",
                             )
                         };
                         if speed_button.clicked() {
@@ -1072,6 +1069,25 @@ impl Studio {
                                 );
                                 if self.page == Page::Providers {
                                     connection::header(self, ui, rect);
+                                } else if self.page == Page::Settings
+                                    && self.tab == 1
+                                    && rect.width() >= 356.
+                                {
+                                    // 入口与页面标题共用一行。右键月亮、偏好页和快捷键仍可打开同一份草稿。
+                                    let mut tools = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .id_salt("设置页外观入口")
+                                            .max_rect(rect)
+                                            .layout(Layout::right_to_left(Align::Center)),
+                                    );
+                                    if soft_action(&mut tools, "外观与壁纸")
+                                        .on_hover_text(
+                                            "调整经典主题、磨砂玻璃与壁纸（Ctrl / ⌘ + ,）",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.appearance.open();
+                                    }
                                 }
                                 ui.add_space(9.);
                                 ui.push_id(self.page, |ui| match self.page {

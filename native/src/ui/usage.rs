@@ -22,8 +22,8 @@ pub(super) struct State {
     model_page: usize,
     local: local::View,
 }
-fn number(n: u64) -> String {
-    let s = n.to_string();
+fn number(n: impl Into<u128>) -> String {
+    let s = n.into().to_string();
     s.chars().enumerate().fold(String::new(), |mut t, (i, c)| {
         if i > 0 && (s.len() - i).is_multiple_of(3) {
             t.push(',')
@@ -46,20 +46,62 @@ fn stamp(v: &Value) -> String {
         })
         .unwrap_or_else(|| "—".into())
 }
-fn metric(ui: &mut Ui, heading: &str, value: &str, note: &str) {
-    let p = palette(ui);
+// 同类指标共享一层底。分隔线只分栏，不再给每个数字单独加边框和投影。
+fn metric_row(ui: &mut Ui, items: &[(&str, String, String)]) {
+    if items.is_empty() {
+        return;
+    }
     card(ui, |ui| {
-        hint(ui, heading);
-        ui.label(
-            RichText::new(short(value, 19))
-                .size(if value.len() > 10 { 18. } else { 23. })
-                .strong()
-                .color(p.text),
-        );
-        if !note.is_empty() {
-            hint(ui, note);
-        }
+        ui.spacing_mut().item_spacing.x = 22.;
+        ui.columns(items.len(), |cols| {
+            for (index, (col, (title, value, note))) in cols.iter_mut().zip(items).enumerate() {
+                let p = palette(col);
+                col.spacing_mut().item_spacing.y = 5.;
+                let start = col.cursor().top();
+                col.label(RichText::new(*title).size(12.5).color(p.muted));
+                let font = if value.chars().count() > 10 || col.available_width() < 145. {
+                    17.
+                } else {
+                    22.
+                };
+                col.add(
+                    Label::new(RichText::new(value).font(heading(font)).color(p.text)).truncate(),
+                )
+                .on_hover_text(value);
+                if !note.is_empty() {
+                    col.label(RichText::new(note).size(12.).color(p.muted));
+                }
+                if index > 0 {
+                    col.painter().vline(
+                        col.max_rect().left() - 11.,
+                        start + 3. ..=col.min_rect().bottom() - 3.,
+                        Stroke::new(0.8_f32, p.border),
+                    );
+                }
+            }
+        });
     });
+}
+fn chart_column(ui: &Ui, bar: Rect, highlight: bool, latest: bool) {
+    let p = palette(ui);
+    let color = if highlight {
+        p.accent
+    } else if latest {
+        p.primary
+    } else {
+        p.panel
+            .lerp_to_gamma(p.accent, if ui.visuals().dark_mode { 0.56 } else { 0.49 })
+    };
+    ui.painter().rect_filled(
+        bar,
+        CornerRadius {
+            nw: 3,
+            ne: 3,
+            sw: 0,
+            se: 0,
+        },
+        color,
+    );
 }
 pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
     let frame = ui.ctx().cumulative_frame_nr();

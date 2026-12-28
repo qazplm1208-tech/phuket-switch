@@ -64,8 +64,7 @@ fn preferences(app: &mut Studio, ui: &mut Ui) {
     ui.add_space(9.);
     card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("外观").font(heading(13.)));
-            if button(ui, "外观与壁纸")
+            if soft_action(ui, "外观与壁纸")
                 .on_hover_text("经典 / 磨砂玻璃 · 调整颜色与壁纸（Ctrl / ⌘ + ,）")
                 .clicked()
             {
@@ -76,7 +75,6 @@ fn preferences(app: &mut Studio, ui: &mut Ui) {
                     .fill(p.faint)
                     .corner_radius(8.)
                     .inner_margin(3.)
-                    .stroke(Stroke::new(1_f32, p.border))
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 1.;
                         ui.spacing_mut().interact_size.y = 24.;
@@ -96,11 +94,7 @@ fn preferences(app: &mut Studio, ui: &mut Ui) {
                                     Color32::TRANSPARENT
                                 })
                                 .corner_radius(6.)
-                                .stroke(if selected {
-                                    Stroke::new(1_f32, p.strong_border())
-                                } else {
-                                    Stroke::NONE
-                                });
+                                .stroke(Stroke::NONE);
                             if ui
                                 .add(b)
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)

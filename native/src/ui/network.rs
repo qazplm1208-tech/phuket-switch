@@ -397,6 +397,8 @@ fn overview(app: &mut Studio, ui: &mut Ui, check: &Value, waiting: bool) {
     let busy = waiting || app.busy("network");
     let ready = check["status"] == "completed";
     let stale = app.network.stale;
+    let no_samples = check["direct"].is_null() && check["proxy"].is_null();
+    let idle = check["status"] == "idle" && no_samples;
     let title = |ui: &mut Ui| {
         ui.horizontal_wrapped(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(16., 16.), Sense::hover());
@@ -419,15 +421,22 @@ fn overview(app: &mut Studio, ui: &mut Ui, check: &Value, waiting: bool) {
         } else {
             String::new()
         };
-        hint(ui, &format!("{}{date}", short(target, 48)));
+        let note = if idle && !busy {
+            " · 尚未诊断"
+        } else {
+            ""
+        };
+        hint(ui, &format!("{}{date}{note}", short(target, 48)));
     };
     let mut buttons = |ui: &mut Ui| {
         ui.horizontal_wrapped(|ui|{
-            ui.add_enabled_ui(!busy&&ready&&!app.network.stale&&!s(check,"report").is_empty(),|ui|{
-                if button(ui,"复制脱敏报告").clicked(){copy_report(app,ui,check);}
-            });
+            if ready && !s(check,"report").is_empty() {
+                ui.add_enabled_ui(!busy&&!app.network.stale,|ui|{
+                    if button(ui,"复制脱敏报告").clicked(){copy_report(app,ui,check);}
+                });
+            }
             ui.add_enabled_ui(!busy,|ui|{
-                if button(ui,"一键诊断").clicked(){
+                if soft_action(ui,"一键诊断").clicked(){
                     app.confirm("检测当前服务的网络路径？","仅访问当前服务首页和 /v1/models，对照直连路径与已有代理。不会携带模型密钥、提交推理或修改系统网络。启用预选后还会比较官方域名的入口。",
                         RECHECK,"POST",CHECK,json!({}),"网络诊断已完成。",&["network",STATUS]);
                 }
@@ -436,12 +445,13 @@ fn overview(app: &mut Studio, ui: &mut Ui, check: &Value, waiting: bool) {
     };
     if ui.available_width() >= 585. {
         ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(
-                vec2((ui.available_width() - 258.).max(230.), 42.),
-                Layout::top_down(Align::Min),
-                title,
-            );
-            buttons(ui);
+            let reserved = if ready { 234. } else { 118. };
+            let left = (ui.available_width() - reserved).max(230.);
+            ui.allocate_ui_with_layout(vec2(left, 42.), Layout::top_down(Align::Min), |ui| {
+                ui.set_min_width(left);
+                title(ui);
+            });
+            right(ui, buttons);
         });
     } else {
         title(ui);
@@ -459,6 +469,10 @@ fn overview(app: &mut Studio, ui: &mut Ui, check: &Value, waiting: bool) {
         if !app.busy("network") {
             empty(ui, "未取得线路状态", "请重新读取本地结果。");
         }
+        return;
+    }
+    // 未执行检测不等于两次失败，无实测值时不绘制六个空读数。
+    if no_samples {
         return;
     }
     ui.add_space(6.);
@@ -510,7 +524,7 @@ fn outcome(ui: &mut Ui, title: &str, item: &Value) {
         ("可达", p.good)
     };
     Frame::new()
-        .fill(p.soft)
+        .fill(p.faint)
         .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
@@ -527,7 +541,11 @@ fn outcome(ui: &mut Ui, title: &str, item: &Value) {
             hint(
                 ui,
                 if description.is_empty() {
-                    "等待检测结果"
+                    if item.is_null() {
+                        "暂无路径数据"
+                    } else {
+                        "未提供路径说明"
+                    }
                 } else {
                     description
                 },
@@ -704,34 +722,29 @@ fn dns_card(app: &mut Studio, ui: &mut Ui, check: &Value, waiting: bool) {
     let p = palette(ui);
     let routing = &check["routing"];
     let cfg = &routing["config"];
-    ui.horizontal_wrapped(|ui| {
-        let color = match s(dns, "kind") {
-            "public" => p.good,
-            "virtual" | "mixed" | "nonpublic" | "no-record" => p.warn,
-            "timeout" | "failed" => p.bad,
-            _ => p.muted,
-        };
-        ui.label(RichText::new("DNS").strong().color(color));
-        hint(
-            ui,
-            if dns.is_null() {
-                "待检查"
-            } else {
-                s(dns, "detail")
-            },
-        );
-        if dns["durationMs"].is_number() {
-            hint(
-                ui,
-                &format!(
-                    "IPv4 {} / IPv6 {} · {}",
-                    display(&dns["ipv4"]),
-                    display(&dns["ipv6"]),
-                    ms(&dns["durationMs"])
-                ),
-            );
-        }
-    });
+    if !dns.is_null() {
+        ui.horizontal_wrapped(|ui| {
+            let color = match s(dns, "kind") {
+                "public" => p.good,
+                "virtual" | "mixed" | "nonpublic" | "no-record" => p.warn,
+                "timeout" | "failed" => p.bad,
+                _ => p.muted,
+            };
+            ui.label(RichText::new("DNS").strong().color(color));
+            hint(ui, s(dns, "detail"));
+            if dns["durationMs"].is_number() {
+                hint(
+                    ui,
+                    &format!(
+                        "IPv4 {} / IPv6 {} · {}",
+                        display(&dns["ipv4"]),
+                        display(&dns["ipv6"]),
+                        ms(&dns["durationMs"])
+                    ),
+                );
+            }
+        });
+    }
     if dns["tunnelHint"] == true {
         hint(ui, "发现隧道网卡迹象，无法据此确定实际路径。");
     }
