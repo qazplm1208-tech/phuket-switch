@@ -124,6 +124,7 @@ fn client_cards(
 ) {
     let p = palette(ui);
     let width = ui.available_width();
+    let material = glass::skin(ui.ctx());
     let cols = if width < 415. {
         1
     } else if width < 640. {
@@ -194,14 +195,16 @@ fn client_cards(
                 } else {
                     p.border
                 };
-                painter.rect_filled(
+                if material.is_none() {
+                    painter.rect_filled(
                     rect.translate(vec2(0., if selected { 2. } else { 1. })),
                     9.,
                     Color32::from_black_alpha(if selected { 11 } else { 6 }),
-                );
+                    );
+                }
                 painter.rect(
                     rect,
-                    9.,
+                    material.map_or(9., |s| s.radius()),
                     p.panel,
                     Stroke::new(if selected { 1.6_f32 } else { 1. }, line),
                     egui::StrokeKind::Inside,
@@ -220,15 +223,20 @@ fn client_cards(
                     "deepseek-harness" => Icon::Nodes,
                     _ => Icon::Boxes,
                 };
-                draw_icon(ui, left + vec2(22., 23.), 17., icon, p.secondary());
+                let icon_at = left + vec2(if material.is_some() { 25. } else { 22. }, 23.);
+                let indent = if material.is_some() { 43. } else { 38. };
+                if material.is_some() {
+                    painter.circle_filled(icon_at, 11.5, p.soft);
+                }
+                draw_icon(ui, icon_at, 17., icon, if material.is_some() { p.accent } else { p.secondary() });
                 let label = compact_label(
                     ui,
                     app_name(client),
-                    size.x - if selected { 88. } else { 65. },
+                    size.x - indent - if selected { 50. } else { 27. },
                     heading(13.2),
                     p.text,
                 );
-                painter.galley(left + vec2(38., 23. - label.size().y * 0.5), label, p.text);
+                painter.galley(left + vec2(indent, 23. - label.size().y * 0.5), label, p.text);
                 painter.circle_filled(rect.right_top() + vec2(-17., 23.), 3., color);
                 let label = compact_label(
                     ui,
@@ -250,8 +258,8 @@ fn client_cards(
                 );
                 painter.rect(
                     chip,
-                    4.,
-                    p.bg,
+                    material.map_or(4., |s| s.radius().min(10.)),
+                    if material.is_some() { p.soft } else { p.bg },
                     Stroke::new(1_f32, p.border),
                     egui::StrokeKind::Inside,
                 );
@@ -267,12 +275,13 @@ fn client_cards(
                     Rect::from_min_size(left + vec2(14., 64.), vec2(code.size().x + 12., 20.));
                 painter.rect(
                     rect,
-                    4.,
-                    p.faint,
-                    Stroke::new(1_f32, p.border),
+                    material.map_or(4., |s| s.radius().min(10.)),
+                    if material.is_some() { Color32::TRANSPARENT } else { p.faint },
+                    if material.is_some() { Stroke::NONE } else { Stroke::new(1_f32, p.border) },
                     egui::StrokeKind::Inside,
                 );
-                painter.galley(rect.center() - code.size() * 0.5, code, p.secondary());
+                let code_at = rect.center() - code.size() * 0.5;
+                painter.galley(if material.is_some() { code_at - vec2(6., 0.) } else { code_at }, code, p.secondary());
             }
         });
     }
@@ -300,13 +309,17 @@ fn summary(
     let model = model_for(active, current, official);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 69.), Sense::hover());
     let painter = ui.painter();
-    painter.rect(
-        rect,
-        9.,
-        p.faint,
-        Stroke::new(1_f32, p.border),
-        egui::StrokeKind::Inside,
-    );
+    if let Some(skin) = glass::skin(ui.ctx()) {
+        glass::plate(ui, rect, skin.radius());
+    } else {
+        painter.rect(
+            rect,
+            9.,
+            p.faint,
+            Stroke::new(1_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
+    }
     let base = rect.left_top();
     let available = rect.width() - if codex { 155. } else { 0. };
     let title = format!("{} · 当前供应商", app_name(&app.client));

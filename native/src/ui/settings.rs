@@ -65,6 +65,12 @@ fn preferences(app: &mut Studio, ui: &mut Ui) {
     card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("外观").font(heading(13.)));
+            if button(ui, "外观与壁纸")
+                .on_hover_text("经典 / 磨砂玻璃 · 调整颜色与壁纸（Ctrl / ⌘ + ,）")
+                .clicked()
+            {
+                app.appearance.open();
+            }
             right(ui, |ui| {
                 Frame::new()
                     .fill(p.faint)

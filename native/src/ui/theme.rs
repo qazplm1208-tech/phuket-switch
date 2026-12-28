@@ -57,7 +57,7 @@ pub(super) fn colors(dark: bool) -> Palette {
 }
 impl Palette {
     pub(super) fn contrast(self) -> Color32 {
-        if self.primary.r() < 100 {
+        if self.primary.intensity() < 0.52 {
             Color32::WHITE
         } else {
             rgb(0x09090b)
@@ -77,7 +77,10 @@ impl Palette {
     }
 }
 pub(super) fn palette(ui: &Ui) -> Palette {
-    colors(ui.visuals().dark_mode)
+    colors_for(ui.ctx(), ui.visuals().dark_mode)
+}
+pub(super) fn colors_for(ctx: &egui::Context, dark: bool) -> Palette {
+    glass::skin(ctx).map_or_else(|| colors(dark), |s| s.palette)
 }
 pub(super) fn set_style(ctx: &egui::Context, dark: bool) {
     ctx.set_theme(if dark {
@@ -85,7 +88,8 @@ pub(super) fn set_style(ctx: &egui::Context, dark: bool) {
     } else {
         egui::Theme::Light
     });
-    let p = colors(dark);
+    let material = glass::skin(ctx);
+    let p = colors_for(ctx, dark);
     let mut v = if dark {
         egui::Visuals::dark()
     } else {
@@ -103,7 +107,7 @@ pub(super) fn set_style(ctx: &egui::Context, dark: bool) {
     v.selection.bg_fill = p.strong_border();
     v.selection.stroke = Stroke::new(1.5_f32, p.text);
     v.hyperlink_color = p.accent;
-    v.window_corner_radius = CornerRadius::same(14);
+    v.window_corner_radius = CornerRadius::same(material.map_or(14, |s| s.radius().round() as u8));
     v.menu_corner_radius = CornerRadius::same(10);
     v.window_stroke = Stroke::new(1_f32, p.border);
     v.widgets.noninteractive.weak_bg_fill = p.panel;
@@ -128,7 +132,7 @@ pub(super) fn set_style(ctx: &egui::Context, dark: bool) {
         &mut v.widgets.hovered,
         &mut v.widgets.open,
     ] {
-        w.corner_radius = CornerRadius::same(7);
+        w.corner_radius = CornerRadius::same(material.map_or(7, |s| s.radius().min(12.) as u8));
         w.expansion = 0.;
     }
     ctx.set_visuals(v);
@@ -341,6 +345,7 @@ pub(super) fn right<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
 }
 fn btn(ui: &mut Ui, label: String, kind: u8) -> Response {
     let p = palette(ui);
+    let radius = glass::skin(ui.ctx()).map_or(7., |s| s.radius().min(15.));
     let (fg, bg, stroke) = match kind {
         1 => (p.contrast(), p.primary, p.primary),
         2 => (p.bad, p.panel, p.strong_border()),
@@ -351,22 +356,22 @@ fn btn(ui: &mut Ui, label: String, kind: u8) -> Response {
         .add(
             Button::new(text)
                 .min_size(vec2(0., 32.))
-                .corner_radius(7.)
+                .corner_radius(radius)
                 .fill(bg)
                 .stroke(Stroke::new(1_f32, stroke)),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if r.hovered() {
+    if r.hovered() || r.has_focus() {
         ui.painter().rect_stroke(
             r.rect,
-            7.,
+            radius,
             Stroke::new(1.3_f32, if kind == 2 { p.bad } else { p.accent }),
             egui::StrokeKind::Inside,
         );
     }
     if r.is_pointer_button_down_on() {
         ui.painter()
-            .rect_filled(r.rect, 7., Color32::from_black_alpha(18));
+            .rect_filled(r.rect, radius, Color32::from_black_alpha(18));
     }
     r
 }
@@ -380,10 +385,12 @@ pub(super) fn danger(ui: &mut Ui, label: impl Into<String>) -> Response {
     btn(ui, label.into(), 2)
 }
 pub(super) fn tabs(ui: &mut Ui, chosen: &mut usize, names: &[&str]) -> bool {
+    let surface = glass::skin(ui.ctx());
     let p = palette(ui);
     let previous = *chosen;
     let start = ui.cursor().left();
     let end = ui.max_rect().right();
+    let base = surface.map(|_| ui.painter().add(egui::Shape::Noop));
     let width = ui.available_width();
     let tight = names.len() >= 7 && width < 770.;
     let (size, pad) = if tight { (12., 8.) } else { (12.8, 12.) };
@@ -399,12 +406,20 @@ pub(super) fn tabs(ui: &mut Ui, chosen: &mut usize, names: &[&str]) -> bool {
             let title = ui.painter().layout_no_wrap(
                 (*name).to_string(),
                 font,
-                if on { p.text } else { p.muted },
+                if on && surface.is_some() { p.accent } else if on { p.text } else { p.muted },
             );
             let (rect, r) =
                 ui.allocate_exact_size(vec2(title.size().x + 2. * pad, 38.), Sense::click());
             let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
-            if (r.hovered() || r.has_focus()) && !on {
+            if let Some(s) = surface {
+                let radius = s.radius().min(15.);
+                if on || r.hovered() || r.has_focus() {
+                    ui.painter().rect_filled(rect.shrink(2.), radius, if on { p.soft } else { p.faint });
+                }
+                if r.has_focus() {
+                    ui.painter().rect_stroke(rect.shrink(1.), radius, Stroke::new(1.2_f32, p.accent), egui::StrokeKind::Inside);
+                }
+            } else if (r.hovered() || r.has_focus()) && !on {
                 ui.painter().rect_filled(rect.shrink(2.), 6., p.faint);
             }
             ui.painter().galley(
@@ -412,7 +427,7 @@ pub(super) fn tabs(ui: &mut Ui, chosen: &mut usize, names: &[&str]) -> bool {
                 title,
                 p.text,
             );
-            if on {
+            if on && surface.is_none() {
                 ui.painter().hline(
                     rect.x_range(),
                     rect.bottom() - 1.,
@@ -424,11 +439,15 @@ pub(super) fn tabs(ui: &mut Ui, chosen: &mut usize, names: &[&str]) -> bool {
             }
         }
     });
-    ui.painter().hline(
-        start..=end,
-        row.response.rect.bottom() + 0.5,
-        Stroke::new(1_f32, p.border),
-    );
+    if let Some(idx) = base && let Some(skin) = surface {
+        ui.painter().set(idx, skin.plate(row.response.rect, skin.radius()));
+    } else {
+        ui.painter().hline(
+            start..=end,
+            row.response.rect.bottom() + 0.5,
+            Stroke::new(1_f32, p.border),
+        );
+    }
     ui.add_space(13.);
     previous != *chosen
 }
@@ -655,7 +674,10 @@ pub(super) fn icon_button(ui: &mut Ui, icon: Icon, title: &str) -> Response {
     let resp = resp
         .on_hover_text(title)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if resp.hovered() {
+    if matches!(icon, Icon::Refresh | Icon::Eye | Icon::EyeOff) && let Some(skin) = glass::skin(ui.ctx()) {
+        glass::plate(ui, r.shrink(1.), skin.radius().min(15.));
+    }
+    if resp.hovered() || resp.has_focus() {
         ui.painter().rect_filled(r, 7., p.faint);
     }
     draw_icon(

@@ -109,7 +109,7 @@ const SHORTCUTS: &[(&str, &str, Destination)] = &[
     ),
     ("Skills", "技能 插件", Destination::extension(2)),
     ("CC-Switch 导入", "ccs 迁移", Destination::extension(6)),
-    ("偏好设置", "外观 主题", Destination::tab(Page::Settings, 0)),
+    ("偏好设置", "外观 主题 玻璃 壁纸", Destination::tab(Page::Settings, 0)),
     (
         "版本与更新",
         "关于 升级 更新",
@@ -129,7 +129,16 @@ fn nav(ui: &mut Ui, icon: Icon, text: &str, selected: bool, detail: &str) -> boo
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 35.), Sense::click());
     let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
     let painter = ui.painter();
-    if selected {
+    let material = glass::skin(ui.ctx());
+    if let Some(skin) = material {
+        let radius = skin.radius().min(16.);
+        if selected || r.hovered() || r.has_focus() {
+            painter.rect_filled(rect, radius, if selected { p.soft } else { p.border });
+        }
+        if r.has_focus() {
+            painter.rect_stroke(rect, radius, Stroke::new(1.4_f32, p.accent), egui::StrokeKind::Inside);
+        }
+    } else if selected {
         painter.rect_filled(
             rect.translate(vec2(0., 1.)),
             6.,
@@ -145,7 +154,9 @@ fn nav(ui: &mut Ui, icon: Icon, text: &str, selected: bool, detail: &str) -> boo
     } else if r.hovered() || r.has_focus() {
         painter.rect_filled(rect, 6., p.border);
     }
-    let c = if selected || r.hovered() {
+    let c = if selected && material.is_some() {
+        p.accent
+    } else if selected || r.hovered() {
         p.text
     } else {
         p.secondary()
@@ -238,7 +249,12 @@ fn pill(
             15. + after.size().x
         };
     let (rect, r) = ui.allocate_exact_size(vec2(width, 28.), Sense::click());
-    painter.rect(
+    if let Some(skin) = glass::skin(ui.ctx()) {
+        if r.hovered() || r.has_focus() {
+            painter.rect_stroke(rect, skin.radius().min(14.), Stroke::new(1_f32, p.accent), egui::StrokeKind::Inside);
+        }
+    } else {
+        painter.rect(
         rect,
         14.,
         p.panel,
@@ -252,6 +268,7 @@ fn pill(
         ),
         egui::StrokeKind::Inside,
     );
+    }
     let left = rect.left_center();
     if let Some(icon) = icon {
         draw_icon(ui, left + vec2(17., 0.), 14., icon, muted)
@@ -313,6 +330,7 @@ fn window_controls(ui: &mut Ui) {
         return;
     }
     let p = palette(ui);
+    let floating = glass::skin(ui.ctx()).is_some();
     let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.x = 0.;
@@ -325,8 +343,8 @@ fn window_controls(ui: &mut Ui) {
             let painter = ui.painter();
             if r.hovered() {
                 painter.rect_filled(
-                    rect,
-                    0.,
+                    if floating { rect.shrink2(vec2(3., 9.)) } else { rect },
+                    if floating { 11. } else { 0. },
                     if idx == 0 {
                         Color32::from_rgb(213, 22, 43)
                     } else {
@@ -366,7 +384,7 @@ fn window_controls(ui: &mut Ui) {
                             Vec2::splat(if maximized { 8. } else { 9. }),
                         ),
                         1.,
-                        if r.hovered() { p.border } else { p.bg },
+                        if floating && !maximized { Color32::TRANSPARENT } else if r.hovered() { p.border } else { p.bg },
                         ink,
                         egui::StrokeKind::Middle,
                     );
@@ -385,8 +403,9 @@ fn window_controls(ui: &mut Ui) {
             }
         }
         let x = ui.cursor().right();
+        let separator = if floating { ui.max_rect().shrink2(vec2(0., 15.)) } else { ui.max_rect() };
         ui.painter()
-            .vline(x, ui.max_rect().y_range(), Stroke::new(1_f32, p.border));
+            .vline(x, separator.y_range(), Stroke::new(1_f32, p.border));
     });
 }
 // 无边框窗口交还系统处理尺寸拖动，使用系统原生吸附、跨屏和最大化行为。
@@ -432,7 +451,8 @@ pub(super) fn resize_border(ctx: &egui::Context) {
 
 impl Studio {
     pub(super) fn sidebar(&mut self, ctx: &egui::Context) {
-        let p = colors(self.dark);
+        let p = colors_for(ctx, self.dark);
+        let material = glass::skin(ctx);
         let width = if ctx.content_rect().width() >= 1040. {
             204.
         } else {
@@ -442,18 +462,23 @@ impl Studio {
             .resizable(false)
             .exact_width(width)
             .show_separator_line(false)
-            .frame(Frame::new().fill(p.rail).inner_margin(Margin {
+            .frame(Frame::new().fill(if material.is_some() { Color32::TRANSPARENT } else { p.rail }).inner_margin(Margin {
                 left: 12,
                 right: 11,
                 top: 0,
                 bottom: 0,
             }))
             .show(ctx, |ui| {
-                ui.painter().vline(
+                if let Some(skin) = material {
+                    let rail = ui.max_rect().expand2(vec2(5., -7.));
+                    glass::plate(ui, rail, skin.radius() * 1.2);
+                } else {
+                    ui.painter().vline(
                     ui.max_rect().right() + 10.5,
                     ui.max_rect().y_range(),
                     Stroke::new(1_f32, p.border),
-                );
+                    );
+                }
                 ui.spacing_mut().item_spacing.y = 3.;
                 if cfg!(target_os = "macos") {
                     ui.add_space(21.);
@@ -579,11 +604,12 @@ impl Studio {
             });
     }
     pub(super) fn header(&mut self, ctx: &egui::Context) {
-        let p = colors(self.dark);
+        let p = colors_for(ctx, self.dark);
+        let material = glass::skin(ctx);
         egui::TopBottomPanel::top("全局")
             .exact_height(48.)
             .show_separator_line(false)
-            .frame(Frame::new().fill(p.bg).inner_margin(Margin {
+            .frame(Frame::new().fill(if material.is_some() { Color32::TRANSPARENT } else { p.bg }).inner_margin(Margin {
                 left: 20,
                 right: if CUSTOM_FRAME { 3 } else { 12 },
                 top: 0,
@@ -598,12 +624,18 @@ impl Studio {
                     - if compact { 101. } else { 154. };
                 let tight = room < 445.;
                 let tiny = room < 308.;
-                ui.painter().hline(
+                if let Some(skin) = material {
+                    let w = if CUSTOM_FRAME { 108. } else { 0. } + if compact { 90. } else { 143. };
+                    glass::plate(ui, Rect::from_min_max(rect.right_top() + vec2(-w, 6.), rect.right_bottom() - vec2(2., 6.)), skin.radius());
+                } else {
+                    ui.painter().hline(
                     (rect.left() - 20.)..=(rect.right() + 12.),
                     rect.bottom() - 0.5,
                     Stroke::new(1_f32, p.border),
-                );
+                    );
+                }
                 ui.horizontal_centered(|ui| {
+                    let status_plate = material.map(|_| ui.painter().add(egui::Shape::Noop));
                     if tight {
                         ui.spacing_mut().item_spacing.x = 4.;
                     }
@@ -738,15 +770,21 @@ impl Studio {
                         self.go_tab(Page::Groups, 2)
                     }
                     let start = ui.cursor().left();
+                    if let Some(idx) = status_plate && let Some(skin) = material {
+                        let panel = Rect::from_min_max(rect.left_top() + vec2(-3., 6.), pos2(start - 4., rect.bottom() - 6.));
+                        ui.painter().set(idx, skin.plate(panel, skin.radius()));
+                    }
                     right(ui, |ui| {
                         window_controls(ui);
-                        if icon_button(
+                        let mode = icon_button(
                             ui,
                             if self.dark { Icon::Sun } else { Icon::Moon },
-                            "切换深浅主题",
-                        )
-                        .clicked()
-                        {
+                            "切换深浅主题 · 右键打开外观与壁纸",
+                        );
+                        if mode.secondary_clicked() {
+                            self.appearance.open();
+                        }
+                        if mode.clicked() {
                             let theme = if self.dark { "light" } else { "dark" };
                             self.apply_theme(theme);
                             if !self.launch.demo {
@@ -764,6 +802,11 @@ impl Studio {
                             vec2(if compact { 32. } else { 85. }, 28.),
                             Sense::click(),
                         );
+                        if material.is_some() {
+                            if b.hovered() || b.has_focus() {
+                                ui.painter().rect_filled(r, 10., p.soft);
+                            }
+                        } else {
                         ui.painter().rect(
                             r,
                             6.,
@@ -778,6 +821,7 @@ impl Studio {
                             ),
                             egui::StrokeKind::Inside,
                         );
+                        }
                         draw_icon(
                             ui,
                             r.left_center() + vec2(16., 0.),
@@ -790,6 +834,7 @@ impl Studio {
                                 r.right_center() - vec2(33., 0.),
                                 vec2(47., 18.),
                             );
+                            if material.is_none() {
                             ui.painter().rect(
                                 key,
                                 3.,
@@ -797,6 +842,7 @@ impl Studio {
                                 Stroke::new(1_f32, p.border),
                                 egui::StrokeKind::Inside,
                             );
+                            }
                             ui.painter().text(
                                 key.center(),
                                 Align2::CENTER_CENTER,
@@ -828,9 +874,10 @@ impl Studio {
             });
     }
     pub(super) fn content(&mut self, ctx: &egui::Context) {
-        let p = colors(self.dark);
+        let p = colors_for(ctx, self.dark);
+        let material = glass::skin(ctx);
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(p.bg))
+            .frame(Frame::new().fill(if material.is_some() { Color32::TRANSPARENT } else { p.bg }))
             .show(ctx, |ui| {
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -856,6 +903,9 @@ impl Studio {
                                     Sense::hover(),
                                 );
                                 let mark = Rect::from_min_size(rect.min, Vec2::splat(42.));
+                                if let Some(skin) = material {
+                                    ui.painter().rect_filled(mark, skin.radius().min(18.), p.soft);
+                                } else {
                                 ui.painter().rect_filled(
                                     mark.translate(vec2(0., 1.)),
                                     9.,
@@ -868,7 +918,8 @@ impl Studio {
                                     Stroke::new(1_f32, p.strong_border()),
                                     egui::StrokeKind::Inside,
                                 );
-                                draw_icon(ui, mark.center(), 22., icon, p.text);
+                                }
+                                draw_icon(ui, mark.center(), 22., icon, if material.is_some() { p.accent } else { p.text });
                                 ui.painter().text(
                                     mark.left_top() + vec2(54., 6.),
                                     Align2::LEFT_CENTER,
@@ -907,7 +958,7 @@ impl Studio {
         }
     }
     pub(super) fn overlay(&mut self, ctx: &egui::Context) {
-        let p = colors(self.dark);
+        let p = colors_for(ctx, self.dark);
         if let Some(mut search) = self.search.take() {
             let mut keep = true;
             let modal = egui::Modal::new(Id::new("快速切换")).show(ctx, |ui| {
@@ -1110,7 +1161,7 @@ impl Studio {
         }
     }
     fn tutorial_window(&mut self, ctx: &egui::Context) {
-        let p = colors(self.dark);
+        let p = colors_for(ctx, self.dark);
         let steps = [
             (
                 "添加第一条线路",

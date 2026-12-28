@@ -3,6 +3,7 @@ use super::*;
 use eframe::App;
 use egui::{Event, Key, Modifiers, PointerButton};
 
+mod appearance;
 mod thread_focus;
 mod thread_status;
 

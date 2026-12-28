@@ -1,4 +1,6 @@
 //! 原生界面。视图只持有可展示结果，不在绘制回调里做网络或磁盘 I/O。
+mod glass;
+mod glass_store;
 mod instance;
 mod providers;
 mod proxy;
@@ -161,6 +163,7 @@ struct Confirm {
     query: Query,
 }
 struct Studio {
+    appearance: glass::Appearance,
     core: Core,
     launch: Launch,
     cache: HashMap<String, Cache>,
@@ -255,6 +258,7 @@ impl Studio {
         };
         let wake = instance::listen(&ctx, window, &core.data, core.shutdown.clone());
         let mut result = Self {
+            appearance: glass::Appearance::new(&ctx, &core.data, launch.demo && launch.capture.is_some()),
             wake,
             core,
             launch,
@@ -324,6 +328,9 @@ impl Studio {
         }
         if result.page == Page::Settings && !page_arg.contains(':') {
             result.tab = 1;
+        }
+        if result.launch.isolated && slug == "appearance" {
+            result.appearance.open();
         }
         if result.page == Page::Settings && result.tab >= 3 {
             result.extensions.tab = (result.tab - 3).min(6);
@@ -982,11 +989,19 @@ impl eframe::App for Studio {
         {
             self.apply_theme("system");
         }
+        self.appearance.poll(ctx);
         if !self.tutorial
             && self.modal.is_none()
             && !self.exit_confirm
             && !self.feedback_box.visible
+            && !self.appearance.is_open()
         {
+            if self.search.is_none()
+                && ctx.memory(|m| m.top_modal_layer().is_none())
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma))
+            {
+                self.appearance.open();
+            }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
                 self.search = Some(String::new());
             }
@@ -1074,10 +1089,13 @@ impl eframe::App for Studio {
                 ctx.request_repaint_after(duration.saturating_sub(self.update_tick.elapsed()));
             }
         }
+        self.appearance.begin_frame(ctx, self.dark);
         self.sidebar(ctx);
         self.header(ctx);
         self.content(ctx);
         self.overlay(ctx);
+        self.appearance.editor(ctx);
+        glass::finish_frame(ctx);
         shell::resize_border(ctx);
         if !self.ready && self.frame_count >= 2 && !self.busy("overview") && !self.busy("providers")
         {
@@ -1091,6 +1109,7 @@ impl eframe::App for Studio {
         }
         if let Some(file) = &self.launch.capture {
             if self.ready
+                && self.appearance.ready_to_capture()
                 && self.started.elapsed() > Duration::from_millis(560)
                 && !self.requested_capture
             {

@@ -1,0 +1,197 @@
+//! 在内存窗口里按中文控件名操作，不启动系统选图器，不使用真实账号。
+use super::*;
+use crate::ui::glass_store::{self, GlassPrefs, WallpaperSource};
+
+async fn wait_ready(w: &mut Window) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !w.state.appearance.ready_to_capture() {
+            w.idle();
+            tokio::time::sleep(Duration::from_millis(8)).await;
+        }
+        w.idle();
+    }).await.expect("外观加载未按时结束");
+}
+
+fn check_visible(w: &mut Window, title: &str) {
+    let bounds = label(&w.idle(), title);
+    assert!(Rect::from_min_size(Pos2::ZERO, w.size).contains_rect(bounds), "控件超出窗口：{title}");
+}
+
+// 换行布局的段落包含前面控件的缩进。只点文字网格本身，不能点整个段落的中心。
+fn press_link(w: &mut Window, title: &str) {
+    fn find(shape: &egui::Shape, title: &str) -> Option<Rect> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == title => Some(text.visual_bounding_rect()),
+            egui::Shape::Vec(parts) => parts.iter().find_map(|part| find(part, title)),
+            _ => None,
+        }
+    }
+    let frame = w.idle();
+    let point = frame.shapes.iter().rev().find_map(|item| {
+        find(&item.shape, title).map(|r| r.intersect(item.clip_rect)).filter(Rect::is_positive)
+    }).unwrap_or_else(|| panic!("找不到可点击的链接：{title}")).center();
+    w.click(point.x, point.y);
+}
+
+fn saved(w: &Window) -> GlassPrefs {
+    glass_store::load_prefs(&w.state.core.data).expect("读取隔离外观")
+}
+
+#[tokio::test]
+async fn appearance_preview_cancel_apply_restore_and_keyboard() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    wait_ready(&mut w).await;
+    assert_eq!(saved(&w), GlassPrefs::default());
+    assert!(glass::skin(&w.state.ctx).is_none());
+    w.press_text("扩展与设置");
+    w.press_text("偏好设置");
+    w.press_text("外观与壁纸");
+    w.press_text("磨砂玻璃");
+    wait_ready(&mut w).await;
+    for label in ["透明度", "模糊强度", "玻璃颜色", "强调色", "壁纸亮度", "应用", "取消"] {
+        check_visible(&mut w, label);
+    }
+    assert!(glass::skin(&w.state.ctx).is_some());
+    assert_eq!(saved(&w), GlassPrefs::default());
+    w.press_text("取消");
+    assert!(glass::skin(&w.state.ctx).is_none());
+    w.key(Key::Comma, Modifiers::COMMAND);
+    assert!(w.state.appearance.is_open());
+    w.press_text("磨砂玻璃");
+    w.press_text("云上白龙守望者");
+    wait_ready(&mut w).await;
+    assert_eq!(saved(&w), GlassPrefs::default());
+    w.press_text("应用");
+    wait_ready(&mut w).await;
+    assert!(!w.state.appearance.is_open());
+    let stored = saved(&w);
+    assert!(stored.enabled);
+    assert_eq!(stored.wallpaper, WallpaperSource::Dragon);
+    assert!((stored.opacity - 0.74).abs() < 0.00001);
+    w.key(Key::Comma, Modifiers::COMMAND);
+    w.press_text("无壁纸");
+    w.key(Key::Escape, Modifiers::NONE);
+    assert!(!w.state.appearance.is_open());
+    assert_eq!(saved(&w), stored);
+    w.key(Key::Comma, Modifiers::COMMAND);
+    w.press_text("恢复默认");
+    assert!(glass::skin(&w.state.ctx).is_none());
+    assert_eq!(saved(&w), stored);
+    w.press_text("应用");
+    wait_ready(&mut w).await;
+    assert_eq!(saved(&w), GlassPrefs::default());
+    w.state.core.close().await;
+}
+
+fn geometry(w: &mut Window) -> Vec<(String, Rect)> {
+    let frame = w.idle();
+    let items = ["Providers", "客户端总览", "Claude Code", "Codex", "GPT Native", "Gemini CLI",
+        "Antigravity CLI", "DeepSeek Harness", "Only Astra", "500K", "保存并同步到 Codex"];
+    let mut locations: Vec<_> = items.iter().map(|title| ((*title).to_owned(), label(&frame, title))).collect();
+    locations.extend(texts(&frame).into_iter().filter(|(title, _)| title.contains("跨协议路由") || title.contains("接续 Codex 对话")));
+    assert!(locations.len() >= items.len() + 2);
+    assert_eq!(locations[2].1.center().y, locations[4].1.center().y);
+    assert!(locations[5].1.top() > locations[4].1.bottom());
+    assert!(locations[10].1.bottom() <= w.size.y);
+    locations
+}
+
+#[tokio::test]
+async fn wallpaper_never_changes_grid_buttons_or_origin_at_both_sizes() {
+    let mut w = Window::open();
+    wait_ready(&mut w).await;
+    for dark in [false, true] {
+        w.state.apply_theme(if dark { "dark" } else { "light" });
+        for size in [vec2(920., 620.), vec2(1280., 820.)] {
+            w.size = size;
+            w.state.appearance.open();
+            w.idle();
+            w.press_text("磨砂玻璃");
+            w.press_text("无壁纸");
+            w.press_text("应用");
+            wait_ready(&mut w).await;
+            let no_wallpaper = geometry(&mut w);
+            w.state.appearance.open();
+            w.idle();
+            w.press_text("云上白龙守望者");
+            wait_ready(&mut w).await;
+            w.press_text("应用");
+            wait_ready(&mut w).await;
+            assert_eq!(saved(&w).wallpaper, WallpaperSource::Dragon);
+            assert_eq!(geometry(&mut w), no_wallpaper, "切换壁纸后布局发生变化：{size:?} 深色={dark}");
+        }
+    }
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn preview_saved_custom_without_using_system_picker() {
+    use sha2::{Digest, Sha256};
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    wait_ready(&mut w).await;
+    let data = &w.state.core.data;
+    // 隔离目录的既有副本用应用图标模拟，不接触下载目录或系统文件选择器。
+    let png = include_bytes!("../../../assets/icon.png");
+    let prefs = GlassPrefs {
+        wallpaper: WallpaperSource::Custom,
+        enabled: true,
+        ..Default::default()
+    };
+    let checksum: [u8; 32] = Sha256::digest(png).into();
+    let meta = serde_json::to_vec(&json!({"prefs":prefs,"custom_sha256":checksum})).unwrap();
+    let state = data.join("glass-preview/appearance.v1");
+    let original = [b"PSGLS1\r\n".as_slice(), &(meta.len() as u32).to_le_bytes(), &meta, png].concat();
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    std::fs::write(&state, &original).unwrap();
+    w.state.appearance = glass::Appearance::new(&w.state.ctx, data, false);
+    wait_ready(&mut w).await;
+    assert!(glass::skin(&w.state.ctx).is_some());
+    let custom_layout = geometry(&mut w);
+    w.key(Key::Comma, Modifiers::COMMAND);
+    press_link(&mut w, "移除本机副本");
+    check_visible(&mut w, "撤销移除");
+    w.press_text("取消");
+    assert_eq!(std::fs::read(&state).unwrap(), original);
+    w.key(Key::Comma, Modifiers::COMMAND);
+    w.press_text("无壁纸");
+    w.press_text("应用");
+    wait_ready(&mut w).await;
+    assert_eq!(geometry(&mut w), custom_layout);
+    assert_eq!(saved(&w).wallpaper, WallpaperSource::None);
+    w.key(Key::Comma, Modifiers::COMMAND);
+    press_link(&mut w, "使用已存的本机副本");
+    wait_ready(&mut w).await;
+    press_link(&mut w, "移除本机副本");
+    w.press_text("应用");
+    wait_ready(&mut w).await;
+    assert!(glass_store::load_wallpaper(&w.state.core.data, WallpaperSource::Custom).unwrap().is_none());
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn failed_image_choice_recovers_and_transparency_does_not_change_blur() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    wait_ready(&mut w).await;
+    w.key(Key::Comma, Modifiers::COMMAND);
+    w.press_text("磨砂玻璃");
+    press_link(&mut w, "使用已存的本机副本");
+    wait_ready(&mut w).await;
+    check_visible(&mut w, "还没有可用的本机副本，请从本机选图。");
+    check_visible(&mut w, "取消");
+    w.press_text("无壁纸");
+    let frame = w.idle();
+    let start = label(&frame, "透明度");
+    let end = label(&frame, "26%");
+    w.click(end.left() - 32., start.center().y);
+    w.press_text("应用");
+    wait_ready(&mut w).await;
+    let changed = saved(&w);
+    assert!(changed.opacity < 0.3);
+    assert_eq!(changed.blur, GlassPrefs::default().blur);
+    assert_eq!(changed.brightness, 1.);
+    assert_eq!(changed.tint, GlassPrefs::default().tint);
+    w.state.core.close().await;
+}
