@@ -642,14 +642,23 @@ async fn long_source_names_remain_distinct_after_scrolling_review_and_theme_chan
                     .expect("右侧模型来源尾字不可见");
                 assert!(found.1.right() <= size.x - 10.);
             }
-            // 真实滚轮停止后悬停到完整提示出现。直接在下一帧按下按钮，
-            // 不预先移开指针、不等提示消失，也不补点第二次。
-            let (next, detail) = (0..50)
+            // 滚轮的作用点不是悬停目标。字体和缩放会改变标题与行的距离；
+            // 取滚动后最后一个模型的实际文字位置，避免鼠标停在行间空隙。
+            let last = fields
+                .iter()
+                .find(|(text, rect)| text == "extra-omega" && rect.left() > size.x / 2.)
+                .expect("未找到滚动后的最后一个模型")
+                .1;
+            let next_button = label(&w.idle(), "下一步");
+            assert!(last.bottom() < next_button.top(), "末项应在按钮上方可见");
+            w.run(vec![Event::PointerMoved(last.center())]);
+            // 等到该模型的详情确实显示后立即按下按钮。不移开指针、不关提示、不补点。
+            let (next, detail) = (0..60)
                 .find_map(|_| {
                     let frame = w.run(vec![]);
-                    let (_, tip) = texts(&frame)
-                        .into_iter()
-                        .find(|(t, _)| t.contains("客户端模型 ID："))?;
+                    let (_, tip) = texts(&frame).into_iter().find(|(t, _)| {
+                        t.contains("客户端模型 ID：") && t.contains("extra-omega")
+                    })?;
                     Some((label(&frame, "下一步"), tip))
                 })
                 .expect("长名悬停应能看到完整来源和客户端模型标识");
