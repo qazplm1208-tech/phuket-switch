@@ -106,7 +106,6 @@ pub(super) async fn upgrade(service: &Service, req: Request) -> Result<Response>
         scope: None,
         socket: None,
         history: History::default(),
-        bindings: history::Bindings::default(),
         fallback: HashMap::new(),
         video: None,
     };
@@ -218,7 +217,6 @@ struct Session {
     previous: Option<String>,
     socket: Option<Box<Socket>>,
     history: History,
-    bindings: history::Bindings,
     fallback: HashMap<String, &'static str>,
     video: Option<crate::media::VideoSession>,
 }
@@ -543,7 +541,7 @@ impl Session {
         };
         remove(&mut body, "type");
         let linked = !body["previous_response_id"].is_null();
-        let prior = self.bindings.previous(&mut body);
+        let prior = history::Bindings::previous(&self.core, &mut body).map_err(map)?;
         let prewarm = body["generate"] == false && !body["previous_response_id"].is_string();
         self.bind_affinity(&body, prewarm).map_err(map)?;
         let size = job.size + self.history.expand_warm(&mut body);
@@ -561,7 +559,12 @@ impl Session {
         let mut plan =
             Plan::new(&self.core, cfg, Method::POST, &self.uri, headers, &body).map_err(map)?;
         if linked {
-            history::check_binding(prior.as_ref(), &plan).map_err(map)?;
+            history::check_binding(
+                prior.as_ref(),
+                &plan,
+                body["previous_response_id"].is_null(),
+            )
+            .map_err(map)?;
         }
         if plan.aggregated && self.scope.is_none() {
             self.clear_sticky();
@@ -591,7 +594,7 @@ impl Session {
                 .warm(s(&response, "id"), body, size)
                 .map_err(map)?;
             if let Some(binding) = binding {
-                self.bindings.remember(s(&response, "id"), &binding);
+                binding.remember(&self.core, s(&response, "id"), true);
             }
             let created =
                 json!({"type":"response.created","sequence_number":0,"response":response});
@@ -689,9 +692,16 @@ impl Session {
             let scope = binding
                 .as_ref()
                 .map_or_else(|| routing::scope(p), |b| b.scope.clone());
-            let stale = self
-                .history
-                .stale(id, &scope, self.previous.as_deref(), index > 0)?;
+            // 来自另一传输的已核验续接不应被本 WS 上一轮恰好选中的分组覆盖。
+            let previous = if plan.aggregated {
+                None
+            } else {
+                self.previous.as_deref()
+            };
+            let stale = self.history.stale(id, &scope, previous, index > 0)?;
+            if stale && plan.aggregated {
+                return Err(forward::resend());
+            }
             self.switch_scope(&scope);
             let mut request = if index + 1 == plan.len() {
                 body.take()
@@ -1003,7 +1013,14 @@ impl Session {
                         buffered.push(packet);
                     }
                     for mut packet in buffered.drain(..) {
-                        let payload = packet.bytes()?;
+                        let mut payload = packet.bytes()?;
+                        // 只改下游交付副本。原事件仍供计量、视频回调及历史捕获使用。
+                        if (packet.event["response"]["model"].is_string()
+                            || packet.event["model"].is_string())
+                            && let Some(mut model) = response_model::ModelRewrite::new(plan, false)
+                        {
+                            payload = model.push(payload);
+                        }
                         // 已固定交付字节。统计读完原始事件后，历史可以接收其中的输出而不再克隆。
                         let v = &mut packet.event;
                         trace.observe(v);
@@ -1012,11 +1029,8 @@ impl Session {
                         }
                         capture.observe(v);
                         self.history.remember(s(&v["response"], "id"), Some(&scope));
-                        if let Some(binding) = &binding
-                            && !failed
-                            && end
-                        {
-                            self.bindings.remember(s(&v["response"], "id"), binding);
+                        if let Some(binding) = &binding {
+                            binding.remember(&self.core, s(&v["response"], "id"), packet.synthetic);
                         }
                         self.previous = Some(scope.clone());
                         delivered = true;

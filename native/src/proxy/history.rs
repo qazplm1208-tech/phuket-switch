@@ -1,6 +1,7 @@
 //! WS 只保留最近一轮完整历史；换组时剔除原组的私有标识、推理项和不可移植文件引用。
 use super::forward::resend;
 use super::*;
+use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, io::Write};
 
 const LIMIT: usize = 32 * 1024 * 1024;
@@ -11,6 +12,7 @@ const LIMIT: usize = 32 * 1024 * 1024;
 pub(super) struct Binding {
     pub scope: String,
     model: String,
+    local_only: bool,
 }
 
 impl Binding {
@@ -18,49 +20,105 @@ impl Binding {
         (plan.aggregated && plan.responses() && plan.len() == 1).then(|| Self {
             scope: routing::digest(&(plan.client, profile::scope(plan.provider(0)))),
             model: plan.model.clone(),
+            local_only: false,
         })
+    }
+
+    pub fn remember(&self, core: &Core, id: &str, local_only: bool) {
+        if !id.is_empty() {
+            let key = Sha256::digest(id).into();
+            core.proxy
+                .0
+                .response_bindings
+                .lock()
+                .remember(key, self, local_only);
+        }
     }
 }
 
+type ResponseKey = [u8; 32];
+
 #[derive(Default)]
-pub(super) struct Bindings(VecDeque<(String, Binding)>);
+pub(super) struct Bindings {
+    recent: VecDeque<(ResponseKey, Binding)>,
+    retired: Vec<u64>,
+}
+
+// 旧聚合 ID 被淘汰后，仍不能在退出聚合时当成普通 ID 交给默认线路。
+// 首次淘汰才分配 2 MiB，使用摘要的 8 段作布隆过滤；只能触发拒绝，绝不据此选路。
+const WORDS: usize = 1 << 18;
+fn bits(key: &ResponseKey) -> impl Iterator<Item = (usize, u64)> + '_ {
+    key.as_chunks::<4>().0.iter().map(|part| {
+        let bit = u32::from_le_bytes(*part) as usize;
+        ((bit >> 6) % WORDS, 1u64 << (bit & 63))
+    })
+}
 
 impl Bindings {
-    pub fn remember(&mut self, id: &str, binding: &Binding) {
-        if !routing::valid_id(id, 512) {
-            return;
-        }
-        let key = routing::digest(id);
-        if let Some((_, prior)) = self.0.iter_mut().find(|(k, _)| *k == key) {
+    // HTTP 和所有 WS 共用有界索引。只记响应编号摘要、聚合模型和线路指纹；
+    // 预热内容与可重放历史仍属于原来的 WS，不能通过共享索引取出。
+    fn remember(&mut self, key: ResponseKey, binding: &Binding, local_only: bool) {
+        if let Some((_, prior)) = self.recent.iter_mut().rev().find(|(k, _)| *k == key) {
             // 不同分组返回同一编号时，之后无法证明所属关系，双方都不能续接。
-            if prior.scope != binding.scope || prior.model != binding.model {
+            if prior.scope != binding.scope
+                || prior.model != binding.model
+                || prior.local_only != local_only
+            {
                 prior.scope.clear();
             }
             return;
         }
-        if self.0.len() >= 1024 {
-            self.0.pop_front();
+        if self.recent.len() >= 1024
+            && let Some((old, _)) = self.recent.pop_front()
+        {
+            self.retired.resize(WORDS, 0);
+            for (index, mask) in bits(&old) {
+                self.retired[index] |= mask;
+            }
         }
-        self.0.push_back((key, binding.clone()));
+        self.recent.push_back((
+            key,
+            Binding {
+                local_only,
+                ..binding.clone()
+            },
+        ));
     }
 
-    pub fn previous(&self, body: &mut Value) -> Option<Binding> {
+    pub fn previous(core: &Core, body: &mut Value) -> Result<Option<Binding>> {
         let id = s(body, "previous_response_id");
-        if id.is_empty() || id.len() > 512 {
-            return None;
+        if id.is_empty() {
+            return Ok(None);
         }
-        let key = routing::digest(id);
-        let prior = &self.0.iter().rev().find(|(k, _)| *k == key)?.1;
+        let key = Sha256::digest(id).into();
+        let records = core.proxy.0.response_bindings.lock();
+        if !records.retired.is_empty()
+            && bits(&key).all(|(index, mask)| records.retired[index] & mask != 0)
+        {
+            return Err(resend());
+        }
+        let Some((_, prior)) = records.recent.iter().rev().find(|(k, _)| *k == key) else {
+            return Ok(None);
+        };
+        if prior.scope.is_empty() {
+            return Err(resend());
+        }
         if body.get("model").is_none() {
             body["model"] = json!(prior.model);
         }
-        Some(prior.clone())
+        Ok(Some(prior.clone()))
     }
 }
 
-pub(super) fn check_binding(previous: Option<&Binding>, plan: &routing::Plan) -> Result<()> {
+pub(super) fn check_binding(
+    previous: Option<&Binding>,
+    plan: &routing::Plan,
+    expanded_warm: bool,
+) -> Result<()> {
     let current = Binding::from_plan(plan);
-    if previous.map(|b| &b.scope) != current.as_ref().map(|b| &b.scope) {
+    if previous.map(|b| &b.scope) != current.as_ref().map(|b| &b.scope)
+        || previous.is_some_and(|b| b.local_only && !expanded_warm)
+    {
         return Err(resend());
     }
     Ok(())

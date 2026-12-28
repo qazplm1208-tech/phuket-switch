@@ -4,6 +4,7 @@ mod forward;
 mod history;
 mod metrics;
 mod profile;
+mod response_model;
 mod retry;
 mod routing;
 pub(crate) mod speed;
@@ -85,7 +86,7 @@ struct Inner {
     backup_cooldown: TimedKeys,
     ws_cooldown: TimedKeys,
     cache: cache::Store,
-    http_bindings: Mutex<history::Bindings>,
+    response_bindings: Mutex<history::Bindings>,
     catalogs: crate::aggregation::CatalogCache,
 }
 struct Listener {

@@ -582,6 +582,29 @@ impl Trace {
     pub fn observe(&mut self, v: &Value) {
         self.metrics.observe(v, self.elapsed());
     }
+
+    pub fn bind_delivery(&self, value: &Value) {
+        if let Some(binding) = &self.binding {
+            let response = if value["response"].is_object() {
+                &value["response"]
+            } else {
+                value
+            };
+            binding.remember(&self.core, s(response, "id"), false);
+        }
+    }
+
+    pub fn bind_frames(&self, frames: &[Frame]) {
+        if self.binding.is_some() {
+            for frame in frames {
+                if let Frame::Data(v) | Frame::Large(v) = frame
+                    && v["response"].is_object()
+                {
+                    self.bind_delivery(v);
+                }
+            }
+        }
+    }
     pub fn block(&mut self) {
         self.log["retryBlocked"] = json!(if self.metrics.generation || self.metrics.output {
             "result"
@@ -662,11 +685,6 @@ impl Trace {
         }
         if let Some(t) = &m.tier {
             self.log["actualServiceTier"] = json!(t);
-        }
-        if code < 300
-            && let (Some(id), Some(binding)) = (&m.response_id, &self.binding)
-        {
-            self.core.proxy.0.http_bindings.lock().remember(id, binding);
         }
         self.monitor.finish(&self.core, &mut self.log, m);
         if !self.enabled {

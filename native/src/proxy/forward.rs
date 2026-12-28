@@ -1,5 +1,6 @@
 //! HTTP 的普通成功路径逐块传递 Bytes，由下游背压驱动读取；仅协议转换或工具回调需要解包。
 use super::metrics::{Frame, JsonProbe, Sse, Trace};
+use super::response_model::ModelRewrite;
 use super::routing::{Attempt, Plan};
 use super::transport::{Deadline, MAX_DIAGNOSTIC, Open, Post, Wire};
 use super::*;
@@ -94,12 +95,10 @@ pub(super) async fn http(service: &Service, req: Request) -> Result<Response> {
         parse(bytes.clone()).await?
     };
     let linked = !input["previous_response_id"].is_null();
-    let previous = linked
-        .then(|| core.proxy.0.http_bindings.lock().previous(&mut input))
-        .flatten();
+    let previous = history::Bindings::previous(core, &mut input)?;
     let mut plan = Plan::new(core, cfg, parts.method, &parts.uri, parts.headers, &input)?;
     if linked && (previous.is_some() || plan.aggregated) {
-        history::check_binding(previous.as_ref(), &plan)?;
+        history::check_binding(previous.as_ref(), &plan, false)?;
         if !plan.responses() || plan.provider(0)["protocol"] != OPENAI {
             return Err(resend());
         }
@@ -129,16 +128,7 @@ pub(super) async fn http(service: &Service, req: Request) -> Result<Response> {
             Ok(response)
         }
         Ok(Delivery::Stream(wire, direction)) => {
-            let translator = direction.map(|d| Translator::new(d, &plan.model));
-            let check_terminal = plan.responses() && direction.is_none() && !plan.read_only();
-            Ok(pipe(
-                service.stop.clone(),
-                wire,
-                trace,
-                translator,
-                check_terminal,
-                plan.read_only(),
-            ))
+            Ok(pipe(service.stop.clone(), wire, trace, direction, &plan))
         }
     }
 }
@@ -294,7 +284,7 @@ async fn run(
             if wire.ok()
                 && let Some(video) = &mut video
             {
-                match video_response(trace, &mut a, &mut wire, video).await? {
+                match video_response(plan, trace, &mut a, &mut wire, video).await? {
                     Some(result) => return Ok(result),
                     None => {
                         round += 1;
@@ -310,7 +300,9 @@ async fn run(
             {
                 let v = wire.json(16 * 1024 * 1024).await?;
                 trace.observe(&v);
-                return json_response(protocol::response(direction, v, &plan.model)?, wire.headers);
+                let reply = protocol::response(direction, v, &plan.model)?;
+                trace.bind_delivery(&reply);
+                return json_response(reply, wire.headers);
             }
             return Ok(Delivery::Stream(wire, a.direction));
         }
@@ -319,6 +311,7 @@ async fn run(
 }
 
 async fn video_response(
+    plan: &Plan,
     trace: &mut Trace,
     a: &mut Attempt,
     wire: &mut Wire,
@@ -383,6 +376,11 @@ async fn video_response(
         return Ok(None);
     }
     trace.observe(&terminal);
+    trace.bind_delivery(&terminal);
+    let mut raw = Bytes::from(raw);
+    if let Some(mut model) = ModelRewrite::new(plan, wire.sse) {
+        raw = model.push(raw);
+    }
     let headers = std::mem::take(&mut wire.headers);
     Ok(Some(Delivery::Ready(
         response(wire.status, headers, Body::from(raw)),
@@ -396,6 +394,8 @@ struct Pipe {
     trace: Trace,
     decoder: Sse,
     translator: Option<Translator>,
+    model: Option<ModelRewrite>,
+    translated_ids: Option<Sse>,
     check_terminal: bool,
     read_only: bool,
     json: JsonProbe,
@@ -403,6 +403,23 @@ struct Pipe {
     done: bool,
 }
 impl Pipe {
+    fn observe_frames(&mut self, frames: Vec<Frame>, elapsed: u64) {
+        if self.wire.ok() && self.translator.is_none() {
+            self.trace.bind_frames(&frames);
+        }
+        self.trace.metrics.frames(frames, elapsed);
+    }
+    fn bind_translated(&mut self, bytes: &[u8], finish: bool) {
+        if let Some(ids) = &mut self.translated_ids {
+            for part in bytes.chunks(16 * 1024) {
+                self.trace.bind_frames(&ids.push(part));
+            }
+            if finish {
+                self.trace.bind_frames(&ids.finish());
+            }
+        }
+    }
+
     fn observe(&mut self, chunk: &Bytes) {
         let elapsed = self.trace.elapsed();
         self.trace.metrics.first_byte.get_or_insert(elapsed);
@@ -410,7 +427,8 @@ impl Pipe {
         if self.wire.sse {
             // 单个网络块也可能含大量小事件，限制一次暂存的帧数，不改变下游分块。
             for piece in chunk.chunks(16 * 1024) {
-                self.trace.metrics.frames(self.decoder.push(piece), elapsed);
+                let frames = self.decoder.push(piece);
+                self.observe_frames(frames, elapsed);
             }
         } else {
             self.json.push(chunk);
@@ -421,13 +439,16 @@ impl Pipe {
         let mut last = None;
         if self.wire.sse {
             let elapsed = self.trace.elapsed();
-            self.trace.metrics.frames(self.decoder.finish(), elapsed);
+            let frames = self.decoder.finish();
+            self.observe_frames(frames, elapsed);
             if let Some(t) = &mut self.translator {
                 let bytes = t.finish()?;
+                let failed = t.is_failed();
+                self.bind_translated(&bytes, true);
                 if !bytes.is_empty() {
                     last = Some(Bytes::from(bytes));
                 }
-                if t.is_failed() && self.trace.metrics.failed.is_none() {
+                if failed && self.trace.metrics.failed.is_none() {
                     self.trace.truncated();
                     return Ok(last);
                 }
@@ -456,6 +477,9 @@ impl Pipe {
                     if snapshot {
                         self.trace.metrics.note_snapshot(&v);
                     }
+                    if self.wire.ok() {
+                        self.trace.bind_delivery(&v);
+                    }
                     self.trace.observe(&v);
                 }
                 _ if self.check_terminal
@@ -482,7 +506,11 @@ impl Pipe {
             };
             self.observe(&chunk);
             let bytes = if let Some(t) = &mut self.translator {
-                Bytes::from(t.push(&chunk)?)
+                let data = t.push(&chunk)?;
+                self.bind_translated(&data, false);
+                Bytes::from(data)
+            } else if let Some(model) = &mut self.model {
+                model.push(chunk)
             } else {
                 chunk
             };
@@ -513,23 +541,32 @@ fn pipe(
     stop: CancellationToken,
     mut wire: Box<Wire>,
     mut trace: Trace,
-    translator: Option<Translator>,
-    check_terminal: bool,
-    read_only: bool,
+    direction: Option<Direction>,
+    plan: &Plan,
 ) -> Response {
     if wire.sse {
         trace.log["streaming"] = json!(true);
     }
     let status = wire.status;
     let headers = std::mem::take(&mut wire.headers);
+    let model = if wire.ok() {
+        ModelRewrite::new(plan, wire.sse)
+    } else {
+        None
+    };
+    // 跨协议时转换器会生成客户端看到的新编号，不能用原 Messages 编号登记续接。
+    let translated_ids = (plan.aggregated && plan.responses() && direction.is_some())
+        .then(|| Sse::new(MAX_DIAGNOSTIC));
     let state = Pipe {
         stop,
         wire,
         trace,
         decoder: Sse::new(MAX_DIAGNOSTIC),
-        translator,
-        check_terminal,
-        read_only,
+        model,
+        translated_ids,
+        translator: direction.map(|d| Translator::new(d, &plan.model)),
+        check_terminal: plan.responses() && direction.is_none() && !plan.read_only(),
+        read_only: plan.read_only(),
         json: JsonProbe::new(MAX_DIAGNOSTIC),
         size: 0,
         done: false,
