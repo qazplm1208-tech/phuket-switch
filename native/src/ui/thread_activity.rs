@@ -234,7 +234,8 @@ pub(super) fn begin(app: &mut Studio, job: &Query) -> bool {
     } else if app.thread_activity.scope.is_some()
         && job.method != "GET"
         && (job.path == "/api/fast-mode" && job.params["applyToCodex"] == true
-            || job.path == "/api/proxy/takeover" && job.params["appType"] == "codex"
+            || matches!(job.path.as_str(), "/api/proxy/takeover" | connection::PATH)
+                && job.params["appType"] == "codex"
             || job.path.ends_with("/restore")
             || job.path.ends_with("/activate"))
     {

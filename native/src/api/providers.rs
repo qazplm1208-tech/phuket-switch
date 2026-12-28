@@ -1,6 +1,6 @@
 //! 本地供应商、专属通道和速度偏好。配置切换串行，模型探活和远端请求不占用数据库锁。
 use super::*;
-use crate::{canonical, db::provider_view, protocol_for};
+use crate::{aggregation::is_alias, canonical, db::provider_view, protocol_for};
 use url::Url;
 
 fn check_app(app: &str) -> Result<&str> {
@@ -45,6 +45,8 @@ fn validate_map(map: &Value, claude: bool) -> Result<()> {
     if map.iter().any(|(k, v)| {
         k.is_empty()
             || k.len() > 256
+            || is_alias(k)
+            || v.as_str().is_some_and(is_alias)
             || k.chars().any(char::is_control)
             || matches!(k.as_str(), "__proto__" | "constructor" | "prototype")
             || !text(v, 256)
@@ -207,6 +209,7 @@ async fn validate_provider(
         return Err(Error::bad("该协议与所选客户端不兼容。"));
     }
     if !text(&combined["name"], 512)
+        || patch["model"].as_str().is_some_and(is_alias)
         || patch
             .get("model")
             .is_some_and(|x| !x.is_null() && !text(x, 256))
@@ -226,9 +229,11 @@ async fn validate_provider(
         return Err(Error::bad("请检查供应商名称、模型、分组或优先级。"));
     }
     if let Some(models) = patch.get("availableModels")
-        && !models
-            .as_array()
-            .is_some_and(|a| a.len() <= 4096 && a.iter().all(|m| text(m, 256)))
+        && !models.as_array().is_some_and(|a| {
+            a.len() <= 4096
+                && a.iter()
+                    .all(|m| text(m, 256) && !m.as_str().is_some_and(is_alias))
+        })
     {
         return Err(Error::bad("模型列表格式不合法。"));
     }
@@ -530,6 +535,62 @@ fn p_url(core: &Core) -> String {
     format!("{}/v1", core.base_url.trim_end_matches('/'))
 }
 
+// 发现与测试会更新供应商模型。同步失败时仅回退本轮改动，不能用旧快照覆盖并发编辑。
+fn refresh_after_change(
+    core: &Core,
+    before: &[Value],
+    fields: &[&str],
+    aggregates_only: bool,
+) -> Result<()> {
+    let after = core.db.snapshot()?;
+    let groups = core.db.get("connectionAggregates")?;
+    let flags = core.db.get("proxyTakeover")?;
+    let mut changes = Vec::new();
+    for row in after.iter() {
+        let id = field(row, "id");
+        let Some(prev) = before.iter().find(|p| p["id"] == id) else {
+            continue;
+        };
+        if aggregates_only
+            && !APPS.iter().any(|&app| {
+                flags[app] == true
+                    && groups[app]
+                        .as_array()
+                        .is_some_and(|ids| ids.iter().any(|v| v == id))
+            })
+        {
+            continue;
+        }
+        let mut old = json!({});
+        for &k in fields {
+            if prev[k] != row[k] {
+                old[k] = prev[k].clone();
+            }
+        }
+        if !old.as_object().unwrap().is_empty() {
+            changes.push((id.to_owned(), row, old));
+        }
+    }
+    let ids = changes
+        .iter()
+        .map(|(id, _, _)| id.clone())
+        .collect::<Vec<_>>();
+    if let Err(e) = configs::refresh_menus(core, &ids, aggregates_only) {
+        let mut failed = false;
+        for (id, expected, old) in changes {
+            failed |= !core.db.provider(&id).is_ok_and(|v| &v == expected)
+                || core.db.update_provider(&id, &old).is_err();
+        }
+        if failed {
+            return Err(Error::conflict(
+                "聚合目录刷新失败，供应商已在其他操作中变化，请核对后重新同步。",
+            ));
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub(super) async fn handle(core: &Core, method: &str, path: &str, params: Value) -> Result<Value> {
     match (method, path) {
         ("GET", "/api/providers") => {
@@ -547,20 +608,11 @@ pub(super) async fn handle(core: &Core, method: &str, path: &str, params: Value)
         ("GET", "/api/fast-mode") => return core.db.get("fastMode"),
         ("GET", "/api/settings") => return core.db.get("settings"),
         ("POST", "/api/providers/refresh-models") => {
+            let _guard = core.changes.lock().await;
             let before = core.db.snapshot()?;
             let v = cloud::refresh_models(core, &params).await?;
             if v["updatedCount"].as_u64().unwrap_or(0) > 0 {
-                let after = core.db.snapshot()?;
-                let ids = after
-                    .iter()
-                    .filter(|p| {
-                        !before.iter().any(|old| {
-                            old["id"] == p["id"] && old["availableModels"] == p["availableModels"]
-                        })
-                    })
-                    .filter_map(|p| p["id"].as_str().map(str::to_owned))
-                    .collect::<Vec<_>>();
-                let _ = configs::refresh_catalog(core, &ids);
+                refresh_after_change(core, &before, &["availableModels", "model"], false)?;
             }
             return Ok(v);
         }
@@ -568,7 +620,11 @@ pub(super) async fn handle(core: &Core, method: &str, path: &str, params: Value)
     }
     let parts = path.split('/').collect::<Vec<_>>();
     if let ("POST", ["", "api", "providers", pid, "test"]) = (method, parts.as_slice()) {
-        return cloud::test_provider(core, &core.db.provider(pid)?).await;
+        let _guard = core.changes.lock().await;
+        let before = core.db.provider(pid)?;
+        let result = cloud::test_provider(core, &before).await?;
+        refresh_after_change(core, &[before], &["availableModels"], true)?;
+        return Ok(result);
     }
     let _guard = core.changes.lock().await;
     match (method, parts.as_slice()) {
@@ -607,7 +663,18 @@ pub(super) async fn handle(core: &Core, method: &str, path: &str, params: Value)
         ("PUT", ["", "api", "providers", pid]) => {
             let p = core.db.provider(pid)?;
             let clean = validate_provider(core, params, Some(&p)).await?;
-            Ok(provider_view(&core.db.update_provider(pid, &clean)?))
+            let updated = core.db.update_provider(pid, &clean)?;
+            let mut keys: Vec<&str> = clean
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            if clean.get("phuketGroupId") == Some(&Value::Null) {
+                keys.extend(["phuketGroupName", "phuketPlatform", "rateMultiplier"]);
+            }
+            refresh_after_change(core, &[p], &keys, true)?;
+            Ok(provider_view(&updated))
         }
         ("DELETE", ["", "api", "providers", pid]) => {
             core.db.delete_provider(pid)?;
@@ -621,6 +688,23 @@ pub(super) async fn handle(core: &Core, method: &str, path: &str, params: Value)
             bools(&params, &["applyToSystem"])?;
             let p = core.db.provider(pid)?;
             let app = field(&p, "appType");
+            if configs::connection::grouped(
+                &core.db.get("proxyTakeover")?,
+                &core.db.get("connectionAggregates")?,
+                app,
+            ) {
+                let system = if params["applyToSystem"] == false {
+                    if p["isCurrent"] != true {
+                        return Err(Error::conflict("切换聚合主线路必须同时同步客户端配置。"));
+                    }
+                    not_applied()
+                } else {
+                    configs::connection::activate(core, app, pid).await?
+                };
+                return Ok(
+                    json!({"provider":provider_view(&core.db.provider(pid)?),"system":system}),
+                );
+            }
             let system = if params["applyToSystem"] == false {
                 not_applied()
             } else if app == "codex"

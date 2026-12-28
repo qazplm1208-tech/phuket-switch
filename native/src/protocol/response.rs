@@ -169,15 +169,17 @@ impl Usage {
     fn responses(&self) -> Value {
         let input = self.input().unwrap_or_default();
         let output = self.output().unwrap_or_default();
-        let mut details = json!({});
-        if let Some(read) = self.cached().filter(|&n| n <= input) {
-            details["cached_tokens"] = json!(read);
-        }
-        json!({
-            "input_tokens":input, "input_tokens_details":details,
+        // Codex 一旦读到明细对象就会要求 cached_tokens。未上报时省略整个对象，
+        // 避免完成帧反序列化失败后重连，同时保留“未知”和“确实为零”的区别。
+        let mut usage = json!({
+            "input_tokens":input,
             "output_tokens":output, "output_tokens_details":{"reasoning_tokens":0},
             "total_tokens":self.total().unwrap_or(input + output),
-        })
+        });
+        if let Some(read) = self.cached().filter(|&n| n <= input) {
+            usage["input_tokens_details"] = json!({"cached_tokens":read});
+        }
+        usage
     }
 }
 

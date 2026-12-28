@@ -4,6 +4,7 @@ use eframe::App;
 use egui::{Event, Key, Modifiers, PointerButton};
 
 mod appearance;
+mod connection_mode;
 mod thread_focus;
 mod thread_status;
 #[cfg(windows)]

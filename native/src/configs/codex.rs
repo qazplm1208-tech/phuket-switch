@@ -1,5 +1,7 @@
 use super::{
-    catalog, domestic, endpoint,
+    catalog,
+    connection::Target,
+    domestic, endpoint,
     files::{self, CATALOG, Paths, Plan},
     live, official, str_field, strip_v1, toml,
 };
@@ -13,11 +15,15 @@ pub(super) fn plan(
     core: &Core,
     paths: &Paths,
     plan: &mut Plan,
-    provider: &Value,
-    proxy: Option<&str>,
+    target: Target<'_>,
     overrides: &Value,
     image_config: Option<&Value>,
 ) -> Result<()> {
+    let Target {
+        p: provider,
+        proxy,
+        models,
+    } = target;
     let fast = catalog::fast_for(core, provider, overrides)?;
     let all = core.db.snapshot()?;
     let selection = catalog::Selection::new(&all, provider, &fast, proxy.is_some(), true)?;
@@ -26,12 +32,21 @@ pub(super) fn plan(
     let raw = plan.read(core, &paths.codex)?.unwrap_or_default();
     let doc = toml::parse(raw)?;
     let previous = official::defaults(core, &doc);
-    let model = selection.model(provider, str_field(&doc, "model"));
+    let model = if models.is_some() {
+        target.default_model().to_owned()
+    } else {
+        selection.model(provider, str_field(&doc, "model"))
+    };
+    // 聚合中极速由已选成员决定，不能把其他组的默认请求隐式改到专属线路。
+    let tier = match (models.is_some(), catalog::tier(&fast)) {
+        (true, "ultrafast") => "default",
+        (_, tier) => tier,
+    };
     let mut edited = toml::update(
         raw,
         &[],
         &json!({
-            "service_tier":catalog::tier(&fast),"model_provider":"custom","model":model,"model_catalog_json":CATALOG,
+            "service_tier":tier,"model_provider":"custom","model":model,"model_catalog_json":CATALOG,
             "model_context_window":fast["codexContextWindow"],"model_auto_compact_token_limit":fast["codexAutoCompactTokenLimit"]
         }),
     )?;
@@ -85,8 +100,12 @@ pub(super) fn plan(
     }
     let updated = toml::subtree(&edited, &["model_providers", "custom"], Some(&custom))?;
     plan.put(core, &paths.codex, updated)?;
-    let routed = proxy.is_some() && core.db.get("codexIncludeRoutedModels")? == true;
-    catalog::build(core, plan, &selection, routed, true, None)?;
+    if let Some(rows) = models {
+        catalog::build_aggregate(core, plan, rows, &fast)?;
+    } else {
+        let routed = proxy.is_some() && core.db.get("codexIncludeRoutedModels")? == true;
+        catalog::build(core, plan, &selection, routed, true, None)?;
+    }
     let mut auth = plan.json(core, &paths.auth)?;
     // 供应商认证只依赖自定义路由，绝不覆盖桌面登录及个人访问令牌。
     if !official::interactive(&auth) {

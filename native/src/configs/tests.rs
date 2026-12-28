@@ -2,16 +2,10 @@ use super::*;
 use std::fs;
 
 fn fixture() -> (tempfile::TempDir, Core) {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let parent = if dir.ends_with("native") {
-        dir.parent().unwrap().join(".desktop/native")
-    } else {
-        dir.to_path_buf()
-    };
-    fs::create_dir_all(&parent).unwrap();
+    // 尊重测试进程指定的临时目录，不在工作区或用户配置根下生成测试数据。
     let root = tempfile::Builder::new()
         .prefix("qa-configs-")
-        .tempdir_in(parent)
+        .tempdir()
         .unwrap();
     let core = Core::isolated(root.path()).unwrap();
     (root, core)

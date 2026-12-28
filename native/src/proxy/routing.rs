@@ -1,10 +1,13 @@
 //! 一轮只读取一次供应商、模型映射和档位。重试不能改变用户选择的目标。
 use super::*;
+use crate::aggregation::is_alias;
 use crate::protocol::{self, Direction};
 use axum::http::Uri;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, net::IpAddr};
+
+mod aggregate;
 
 pub(super) const SAFE_OPENAI: &[&str] = &[
     "session_id",
@@ -263,6 +266,8 @@ pub(super) struct Plan {
     pub anthropic: bool,
     pub google_models: bool,
     pub target: Option<String>,
+    pub aggregated: bool,
+    pub local_catalog: Option<Value>,
     fast: Value,
     pub virtual_tier: Option<&'static str>,
     forced: Option<&'static str>,
@@ -326,6 +331,7 @@ impl Plan {
         let prefix = [
             "/deepseek-harness",
             "/claude-desktop",
+            "/claude",
             "/gemini",
             "/antigravity",
         ]
@@ -337,8 +343,9 @@ impl Plan {
         let desktop = prefix == "/claude-desktop";
         let google = route.starts_with("/v1beta/");
         let discovery = route == "/v1/models";
-        let claude_discovery =
-            discovery && !dsh && (desktop || headers.contains_key("anthropic-version"));
+        let claude_discovery = discovery
+            && !dsh
+            && (desktop || prefix == "/claude" || headers.contains_key("anthropic-version"));
         let anthropic = desktop
             || claude_discovery
             || matches!(route, "/v1/messages" | "/v1/messages/count_tokens");
@@ -400,6 +407,68 @@ impl Plan {
         } else {
             OPENAI
         };
+        let principal = if anthropic && !dsh {
+            current_claude
+        } else {
+            current(client)
+        };
+        let primary = principal.map_or(&Value::Null, |i| &all[i]);
+        let group = core.proxy.0.catalogs.get(core, client, &all, primary)?;
+        let query_model = uri.query().and_then(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .find(|(k, v)| k.eq_ignore_ascii_case("model") && (group.is_some() || is_alias(v)))
+        });
+        if query_model.is_some() {
+            return Err(Error::bad("请通过请求体或 Gemini 模型路径选择聚合模型。"));
+        }
+        if let Some(group) = group {
+            if virtual_tier.is_some() {
+                return Err(Error::bad("聚合目录只接受完整模型标识，请勿附加速度后缀。"));
+            }
+            let mut plan = Self {
+                cfg,
+                method,
+                headers,
+                route: route.to_owned(),
+                query: uri.query().map(str::to_owned),
+                model,
+                client,
+                source: source.to_owned(),
+                all,
+                candidates: Vec::new(),
+                local_names: Vec::new(),
+                dsh,
+                google,
+                anthropic,
+                google_models,
+                target: None,
+                aggregated: true,
+                local_catalog: None,
+                fast: Value::Null,
+                virtual_tier: None,
+                forced: None,
+                missing: None,
+            };
+            plan.bind_aggregate(&group, principal, input)?;
+            return Ok(plan);
+        }
+        if is_alias(&model)
+            || is_alias(raw)
+            || (google
+                && ["generateContentRequest", "generate_content_request"]
+                    .iter()
+                    .any(|key| is_alias(s(&input[*key], "model"))))
+        {
+            return Err(Error::bad("此聚合模型已失效，请刷新目录后重新选择。"));
+        }
+        if prefix == "/claude" {
+            return Err(Error::missing(
+                "Claude 专用入口仅在该客户端启用聚合时可用。",
+            ));
+        }
+        if route == "/v1/responses/compact" {
+            return Err(Error::missing("当前线路未启用聚合压缩接口。"));
+        }
         let rules = core.db.get("modelRoutes")?;
         let enabled = list(&rules)
             .iter()
@@ -681,6 +750,8 @@ impl Plan {
             anthropic,
             google_models,
             target,
+            aggregated: false,
+            local_catalog: None,
             fast,
             virtual_tier,
             forced,
@@ -705,6 +776,9 @@ impl Plan {
                 self.model.clone()
             }
         });
+        if is_alias(&base) {
+            return Err(Error::bad("供应商目标不能是本地聚合别名。"));
+        }
         let cfg = if p["codexFastConfig"].is_object() {
             &p["codexFastConfig"]
         } else {
@@ -740,8 +814,13 @@ impl Plan {
                     body["model"] = json!(routed);
                 } else {
                     body["model"] = json!(base);
-                    hybrid = speed::rewrite(&mut body, p, cfg, None, self.virtual_tier.is_some());
+                    if !self.aggregated {
+                        hybrid =
+                            speed::rewrite(&mut body, p, cfg, None, self.virtual_tier.is_some());
+                    }
                 }
+            } else if self.aggregated {
+                self.apply_aggregate(&mut body, &base)?;
             } else if self.dsh {
                 if self.target.is_some() && !self.google {
                     body["model"] = json!(base);
@@ -759,6 +838,10 @@ impl Plan {
                     claude_model(&self.model, p)
                 });
             }
+        }
+        if !count_tokens && (is_alias(s(&body, "model")) || hybrid.as_deref().is_some_and(is_alias))
+        {
+            return Err(Error::bad("映射后的模型不能是本地聚合别名。"));
         }
         let path = if self.google_models {
             "/v1beta/models".to_owned()
@@ -865,7 +948,7 @@ impl Plan {
                 put_header(&mut headers, "session_id", &stable);
             }
         }
-        if index > 0 {
+        if index > 0 || self.aggregated {
             headers.remove("x-codex-turn-state");
             headers.remove("x-codex-routing-hint");
         }
@@ -897,7 +980,7 @@ impl Plan {
     pub fn models(&self, mut upstream: Value) -> Value {
         let mut out = serde_json::Map::new();
         let mut add = |id: &str, fields: Option<Value>| {
-            if id.is_empty() || (fields.is_none() && out.contains_key(id)) {
+            if id.is_empty() || is_alias(id) || (fields.is_none() && out.contains_key(id)) {
                 return;
             }
             let mut row = json!({"id":id,"object":"model","owned_by":"phuket-switch","created":0,

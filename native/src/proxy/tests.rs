@@ -21,6 +21,9 @@ const MODEL: &str = "gpt-6.3-astra";
 const TOKEN: &str = "mock-secret-123456";
 const ROUTE: &str = "/v1/responses";
 
+#[path = "aggregate_tests.rs"]
+mod aggregation_loopback;
+
 struct Sandbox {
     core: Core,
     _dir: tempfile::TempDir,

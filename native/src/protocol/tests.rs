@@ -441,6 +441,10 @@ fn cache_read_is_split_once_and_missing_read_is_not_zero() {
         let back = response(OpenAiToClaude, msg, "别名").unwrap();
         assert_eq!(back["usage"]["input_tokens"], 2048);
         assert_eq!(
+            back["usage"].get("input_tokens_details").is_some(),
+            read.is_some()
+        );
+        assert_eq!(
             back["usage"]["input_tokens_details"]["cached_tokens"].as_u64(),
             read
         );
@@ -459,6 +463,31 @@ fn cache_read_is_split_once_and_missing_read_is_not_zero() {
         delta["usage"],
         json!({"input_tokens":512,"cache_read_input_tokens":1536,"output_tokens":8})
     );
+}
+
+#[test]
+fn completed_usage_omits_unknown_cached_tokens_instead_of_sending_an_empty_object() {
+    for read in [None, Some(0), Some(9)] {
+        let mut usage = json!({"input_tokens":4,"output_tokens":0});
+        if let Some(n) = read {
+            usage["cache_read_input_tokens"] = json!(n);
+        }
+        let events = wire(&[
+            json!({"type":"message_start","message":{"id":"msg_1","content":[],"usage":usage}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"完成"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+            json!({"type":"message_stop"}),
+        ]);
+        let frames = translate(OpenAiToClaude, events.as_bytes(), 3, false);
+        let done = frames.last().unwrap();
+        assert_eq!(done["type"], "response.completed");
+        let result = &done["response"]["usage"];
+        assert_eq!(result["total_tokens"], 6 + read.unwrap_or_default());
+        let expected = read.map(|n| json!({"cached_tokens":n}));
+        assert_eq!(result.get("input_tokens_details"), expected.as_ref());
+    }
 }
 
 #[test]

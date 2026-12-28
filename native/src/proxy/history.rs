@@ -4,6 +4,67 @@ use super::*;
 use std::{collections::VecDeque, io::Write};
 
 const LIMIT: usize = 32 * 1024 * 1024;
+
+// 同一服务地址甚至同一凭据也可能被两个分组共用。聚合的续接身份还必须包含
+// 客户端、供应商编号和组号，不允许换线后自动重放上一组的可见历史。
+#[derive(Clone)]
+pub(super) struct Binding {
+    pub scope: String,
+    model: String,
+}
+
+impl Binding {
+    pub fn from_plan(plan: &routing::Plan) -> Option<Self> {
+        (plan.aggregated && plan.responses() && plan.len() == 1).then(|| Self {
+            scope: routing::digest(&(plan.client, profile::scope(plan.provider(0)))),
+            model: plan.model.clone(),
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Bindings(VecDeque<(String, Binding)>);
+
+impl Bindings {
+    pub fn remember(&mut self, id: &str, binding: &Binding) {
+        if !routing::valid_id(id, 512) {
+            return;
+        }
+        let key = routing::digest(id);
+        if let Some((_, prior)) = self.0.iter_mut().find(|(k, _)| *k == key) {
+            // 不同分组返回同一编号时，之后无法证明所属关系，双方都不能续接。
+            if prior.scope != binding.scope || prior.model != binding.model {
+                prior.scope.clear();
+            }
+            return;
+        }
+        if self.0.len() >= 1024 {
+            self.0.pop_front();
+        }
+        self.0.push_back((key, binding.clone()));
+    }
+
+    pub fn previous(&self, body: &mut Value) -> Option<Binding> {
+        let id = s(body, "previous_response_id");
+        if id.is_empty() || id.len() > 512 {
+            return None;
+        }
+        let key = routing::digest(id);
+        let prior = &self.0.iter().rev().find(|(k, _)| *k == key)?.1;
+        if body.get("model").is_none() {
+            body["model"] = json!(prior.model);
+        }
+        Some(prior.clone())
+    }
+}
+
+pub(super) fn check_binding(previous: Option<&Binding>, plan: &routing::Plan) -> Result<()> {
+    let current = Binding::from_plan(plan);
+    if previous.map(|b| &b.scope) != current.as_ref().map(|b| &b.scope) {
+        return Err(resend());
+    }
+    Ok(())
+}
 const PREWARM_FIELDS: [&str; 11] = [
     "instructions",
     "tools",

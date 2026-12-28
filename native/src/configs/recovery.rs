@@ -7,7 +7,7 @@ use super::{
     str_field, strip_beta, strip_v1, toml,
 };
 use crate::{
-    Core, Error, Result, canonical,
+    Core, Error, Result, aggregation, canonical,
     db::{PromptSelection, RestoredProvider},
     extensions::preset_body,
 };
@@ -45,6 +45,24 @@ fn model_list_stamp(provider: &Value) -> String {
     hex::encode(hash.finalize())
 }
 
+// 聚合快照只存成员 ID 和路由摘要。恢复前逐个核对，不允许缺员后自动改用主线路。
+fn group_stamp(ids: &[String], all: &[Value]) -> Result<String> {
+    let mut hash = Sha256::new();
+    for id in ids {
+        let p = all.iter().find(|p| p["id"] == *id).unwrap_or(&Value::Null);
+        serde_json::to_writer(
+            &mut hash,
+            &(
+                id,
+                route_stamp(p),
+                model_list_stamp(p),
+                &p["claudeModelMap"],
+            ),
+        )?;
+    }
+    Ok(hex::encode(hash.finalize()))
+}
+
 fn preset_files(paths: &Paths) -> [(&'static str, &Path); 2] {
     [
         ("codex", &paths.codex_prompt),
@@ -80,6 +98,28 @@ pub(super) fn snapshot(
         }
         if core.db.get("proxyTakeover")?[app] == true {
             info["port"] = core.db.get("proxySettings")?["port"].clone();
+            let groups = core.db.get("connectionAggregates")?;
+            if groups[app].as_array().is_some_and(|a| !a.is_empty()) {
+                let ids: Vec<_> = super::strings(&groups[app]).map(str::to_owned).collect();
+                let stamp = group_stamp(&ids, &core.db.snapshot()?)?;
+                info["aggregate"] = json!({"ids":ids, "stamp":stamp});
+                if app == "codex"
+                    && let Some(p) = core.db.current(app)?
+                {
+                    let fast = catalog::fast_for(core, &p, &Value::Null)?;
+                    info["aggregate"]["tier"] = json!(catalog::tier(&fast));
+                }
+                if app == "claude" {
+                    let original = core.db.get("proxyOriginalConfigs")?;
+                    info["aggregate"]["menu"] = original[app]["aggregateMenu"].clone();
+                    if let Some(saved) = original[app]
+                        .get("aggregateDiscovery")
+                        .filter(|v| claude::valid_discovery(v))
+                    {
+                        info["aggregate"]["discovery"] = saved.clone();
+                    }
+                }
+            }
         }
     }
     if !touched.is_empty() {
@@ -561,6 +601,7 @@ pub(super) fn prepare(core: &Core, uid: &str, app: &str, plan: &mut Plan) -> Res
     }
     let changes_route = route_files.iter().any(|p| touched(p));
     let includes_toml = touched(&f.codex);
+    let includes_catalog = touched(&f.catalog);
     let contains_label = includes_toml || touched(&f.patch);
     let dir = core.data.join("backups").join(uid);
     let saved = files::parse_json(files::text(core, &dir.join("workbench.json"))?.as_deref())?;
@@ -573,6 +614,22 @@ pub(super) fn prepare(core: &Core, uid: &str, app: &str, plan: &mut Plan) -> Res
     }
     let mut lines = restore_presets(core, plan, &f, &saved)?;
     if !changes_route {
+        if includes_catalog {
+            let doc = json_at(plan, core, &f.catalog)?;
+            if super::connection::grouped(
+                &core.db.get("proxyTakeover")?,
+                &core.db.get("connectionAggregates")?,
+                "codex",
+            ) || doc["models"].as_array().is_some_and(|models| {
+                models
+                    .iter()
+                    .any(|m| aggregation::is_alias(str_field(m, "slug")))
+            }) {
+                return Err(Error::conflict(
+                    "聚合模型目录需要与对应连接模式一起还原，请选择完整的配置快照。",
+                ));
+            }
+        }
         lines.push("本次仅还原所列文件及对应扩展设置，不切换工作台线路。".into());
         return Ok(lines.join("\n"));
     }
@@ -690,7 +747,98 @@ pub(super) fn prepare(core: &Core, uid: &str, app: &str, plan: &mut Plan) -> Res
             None
         }
     };
+    let mut members = Vec::new();
+    if let Some(group) = saved.get("aggregate") {
+        let invalid =
+            || Error::conflict("聚合成员、模型或线路与快照不一致，请核对后重新配置，未还原。");
+        let p = matched.filter(|_| proxied).ok_or_else(invalid)?;
+        let ids: Vec<String> =
+            serde_json::from_value(group["ids"].clone()).map_err(|_| invalid())?;
+        if ids.is_empty() || group["stamp"] != group_stamp(&ids, &providers)? {
+            return Err(invalid());
+        }
+        let catalog =
+            aggregation::catalog(app, &providers, p, Some(&ids)).map_err(|_| invalid())?;
+        if app == "codex" {
+            if !managed_codex {
+                return Err(invalid());
+            }
+            let doc = json_at(plan, core, &f.catalog)?;
+            let slugs = doc["models"].as_array().ok_or_else(invalid)?;
+            if slugs.len() != catalog.models.len()
+                || !slugs
+                    .iter()
+                    .zip(&catalog.models)
+                    .all(|(row, model)| row["slug"] == model["id"])
+            {
+                return Err(invalid());
+            }
+        }
+        if app == "claude"
+            && let Some(saved) = group.get("discovery")
+        {
+            if !claude::valid_discovery(saved) {
+                return Err(invalid());
+            }
+            plan.claude_discovery = Some(saved.clone());
+        }
+        if app == "claude" && !group["menu"].is_null() {
+            if !group["menu"].as_array().is_some_and(|v| {
+                v.iter().all(|item| {
+                    item.as_str()
+                        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                })
+            }) {
+                return Err(invalid());
+            }
+            plan.claude_menu = Some(group["menu"].clone());
+        }
+        if target.clients.iter().any(|(client, o)| {
+            *client != "claude-desktop"
+                && !o.model.is_empty()
+                && !catalog.models.iter().any(|m| m["id"] == o.model)
+        }) {
+            return Err(invalid());
+        }
+        members = catalog.provider_ids;
+        lines.push(format!(
+            "恢复聚合模式：{} 个供应商，{} 个模型。",
+            members.len(),
+            catalog.models.len()
+        ));
+    } else {
+        if target
+            .clients
+            .iter()
+            .any(|(_, o)| aggregation::is_alias(&o.model))
+        {
+            return Err(Error::conflict(
+                "该备份缺少聚合成员信息，无法验证模型别名，未还原。",
+            ));
+        }
+        if app == "codex" && includes_catalog {
+            let doc = json_at(plan, core, &f.catalog)?;
+            if doc["models"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| aggregation::is_alias(str_field(row, "slug")))
+            }) {
+                return Err(Error::conflict(
+                    "备份内含不属于目标线路的聚合模型，未还原。",
+                ));
+            }
+        } else if app == "codex" && was && core.db.get("connectionAggregates")?[app].is_array() {
+            catalog::remove_aliases(core, plan)?;
+        }
+    }
+    plan.members = Some(members);
+    plan.expected = Some(providers.clone());
     if let Some(p) = matched {
+        if managed_codex && includes_toml {
+            let before = toml::parse(plan.read(core, &f.codex)?.unwrap_or_default())?;
+            if let Some(defaults) = super::official::defaults(core, &before) {
+                plan.state.push(("codexOfficialDefaults", defaults));
+            }
+        }
         if includes_toml
             && managed_codex
             && let Some(doc) = target.codex.as_ref()
@@ -770,7 +918,13 @@ pub(super) fn prepare(core: &Core, uid: &str, app: &str, plan: &mut Plan) -> Res
             && let Some(doc) = &target.codex
             && (managed_codex || proxied)
         {
-            restore_fast(core, plan, p, doc, &mut lines)?
+            if saved["aggregate"]["tier"] == "ultrafast" && doc["service_tier"] == "default" {
+                let mut original = doc.clone();
+                original["service_tier"] = json!("ultrafast");
+                restore_fast(core, plan, p, &original, &mut lines)?
+            } else {
+                restore_fast(core, plan, p, doc, &mut lines)?
+            }
         } else {
             None
         };
@@ -795,7 +949,18 @@ pub(super) fn review_id(core: &Core, uid: &str, plan: &Plan, summary: &str) -> R
         .as_ref()
         .map(|r| core.db.provider(&r.id).map(|p| route_stamp(&p)))
         .transpose()?;
-    serde_json::to_writer(&mut hash, &(uid, route, summary, plan.targets().count()))?;
+    serde_json::to_writer(
+        &mut hash,
+        &(
+            uid,
+            route,
+            summary,
+            plan.targets().count(),
+            &plan.members,
+            &plan.claude_menu,
+            &plan.claude_discovery,
+        ),
+    )?;
     for selection in &plan.prompts {
         serde_json::to_writer(&mut hash, &(&selection.app, &selection.id))?;
     }

@@ -1,4 +1,5 @@
 //! 同一套业务入口供桌面和本地集成调用。只在本机监听，桌面特权操作从不经 HTTP 暴露。
+mod connection_mode;
 pub mod contract;
 mod providers;
 mod routes;
@@ -242,6 +243,9 @@ pub async fn handle(core: &Core, method: &str, path: &str, mut params: Value) ->
     }
     if path == "/api/desktop/routes/apply" && method == "POST" {
         return routes::handle(core, method, path, params).await;
+    }
+    if path == "/api/desktop/connection-mode" {
+        return connection_mode::handle(core, method, &params).await;
     }
     if method == "POST"
         && matches!(

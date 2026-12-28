@@ -204,6 +204,13 @@ fn switch_locked(
         plan.put(core, &paths.codex, restored)?;
     }
     if core.db.get("proxyTakeover")?["codex"] == true {
+        if core.db.get("connectionAggregates")?["codex"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+        {
+            super::catalog::remove_aliases(core, &mut plan)?;
+            plan.snapshot_together = true;
+        }
         plan.toggle = Some(("codex".to_owned(), None));
         plan.state.push(("codexResumeProxy", json!(true)));
     }

@@ -5,6 +5,7 @@ mod error;
 pub mod torrent;
 pub use error::{Error, Result, mask, redact};
 pub mod accounts;
+pub(crate) mod aggregation;
 pub mod api;
 pub mod assistant;
 pub mod cloud;

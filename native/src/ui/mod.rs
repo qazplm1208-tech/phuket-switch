@@ -1,4 +1,5 @@
 //! 原生界面。视图只持有可展示结果，不在绘制回调里做网络或磁盘 I/O。
+mod connection;
 mod glass;
 mod glass_store;
 mod instance;
@@ -172,6 +173,7 @@ struct Confirm {
     title: String,
     body: String,
     query: Query,
+    api_consent: Option<bool>,
 }
 struct Studio {
     appearance: glass::Appearance,
@@ -192,6 +194,7 @@ struct Studio {
     guide: usize,
     search: Option<String>,
     exit_confirm: bool,
+    connection: connection::State,
     providers: providers::State,
     assistant: assistant::State,
     groups: groups::State,
@@ -290,6 +293,7 @@ impl Studio {
             guide: 0,
             search: None,
             exit_confirm: false,
+            connection: Default::default(),
             providers: Default::default(),
             assistant: Default::default(),
             groups: Default::default(),
@@ -391,6 +395,9 @@ impl Studio {
         })
     }
     fn invalidate(&mut self, key: &str) {
+        if matches!(key, "providers" | "overview" | "status") {
+            connection::invalidate(self);
+        }
         self.cache.remove(key);
         self.ctx.request_repaint();
     }
@@ -551,6 +558,7 @@ impl Studio {
                 title: title.to_owned(),
                 body: description.to_owned(),
                 query: Self::query(key, method, path, params, ok, refresh),
+                api_consent: None,
             });
         }
     }
@@ -678,8 +686,23 @@ impl Studio {
             cache.received = true;
             match done {
                 Ok(value) => {
+                    // 后台刷新保留旧卡片，只有会影响选路的数据改变时才重读本机模式。
+                    let changed = cache
+                        .value
+                        .as_deref()
+                        .is_some_and(|old| match key.as_str() {
+                            "providers" => old != &value,
+                            "status" => ["running", "takeover", "settings"]
+                                .iter()
+                                .any(|k| old[*k] != value[*k]),
+                            "overview" => old["liveCliStates"] != value["liveCliStates"],
+                            _ => false,
+                        });
                     cache.value = Some(Arc::new(value));
                     cache.failure = None;
+                    if changed {
+                        connection::invalidate(self);
+                    }
                     if key == "auth" || path == "/api/phuket/login" || path == "/api/phuket/logout"
                     {
                         let auth = self.data(&key);
@@ -1023,6 +1046,7 @@ impl eframe::App for Studio {
         self.appearance.poll(ctx);
         if !self.tutorial
             && self.modal.is_none()
+            && !self.connection.open()
             && !self.exit_confirm
             && !self.feedback_box.visible
             && !self.appearance.is_open()
@@ -1128,6 +1152,7 @@ impl eframe::App for Studio {
         self.sidebar(ctx);
         self.header(ctx);
         self.content(ctx);
+        connection::dialog(self, ctx);
         self.overlay(ctx);
         self.appearance.editor(ctx);
         glass::finish_frame(ctx);
