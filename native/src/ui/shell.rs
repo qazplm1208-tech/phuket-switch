@@ -149,6 +149,9 @@ fn nav_item(
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 35.), Sense::click());
     let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
     let painter = ui.painter();
+    r.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, text)
+    });
     let material = glass::skin(ui.ctx());
     if let Some(skin) = material {
         let radius = skin.control_radius();
@@ -177,38 +180,53 @@ fn nav_item(
                 egui::StrokeKind::Inside,
             );
         }
-    } else if selected {
-        painter.rect_filled(
-            rect.translate(vec2(0., 1.)),
-            6.,
-            Color32::from_black_alpha(7),
-        );
-        painter.rect(
-            rect,
-            6.,
-            p.panel,
-            Stroke::new(1_f32, p.strong_border()),
-            egui::StrokeKind::Inside,
-        );
-    } else if pressed || r.hovered() || r.has_focus() {
-        painter.rect_filled(rect, 6., p.border);
+    } else {
+        // 与正文同一强调色，只给当前页铺一层色，不再绘制凸起的白键。
+        let fade =
+            ui.ctx()
+                .animate_bool_with_time(r.id.with("侧栏指向"), r.hovered() || pressed, 0.13);
+        let wash = if selected {
+            p.accent
+                .gamma_multiply(if ui.visuals().dark_mode { 0.17 } else { 0.105 })
+        } else {
+            p.text.gamma_multiply(fade * 0.055)
+        };
+        if wash.a() > 0 {
+            painter.rect_filled(rect, 9., wash);
+        }
+        if r.has_focus() {
+            painter.rect_stroke(
+                rect,
+                9.,
+                Stroke::new(1.25_f32, p.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
     let c = if let Some(skin) = material
         && selected
     {
         skin.active_ink()
-    } else if selected || r.hovered() || pressed {
+    } else if selected {
+        p.accent
+    } else if r.hovered() || pressed {
         p.text
     } else if let Some(skin) = material {
         skin.nav_ink()
     } else {
         p.secondary()
     };
-    let icon_color = material.filter(|_| selected).map_or(c, |s| s.indicator());
+    let icon_color = if selected {
+        material.map_or(p.accent, |s| s.indicator())
+    } else if material.is_none() && !r.hovered() {
+        p.muted
+    } else {
+        c
+    };
     draw_icon(
         ui,
         rect.left_center() + vec2(19., 0.),
-        16.,
+        17.4,
         icon,
         icon_color,
     );
@@ -217,9 +235,9 @@ fn nav_item(
         Align2::LEFT_CENTER,
         text,
         if selected {
-            heading(13.)
+            heading(13.4)
         } else {
-            FontId::proportional(13.)
+            FontId::proportional(13.4)
         },
         c,
     );
@@ -236,31 +254,43 @@ fn nav_item(
 }
 
 pub(super) fn logo(ui: &mut Ui, center: Pos2, size: f32) {
+    let panel = Rect::from_center_size(center, vec2(size, size));
     let p = palette(ui);
     let painter = ui.painter();
-    painter.rect_filled(
-        Rect::from_center_size(center, Vec2::splat(size)),
-        size * 0.26,
-        p.primary,
-    );
-    let unit = size / 30.;
-    let at = |x: f32, y: f32| center + vec2(x, y) * unit;
-    for s in [-1., 1.] {
-        painter.add(egui::Shape::line(
-            vec![
-                at(-7. * s, -3.5 * s),
-                at(7. * s, -3.5 * s),
-                at(4. * s, -6.6 * s),
-            ],
-            Stroke::new(2. * unit, p.contrast()),
-        ));
-        painter.line_segment(
-            [at(-6.5 * s, 0.), at(-3. * s, 0.)],
-            Stroke::new(1.4 * unit, p.contrast().gamma_multiply(0.63)),
+    painter.rect_filled(panel, size * 0.263, Color32::from_rgb(37, 94, 218));
+    let v = |x: f32, y: f32| panel.min + vec2(x, y) * size;
+    let bolt = Color32::WHITE;
+    let points = [
+        v(0.5625, 0.167),
+        v(0.7, 0.167),
+        v(0.544, 0.431),
+        v(0.763, 0.431),
+        v(0.391, 0.833),
+        v(0.468, 0.57),
+        v(0.235, 0.57),
+    ];
+    // 两个凸多边形共边，在任意缩放比例下都不依赖小图缩放。
+    painter.add(egui::Shape::convex_polygon(
+        vec![points[0], points[1], points[2], points[5], points[6]],
+        bolt,
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![points[2], points[3], points[4], points[5]],
+        bolt,
+        Stroke::NONE,
+    ));
+    painter.line_segment([points[2], points[5]], Stroke::new(1_f32, bolt));
+    if ui.visuals().dark_mode {
+        painter.rect_stroke(
+            panel,
+            size * 0.263,
+            Stroke::new(0.8_f32, p.text.gamma_multiply(0.2)),
+            egui::StrokeKind::Inside,
         );
     }
 }
-fn pill(
+fn status_item(
     ui: &mut Ui,
     icon: Option<Icon>,
     dot: Option<Color32>,
@@ -271,7 +301,8 @@ fn pill(
 ) -> Response {
     let p = palette(ui);
     let painter = ui.painter().clone();
-    let muted = glass::skin(ui.ctx()).map_or_else(|| p.secondary(), |s| s.tool_ink());
+    let skin = glass::skin(ui.ctx());
+    let muted = skin.map_or_else(|| p.secondary(), |s| s.tool_ink());
     let title = painter.layout_no_wrap(text.to_owned(), FontId::proportional(12.), muted);
     let value = painter.layout_no_wrap(strong.to_owned(), heading(12.), p.text);
     let after = painter.layout_no_wrap(tail.to_owned(), FontId::proportional(12.), muted);
@@ -298,35 +329,51 @@ fn pill(
         } else {
             15. + after.size().x
         };
-    let (rect, r) = ui.allocate_exact_size(vec2(width, 28.), Sense::click());
-    if let Some(skin) = glass::skin(ui.ctx()) {
-        if r.hovered() || r.has_focus() {
-            painter.rect_stroke(
-                rect,
-                skin.radius().min(14.),
-                Stroke::new(1_f32, p.accent),
-                egui::StrokeKind::Inside,
-            );
-        }
-    } else {
-        painter.rect(
+    let (rect, r) = ui.allocate_exact_size(vec2(width, 30.), Sense::click());
+    r.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("{text} {strong} {tail}"),
+        )
+    });
+    let bend = skin.map_or(8., |s| s.control_radius());
+    if skin.is_none() && dot.is_none() {
+        let at = rect.left_center() - vec2(ui.spacing().item_spacing.x * 0.5, 0.);
+        painter.vline(
+            at.x,
+            at.y - 6.5..=at.y + 6.5,
+            Stroke::new(0.85_f32, p.strong_border()),
+        );
+    }
+    if r.hovered() || r.has_focus() {
+        painter.rect_filled(
             rect,
-            14.,
-            p.panel,
-            Stroke::new(
-                1_f32,
-                if r.hovered() {
-                    p.strong_border()
-                } else {
-                    p.border
-                },
-            ),
+            bend,
+            if skin.is_some() {
+                p.soft
+            } else {
+                p.text.gamma_multiply(0.052)
+            },
+        );
+    }
+    if r.has_focus() {
+        painter.rect_stroke(
+            rect,
+            bend,
+            Stroke::new(1.25_f32, p.accent),
             egui::StrokeKind::Inside,
         );
     }
     let left = rect.left_center();
     if let Some(icon) = icon {
-        draw_icon(ui, left + vec2(17., 0.), 14., icon, muted)
+        draw_icon(
+            ui,
+            left + vec2(17., 0.),
+            15.,
+            icon,
+            if r.hovered() { p.accent } else { muted },
+        )
     }
     if let Some(c) = dot {
         painter.circle_filled(left + vec2(14., 0.), 3.1, c);
@@ -471,11 +518,7 @@ fn window_controls(ui: &mut Ui) {
             }
         }
         let x = ui.cursor().right();
-        let separator = if floating {
-            ui.max_rect().shrink2(vec2(0., 15.))
-        } else {
-            ui.max_rect()
-        };
+        let separator = ui.max_rect().shrink2(vec2(0., 15.));
         ui.painter()
             .vline(x, separator.y_range(), Stroke::new(1_f32, p.border));
     });
@@ -554,9 +597,9 @@ impl Studio {
                     glass::plate(ui, rail, skin.outer_radius());
                 } else {
                     ui.painter().vline(
-                        ui.max_rect().right() + 10.5,
+                        ui.max_rect().right() + 10.,
                         ui.max_rect().y_range(),
-                        Stroke::new(1_f32, p.border),
+                        Stroke::new(0.75_f32, p.border),
                     );
                 }
                 ui.spacing_mut().item_spacing.y = 3.;
@@ -569,20 +612,13 @@ impl Studio {
                     Sense::hover(),
                 );
                 drag_area(ui, brand, "品牌拖动");
-                logo(ui, brand.left_center() + vec2(21., 0.), 30.);
+                logo(ui, brand.left_center() + vec2(21., 2.), 30.);
                 ui.painter().text(
-                    brand.left_center() + vec2(46., -7.),
+                    brand.left_center() + vec2(45., 2.),
                     Align2::LEFT_CENTER,
                     "Phuket Switch",
-                    heading(15.),
+                    heading(if width < 190. { 15. } else { 15.8 }),
                     p.text,
-                );
-                ui.painter().text(
-                    brand.left_center() + vec2(46., 9.),
-                    Align2::LEFT_CENTER,
-                    "Provider Workbench",
-                    FontId::proportional(11.3),
-                    p.muted,
                 );
                 if !low {
                     let (cap, _) =
@@ -595,7 +631,7 @@ impl Studio {
                         } else {
                             "工作台"
                         },
-                        heading(11.5),
+                        FontId::proportional(11.6),
                         p.muted,
                     );
                 }
@@ -639,7 +675,7 @@ impl Studio {
                         foot.left_center() + vec2(23., 0.),
                         Align2::LEFT_CENTER,
                         &label,
-                        FontId::monospace(if self.launch.demo && width < 190. {
+                        FontId::proportional(if self.launch.demo && width < 190. {
                             10.
                         } else {
                             10.8
@@ -661,11 +697,8 @@ impl Studio {
                     {
                         self.go_tab(Page::Settings, 2);
                     }
-                    ui.painter().hline(
-                        foot.x_range(),
-                        foot.top(),
-                        Stroke::new(1_f32, p.strong_border()),
-                    );
+                    ui.painter()
+                        .hline(foot.x_range(), foot.top(), Stroke::new(0.85_f32, p.border));
                     ui.add_space(5.);
                     if nav_item(ui, Icon::Book, "使用教程", false, self.tutorial, "") {
                         self.tutorial = true;
@@ -698,7 +731,7 @@ impl Studio {
                         p.bg
                     })
                     .inner_margin(Margin {
-                        left: 20,
+                        left: if material.is_some() { 20 } else { 16 },
                         right: if CUSTOM_FRAME { 3 } else { 12 },
                         top: 0,
                         bottom: 0,
@@ -725,9 +758,9 @@ impl Studio {
                     );
                 } else {
                     ui.painter().hline(
-                        (rect.left() - 20.)..=(rect.right() + 12.),
+                        (rect.left() - 16.)..=(rect.right() + 12.),
                         rect.bottom() - 0.5,
-                        Stroke::new(1_f32, p.border),
+                        Stroke::new(0.8_f32, p.border),
                     );
                 }
                 ui.horizontal_centered(|ui| {
@@ -749,7 +782,7 @@ impl Studio {
                     let proxy_button = if tiny {
                         icon_button(ui, Icon::Plug, &format!("本地代理 {port_label} · {label}"))
                     } else {
-                        pill(
+                        status_item(
                             ui,
                             None,
                             Some(if running { p.live() } else { p.idle() }),
@@ -770,7 +803,7 @@ impl Studio {
                         if (if tiny {
                             icon_button(ui, Icon::Users, "Codex 官方额度")
                         } else {
-                            pill(
+                            status_item(
                                 ui,
                                 Some(Icon::Users),
                                 None,
@@ -793,7 +826,7 @@ impl Studio {
                         let speed_button = if tiny {
                             icon_button(ui, Icon::Speed, &format!("极速模式 · {speed}"))
                         } else {
-                            pill(
+                            status_item(
                                 ui,
                                 Some(Icon::Speed),
                                 None,
@@ -845,7 +878,7 @@ impl Studio {
                     let account_button = if account_room < 83. || tiny {
                         icon_button(ui, Icon::Person, &full_label)
                     } else if needed > account_room {
-                        pill(
+                        status_item(
                             ui,
                             Some(Icon::Person),
                             None,
@@ -860,7 +893,7 @@ impl Studio {
                         )
                         .on_hover_text(&full_label)
                     } else {
-                        pill(ui, Some(Icon::Person), None, &text, &balance, "", false)
+                        status_item(ui, Some(Icon::Person), None, &text, &balance, "", false)
                     };
                     if account_button.clicked() {
                         self.go_tab(Page::Groups, 2)
@@ -912,20 +945,23 @@ impl Studio {
                                 );
                             }
                         } else {
-                            ui.painter().rect(
+                            ui.painter().rect_filled(
                                 r,
-                                6.,
-                                p.panel,
-                                Stroke::new(
-                                    1_f32,
-                                    if b.hovered() {
-                                        p.strong_border()
-                                    } else {
-                                        p.border
-                                    },
-                                ),
-                                egui::StrokeKind::Inside,
+                                8.,
+                                if b.hovered() {
+                                    p.strong_border()
+                                } else {
+                                    p.soft
+                                },
                             );
+                            if b.has_focus() {
+                                ui.painter().rect_stroke(
+                                    r,
+                                    8.,
+                                    Stroke::new(1.25_f32, p.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
                         }
                         draw_icon(
                             ui,
@@ -939,15 +975,6 @@ impl Studio {
                                 r.right_center() - vec2(33., 0.),
                                 vec2(47., 18.),
                             );
-                            if material.is_none() {
-                                ui.painter().rect(
-                                    key,
-                                    3.,
-                                    p.soft,
-                                    Stroke::new(1_f32, p.border),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
                             ui.painter().text(
                                 key.center(),
                                 Align2::CENTER_CENTER,
@@ -956,11 +983,7 @@ impl Studio {
                                 } else {
                                     "Ctrl+K"
                                 },
-                                if material.is_some() {
-                                    FontId::proportional(11.8)
-                                } else {
-                                    FontId::monospace(10.5)
-                                },
+                                FontId::proportional(11.9),
                                 material.map_or_else(|| p.secondary(), |s| s.tool_ink()),
                             );
                         }
@@ -1023,57 +1046,34 @@ impl Studio {
                     .show(ui, |ui| {
                         let margin = if ui.available_width() < 760. { 18 } else { 26 };
                         Frame::new()
-                            .inner_margin(Margin::symmetric(margin, 24))
+                            .inner_margin(Margin::symmetric(margin, 20))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
-                                let (name, icon) = self.page.info();
+                                let (name, _) = self.page.info();
                                 let (rect, _) = ui.allocate_exact_size(
                                     vec2(ui.available_width(), 42.),
                                     Sense::hover(),
                                 );
-                                let mark = Rect::from_min_size(rect.min, Vec2::splat(42.));
-                                if let Some(skin) = material {
-                                    ui.painter()
-                                        .rect_filled(mark, skin.radius().min(18.), p.soft);
-                                } else {
-                                    ui.painter().rect_filled(
-                                        mark.translate(vec2(0., 1.)),
-                                        9.,
-                                        Color32::from_black_alpha(9),
-                                    );
-                                    ui.painter().rect(
-                                        mark,
-                                        9.,
-                                        p.faint,
-                                        Stroke::new(1_f32, p.strong_border()),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-                                draw_icon(
-                                    ui,
-                                    mark.center(),
-                                    22.,
-                                    icon,
-                                    if material.is_some() { p.accent } else { p.text },
-                                );
-                                ui.painter().text(
-                                    mark.left_top() + vec2(54., 6.),
-                                    Align2::LEFT_CENTER,
-                                    self.page.section(),
-                                    FontId::monospace(10.8),
-                                    p.muted,
-                                );
-                                ui.painter().text(
-                                    mark.left_top() + vec2(54., 28.),
+                                let painter = ui.painter();
+                                let heading_at = rect.left_center();
+                                let title = painter.text(
+                                    heading_at,
                                     Align2::LEFT_CENTER,
                                     name,
-                                    heading(22.),
+                                    heading(23.),
                                     p.text,
+                                );
+                                painter.text(
+                                    pos2(title.right() + 11., heading_at.y + 3.),
+                                    Align2::LEFT_CENTER,
+                                    self.page.section(),
+                                    FontId::proportional(12.4),
+                                    p.muted,
                                 );
                                 if self.page == Page::Providers {
                                     connection::header(self, ui, rect);
                                 }
-                                ui.add_space(14.);
+                                ui.add_space(9.);
                                 ui.push_id(self.page, |ui| match self.page {
                                     Page::Providers => providers::show(self, ui),
                                     Page::Assistant => assistant::show(self, ui),

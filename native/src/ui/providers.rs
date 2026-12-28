@@ -1,5 +1,16 @@
 use super::*;
 
+mod card;
+mod context;
+#[cfg(test)]
+mod layout_tests;
+mod overview;
+mod surface;
+use card::provider_card;
+use context::context_bar;
+use overview::{client_cards, summary};
+use surface::*;
+
 #[derive(Default)]
 pub(super) struct State {
     editor: Option<Editor>,
@@ -8,6 +19,7 @@ pub(super) struct State {
     preview: Option<String>,
     tests: HashMap<String, Value>,
     context: Option<(String, String)>,
+    context_expanded: Option<bool>,
     options: Option<String>,
     saved_id: Option<String>,
     reveal_saved: bool,
@@ -33,6 +45,7 @@ impl State {
     }
     pub(super) fn reset_context(&mut self) {
         self.context = None;
+        self.context_expanded = None;
     }
     pub(super) fn clear_sensitive(&mut self) {
         self.editor = None;
@@ -115,9 +128,7 @@ fn compact_label(ui: &Ui, text: &str, max: f32, font: FontId, c: Color32) -> Arc
     job.wrap.break_anywhere = true;
     ui.painter().layout_job(job)
 }
-const CLIENT_GAP: f32 = 9.;
-const CLIENT_TITLE_Y: f32 = 23.;
-const CLIENT_LINE_Y: f32 = 48.;
+const CLIENT_GAP: f32 = 5.;
 
 struct ClientHint<'a> {
     title: &'a str,
@@ -154,7 +165,7 @@ fn client_hint(parent: &Ui, response: &Response, item: ClientHint<'_>) -> bool {
     let painter = ctx.layer_painter(layer).with_clip_rect(clip);
     painter.rect_filled(rect, (radius - 2.5).max(0.), p.panel);
     let pad = (radius * 0.5).clamp(11., 15.);
-    let body = rect.shrink2(vec2(pad, 8.));
+    let body = rect.shrink2(vec2(pad, if rect.height() < 75. { 3. } else { 8. }));
     let mut heading_job = egui::text::LayoutJob::default();
     heading_job.wrap.max_width = body.width() - if item.selected { 20. } else { 0. };
     heading_job.append(
@@ -186,7 +197,7 @@ fn client_hint(parent: &Ui, response: &Response, item: ClientHint<'_>) -> bool {
         painter.circle_filled(mark, 7.5, p.primary);
         paint_icon(&painter, mark, 11., Icon::Check, p.contrast());
     }
-    let below = top.y + header.size().y + 4.;
+    let below = top.y + header.size().y + if rect.height() < 75. { 1. } else { 4. };
     painter.galley(top, header, p.text);
     let details = format!("{} / {}", item.provider, item.model);
     let mut job = egui::text::LayoutJob::simple(
@@ -235,372 +246,10 @@ fn client_hint(parent: &Ui, response: &Response, item: ClientHint<'_>) -> bool {
     true
 }
 
-fn client_cards(
-    app: &mut Studio,
-    ui: &mut Ui,
-    providers: &Value,
-    overview: &Value,
-    status: &Value,
-) {
-    let p = palette(ui);
-    let width = ui.available_width();
-    let material = glass::skin(ui.ctx());
-    let cols = if width < 415. {
-        1
-    } else if width < 640. {
-        2
-    } else if width >= 1192. {
-        6
-    } else {
-        3
-    };
-    let size = vec2((width - CLIENT_GAP * (cols as f32 - 1.)) / cols as f32, 97.);
-    for group in APPS.chunks(cols) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = CLIENT_GAP;
-            for &client in group {
-                let selected = app.client == client;
-                let current = arr(providers)
-                    .iter()
-                    .find(|r| r["appType"] == client && r["isCurrent"] == true);
-                let live = arr(&overview["liveCliStates"])
-                    .iter()
-                    .find(|r| r["appType"] == client);
-                let official = live.is_some_and(|r| r["codexOfficial"] == true);
-                let managed = !official && status["takeover"][client] == true;
-                let model = model_for(live, current, official);
-                let route = if official {
-                    "官方"
-                } else if status.is_null() {
-                    "状态未知"
-                } else if client == "gpt-native" {
-                    if current.is_none() {
-                        "未配置"
-                    } else if status["running"] == true {
-                        "虚拟路由"
-                    } else {
-                        "代理已停"
-                    }
-                } else if managed && connection::aggregate(app, client).is_some() {
-                    "已聚合"
-                } else if managed {
-                    "代理接管"
-                } else {
-                    "未接管"
-                };
-                let (state, color) = local_state(client, live, status["running"] == true, p);
-                let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                if response.clicked() && !selected {
-                    app.client = client.into();
-                    app.providers.select_client();
-                }
-                let provider = if official {
-                    connection::Source::plain("ChatGPT 官方订阅")
-                } else if let Some(pr) = current {
-                    connection::Source::provider(app, client, pr)
-                } else if providers.is_null() {
-                    connection::Source::plain("正在读取…")
-                } else {
-                    connection::Source::plain("未启用供应商")
-                };
-                let painter = ui.painter();
-                let line = if selected {
-                    p.accent
-                } else if response.hovered() || response.has_focus() {
-                    p.muted
-                } else {
-                    p.border
-                };
-                if material.is_none() {
-                    painter.rect_filled(
-                        rect.translate(vec2(0., if selected { 2. } else { 1. })),
-                        9.,
-                        Color32::from_black_alpha(if selected { 11 } else { 6 }),
-                    );
-                }
-                painter.rect(
-                    rect,
-                    material.map_or(9., |s| s.radius()),
-                    p.panel,
-                    Stroke::new(if selected { 1.6_f32 } else { 1. }, line),
-                    egui::StrokeKind::Inside,
-                );
-                let icon = match client {
-                    "claude" => Icon::Claude,
-                    "gemini" => Icon::Star,
-                    "codex" => Icon::Terminal,
-                    "antigravity" => Icon::Orbit,
-                    "deepseek-harness" => Icon::Nodes,
-                    _ => Icon::Boxes,
-                };
-                if client_hint(
-                    ui,
-                    &response,
-                    ClientHint {
-                        title: app_name(client),
-                        state,
-                        route,
-                        provider: &provider.full(),
-                        model,
-                        selected,
-                        icon,
-                    },
-                ) {
-                    continue;
-                }
-                if selected {
-                    let marker = rect.right_top() + vec2(-36., 23.);
-                    painter.circle_filled(marker, 8., p.primary);
-                    draw_icon(ui, marker, 11., Icon::Check, p.contrast());
-                }
-                let left = rect.left_top();
-                let icon_at = left + vec2(if material.is_some() { 25. } else { 22. }, 23.);
-                let indent = if material.is_some() { 43. } else { 38. };
-                draw_icon(
-                    ui,
-                    icon_at,
-                    17.,
-                    icon,
-                    if material.is_some() && selected {
-                        p.accent
-                    } else {
-                        p.secondary()
-                    },
-                );
-                let label = compact_label(
-                    ui,
-                    app_name(client),
-                    size.x - indent - if selected { 50. } else { 27. },
-                    heading(13.2),
-                    p.text,
-                );
-                painter.galley(
-                    left + vec2(indent, CLIENT_TITLE_Y - label.size().y * 0.5),
-                    label,
-                    p.text,
-                );
-                painter.circle_filled(rect.right_top() + vec2(-17., 23.), 3., color);
-                let label =
-                    provider.layout(ui, size.x - 28., FontId::proportional(12.3), p.secondary());
-                painter.galley(
-                    left + vec2(14., CLIENT_LINE_Y - label.size().y * 0.5),
-                    label,
-                    p.secondary(),
-                );
-                let c = if managed { p.good } else { p.secondary() };
-                let badge = painter.layout_no_wrap(route.to_owned(), FontId::proportional(11.4), c);
-                let chip = Rect::from_min_size(
-                    rect.right_bottom() - vec2(26. + badge.size().x, 33.),
-                    vec2(badge.size().x + 12., 20.),
-                );
-                if material.is_none() {
-                    painter.rect(
-                        chip,
-                        4.,
-                        p.bg,
-                        Stroke::new(1_f32, p.border),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                let badge_at = chip.center() - badge.size() * 0.5;
-                painter.galley(
-                    if material.is_some() {
-                        badge_at + vec2(6., 0.)
-                    } else {
-                        badge_at
-                    },
-                    badge,
-                    c,
-                );
-                let code = compact_label(
-                    ui,
-                    model,
-                    chip.left() - left.x - 32.,
-                    FontId::monospace(11.4),
-                    p.secondary(),
-                );
-                let rect =
-                    Rect::from_min_size(left + vec2(14., 64.), vec2(code.size().x + 12., 20.));
-                if material.is_none() {
-                    painter.rect(
-                        rect,
-                        4.,
-                        p.faint,
-                        Stroke::new(1_f32, p.border),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                let code_at = rect.center() - code.size() * 0.5;
-                painter.galley(
-                    if material.is_some() {
-                        code_at - vec2(6., 0.)
-                    } else {
-                        code_at
-                    },
-                    code,
-                    p.secondary(),
-                );
-            }
-        });
-    }
-}
-fn summary(
-    app: &mut Studio,
-    ui: &mut Ui,
-    active: Option<&Value>,
-    current: Option<&Value>,
-    official: bool,
-) {
-    let p = palette(ui);
-    let codex = app.client == "codex";
-    let (state, color) = local_state(
-        &app.client,
-        active,
-        app.data("status")["running"] == true,
-        p,
-    );
-    let source = if official {
-        connection::Source::plain("ChatGPT 官方订阅")
-    } else if let Some(row) = current {
-        connection::Source::provider(app, &app.client, row)
-    } else {
-        connection::Source::plain("未启用供应商")
-    };
-    let name = source.full();
-    let model = model_for(active, current, official);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 69.), Sense::hover());
-    let painter = ui.painter();
-    if let Some(skin) = glass::skin(ui.ctx()) {
-        painter.add(skin.card(rect));
-    } else {
-        painter.rect(
-            rect,
-            9.,
-            p.faint,
-            Stroke::new(1_f32, p.border),
-            egui::StrokeKind::Inside,
-        );
-    }
-    let base = rect.left_top();
-    let available = rect.width() - if codex { 155. } else { 0. };
-    let role = if !official && connection::aggregate(app, &app.client).is_some() {
-        "聚合主线路"
-    } else {
-        "当前供应商"
-    };
-    let title = format!("{} · {role}", app_name(&app.client));
-    for (i, (label, value, weight)) in [
-        (title.as_str(), name.as_str(), 0.),
-        (
-            if active.is_some_and(|v| v["modelPending"] == true) {
-                "客户端文件"
-            } else {
-                "默认模型"
-            },
-            model,
-            0.365,
-        ),
-        ("本地状态", state, 0.68),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let from = base + vec2(weight * available, 0.);
-        if i != 0 {
-            painter.vline(
-                from.x,
-                (from.y + 14.)..=(from.y + 55.),
-                Stroke::new(1_f32, p.strong_border()),
-            );
-        }
-        painter.text(
-            from + vec2(15., 22.),
-            Align2::LEFT_CENTER,
-            label,
-            FontId::proportional(11.5),
-            p.muted,
-        );
-        let indent = if i == 2 { 29. } else { 15. };
-        if i == 2 {
-            painter.circle_filled(from + vec2(17., 45.), 3., color);
-        }
-        let font = if i == 1 {
-            FontId::monospace(12.)
-        } else {
-            heading(13.2)
-        };
-        let room = available * (if i == 0 { 0.365 } else { 0.315 }) - indent - 12.;
-        let galley = if i == 0 {
-            let line = source.layout(ui, room, font, p.text);
-            if line.text() != value {
-                let bounds = Rect::from_min_size(from + vec2(indent, 33.), vec2(room.max(0.), 23.));
-                ui.interact(bounds, ui.id().with("当前来源全名"), Sense::hover())
-                    .on_hover_text(value);
-            }
-            line
-        } else {
-            compact_label(ui, value, room, font, p.text)
-        };
-        painter.galley(
-            from + vec2(indent, 45. - galley.size().y * 0.5),
-            galley,
-            p.text,
-        );
-    }
-    if codex {
-        let b = Rect::from_center_size(rect.right_center() - vec2(79., 0.), vec2(128., 32.));
-        let r = ui
-            .interact(b, ui.id().with("官方账户入口"), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        painter.rect(
-            b,
-            6.,
-            p.panel,
-            Stroke::new(
-                1_f32,
-                if r.hovered() {
-                    p.muted
-                } else if glass::skin(ui.ctx()).is_some() {
-                    p.border
-                } else {
-                    p.strong_border()
-                },
-            ),
-            egui::StrokeKind::Inside,
-        );
-        draw_icon(
-            ui,
-            b.left_center() + vec2(18., 0.),
-            14.,
-            Icon::Users,
-            p.text,
-        );
-        painter.text(
-            b.left_center() + vec2(31., 0.),
-            Align2::LEFT_CENTER,
-            "账号与对话",
-            heading(12.),
-            p.text,
-        );
-        if r.clicked() {
-            app.go_tab(Page::Usage, 1)
-        }
-    }
-}
-fn toolbar(ui: &mut Ui, icon: Icon, label: &str) -> bool {
-    let p = palette(ui);
-    let resp = button(ui, format!("       {label}"));
-    draw_icon(
-        ui,
-        resp.rect.left_center() + vec2(18., 0.),
-        14.,
-        icon,
-        p.text,
-    );
-    resp.clicked()
-}
 pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
+    if compact(ui) {
+        ui.spacing_mut().item_spacing.y = 5.;
+    }
     let providers = app.data("providers");
     let overview = app.data("overview");
     let status = app.data("status");
@@ -632,7 +281,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         app.reload("providers", "/api/providers");
     }
     if let Some(Ok(_)) = app.take_result("保存上下文") {
-        app.providers.context = None;
+        app.providers.reset_context();
     }
     let actions = |app: &mut Studio, ui: &mut Ui| {
         if toolbar(ui, Icon::Routes, "跨协议路由") {
@@ -651,29 +300,30 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
             right(ui, |ui| actions(app, ui));
         });
     }
-    client_cards(app, ui, &providers, &overview, &status);
-    let active = arr(&overview["liveCliStates"])
-        .iter()
-        .find(|v| v["appType"] == app.client);
-    let official = active.is_some_and(|v| v["codexOfficial"] == true);
-    let count = arr(&providers)
-        .iter()
-        .filter(|v| v["appType"] == app.client)
-        .count();
-    let current = arr(&providers)
-        .iter()
-        .find(|v| v["appType"] == app.client && v["isCurrent"] == true);
+    let (active, official, count, current, empty_start) = selector(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = if compact(ui) { 4. } else { 6. };
+        client_cards(app, ui, &providers, &overview, &status);
+        let active = arr(&overview["liveCliStates"])
+            .iter()
+            .find(|v| v["appType"] == app.client);
+        let official = active.is_some_and(|v| v["codexOfficial"] == true);
+        let mut members = arr(&providers)
+            .iter()
+            .filter(|v| v["appType"] == app.client);
+        let count = members.clone().count();
+        let current = members.find(|v| v["isCurrent"] == true);
+        let empty_start =
+            count == 0 && !official && !providers.is_null() && app.error("providers").is_none();
+        if !empty_start {
+            summary(app, ui, active, current, official);
+        }
+        (active, official, count, current, empty_start)
+    });
     if app.error("overview").is_some() {
         app.feedback(ui, "overview");
     }
-    ui.add_space(10.);
     let name = app_name(&app.client);
-    let empty_start =
-        count == 0 && !official && !providers.is_null() && app.error("providers").is_none();
-    if !empty_start {
-        summary(app, ui, active, current, official);
-        ui.add_space(10.);
-    }
     if let (Some(live), Some(row)) = (active, current)
         && live["modelPending"] == true
         && live["providerId"] == row["id"]
@@ -719,12 +369,14 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
     }
     if app.client == "codex" && !official && current.is_some() {
         context_bar(app, ui, true);
-        ui.add_space(10.);
+        if !compact(ui) {
+            ui.add_space(3.);
+        }
     }
     if !empty_start {
         ui.horizontal_wrapped(|ui| {
             section(ui, &format!("{name} 供应商"));
-            chip(ui, &count.to_string(), p.muted);
+            ui.label(RichText::new(count.to_string()).size(13.).color(p.muted));
             right(ui, |ui| {
                 if primary(ui, "＋  添加配置").clicked() {
                     app.edit_provider(None)
@@ -877,305 +529,6 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
     }
     app.provider_overlay(ui.ctx());
 }
-fn provider_card(app: &mut Studio, ui: &mut Ui, row: &Value, official: bool) {
-    let p = palette(ui);
-    let material = glass::skin(ui.ctx());
-    let id = s(row, "id");
-    let activated = row["isCurrent"] == true && !official;
-    let root = format!("/api/providers/{id}");
-    let mut queuing = row["inFailoverQueue"] == true;
-    let writable = app.client != "gpt-native";
-    Frame::new()
-        .fill(p.panel)
-        .shadow(elevated(ui))
-        .stroke(Stroke::new(
-            1_f32,
-            if activated {
-                p.strong_border()
-            } else {
-                p.border
-            },
-        ))
-        .corner_radius(9.)
-        .inner_margin(14.)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.spacing_mut().item_spacing = vec2(6., 7.);
-            let w = ui.available_width();
-            ui.horizontal(|ui| {
-                ui.spacing_mut().interact_size.y = 21.;
-                let title = connection::Source::provider(app, &app.client, row);
-                let room = w - if activated || (official && row["isCurrent"] == true) {
-                    156.
-                } else {
-                    96.
-                };
-                let galley = title.layout(ui, room, heading(14.), p.text);
-                let (label, resp) =
-                    ui.allocate_exact_size(vec2(galley.size().x, 21.), Sense::hover());
-                ui.painter().galley(
-                    label.left_center() - vec2(0., galley.size().y / 2.),
-                    galley,
-                    p.text,
-                );
-                resp.on_hover_text(title.full());
-                if activated {
-                    let (b, _) = ui.allocate_exact_size(vec2(55., 21.), Sense::hover());
-                    if material.is_none() {
-                        ui.painter().rect(
-                            b,
-                            12.,
-                            p.faint,
-                            Stroke::new(1_f32, p.strong_border()),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    draw_icon(
-                        ui,
-                        b.left_center() + vec2(13., 0.),
-                        11.,
-                        Icon::Check,
-                        if material.is_some() { p.accent } else { p.text },
-                    );
-                    ui.painter().text(
-                        b.left_center() + vec2(23., 0.),
-                        Align2::LEFT_CENTER,
-                        "当前",
-                        heading(11.5),
-                        if material.is_some() { p.accent } else { p.text },
-                    );
-                } else if official && row["isCurrent"] == true {
-                    chip(ui, "已保留", p.muted);
-                }
-                right(ui, |ui| {
-                    let (text, c) = if row["lastTestOk"] == false {
-                        ("测速异常".to_owned(), p.bad)
-                    } else if row["lastLatencyMs"].is_number() {
-                        (format!("{} ms", display(&row["lastLatencyMs"])), p.good)
-                    } else {
-                        ("未测速".to_owned(), p.muted)
-                    };
-                    let (rect, _) = ui.allocate_exact_size(
-                        vec2(45. + text.chars().count() as f32 * 6.5, 21.),
-                        Sense::hover(),
-                    );
-                    if material.is_none() {
-                        ui.painter().rect(
-                            rect,
-                            11.,
-                            p.faint,
-                            Stroke::new(1_f32, p.border),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    draw_icon(ui, rect.left_center() + vec2(13., 0.), 12., Icon::Timer, c);
-                    ui.painter().text(
-                        rect.left_center() + vec2(23., 0.),
-                        Align2::LEFT_CENTER,
-                        text,
-                        FontId::proportional(11.5),
-                        c,
-                    );
-                });
-            });
-            ui.add(
-                Label::new(
-                    RichText::new(s(row, "baseUrl"))
-                        .monospace()
-                        .size(11.6)
-                        .color(p.muted),
-                )
-                .truncate(),
-            );
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().interact_size.y = 21.;
-                let protocol = s(row, "protocol");
-                chip(
-                    ui,
-                    if protocol == "openai-responses" {
-                        "GPT Responses"
-                    } else {
-                        protocol_name(protocol)
-                    },
-                    p.muted,
-                );
-                let model = s(row, "model");
-                if !model.is_empty() {
-                    chip(ui, &short(model, 30), p.muted);
-                }
-                let group = s(row, "phuketGroupName");
-                if !group.is_empty() {
-                    let rate = row["rateMultiplier"]
-                        .as_f64()
-                        .map(|v| format!(" · {v}×"))
-                        .unwrap_or_default();
-                    chip(ui, &format!("{}{rate}", short(group, 22)), p.muted);
-                }
-                if app.data("fast")["ultraFastProviderId"] == id {
-                    chip(ui, "UltraFast 通道", p.text);
-                }
-            });
-            if let Some(map) = row["claudeModelMap"].as_object() {
-                ui.horizontal_wrapped(|ui| {
-                    for (key, value) in map {
-                        if value.as_str().is_some_and(|s| !s.is_empty()) {
-                            hint(
-                                ui,
-                                &format!(
-                                    "{}：{}",
-                                    if key == "defaultModel" { "默认" } else { key },
-                                    display(value)
-                                ),
-                            );
-                        }
-                    }
-                });
-            }
-            if let Some(t) = app.providers.tests.get(id) {
-                if t["ok"] == true {
-                    ui.colored_label(
-                        p.good,
-                        format!(
-                            "已连接 · {} ms · {} 个模型",
-                            display(&t["latencyMs"]),
-                            display(&t["modelsCount"])
-                        ),
-                    );
-                } else {
-                    ui.colored_label(p.bad, short(s(t, "error"), 160));
-                }
-            }
-            let summary = s(row, "notes");
-            if !summary.is_empty() {
-                hint(ui, &short(summary, 144));
-            }
-            ui.horizontal(|ui| {
-                let key = s(row, "maskedKey");
-                let (icon, _) = ui.allocate_exact_size(Vec2::splat(13.), Sense::hover());
-                draw_icon(ui, icon.center(), 13., Icon::Key, p.muted);
-                ui.label(
-                    RichText::new(if key.is_empty() {
-                        "••••••••".to_owned()
-                    } else {
-                        short(key, 19)
-                    })
-                    .monospace()
-                    .size(11.8)
-                    .color(p.muted),
-                );
-                right(ui, |ui| {
-                    if toggle(ui, &mut queuing, "") {
-                        app.action(
-                            "调整备用",
-                            "PUT",
-                            &root,
-                            json!({"inFailoverQueue":queuing}),
-                            "已保存备用设置。",
-                            &["providers"],
-                        );
-                    }
-                    hint(ui, "故障转移");
-                });
-            });
-            ui.separator();
-            let mut activate = None;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.;
-                ui.spacing_mut().button_padding.x = 7.;
-                if !activated || writable {
-                    let label = if official {
-                        "切到供应商"
-                    } else if activated {
-                        "同步写入"
-                    } else {
-                        "切换启用"
-                    };
-                    if (if activated {
-                        button(ui, label)
-                    } else {
-                        primary(ui, label)
-                    })
-                    .clicked()
-                    {
-                        activate = Some(writable)
-                    }
-                    if writable
-                        && button(ui, "∨")
-                            .on_hover_text("切换选项与默认模型")
-                            .clicked()
-                    {
-                        let active = app.providers.options.as_deref() == Some(id);
-                        app.providers.options = if active { None } else { Some(id.to_owned()) };
-                    }
-                }
-                if button(ui, "测速").clicked() {
-                    app.action(
-                        "探测供应商",
-                        "POST",
-                        &format!("{root}/test"),
-                        json!({}),
-                        "",
-                        &[],
-                    );
-                }
-                if button(ui, "预览").on_hover_text("配置差异预览").clicked() {
-                    app.preview_provider(row);
-                }
-                if button(ui, "编辑").clicked() {
-                    app.edit_provider(Some(row))
-                }
-                if ui
-                    .add_enabled_ui(row["isCurrent"] != true, |ui| danger(ui, "删除"))
-                    .inner
-                    .on_disabled_hover_text("请先切换供应商再删除")
-                    .clicked()
-                {
-                    app.confirm(
-                        "删除供应商",
-                        &format!(
-                            "从本地移除「{}」，相关模型路由将一并清理。不会删除网站密钥。",
-                            s(row, "name")
-                        ),
-                        "删除供应商",
-                        "DELETE",
-                        &root,
-                        json!({}),
-                        "供应商已移除。",
-                        &["providers", "overview", "fast", "settings", "routes"],
-                    );
-                }
-            });
-            if app.providers.options.as_deref() == Some(id) {
-                ui.horizontal_wrapped(|ui| {
-                    let mut model = s(row, "model").to_owned();
-                    let names = crate::api::model_names(row)
-                        .into_iter()
-                        .map(|s| (s.clone(), s))
-                        .collect::<Vec<_>>();
-                    if !names.is_empty() && select(ui, "主模型", &mut model, &names, "选择默认模型")
-                    {
-                        app.action(
-                            "切换默认模型",
-                            "PUT",
-                            &root,
-                            json!({"model":model}),
-                            "已保存默认模型，点击同步写入客户端。",
-                            &["providers", "overview"],
-                        );
-                    }
-                    if !activated
-                        && connection::aggregate(app, &app.client).is_none()
-                        && button(ui, "仅启用，不写入客户端").clicked()
-                    {
-                        activate = Some(false)
-                    }
-                });
-            }
-            if let Some(apply) = activate {
-                confirm_switch(app, row, activated, apply);
-            }
-        });
-}
 fn confirm_switch(app: &mut Studio, row: &Value, activated: bool, apply: bool) {
     let root = format!("/api/providers/{}", s(row, "id"));
     let official = apply
@@ -1288,129 +641,6 @@ fn saved_actions(app: &mut Studio, ui: &mut Ui, row: &Value, official: bool) {
         frame.response.scroll_to_me(Some(Align::Center));
     }
 }
-fn ctx_label(v: &Value) -> String {
-    match v.as_u64() {
-        Some(n) if n % 1_000_000 == 0 => format!("{}M", n / 1_000_000),
-        Some(n) if n % 1_000 == 0 => format!("{}K", n / 1_000),
-        Some(n) => n.to_string(),
-        None => "跟随模型默认".into(),
-    }
-}
-fn context_bar(app: &mut Studio, ui: &mut Ui, can_write: bool) {
-    let fast = app.data("fast");
-    let p = palette(ui);
-    let mut fields = app.providers.context.clone().unwrap_or_else(|| {
-        (
-            fast["codexContextWindow"]
-                .as_u64()
-                .map(|n| n.to_string())
-                .unwrap_or_default(),
-            fast["codexAutoCompactTokenLimit"]
-                .as_u64()
-                .map(|n| n.to_string())
-                .unwrap_or_default(),
-        )
-    });
-    let mut changed = false;
-    let mut submit = false;
-    Frame::new().fill(p.panel).shadow(elevated(ui)).stroke(Stroke::new(1_f32,p.border)).corner_radius(9.).inner_margin(Margin::symmetric(12,8)).show(ui,|ui|{
-        let width=ui.available_width();ui.set_min_width(width);
-        ui.spacing_mut().item_spacing=vec2(8.,6.);
-        ui.spacing_mut().interact_size.y=28.;
-        ui.horizontal_wrapped(|ui|{
-            let (i,_)=ui.allocate_exact_size(vec2(14.,15.),Sense::hover());
-            draw_icon(ui,i.center(),14.,Icon::Settings,p.secondary());
-            ui.label(RichText::new("Codex 上下文").font(heading(13.)));
-            let selected=if fields.0.is_empty(){0}else{fields.0.parse::<u64>().unwrap_or(u64::MAX)};
-            ui.scope(|ui|{
-                ui.spacing_mut().interact_size.y=24.;
-                ui.spacing_mut().item_spacing.x=1.;
-                let segment_stroke = if glass::skin(ui.ctx()).is_some() { Color32::TRANSPARENT } else { p.border };
-                Frame::new().fill(p.faint).corner_radius(8.).stroke(Stroke::new(1_f32,segment_stroke)).inner_margin(3.).show(ui,|ui|{
-                    ui.horizontal(|ui|{
-                        for (key,name) in [(0,"跟随默认"),(200000,"200K"),(272000,"272K"),(500000,"500K"),(1000000,"1M"),(1050000,"1.05M")]{
-                            let on=key==selected;
-                            let label=RichText::new(name).font(if on{heading(11.9)}else{FontId::proportional(12.)}).color(if on{p.text}else{p.secondary()});
-                            let b=Button::new(label).min_size(vec2(0.,24.)).corner_radius(6.).fill(if on{p.panel}else{Color32::TRANSPARENT}).stroke(if on{Stroke::new(1_f32,p.strong_border())}else{Stroke::NONE});
-                            if ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand).clicked(){
-                                fields=(if key==0{String::new()}else{key.to_string()},String::new());changed=true;
-                            }
-                        }
-                    });
-                });
-            });
-            if width>735.{chip(ui,&ctx_label(&fast["codexContextWindow"]),p.muted);}
-            right(ui,|ui|{
-                let label=if can_write{"保存并同步到 Codex"}else{"保存偏好"};
-                let b=Button::new(RichText::new(label).font(heading(12.)).color(p.contrast())).fill(p.primary).min_size(vec2(0.,28.)).corner_radius(6.);
-                submit=ui.add_enabled(!app.busy("保存上下文"),b).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
-            });
-        });
-        let left=ui.cursor().left();let y=ui.cursor().top();
-        ui.painter().hline(left..=(left+width),y,Stroke::new(1_f32,p.border));
-        ui.add_space(3.);
-        ui.horizontal_wrapped(|ui|{
-            let text=|s:&str|RichText::new(s).size(12.).color(p.secondary());
-            ui.label(text("上下文窗口 (tokens)"));
-            changed|=ui.add(TextEdit::singleline(&mut fields.0).hint_text("留空跟随模型默认").font(FontId::proportional(12.)).margin(Margin::symmetric(8,5)).desired_width(132.)).changed();
-            ui.label(text("自动压缩阈值 (tokens)"));
-            changed|=ui.add(TextEdit::singleline(&mut fields.1).hint_text("留空默认约 90%").font(FontId::proportional(12.)).margin(Margin::symmetric(8,5)).desired_width(132.)).changed();
-            if let Ok(window)=fields.0.parse::<u64>()&&ui.small_button("设为 90%").clicked(){fields.1=(window.saturating_mul(9)/10).to_string();changed=true;}
-            if app.providers.context.is_some()&&ui.small_button("撤销修改").clicked(){app.providers.context=None;changed=false;}
-        });
-        ui.label(RichText::new(if can_write{"同步写入 ~/.codex/config.toml（model_context_window / model_auto_compact_token_limit）与模型目录，重启 Codex 生效。"}else{"保存为本地偏好，启用并同步 Codex 供应商后生效。"}).size(12.).color(p.secondary()));
-    });
-    if changed {
-        app.providers.context = Some(fields.clone());
-    }
-    if submit {
-        let parsed = |x: &str| {
-            if x.trim().is_empty() {
-                Some(Value::Null)
-            } else {
-                x.trim().parse::<u64>().ok().map(Value::from)
-            }
-        };
-        if !fast.is_object() || app.busy("fast") {
-            app.warn("请等上下文偏好加载完成再保存。");
-            return;
-        }
-        if let Some((window, compact)) = parsed(&fields.0).zip(parsed(&fields.1)) {
-            let mut config = (*fast).clone();
-            config["codexContextWindow"] = window;
-            config["codexAutoCompactTokenLimit"] = compact;
-            let payload = json!({"config":config,"applyToCodex":can_write});
-            let refresh = &["fast", "settings", "providers", "overview"];
-            if can_write && app.data("settings")["backupBeforeSwitch"] != true {
-                app.confirm(
-                    "同步到 Codex？",
-                    "切换前备份已关闭。同步将直接写入 Codex 配置文件和模型目录。",
-                    "保存上下文",
-                    "PUT",
-                    "/api/fast-mode",
-                    payload,
-                    "已保存上下文设置。",
-                    refresh,
-                );
-            } else {
-                app.action(
-                    "保存上下文",
-                    "PUT",
-                    "/api/fast-mode",
-                    payload,
-                    "已保存上下文设置。",
-                    refresh,
-                );
-            }
-        } else {
-            app.warn("上下文窗口和自动压缩阈值请填整数，或留空使用默认值。");
-        }
-    }
-    if app.error("保存上下文").is_some() {
-        app.feedback(ui, "保存上下文");
-    }
-}
-
 impl Editor {
     fn merge_models(&mut self, extra: impl IntoIterator<Item = String>) {
         let mut known: HashSet<_> = self.models.iter().cloned().collect();

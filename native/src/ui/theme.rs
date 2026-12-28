@@ -1,6 +1,9 @@
 //! 原生界面的颜色、字体、交互控件和线性图标。浅色和深色使用同一布局。
 use super::*;
 
+mod clients;
+pub(super) use clients::client_mark;
+
 #[derive(Clone, Copy)]
 pub(super) struct Palette {
     pub text: Color32,
@@ -23,44 +26,45 @@ pub(super) struct Palette {
 const fn rgb(n: u32) -> Color32 {
     Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)
 }
+// 经典主题：冷灰底、纸白或石墨面板。只把交互、当前项和焦点染成蓝色。
 pub(super) fn colors(dark: bool) -> Palette {
     if dark {
         Palette {
-            text: rgb(0xfafafa),
-            muted: rgb(0xc2c2cb),
-            secondary_weight: 0.73,
-            accent: rgb(0xfafafa),
-            soft: rgb(0x1f1f24),
-            border: rgb(0x2a2a2e),
-            panel: rgb(0x121215),
-            bg: rgb(0x09090b),
-            good: rgb(0x4ade80),
-            warn: rgb(0xfbbf24),
-            bad: rgb(0xfb7185),
-            faint: rgb(0x18181b),
-            rail: rgb(0x0c0c0e),
-            primary: rgb(0xfafafa),
-            live_dot: rgb(0x22c55e),
-            idle_dot: rgb(0xa1a1aa),
+            text: rgb(0xf1f3f7),
+            muted: rgb(0xa0a9ba),
+            secondary_weight: 0.76,
+            accent: rgb(0x88b4ff),
+            soft: rgb(0x313744),
+            border: rgb(0x373c47),
+            panel: rgb(0x21252e),
+            bg: rgb(0x171a21),
+            good: rgb(0x65d7b1),
+            warn: rgb(0xffbe6c),
+            bad: rgb(0xff8988),
+            faint: rgb(0x2a2f3a),
+            rail: rgb(0x1c2028),
+            primary: rgb(0x3570d8),
+            live_dot: rgb(0x46cda1),
+            idle_dot: rgb(0x8b94a4),
         }
     } else {
         Palette {
-            text: rgb(0x09090b),
-            muted: rgb(0x4c4c57),
+            text: rgb(0x191f2b),
+            muted: rgb(0x626d80),
             secondary_weight: 0.73,
-            accent: rgb(0x09090b),
-            soft: rgb(0xf4f4f5),
-            border: rgb(0xdcdce1),
+            accent: rgb(0x225ec7),
+            soft: rgb(0xe9edf4),
+            border: rgb(0xdfe4ec),
             panel: Color32::WHITE,
-            bg: rgb(0xfafafa),
-            good: rgb(0x168345),
-            warn: rgb(0xb45309),
-            bad: rgb(0xdc2626),
-            faint: rgb(0xf4f4f5),
-            rail: rgb(0xf4f4f5),
-            primary: rgb(0x09090b),
-            live_dot: rgb(0x22c55e),
-            idle_dot: rgb(0xa1a1aa),
+            bg: rgb(0xf6f7fa),
+            good: rgb(0x147354),
+            warn: rgb(0xa65a15),
+            bad: rgb(0xc4393f),
+            faint: rgb(0xf1f4f8),
+            rail: rgb(0xeff2f6),
+            primary: rgb(0x2463d5),
+            live_dot: rgb(0x22b982),
+            idle_dot: rgb(0x939daf),
         }
     }
 }
@@ -73,7 +77,7 @@ impl Palette {
         }
     }
     pub(super) fn strong_border(self) -> Color32 {
-        self.panel.lerp_to_gamma(self.text, 0.21)
+        self.panel.lerp_to_gamma(self.text, 0.155)
     }
     pub(super) fn secondary(self) -> Color32 {
         self.panel.lerp_to_gamma(self.text, self.secondary_weight)
@@ -110,16 +114,21 @@ pub(super) fn set_style(ctx: &egui::Context, dark: bool) {
     v.window_fill = p.panel;
     v.faint_bg_color = p.faint;
     v.extreme_bg_color = p.faint;
-    v.text_edit_bg_color = Some(p.bg);
+    v.text_edit_bg_color = Some(if material.is_some() { p.bg } else { p.faint });
     v.warn_fg_color = p.warn;
     v.error_fg_color = p.bad;
-    v.selection.bg_fill = p.strong_border();
+    v.selection.bg_fill = if let Some(skin) = material {
+        skin.active_fill()
+    } else {
+        p.panel
+            .lerp_to_gamma(p.accent, if dark { 0.23 } else { 0.12 })
+    };
     v.selection.stroke = Stroke::new(1.5_f32, p.text);
     v.hyperlink_color = material.map_or(p.accent, |s| s.link_ink());
     v.window_corner_radius =
         CornerRadius::same(material.map_or(14, |s| s.outer_radius().round() as u8));
     v.menu_corner_radius = CornerRadius::same(material.map_or(10, |s| s.radius().round() as u8));
-    v.window_stroke = Stroke::new(1_f32, p.border);
+    v.window_stroke = Stroke::new(0.8_f32, p.border);
     v.widgets.noninteractive.weak_bg_fill = p.panel;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, p.border);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.4_f32, p.text);
@@ -128,7 +137,7 @@ pub(super) fn set_style(ctx: &egui::Context, dark: bool) {
     v.widgets.inactive.fg_stroke = Stroke::new(1.4_f32, p.text);
     v.widgets.inactive.bg_fill = p.faint;
     v.widgets.hovered.weak_bg_fill = p.soft;
-    v.widgets.hovered.bg_stroke = Stroke::new(1_f32, p.accent);
+    v.widgets.hovered.bg_stroke = Stroke::new(0.9_f32, p.panel.lerp_to_gamma(p.accent, 0.44));
     v.widgets.hovered.fg_stroke = Stroke::new(1.4_f32, p.accent);
     v.widgets.hovered.bg_fill = p.soft;
     v.widgets.active.bg_stroke = Stroke::new(1.25_f32, p.accent);
@@ -150,7 +159,7 @@ pub(super) fn set_style(ctx: &egui::Context, dark: bool) {
         &mut v.widgets.open,
     ] {
         w.corner_radius =
-            CornerRadius::same(material.map_or(7, |s| s.control_radius().round() as u8));
+            CornerRadius::same(material.map_or(8, |s| s.control_radius().round() as u8));
         w.expansion = 0.;
     }
     ctx.set_visuals(v);
@@ -163,7 +172,7 @@ pub(super) fn set_style(ctx: &egui::Context, dark: bool) {
         style.spacing.menu_margin = Margin::same(7);
         style.spacing.window_margin = Margin::same(18);
         style.visuals.resize_corner_size = 8.;
-        style.animation_time = 0.09;
+        style.animation_time = 0.125;
         for (kind, size) in [
             (egui::TextStyle::Small, 12.),
             (egui::TextStyle::Body, 13.5),
@@ -283,49 +292,39 @@ pub(super) fn elevated(ui: &Ui) -> egui::Shadow {
         return egui::Shadow::NONE;
     }
     egui::Shadow {
-        offset: [0, 1],
-        blur: 3,
+        offset: [0, 2],
+        blur: 10,
         spread: 0,
-        color: Color32::from_black_alpha(12),
+        color: if ui.visuals().dark_mode {
+            Color32::from_black_alpha(21)
+        } else {
+            Color32::from_rgba_unmultiplied(36, 53, 84, 9)
+        },
     }
 }
+
+// 标签是信息而非按钮。按文字本身定高，不继承整行按钮的高度。
 pub(super) fn chip(ui: &mut Ui, text: &str, color: Color32) {
     let p = palette(ui);
     let material = glass::skin(ui.ctx());
     let plain = color == p.muted || color == p.text || color == p.secondary();
     let fill = if plain {
-        p.soft
+        p.faint
     } else {
-        p.panel.lerp_to_gamma(color, 0.075)
+        p.panel
+            .lerp_to_gamma(color, if ui.visuals().dark_mode { 0.15 } else { 0.085 })
     };
-    let border = if plain {
-        p.border
-    } else {
-        p.panel.lerp_to_gamma(color, 0.2)
-    };
-    Frame::new()
-        .corner_radius(material.map_or(14., |s| s.control_radius() * 0.72))
-        .fill(if material.is_some() {
-            Color32::TRANSPARENT
-        } else {
-            fill
-        })
-        .stroke(Stroke::new(
-            1_f32,
-            if material.is_some() {
-                Color32::TRANSPARENT
-            } else {
-                border
-            },
-        ))
-        .inner_margin(Margin::symmetric(7, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.5).color(if plain {
-                p.secondary()
-            } else {
-                color
-            }));
-        });
+    let ink = if plain { p.secondary() } else { color };
+    let text = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), FontId::proportional(11.6), ink);
+    let size = vec2(text.size().x + 14., text.size().y.max(14.) + 5.);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    if material.is_none() {
+        ui.painter().rect_filled(rect, 5.5, fill);
+    }
+    ui.painter()
+        .galley(rect.center() - text.size() * 0.5, text, ink);
 }
 pub(super) fn section(ui: &mut Ui, title: &str) {
     ui.label(
@@ -339,39 +338,45 @@ pub(super) fn hint(ui: &mut Ui, body: &str) {
 }
 pub(super) fn empty(ui: &mut Ui, title: &str, description: &str) {
     let p = palette(ui);
+    content_frame(ui).inner_margin(24.).show(ui, |ui| {
+        ui.set_min_width(ui.available_width().max(1.));
+        ui.vertical_centered(|ui| {
+            ui.add_space(8.);
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(38.), Sense::hover());
+            draw_icon(ui, r.center(), 27., Icon::Stack, p.accent);
+            section(ui, title);
+            hint(ui, description);
+            ui.add_space(12.);
+        });
+    });
+}
+
+// 细线只界定层级，投影只给整块内容；避免每层嵌套都叠一圈深色边缘。
+pub(super) fn content_frame(ui: &Ui) -> Frame {
+    let p = palette(ui);
+    let glass = glass::skin(ui.ctx());
     Frame::new()
         .fill(p.panel)
-        .stroke(Stroke::new(1_f32, p.border))
-        .corner_radius(12.)
-        .inner_margin(20.)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.vertical_centered(|ui| {
-                ui.add_space(10.);
-                let (r, _) = ui.allocate_exact_size(vec2(48., 48.), Sense::hover());
-                ui.painter().circle_filled(r.center(), 24., p.soft);
-                draw_icon(ui, r.center(), 20., Icon::Stack, p.accent);
-                section(ui, title);
-                hint(ui, description);
-                ui.add_space(8.);
-            });
-        });
+        .stroke(Stroke::new(
+            1_f32,
+            if glass.is_some() {
+                p.border
+            } else {
+                p.border.gamma_multiply(0.64)
+            },
+        ))
+        .shadow(elevated(ui))
+        .corner_radius(glass.map_or(13., |s| s.radius()))
 }
 pub(super) fn card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
-    let p = palette(ui);
-    let result = Frame::new()
-        .fill(p.panel)
-        .stroke(Stroke::new(1_f32, p.border))
-        .shadow(elevated(ui))
-        .corner_radius(9.)
-        .inner_margin(14.)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width().max(1.));
-            ui.vertical(content).inner
-        });
+    let result = content_frame(ui).inner_margin(14.).show(ui, |ui| {
+        ui.set_min_width(ui.available_width().max(1.));
+        ui.vertical(content).inner
+    });
     ui.add_space(4.);
     result.inner
 }
+
 pub(super) fn right<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
     ui.with_layout(Layout::right_to_left(Align::Center), content)
         .inner
@@ -379,38 +384,60 @@ pub(super) fn right<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
 fn btn(ui: &mut Ui, label: String, kind: u8) -> Response {
     let p = palette(ui);
     let material = glass::skin(ui.ctx());
-    let radius = material.map_or(7., |s| s.control_radius());
-    let (fg, bg, stroke) = match kind {
-        1 => (p.contrast(), p.primary, p.primary),
-        2 => (p.bad, p.panel, p.strong_border()),
-        _ => (p.text, p.panel, p.strong_border()),
+    let radius = material.map_or(8., |s| s.control_radius());
+    let (fg, bg) = match kind {
+        1 => (p.contrast(), p.primary),
+        2 => (p.bad, p.panel.lerp_to_gamma(p.bad, 0.085)),
+        _ => (
+            p.text,
+            if material.is_some() {
+                p.faint
+            } else {
+                p.panel
+                    .lerp_to_gamma(p.text, if ui.visuals().dark_mode { 0.084 } else { 0.052 })
+            },
+        ),
     };
-    let stroke = if material.is_some() && kind != 1 {
-        p.border
+    let font = if kind == 1 {
+        heading(12.6)
     } else {
-        stroke
+        FontId::proportional(12.8)
     };
-    let text = RichText::new(label).font(heading(12.5)).color(fg);
+    let text = RichText::new(label).font(font).color(fg);
     let r = ui
         .add(
             Button::new(text)
                 .min_size(vec2(0., 32.))
                 .corner_radius(radius)
                 .fill(bg)
-                .stroke(Stroke::new(1_f32, stroke)),
+                .stroke(Stroke::NONE),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if r.hovered() || r.has_focus() {
+    if r.has_focus() {
         ui.painter().rect_stroke(
-            r.rect,
-            radius,
-            Stroke::new(1.3_f32, if kind == 2 { p.bad } else { p.accent }),
+            r.rect.expand(1.5),
+            radius + 1.5,
+            Stroke::new(1.2_f32, if kind == 2 { p.bad } else { p.accent }),
             egui::StrokeKind::Inside,
         );
     }
-    if r.is_pointer_button_down_on() {
-        ui.painter()
-            .rect_filled(r.rect, radius, Color32::from_black_alpha(18));
+    if r.hovered() || r.is_pointer_button_down_on() {
+        let tint = if kind == 1 {
+            Color32::BLACK
+        } else if kind == 2 {
+            p.bad
+        } else {
+            p.accent
+        };
+        ui.painter().rect_filled(
+            r.rect,
+            radius,
+            tint.gamma_multiply(if r.is_pointer_button_down_on() {
+                0.14
+            } else {
+                0.065
+            }),
+        );
     }
     r
 }
@@ -450,9 +477,9 @@ pub(super) fn tabs(ui: &mut Ui, chosen: &mut usize, names: &[&str]) -> bool {
                 {
                     skin.active_ink()
                 } else if on {
-                    p.text
+                    p.accent
                 } else {
-                    p.muted
+                    p.secondary()
                 },
             );
             let (rect, r) =
@@ -485,17 +512,18 @@ pub(super) fn tabs(ui: &mut Ui, chosen: &mut usize, names: &[&str]) -> bool {
             } else if (r.hovered() || r.has_focus()) && !on {
                 ui.painter().rect_filled(rect.shrink(2.), 6., p.faint);
             }
+            let title_width = title.size().x;
             ui.painter().galley(
                 rect.center() - title.size() * 0.5 - vec2(0., 1.),
                 title,
                 p.text,
             );
             if on && surface.is_none() {
-                ui.painter().hline(
-                    rect.x_range(),
-                    rect.bottom() - 1.,
-                    Stroke::new(2_f32, p.text),
+                let underline = Rect::from_center_size(
+                    rect.center_bottom() - vec2(0., 1.6),
+                    vec2(title_width, 2.4),
                 );
+                ui.painter().rect_filled(underline, 1.2, p.accent);
             }
             if r.clicked() {
                 *chosen = i;
@@ -520,40 +548,15 @@ pub(super) fn login_prompt(ui: &mut Ui, title: &str) -> bool {
     let p = palette(ui);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 164.), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 9., p.faint);
-    let corner = 8.;
-    for y in [rect.top() + 0.5, rect.bottom() - 0.5] {
-        painter.extend(egui::Shape::dashed_line(
-            &[
-                pos2(rect.left() + corner, y),
-                pos2(rect.right() - corner, y),
-            ],
-            Stroke::new(1_f32, p.strong_border()),
-            3.,
-            3.,
-        ));
-    }
-    for x in [rect.left() + 0.5, rect.right() - 0.5] {
-        painter.extend(egui::Shape::dashed_line(
-            &[
-                pos2(x, rect.top() + corner),
-                pos2(x, rect.bottom() - corner),
-            ],
-            Stroke::new(1_f32, p.strong_border()),
-            3.,
-            3.,
-        ));
-    }
     let center = rect.center();
-    let mark = Rect::from_center_size(center - vec2(0., 37.), Vec2::splat(36.));
     painter.rect(
-        mark,
-        9.,
+        rect,
+        14.,
         p.panel,
-        Stroke::new(1_f32, p.strong_border()),
+        Stroke::new(0.75_f32, p.border),
         egui::StrokeKind::Inside,
     );
-    draw_icon(ui, mark.center(), 18., Icon::Person, p.text);
+    draw_icon(ui, center - vec2(0., 36.), 26., Icon::Person, p.accent);
     painter.text(
         center + vec2(0., 2.),
         Align2::CENTER_CENTER,
@@ -561,15 +564,15 @@ pub(super) fn login_prompt(ui: &mut Ui, title: &str) -> bool {
         heading(13.),
         p.text,
     );
-    let submit = Rect::from_center_size(center + vec2(0., 39.), vec2(49., 32.));
+    let submit = Rect::from_center_size(center + vec2(0., 39.), vec2(76., 32.));
     let r = ui
         .interact(submit, ui.id().with(("登录提示", title)), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     painter.rect_filled(
         submit,
-        6.,
+        8.,
         if r.hovered() {
-            p.secondary()
+            p.primary.lerp_to_gamma(Color32::BLACK, 0.09)
         } else {
             p.primary
         },
@@ -599,7 +602,10 @@ pub(super) fn toggle(ui: &mut Ui, v: &mut bool, label: &str) -> bool {
         *v = !*v;
         resp.mark_changed();
     }
-    let anim = ui.ctx().animate_bool_with_time(resp.id, *v, 0.11);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, resp.enabled(), *v, label)
+    });
+    let anim = ui.ctx().animate_bool_with_time(resp.id, *v, 0.13);
     let center = rect.left_center() + vec2(18., 0.);
     let track = Rect::from_center_size(center, vec2(36., 20.));
     let base = if ui.visuals().dark_mode {
@@ -608,7 +614,15 @@ pub(super) fn toggle(ui: &mut Ui, v: &mut bool, label: &str) -> bool {
         rgb(0xd4d4d8)
     };
     ui.painter()
-        .rect_filled(track, 10., if *v { p.primary } else { base });
+        .rect_filled(track, 10., base.lerp_to_gamma(p.primary, anim));
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            track.expand(2.),
+            12.,
+            Stroke::new(1.15_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
     ui.painter().circle_filled(
         center + vec2(16. * anim - 8., 0.),
         7.4,

@@ -75,13 +75,7 @@ fn segments(ui: &mut Ui, width: f32, current: Option<Mode>, enabled: bool) -> Op
     if let Some(skin) = skin {
         ui.painter().add(skin.quiet(track));
     } else {
-        ui.painter().rect(
-            track,
-            radius,
-            p.soft,
-            Stroke::new(1_f32, p.border),
-            egui::StrokeKind::Inside,
-        );
+        ui.painter().rect_filled(track, radius, p.soft);
     }
     let w = (width - 6.) / 3.;
     let mut picked = None;
@@ -112,17 +106,28 @@ fn segments(ui: &mut Ui, width: f32, current: Option<Mode>, enabled: bool) -> Op
         let ink = if selected || hover { active } else { p.muted };
         if selected || hover {
             let fill = if selected {
-                skin.map_or(p.panel, |s| s.active_fill())
+                skin.map_or_else(
+                    || {
+                        if ui.visuals().dark_mode {
+                            p.panel.lerp_to_gamma(p.accent, 0.15)
+                        } else {
+                            p.panel
+                        }
+                    },
+                    |s| s.active_fill(),
+                )
             } else {
                 p.panel.gamma_multiply(0.65)
             };
             let stroke = if r.has_focus() {
                 Stroke::new(1.2_f32, p.accent)
-            } else if selected && skin.is_none() {
-                Stroke::new(1_f32, p.strong_border())
             } else {
                 Stroke::NONE
             };
+            if selected && skin.is_none() {
+                ui.painter()
+                    .add(elevated(ui).as_shape(surface, CornerRadius::same(8)));
+            }
             ui.painter().rect(
                 surface,
                 (radius - 2.).max(0.),
@@ -260,12 +265,16 @@ pub(in crate::ui) fn header(app: &mut Studio, ui: &mut Ui, rect: Rect) {
             name.to_owned()
         };
         let p = palette(ui);
-        let label = RichText::new(title).font(heading(12.5)).color(p.text);
+        let label = RichText::new(title)
+            .font(FontId::proportional(12.6))
+            .color(p.secondary());
         let response = if let Some(skin) = glass::skin(ui.ctx()) {
             // 随主题取色，独立衬底避免标题压在壁纸亮部；不改变分段控件位置。
-            let font = ui
-                .painter()
-                .layout_no_wrap(label.text().to_owned(), heading(12.5), p.text);
+            let font = ui.painter().layout_no_wrap(
+                label.text().to_owned(),
+                FontId::proportional(12.6),
+                p.secondary(),
+            );
             let width = (font.size().x + 20.).min(ui.available_width().max(1.));
             let (rect, resp) = ui.allocate_exact_size(vec2(width, 30.), Sense::hover());
             ui.painter().add(skin.quiet(rect));
