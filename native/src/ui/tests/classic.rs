@@ -226,6 +226,9 @@ async fn anonymous_usage_is_not_clickable_and_empty_filter_can_reset() {
     let empty = w.idle();
     assert!(has(&empty, "匹配 0 条 / 最近 22 条"));
     assert!(!has(&empty, "缓存命中趋势"));
+    assert!(has(&empty, "没有符合筛选条件的请求"));
+    assert!(!has(&empty, "首字中位数"));
+    assert!(!has(&empty, "暂无代理模型用量"));
     w.press_text("清除筛选");
     assert!(has(&w.idle(), "缓存命中趋势"));
     w.state.core.close().await;

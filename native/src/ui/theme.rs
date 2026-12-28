@@ -413,6 +413,7 @@ fn btn(ui: &mut Ui, label: String, kind: u8) -> Response {
     let material = glass::skin(ui.ctx());
     let radius = material.map_or(8., |s| s.control_radius());
     let (fg, bg) = match kind {
+        1 if !ui.is_enabled() => (p.secondary(), p.soft),
         1 => (p.contrast(), p.primary),
         2 => (p.bad, p.panel.lerp_to_gamma(p.bad, 0.085)),
         3 => (

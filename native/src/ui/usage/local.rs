@@ -722,19 +722,41 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         return;
     }
     let view = &mut app.usage.local;
-    cache_overview(ui, &view.cache.report, history);
+    let no_matches = view.filters != Filters::default() && view.cache.report.indices.is_empty();
+    if no_matches {
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let p = palette(ui);
+                let (r, _) = ui.allocate_exact_size(vec2(42., 68.), Sense::hover());
+                ui.painter().circle_filled(r.center(), 19., p.faint);
+                draw_icon(ui, r.center(), 18., Icon::Search, p.muted);
+                ui.vertical(|ui| {
+                    ui.add_space(6.);
+                    section(ui, "没有符合筛选条件的请求");
+                    hint(ui, "请更换下方条件，或清除筛选查看全部记录。");
+                });
+            });
+        });
+    } else {
+        cache_overview(ui, &view.cache.report, history);
+    }
     quiet_group(ui, |ui| {
         if compact {
             hint(ui, &status);
         }
-        let note = if logged {
+        let note = if no_matches {
+            "筛选只影响当前统计，不删除请求日志。"
+        } else if logged {
             "加权命中率 = 配对读取总量 ÷ 配对输入总量。— 表示未上报。"
         } else {
-            "加权命中率 = 配对读取总量 ÷ 配对输入总量。— 表示未上报。命中率不等于节省金额，实扣请登录后查看。"
+            "加权命中率 = 配对读取总量 ÷ 配对输入总量。— 表示未上报。命中率不等于节省金额，实扣请登录查看。"
         };
         ui.label(RichText::new(note).size(12.).color(palette(ui).muted));
         view.filters(ui);
     });
+    if no_matches {
+        return;
+    }
     ui.add_space(4.);
     if logged {
         quiet_group(ui, |ui| {

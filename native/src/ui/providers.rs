@@ -67,6 +67,7 @@ struct Editor {
     models: Vec<String>,
     models_open: bool,
     newly_opened: bool,
+    confirm_browse: bool,
     notes: String,
     backup: bool,
     priority: i64,
@@ -755,14 +756,53 @@ impl Editor {
         }
         params
     }
-    fn save_enabled(&self, group: Option<&Value>, logged: bool) -> bool {
+    // 只判断新建表单是否仍为空白，既不复制密钥，也不另存一份草稿。
+    fn has_new_draft(&self, client: &str) -> bool {
+        self.id.is_empty()
+            && (self.app != client
+                || self.protocol != protocol_for(client)
+                || self.group.is_some()
+                || !self.binding.is_empty()
+                || !self.name.is_empty()
+                || !self.base.is_empty()
+                || !self.key.is_empty()
+                || !self.notes.is_empty()
+                || !self.model.is_empty()
+                || !self.models.is_empty()
+                || self.backup
+                || self.priority != 100
+                || self.fast.is_some()
+                || self.claude.as_object().is_some_and(|m| !m.is_empty()))
+    }
+
+    // 底栏提示和保存的可用性共用一套判断，编辑时留空仍表示沿用原密钥。
+    fn save_issue(&self, group: Option<&Value>, logged: bool) -> Option<&'static str> {
+        if self.name.trim().is_empty() {
+            return Some("请填写显示名称");
+        }
+        if self.base.trim().is_empty() {
+            return Some("请选择分组或填写服务地址");
+        }
+        if self.group_changed() && self.group.is_some() && group.is_none() {
+            return Some("请重新选择可用分组");
+        }
+        if self.binding == "auto" {
+            return Some("正在读取分组密钥…");
+        }
         let same = !self.id.is_empty() && !self.address_changed() && !self.group_changed();
-        let has_source =
-            (!self.binding.is_empty() && logged && group.is_some()) || !self.key.trim().is_empty();
-        !self.name.trim().is_empty()
-            && !self.base.trim().is_empty()
-            && (same || has_source)
-            && (!self.group_changed() || self.group.is_none() || group.is_some())
+        let bound = !self.binding.is_empty() && logged && group.is_some();
+        if !same && !bound && self.key.trim().is_empty() {
+            return Some(if logged && group.is_some() {
+                "请选择或填写分组密钥"
+            } else {
+                "请填写 API 密钥"
+            });
+        }
+        None
+    }
+    #[cfg(test)]
+    fn save_enabled(&self, group: Option<&Value>, logged: bool) -> bool {
+        self.save_issue(group, logged).is_none()
     }
 }
 impl Studio {

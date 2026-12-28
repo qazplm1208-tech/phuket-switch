@@ -144,7 +144,7 @@ async fn edit_uses_a_single_default_model_and_preserves_the_saved_key() {
     assert!(
         !rows
             .iter()
-            .any(|(label, _)| label == "向下滚动查看更多选项")
+            .any(|(label, _)| label == "向下滚动查看更多选项" || label.contains("下方还有选项"))
     );
     for label in [
         "配置来源",
@@ -294,7 +294,7 @@ async fn long_model_list_scrolls_without_hiding_actions_or_reopening_at_bottom()
         .collect();
     hit(&mut w, "可用模型 · 40");
     let rows = w.idle();
-    visible(&rows, "向下滚动查看更多选项");
+    visible(&rows, "请填写显示名称  ·  下方还有选项");
     let footer = visible(&rows, "保存配置");
     let close = visible(&rows, "关闭");
     let pointer = pos2(460., 315.);
@@ -313,7 +313,7 @@ async fn long_model_list_scrolls_without_hiding_actions_or_reopening_at_bottom()
     assert!(
         !after
             .iter()
-            .any(|(label, _)| label == "向下滚动查看更多选项")
+            .any(|(label, _)| label == "向下滚动查看更多选项" || label.contains("下方还有选项"))
     );
     assert!(
         visible(&after, "保存配置")
@@ -330,7 +330,7 @@ async fn long_model_list_scrolls_without_hiding_actions_or_reopening_at_bottom()
     let rows = w.idle();
     assert!(visible(&rows, "配置来源").top() > visible(&rows, "关闭").bottom());
     assert!(w.app.providers.editor.as_ref().unwrap().notes.is_empty());
-    hit(&mut w, "从分组选择");
+    hit(&mut w, "浏览分组广场");
     assert!(w.app.providers.editor.is_none() && w.app.page == Page::Groups);
     w.app.core.close().await;
 }
@@ -420,5 +420,72 @@ async fn group_menu_rebinds_only_active_credentials_and_manual_entry_is_cleared(
     );
     hit(&mut w, "取消");
     assert!(w.app.providers.editor.is_none());
+    w.app.core.close().await;
+}
+
+#[tokio::test]
+async fn catalog_navigation_protects_drafts_and_cancel_never_copies_the_secret() {
+    let mut w = Panel::new();
+    w.app.edit_provider(None);
+    let rows = w.idle();
+    visible(&rows, "请填写显示名称");
+    type_in(&mut w, "例如：日常开发", "表单示例");
+    visible(&w.idle(), "请选择分组或填写服务地址");
+    type_in(
+        &mut w,
+        "https://example.com/v1",
+        "https://example.invalid/v1",
+    );
+    visible(&w.idle(), "请填写 API 密钥");
+    let fake = "预览草稿示例";
+    type_in(&mut w, "请输入与服务地址匹配的密钥", fake);
+    hit(&mut w, "浏览分组广场");
+    let leaving = w.idle();
+    visible(&leaving, "要离开这份配置吗？");
+    assert!(!leaving.iter().any(|(label, _)| label.contains(fake)));
+    hit(&mut w, "继续填写");
+    let draft = w.app.providers.editor.as_ref().unwrap();
+    assert_eq!(draft.name, "表单示例");
+    assert_eq!(draft.key, fake);
+    assert!(draft.save_enabled(None, false));
+    assert_eq!(w.app.page, Page::Providers);
+    hit(&mut w, "浏览分组广场");
+    key(&mut w, egui::Key::Escape);
+    assert!(!w.app.providers.editor.as_ref().unwrap().confirm_browse);
+    hit(&mut w, "浏览分组广场");
+    hit(&mut w, "放弃并前往");
+    assert!(w.app.providers.editor.is_none());
+    assert_eq!(w.app.page, Page::Groups);
+    assert!(w.app.core.db.snapshot().unwrap().is_empty());
+    w.app.goto(Page::Providers);
+    w.app.edit_provider(None);
+    let rows = w.idle();
+    assert!(
+        !rows
+            .iter()
+            .any(|(s, _)| s.contains(fake) || s == "表单示例")
+    );
+    hit(&mut w, "浏览分组广场");
+    assert_eq!(w.app.page, Page::Groups);
+    w.app.core.close().await;
+}
+#[tokio::test]
+async fn choosing_a_group_is_a_draft_and_unchanged_editor_keeps_local_binding() {
+    let mut w = Panel::new();
+    w.app.edit_provider(None);
+    hit(&mut w, "自定义供应商");
+    hit(&mut w, "Only Astra · 0.08×");
+    hit(&mut w, "浏览分组广场");
+    hit(&mut w, "继续填写");
+    let draft = w.app.providers.editor.as_ref().unwrap();
+    assert_eq!(draft.group, Some(155));
+    assert_eq!(draft.model, "gpt-6.3-astra");
+    assert_eq!(draft.save_issue(None, false), Some("请重新选择可用分组"));
+    hit(&mut w, "取消");
+    w.click("编辑");
+    let state = w.app.providers.editor.as_ref().unwrap();
+    assert_eq!(state.save_issue(None, false), None);
+    assert!(state.key.is_empty());
+    assert!(state.form(None).get("apiKey").is_none());
     w.app.core.close().await;
 }

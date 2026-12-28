@@ -722,10 +722,37 @@ impl Studio {
         self.behavior(ui, state);
     }
 
+    fn confirm_catalog(&mut self, ctx: &egui::Context, mut state: Editor) {
+        let mut leave = false;
+        let mut stay = false;
+        let modal = egui::Modal::new(Id::new("浏览分组前确认")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 80.).clamp(230., 355.));
+            ui.label(RichText::new("要离开这份配置吗？").font(heading(16.)));
+            hint(ui, "前往分组广场会丢弃尚未保存的内容。只想更换分组，可以返回表单，在「配置来源」中选择。");
+            ui.add_space(6.);
+            right(ui, |ui| {
+                stay = primary(ui, "继续填写").clicked();
+                leave = danger(ui, "放弃并前往").clicked();
+            });
+        });
+        if leave {
+            self.goto(Page::Groups);
+        } else {
+            if stay || modal.should_close() {
+                state.confirm_browse = false;
+            }
+            self.providers.editor = Some(state);
+        }
+    }
+
     pub(super) fn show_editor(&mut self, ctx: &egui::Context) {
         let Some(mut state) = self.providers.editor.take() else {
             return;
         };
+        if state.confirm_browse {
+            self.confirm_catalog(ctx, state);
+            return;
+        }
         let mut keep = true;
         let new = state.id.is_empty();
         let auth = self.data("auth");
@@ -768,10 +795,22 @@ impl Studio {
                             keep = false;
                         }
                         if new
-                            && action(ui, Some(Icon::Folder), "从分组选择", Tone::Neutral).clicked()
+                            && ui
+                                .add_enabled_ui(!self.busy("保存供应商"), |ui| {
+                                    action(ui, Some(Icon::Folder), "浏览分组广场", Tone::Neutral)
+                                })
+                                .inner
+                                .on_hover_text(
+                                    "查看全部价格和模型。要直接在此填写，请选下方的配置来源。",
+                                )
+                                .clicked()
                         {
-                            keep = false;
-                            self.goto(Page::Groups);
+                            if state.has_new_draft(&self.client) {
+                                state.confirm_browse = true;
+                            } else {
+                                keep = false;
+                                self.goto(Page::Groups);
+                            }
                         }
                     });
                 });
@@ -799,25 +838,46 @@ impl Studio {
                 ui.horizontal(|ui| {
                     let more =
                         body.state.offset.y + body.inner_rect.height() + 2. < body.content_size.y;
+                    let group = arr(&groups["groups"])
+                        .iter()
+                        .find(|g| state.group.is_some_and(|id| g["id"] == id));
+                    let issue = if self.busy("编辑器.刷新模型") || self.busy("编辑器.刷新分组")
+                    {
+                        Some("正在刷新模型…")
+                    } else {
+                        state.save_issue(group, logged)
+                    };
                     if self.busy("保存供应商") {
                         self.feedback(ui, "保存供应商");
                     } else if let Some(err) = self.error("保存供应商") {
                         ui.add_sized(
-                            vec2(ui.available_width() - 215., 32.),
+                            vec2((ui.available_width() - 215.).max(32.), 32.),
                             Label::new(RichText::new(&err).color(p.bad)).truncate(),
                         )
                         .on_hover_text(err);
-                    } else if more {
-                        hint(ui, "向下滚动查看更多选项");
+                    } else if more || issue.is_some() {
+                        let message = match (more, issue) {
+                            (true, Some(reason)) => format!("{reason}  ·  下方还有选项"),
+                            (true, None) => "向下滚动查看更多选项".into(),
+                            (_, Some(reason)) => reason.to_owned(),
+                            _ => String::new(),
+                        };
+                        let room = (ui.available_width() - 215.).max(32.);
+                        ui.allocate_ui_with_layout(
+                            vec2(room, 32.),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_width(room);
+                                ui.add(
+                                    Label::new(RichText::new(&message).color(p.muted).size(12.))
+                                        .truncate(),
+                                )
+                                .on_hover_text(&message);
+                            },
+                        );
                     }
                     right(ui, |ui| {
-                        let group = arr(&groups["groups"])
-                            .iter()
-                            .find(|g| state.group.is_some_and(|id| g["id"] == id));
-                        let valid = !self.busy("编辑器.刷新模型")
-                            && !self.busy("编辑器.刷新分组")
-                            && state.binding != "auto"
-                            && state.save_enabled(group, logged);
+                        let valid = issue.is_none();
                         let label = if state.binding == "new" {
                             "新建密钥并保存"
                         } else {
