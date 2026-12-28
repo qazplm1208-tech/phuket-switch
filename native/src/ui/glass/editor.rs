@@ -190,9 +190,21 @@ fn adjust(
                     ui.spacing_mut().slider_width =
                         (ui.available_width() - field - ui.spacing().item_spacing.x).max(78.);
                     ui.spacing_mut().slider_rail_height = 6.;
+                    // egui 会把进度段末端延伸一个圆角。轨道只用自身半高，
+                    // 不继承大面板或按钮的半径；0 pt 时保留直角。
+                    let rail_radius = (ui.spacing().slider_rail_height * 0.5).floor() as u8;
+                    let rail = &mut ui.visuals_mut().widgets.inactive;
+                    rail.corner_radius = rail.corner_radius.at_most(rail_radius);
+                    // 滑块的外形与进度段解耦，不再借用轨道的小圆角。
+                    let thumb = if rail.corner_radius == CornerRadius::ZERO {
+                        egui::style::HandleShape::Rect { aspect_ratio: 0.75 }
+                    } else {
+                        egui::style::HandleShape::Circle
+                    };
                     ui.spacing_mut().interact_size.y = 24.;
                     ui.add(
                         Slider::new(value, range.clone())
+                            .handle_shape(thumb)
                             .show_value(false)
                             .step_by(1.)
                             .fixed_decimals(0)

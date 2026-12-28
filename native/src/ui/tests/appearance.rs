@@ -335,3 +335,155 @@ async fn r2_panel_keeps_complete_rows_equal_right_edges_and_square_zero() {
     }
     w.state.core.close().await;
 }
+
+// 顺着真正的 egui 悬停计时器检查每一帧，不直接构造提示或改变动画时长。
+fn tooltip_paint(frame: &egui::FullOutput, name: &str) -> Option<(u8, f32)> {
+    fn scan<'a>(shape: &'a egui::Shape, entries: &mut Vec<&'a egui::Shape>) {
+        if let egui::Shape::Vec(items) = shape {
+            for item in items {
+                scan(item, entries);
+            }
+        } else {
+            entries.push(shape);
+        }
+    }
+    let mut entries = Vec::new();
+    for entry in &frame.shapes {
+        scan(&entry.shape, &mut entries);
+    }
+    for (index, shape) in entries.iter().enumerate().rev() {
+        let egui::Shape::Text(text) = shape else {
+            continue;
+        };
+        let label = text.galley.text();
+        if !label.starts_with(name) || !label.contains('\n') {
+            continue;
+        }
+        let bounds = text.visual_bounding_rect();
+        let alpha = entries[..index]
+            .iter()
+            .rev()
+            .find_map(|part| {
+                let (rect, fill) = match part {
+                    egui::Shape::Rect(r) if r.blur_width == 0. => (r.rect, r.fill),
+                    egui::Shape::Path(path) if path.closed => {
+                        (Rect::from_points(&path.points), path.fill)
+                    }
+                    _ => return None,
+                };
+                (rect.contains_rect(bounds) && rect.height() < bounds.height() + 32.)
+                    .then_some(fill.a())
+            })
+            .expect("提示文字出现时没有可识别的底板");
+        return Some((
+            alpha,
+            text.opacity_factor * text.fallback_color.a() as f32 / 255.,
+        ));
+    }
+    None
+}
+
+#[tokio::test]
+async fn r3_hover_keeps_the_backplate_opaque_before_text_on_every_frame() {
+    let mut w = Window::open();
+    w.size = vec2(1280., 820.);
+    for (glass, dark, wallpaper) in [
+        (false, false, WallpaperSource::None),
+        (false, true, WallpaperSource::None),
+        (true, false, WallpaperSource::None),
+        (true, true, WallpaperSource::None),
+        (true, false, WallpaperSource::Dragon),
+        (true, true, WallpaperSource::Dragon),
+    ] {
+        w.state.apply_theme(if dark { "dark" } else { "light" });
+        let prefs = GlassPrefs {
+            enabled: glass,
+            wallpaper,
+            ..Default::default()
+        };
+        glass_store::apply_prefs(&w.state.core.data, &prefs, None, false).unwrap();
+        w.state.appearance = glass::Appearance::new(&w.state.ctx, &w.state.core.data, false);
+        wait_ready(&mut w).await;
+        for name in ["Codex", "Antigravity CLI"] {
+            let center = label(&w.idle(), name).center();
+            w.run(vec![Event::PointerMoved(center)]);
+            let mut observed = Vec::new();
+            for _ in 0..80 {
+                let frame = w.run(Vec::new());
+                if let Some((alpha, text)) = tooltip_paint(&frame, name) {
+                    assert_eq!(alpha, 255, "{name} 提示底板透出了下方文字");
+                    observed.push(text);
+                    if observed.len() >= 10 {
+                        break;
+                    }
+                }
+            }
+            println!(
+                "悬停 {name}，玻璃={glass}，深色={dark}，背景={wallpaper:?}；底板全程不透明，文字过渡：{observed:.2?}"
+            );
+            assert_eq!(observed.len(), 10);
+            assert!(observed.iter().any(|&t| t > 0. && t < 0.99));
+            assert!(observed.last().unwrap() > &0.99);
+            w.run(vec![Event::PointerGone]);
+            assert!(tooltip_paint(&w.idle(), name).is_none());
+        }
+    }
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn r3_slider_track_is_clipped_independently_of_the_thumb() {
+    let mut w = Window::open();
+    wait_ready(&mut w).await;
+    for (size, dark, radius) in [
+        (vec2(920., 620.), true, 28.),
+        (vec2(1280., 820.), false, 28.),
+        (vec2(920., 620.), false, 0.),
+        (vec2(1280., 820.), true, 16.),
+    ] {
+        w.size = size;
+        w.state.apply_theme(if dark { "dark" } else { "light" });
+        let prefs = GlassPrefs {
+            enabled: true,
+            radius,
+            ..Default::default()
+        };
+        glass_store::apply_prefs(&w.state.core.data, &prefs, None, false).unwrap();
+        w.state.appearance = glass::Appearance::new(&w.state.ctx, &w.state.core.data, false);
+        wait_ready(&mut w).await;
+        w.key(Key::Comma, Modifiers::COMMAND);
+        let frame = w.idle();
+        let name = label(&frame, "圆角");
+        let rails = frame
+            .shapes
+            .iter()
+            .filter_map(|entry| match &entry.shape {
+                egui::Shape::Rect(r)
+                    if (r.rect.center().y - name.center().y).abs() < 2.
+                        && (r.rect.height() - 6.).abs() < 0.1 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(rails.len() >= 2, "缺少滑轨或进度段");
+        assert!(
+            rails[0].expand(0.01).contains_rect(rails[1]),
+            "进度段超过滑轨"
+        );
+        let round = frame.shapes.iter().find_map(|entry| match &entry.shape {
+            egui::Shape::Circle(c) if rails[0].contains(c.center) && c.radius > 5. => Some(c),
+            _ => None,
+        });
+        assert_eq!(round.is_some(), radius != 0.);
+        println!(
+            "窗口={size:?}，半径={radius}，轨道右沿={:.2}，填色右沿={:.2}，圆形把手={}",
+            rails[0].right(),
+            rails[1].right(),
+            round.is_some()
+        );
+        w.press_text("取消");
+    }
+    w.state.core.close().await;
+}

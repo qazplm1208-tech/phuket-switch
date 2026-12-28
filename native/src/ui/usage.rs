@@ -500,15 +500,31 @@ fn official(app: &mut Studio, ui: &mut Ui) {
             })
         });
     }
-    let note = glass::skin(ui.ctx()).map(|skin| (skin, ui.painter().add(egui::Shape::Noop)));
-    let description = ui.label(RichText::new("备用登录保存在本机系统加密存储中。额度来自 Codex，按官方返回的时间窗口展示，重置时间为本地时间。").size(13.).color(p.muted));
-    ui.add_space(9.);
-    let link = ui.link("→  前往 Codex 供应商");
-    if let Some((skin, index)) = note {
-        let area = description.rect.union(link.rect);
-        ui.painter()
-            .set(index, skin.quiet(area.expand2(vec2(8., 6.))));
-    }
+    let footer = |ui: &mut Ui| {
+        hint(
+            ui,
+            "备用登录保存在本机系统加密存储中。额度来自 Codex，按官方返回的时间窗口展示，重置时间为本地时间。",
+        );
+        ui.add_space(9.);
+        ui.link("→  前往 Codex 供应商")
+    };
+    let link = if let Some(skin) = glass::skin(ui.ctx()) {
+        // 横向与正文卡的 14 点内距和 1 点边线对齐，纵向利用现有间隔。
+        let index = ui.painter().add(egui::Shape::Noop);
+        let panel = Frame::new()
+            .inner_margin(Margin::symmetric(15, 0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                footer(ui)
+            });
+        ui.painter().set(
+            index,
+            skin.quiet(panel.response.rect.expand2(vec2(0., 10.))),
+        );
+        panel.inner
+    } else {
+        footer(ui)
+    };
     if link.clicked() {
         app.client = "codex".into();
         app.goto(Page::Providers);

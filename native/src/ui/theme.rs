@@ -429,8 +429,10 @@ pub(super) fn tabs(ui: &mut Ui, chosen: &mut usize, names: &[&str]) -> bool {
             let title = ui.painter().layout_no_wrap(
                 (*name).to_string(),
                 font,
-                if on && surface.is_some() {
-                    p.accent
+                if let Some(skin) = surface
+                    && on
+                {
+                    skin.active_ink()
                 } else if on {
                     p.text
                 } else {
@@ -446,8 +448,15 @@ pub(super) fn tabs(ui: &mut Ui, chosen: &mut usize, names: &[&str]) -> bool {
                     ui.painter().rect_filled(
                         rect.shrink(2.),
                         radius,
-                        if on { p.soft } else { p.faint },
+                        if on { s.active_fill() } else { p.faint },
                     );
+                }
+                if on {
+                    let bar = Rect::from_center_size(
+                        rect.center_bottom() - vec2(0., 4.),
+                        vec2((title.size().x * 0.6).clamp(18., 48.), 2.),
+                    );
+                    ui.painter().rect_filled(bar, radius.min(1.), s.indicator());
                 }
                 if r.has_focus() {
                     ui.painter().rect_stroke(
@@ -726,15 +735,25 @@ fn icon_button_inner(ui: &mut Ui, icon: Icon, title: &str, standalone: bool) -> 
     {
         ui.painter().add(skin.quiet(r.shrink(1.)));
     }
+    let mode = glass::skin(ui.ctx()).filter(|_| matches!(icon, Icon::Sun | Icon::Moon));
     if resp.hovered() || resp.has_focus() {
-        ui.painter().rect_filled(r, 7., p.faint);
+        if let Some(s) = mode {
+            ui.painter()
+                .rect_filled(r.shrink2(vec2(2., 3.)), s.control_radius(), p.soft);
+        } else {
+            ui.painter().rect_filled(r, 7., p.faint);
+        }
     }
     draw_icon(
         ui,
         r.center(),
         17.,
         icon,
-        if resp.hovered() { p.accent } else { p.muted },
+        if resp.hovered() {
+            p.accent
+        } else {
+            mode.map_or(p.muted, |s| s.tool_ink())
+        },
     );
     resp
 }

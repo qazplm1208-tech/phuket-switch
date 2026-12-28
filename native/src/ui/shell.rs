@@ -137,7 +137,19 @@ fn nav(ui: &mut Ui, icon: Icon, text: &str, selected: bool, detail: &str) -> boo
     if let Some(skin) = material {
         let radius = skin.control_radius();
         if selected || r.hovered() || r.has_focus() {
-            painter.rect_filled(rect, radius, if selected { p.soft } else { p.border });
+            painter.rect_filled(
+                rect,
+                radius,
+                if selected {
+                    skin.active_fill()
+                } else {
+                    p.border
+                },
+            );
+        }
+        if selected {
+            let mark = Rect::from_center_size(rect.left_center() + vec2(4., 0.), vec2(2.6, 16.));
+            painter.rect_filled(mark, radius.min(1.3), skin.indicator());
         }
         if r.has_focus() {
             painter.rect_stroke(
@@ -163,14 +175,23 @@ fn nav(ui: &mut Ui, icon: Icon, text: &str, selected: bool, detail: &str) -> boo
     } else if r.hovered() || r.has_focus() {
         painter.rect_filled(rect, 6., p.border);
     }
-    let c = if selected && material.is_some() {
-        p.accent
+    let c = if let Some(skin) = material
+        && selected
+    {
+        skin.active_ink()
     } else if selected || r.hovered() {
         p.text
     } else {
         p.secondary()
     };
-    draw_icon(ui, rect.left_center() + vec2(19., 0.), 16., icon, c);
+    let icon_color = material.filter(|_| selected).map_or(c, |s| s.indicator());
+    draw_icon(
+        ui,
+        rect.left_center() + vec2(19., 0.),
+        16.,
+        icon,
+        icon_color,
+    );
     painter.text(
         rect.left_center() + vec2(37., 0.),
         Align2::LEFT_CENTER,
@@ -230,7 +251,7 @@ fn pill(
 ) -> Response {
     let p = palette(ui);
     let painter = ui.painter().clone();
-    let muted = p.secondary();
+    let muted = glass::skin(ui.ctx()).map_or_else(|| p.secondary(), |s| s.tool_ink());
     let title = painter.layout_no_wrap(text.to_owned(), FontId::proportional(12.), muted);
     let value = painter.layout_no_wrap(strong.to_owned(), heading(12.), p.text);
     let after = painter.layout_no_wrap(tail.to_owned(), FontId::proportional(12.), muted);
@@ -344,7 +365,8 @@ fn window_controls(ui: &mut Ui) {
         return;
     }
     let p = palette(ui);
-    let floating = glass::skin(ui.ctx()).is_some();
+    let material = glass::skin(ui.ctx());
+    let floating = material.is_some();
     let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.x = 0.;
@@ -355,16 +377,18 @@ fn window_controls(ui: &mut Ui) {
             let (rect, r) = ui.allocate_exact_size(vec2(36., 47.), Sense::click());
             let center = rect.center();
             let painter = ui.painter();
-            if r.hovered() {
+            if r.hovered() || (floating && r.has_focus()) {
                 painter.rect_filled(
                     if floating {
                         rect.shrink2(vec2(3., 9.))
                     } else {
                         rect
                     },
-                    if floating { 11. } else { 0. },
-                    if idx == 0 {
+                    material.map_or(0., |s| s.control_radius()),
+                    if idx == 0 && r.hovered() {
                         Color32::from_rgb(213, 22, 43)
+                    } else if floating {
+                        p.soft
                     } else {
                         p.border
                     },
@@ -375,7 +399,7 @@ fn window_controls(ui: &mut Ui) {
                 if r.hovered() && idx == 0 {
                     Color32::WHITE
                 } else {
-                    p.secondary()
+                    material.map_or_else(|| p.secondary(), |s| s.tool_ink())
                 },
             );
             match idx {
@@ -860,7 +884,11 @@ impl Studio {
                         );
                         if material.is_some() {
                             if b.hovered() || b.has_focus() {
-                                ui.painter().rect_filled(r, 10., p.soft);
+                                ui.painter().rect_filled(
+                                    r,
+                                    material.map_or(0., |s| s.control_radius()),
+                                    p.soft,
+                                );
                             }
                         } else {
                             ui.painter().rect(
@@ -881,9 +909,9 @@ impl Studio {
                         draw_icon(
                             ui,
                             r.left_center() + vec2(16., 0.),
-                            14.,
+                            if material.is_some() { 16. } else { 14. },
                             Icon::Search,
-                            p.muted,
+                            material.map_or(p.muted, |s| s.tool_ink()),
                         );
                         if !compact {
                             let key = Rect::from_center_size(
@@ -907,8 +935,12 @@ impl Studio {
                                 } else {
                                     "Ctrl+K"
                                 },
-                                FontId::monospace(10.5),
-                                p.secondary(),
+                                if material.is_some() {
+                                    FontId::proportional(11.8)
+                                } else {
+                                    FontId::monospace(10.5)
+                                },
+                                material.map_or_else(|| p.secondary(), |s| s.tool_ink()),
                             );
                         }
                         if b.on_hover_cursor(egui::CursorIcon::PointingHand)

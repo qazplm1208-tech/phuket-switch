@@ -125,6 +125,36 @@ impl Outline {
         Shape::mesh(mesh)
     }
 
+    // 顺轮廓法线投一条细的反射带。亮边和背光面共用顶点，不额外放大外框。
+    pub(super) fn rim(&self, lit: Color32, shade: Color32, pixel: f32) -> Shape {
+        if self.points.is_empty() {
+            return self.paint(
+                Color32::TRANSPARENT,
+                Stroke::new(0.9_f32, shade.lerp_to_gamma(lit, 0.48)),
+            );
+        }
+        let mut mesh = Mesh::default();
+        let count = self.points.len() as u32;
+        mesh.vertices.reserve(count as usize * 3);
+        mesh.indices.reserve(count as usize * 12);
+        let half_width = (pixel * 1.22).clamp(0.55, 1.);
+        for (&at, &normal) in self.points.iter().zip(&self.normals) {
+            let facing = (0.5 - normal.x * 0.26 - normal.y * 0.42).clamp(0., 1.);
+            mesh.colored_vertex(at, Color32::TRANSPARENT);
+            mesh.colored_vertex(at - normal * half_width, shade.lerp_to_gamma(lit, facing));
+            mesh.colored_vertex(at - normal * half_width * 2., Color32::TRANSPARENT);
+        }
+        for i in 0..count {
+            let a = 3 * i;
+            let b = 3 * ((i + 1) % count);
+            for k in [0, 1] {
+                mesh.add_triangle(a + k, b + k, a + k + 1);
+                mesh.add_triangle(b + k, b + k + 1, a + k + 1);
+            }
+        }
+        Shape::mesh(mesh)
+    }
+
     pub(super) fn texture(
         &self,
         id: egui::TextureId,

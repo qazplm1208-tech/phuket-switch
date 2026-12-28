@@ -4,6 +4,9 @@ use curve::Outline;
 use egui::epaint::Shape;
 use egui::{TextureHandle, TextureId, TextureOptions};
 
+#[path = "legibility.rs"]
+mod legibility;
+
 const GRID_X: usize = 33;
 const GRID_Y: usize = 21;
 type LightMap = [u8; GRID_X * GRID_Y];
@@ -14,6 +17,7 @@ pub(super) struct Textures {
     blurred: TextureHandle,
     luminance: f32,
     lights: Option<Arc<LightMap>>,
+    contrast: Option<Arc<legibility::Samples>>,
 }
 
 impl Textures {
@@ -47,6 +51,7 @@ impl Textures {
             blurred: layer(&source.blurred, true),
             luminance: sum as f32 / (255. * lights.len() as f32),
             lights: Some(Arc::new(lights)),
+            contrast: Some(Arc::new(legibility::Samples::read(&source.sharp))),
         }
     }
 }
@@ -107,6 +112,7 @@ fn gradient(ctx: &egui::Context, dark: bool) -> Textures {
         blurred: layer(0.08),
         luminance: if dark { 0.28 } else { 0.88 },
         lights: None,
+        contrast: None,
     }
 }
 
@@ -125,6 +131,11 @@ pub(in crate::ui) struct Skin {
 }
 
 impl Skin {
+    fn needs_local_contrast(self) -> bool {
+        self.prefs.wallpaper != WallpaperSource::None
+            && self.prefs.opacity < 0.55
+            && self.prefs.blur < 0.58
+    }
     pub(in crate::ui) fn radius(self) -> f32 {
         self.prefs.radius
     }
@@ -137,6 +148,42 @@ impl Skin {
         (self.radius() * 0.56).min(12.)
     }
 
+    // 选中底在原玻璃上增减明度，避免固定色正好与壁纸采样色重合。
+    pub(in crate::ui) fn active_fill(self) -> Color32 {
+        let p = self.palette;
+        if self.dark {
+            p.accent
+                .lerp_to_gamma(Color32::WHITE, 0.25)
+                .gamma_multiply(0.23)
+        } else {
+            p.accent.gamma_multiply(0.15)
+        }
+    }
+
+    pub(in crate::ui) fn active_ink(self) -> Color32 {
+        let p = self.palette;
+        if self.dark {
+            p.text
+        } else {
+            p.accent.lerp_to_gamma(p.text, 0.22)
+        }
+    }
+
+    pub(in crate::ui) fn indicator(self) -> Color32 {
+        let p = self.palette;
+        if self.dark {
+            p.accent.lerp_to_gamma(Color32::WHITE, 0.38)
+        } else {
+            p.accent
+        }
+    }
+
+    pub(in crate::ui) fn tool_ink(self) -> Color32 {
+        self.palette
+            .muted
+            .lerp_to_gamma(self.palette.text, if self.dark { 0.47 } else { 0.20 })
+    }
+
     pub(in crate::ui) fn plate(self, rect: Rect, radius: f32) -> Shape {
         self.surface(rect, radius, Role::Rail, Stroke::NONE)
     }
@@ -146,7 +193,7 @@ impl Skin {
     }
 
     pub(in crate::ui) fn card(self, rect: Rect) -> Shape {
-        self.surface(rect, self.radius(), Role::Card, Stroke::NONE)
+        self.surface(rect, self.radius(), Role::Summary, Stroke::NONE)
     }
 }
 
@@ -154,6 +201,7 @@ impl Skin {
 enum Role {
     Rail,
     Card,
+    Summary,
     Note,
     Floating,
 }
@@ -272,7 +320,10 @@ impl Appearance {
         let prior = skin(ctx);
         if !prefs.enabled {
             if prior.is_some() {
-                ctx.data_mut(|d| d.remove::<Skin>(key()));
+                ctx.data_mut(|d| {
+                    d.remove::<Skin>(key());
+                    d.remove::<Arc<legibility::Samples>>(key());
+                });
                 theme::set_style(ctx, dark);
             }
             self.gradient = None;
@@ -302,7 +353,16 @@ impl Appearance {
             feather: ctx.pixels_per_point().recip(),
             palette,
         };
-        ctx.data_mut(|d| d.insert_temp(key(), state));
+        ctx.data_mut(|d| {
+            d.insert_temp(key(), state);
+            if state.needs_local_contrast()
+                && let Some(samples) = image.and_then(|t| t.contrast.as_ref())
+            {
+                d.insert_temp(key(), samples.clone());
+            } else if prior.is_some_and(Skin::needs_local_contrast) {
+                d.remove::<Arc<legibility::Samples>>(key());
+            }
+        });
         if prior.is_none_or(|s| {
             s.dark != dark
                 || s.prefs.tint != prefs.tint
@@ -456,7 +516,8 @@ impl Skin {
         // 透明度只调节染色层。夜间保留冷色反光，说明区用连续底衬保证跨图明暗对比。
         let opacity = match role {
             Role::Card => self.prefs.opacity,
-            Role::Rail => self.prefs.opacity * (0.67 + 0.33 * self.prefs.opacity),
+            Role::Rail => self.prefs.opacity * (0.32 + 0.68 * self.prefs.opacity),
+            Role::Summary => self.prefs.opacity * (0.6 + 0.4 * self.prefs.opacity),
             Role::Note => self.prefs.opacity.max(if self.dark { 0.74 } else { 0.69 }),
             Role::Floating => self.prefs.opacity.max(0.84),
         };
@@ -465,7 +526,12 @@ impl Skin {
         } else {
             1. - self.luminance
         };
-        let protection = ((strength - 0.17) * 1.7).clamp(0., 1.) * (0.66 - opacity * 0.31);
+        let protection = ((strength - 0.17) * 1.7).clamp(0., 1.)
+            * match role {
+                Role::Rail | Role::Summary => 0.64 - opacity * 0.50,
+                Role::Card => 0.64 - opacity * 0.44,
+                _ => 0.66 - opacity * 0.31,
+            };
         if protection > 0. {
             let backing = if self.dark {
                 color([9, 16, 52])
@@ -475,27 +541,43 @@ impl Skin {
             .gamma_multiply(protection);
             shapes.push(curve.paint(backing, Stroke::NONE));
         }
-        let edge_alpha = match (role, self.dark) {
-            (Role::Note, true) => 20,
-            (Role::Note, false) => 42,
-            (Role::Rail, true) | (Role::Floating, true) => 36,
-            (Role::Rail, false) | (Role::Floating, false) => 157,
-            (Role::Card, true) => 27,
-            (Role::Card, false) => 107,
-        };
-        let rim = if !edge.is_empty() && edge.color != self.palette.border {
-            edge
+        let base = if self.dark && role != Role::Floating {
+            let cast = match role {
+                Role::Card if edge.color == self.palette.accent => 0.13,
+                Role::Rail => 0.08,
+                Role::Summary => 0.025,
+                _ => 0.,
+            };
+            self.palette
+                .panel
+                .lerp_to_gamma(color(mix(self.prefs.tint, [85, 103, 204], 0.76)), cast)
         } else {
-            Stroke::new(0.85_f32, Color32::from_white_alpha(edge_alpha))
+            self.palette.panel
         };
-        shapes.push(curve.paint(self.palette.panel.gamma_multiply(opacity), Stroke::NONE));
+        shapes.push(curve.paint(base.gamma_multiply(opacity), Stroke::NONE));
         let light = if self.dark {
             Color32::from_rgba_unmultiplied(178, 197, 255, 22)
         } else {
             Color32::from_white_alpha(102)
         };
         shapes.push(curve.reflection(light.gamma_multiply(4. * opacity * (1. - opacity))));
-        shapes.push(curve.paint(Color32::TRANSPARENT, rim));
+        if !edge.is_empty() && edge.color != self.palette.border {
+            shapes.push(curve.paint(Color32::TRANSPARENT, edge));
+        } else {
+            let raised = matches!(role, Role::Rail | Role::Floating);
+            let (lit, shade) = if self.dark {
+                (
+                    Color32::from_white_alpha(if raised { 94 } else { 52 }),
+                    Color32::from_rgba_unmultiplied(151, 161, 231, if raised { 41 } else { 15 }),
+                )
+            } else {
+                (
+                    Color32::from_white_alpha(if raised { 236 } else { 173 }),
+                    Color32::from_rgba_unmultiplied(90, 102, 154, if raised { 62 } else { 54 }),
+                )
+            };
+            shapes.push(curve.rim(lit, shade, self.feather));
+        }
         Shape::Vec(shapes)
     }
 }
@@ -508,8 +590,19 @@ pub(in crate::ui) fn plate(ui: &Ui, rect: Rect, radius: f32) {
 
 // 在 egui 最终裁切前替换面板底色和常规控件轮廓。不改变点击区域、文字与滚动范围。
 pub(in crate::ui) fn finish_frame(ctx: &egui::Context) {
-    let Some(state) = skin(ctx) else { return };
-    let ids = ctx.memory(|m| m.layer_ids().collect::<Vec<_>>());
+    let state = skin(ctx);
+    let ids = ctx.memory(|m| {
+        m.layer_ids()
+            .filter(|id| state.is_some() || id.order == egui::Order::Tooltip)
+            .collect::<Vec<_>>()
+    });
+    if ids.is_empty() {
+        return;
+    }
+    let tooltip_fill = ctx.style().visuals.window_fill().to_opaque();
+    let local = state
+        .filter(|s| s.needs_local_contrast())
+        .and_then(|_| ctx.data(|d| d.get_temp::<Arc<legibility::Samples>>(key())));
     ctx.graphics_mut(|layers| {
         for id in ids {
             let Some(list) = layers.get_mut(id) else {
@@ -517,13 +610,58 @@ pub(in crate::ui) fn finish_frame(ctx: &egui::Context) {
             };
             let floating = id.order != egui::Order::Background;
             let count = list.all_entries().len();
+            if id.order == egui::Order::Tooltip {
+                // egui 的 Area 同时淡入文字和底板。先让底板完整遮挡原内容，
+                // 字形与阴影仍按 egui 的原时序淡入，不修改经典主题或全局动画。
+                for i in 0..count {
+                    let mut covered = false;
+                    list.mutate_shape(egui::layers::ShapeIdx(i), |entry| {
+                        covered = cover_tooltip(&mut entry.shape, tooltip_fill, state);
+                    });
+                    if covered {
+                        break;
+                    }
+                }
+                continue;
+            }
+            let Some(state) = state else { continue };
+            let mut controls = Vec::new();
             for i in 0..count {
                 list.mutate_shape(egui::layers::ShapeIdx(i), |entry| {
+                    if !floating && let Some(samples) = &local {
+                        if let Shape::Rect(r) = &entry.shape
+                            && r.brush.is_none()
+                            && r.fill.a() >= 220
+                            && (16.0..43.).contains(&r.rect.height())
+                        {
+                            controls.push(r.rect);
+                        }
+                        samples.shade(&mut entry.shape, state, entry.clip_rect, &controls);
+                    }
                     frost(&mut entry.shape, state, floating, entry.clip_rect);
                 });
             }
         }
     });
+}
+
+fn cover_tooltip(shape: &mut Shape, fill: Color32, state: Option<Skin>) -> bool {
+    match shape {
+        Shape::Vec(parts) => parts
+            .iter_mut()
+            .any(|part| cover_tooltip(part, fill, state)),
+        Shape::Rect(r) if r.brush.is_none() && r.blur_width == 0. && r.rect.is_positive() => {
+            if let Some(skin) = state {
+                let radius = skin.control_radius().min(r.rect.height() * 0.27);
+                let edge = Stroke::new(0.85_f32, skin.palette.border);
+                *shape = Outline::new(r.rect, radius).paint(fill, edge);
+            } else {
+                r.fill = fill;
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 fn frost(shape: &mut Shape, state: Skin, floating: bool, clip: Rect) {
