@@ -29,10 +29,32 @@ pub(super) fn plan(
     let selection = catalog::Selection::new(&all, provider, &fast, proxy.is_some(), true)?;
     let p = selection.target;
     let (url, key) = endpoint(p, proxy)?;
-    let raw = plan.read(core, &paths.codex)?.unwrap_or_default();
-    let doc = toml::parse(raw)?;
+    let doc = toml::parse(plan.read(core, &paths.codex)?.unwrap_or_default())?;
     let previous = official::defaults(core, &doc);
-    let model = if models.is_some() {
+    let model = if str_field(provider, "model").is_empty() {
+        // 没有显式默认模型时，聚合首项只是临时选择；切回原线路继续按原来的模型偏好计算。
+        let preferred = super::connection::model_preference(
+            core,
+            plan,
+            target,
+            "model",
+            doc.get("model"),
+            models.map(|_| target.default_model()),
+        )?;
+        let name = preferred
+            .as_ref()
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if let Some(rows) = models {
+            if rows.iter().any(|m| m["id"] == name) {
+                name.to_owned()
+            } else {
+                target.default_model().to_owned()
+            }
+        } else {
+            selection.model(provider, name)
+        }
+    } else if models.is_some() {
         target.default_model().to_owned()
     } else {
         selection.model(provider, str_field(&doc, "model"))
@@ -43,7 +65,7 @@ pub(super) fn plan(
         (_, tier) => tier,
     };
     let mut edited = toml::update(
-        raw,
+        plan.read(core, &paths.codex)?.unwrap_or_default(),
         &[],
         &json!({
             "service_tier":tier,"model_provider":"custom","model":model,"model_catalog_json":CATALOG,

@@ -68,6 +68,110 @@ impl<'a> Target<'a> {
     }
 }
 
+// 只接受客户端的模型字段，不能把任意环境变量或凭据夹带进状态库、快照或还原计划。
+pub(super) fn valid_defaults(app: &str, saved: &Value) -> bool {
+    let allowed = |key: &str| match app {
+        "claude" => matches!(
+            key,
+            "ANTHROPIC_MODEL"
+                | "ANTHROPIC_DEFAULT_OPUS_MODEL"
+                | "ANTHROPIC_DEFAULT_SONNET_MODEL"
+                | "ANTHROPIC_DEFAULT_HAIKU_MODEL"
+                | "ANTHROPIC_CUSTOM_MODEL_OPTION"
+        ),
+        "gemini" => key == "GEMINI_MODEL",
+        "antigravity" | "codex" => key == "model",
+        _ => false,
+    };
+    saved.as_object().is_some_and(|fields| {
+        fields.iter().all(|(key, entry)| {
+            allowed(key)
+                && entry
+                    .as_object()
+                    .is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "before" | "written")))
+                && entry["written"]
+                    .as_str()
+                    .is_some_and(crate::api::model_slug)
+                && (entry["before"].is_null()
+                    || entry["before"].as_str().is_some_and(|s| {
+                        !is_alias(s)
+                            && (s.is_empty()
+                                || crate::api::model_slug(s.strip_suffix("[1m]").unwrap_or(s)))
+                            && !s.contains("://")
+                            && super::recognizable(s) == s
+                    }))
+        })
+    })
+}
+
+/// 聚合期间的默认值可能只是普通模型名。只在当前值仍等于最后一次写入时恢复，
+/// 不把重复同步或切换主线路当作新的起点；原来没有该字段和原来值为 null 必须区分。
+pub(super) fn model_preference(
+    core: &Core,
+    plan: &mut Plan,
+    target: Target<'_>,
+    key: &str,
+    current: Option<&Value>,
+    desired: Option<&str>,
+) -> Result<Option<Value>> {
+    let app = super::app_name(target.p)?;
+    let original = core.db.get("proxyOriginalConfigs")?;
+    let saved = original[app].get("aggregateDefaults");
+    if saved.is_some_and(|v| !valid_defaults(app, v)) {
+        return Err(Error::conflict("原模型偏好记录无效，请核对配置备份。"));
+    }
+    let prior = saved.and_then(|v| v.get(key));
+    let alias = current.and_then(Value::as_str).is_some_and(is_alias);
+    let editing = prior.is_some_and(|v| current != v.get("written"));
+    let aggregate = target.models.is_some();
+    // 用户自己选择的普通模型或手动删除的键优先。保留别名只能继续用于当前有效的组。
+    if editing
+        && (!alias
+            || target
+                .models
+                .is_some_and(|rows| rows.iter().any(|m| Some(&m["id"]) == current)))
+    {
+        if aggregate {
+            plan.model_defaults
+                .entry(app.to_owned())
+                .or_insert_with(|| json!({}))[key] = prior.unwrap().clone();
+        }
+        return Ok(current.cloned());
+    }
+    if let Some(next) = desired {
+        if aggregate {
+            let mut record = json!({"written":next});
+            let before = match prior {
+                Some(v) => v.get("before"),
+                None => current.filter(|_| !alias),
+            };
+            if let Some(old) = before {
+                if let Some(s) = old.as_str()
+                    && super::Secrets::collect(core, "")?.clean(s) != s
+                {
+                    return Err(Error::conflict("现有模型偏好包含敏感内容，未修改。"));
+                }
+                record["before"] = old.clone();
+            }
+            let entries = plan
+                .model_defaults
+                .entry(app.to_owned())
+                .or_insert_with(|| json!({}));
+            entries[key] = record;
+            if !valid_defaults(app, entries) {
+                return Err(Error::conflict(
+                    "现有默认模型格式无法安全保存，未覆盖原偏好。",
+                ));
+            }
+        }
+        return Ok(Some(json!(next)));
+    }
+    Ok(match prior {
+        Some(v) => v.get("before").cloned(),
+        None => current.filter(|_| !alias).cloned(),
+    })
+}
+
 pub(super) fn selected<'a>(all: &'a [Value], app: &str) -> Option<&'a Value> {
     all.iter()
         .find(|p| p["appType"] == app && p["isCurrent"] == true)
@@ -106,6 +210,10 @@ impl Source {
             ),
         )?;
         let mut files = live::paths(&paths, app);
+        serde_json::to_writer(
+            &mut hash,
+            &core.db.get("proxyOriginalConfigs")?[app]["aggregateDefaults"],
+        )?;
         if app == "codex" {
             files.push(&paths.catalog);
             for key in [

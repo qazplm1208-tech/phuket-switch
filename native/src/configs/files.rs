@@ -402,6 +402,8 @@ pub(crate) struct Plan {
     pub members: Option<Vec<String>>,
     pub claude_menu: Option<Value>,
     pub claude_discovery: Option<Value>,
+    // 一次刷新可同时影响多个客户端。每端仅记录聚合临时覆盖的模型字段。
+    pub model_defaults: std::collections::BTreeMap<String, Value>,
     pub expected: Option<std::sync::Arc<Vec<Value>>>,
     pub restored: Option<String>,
     pub snapshot_together: bool,
@@ -587,6 +589,7 @@ impl Plan {
                 || self.members.is_some()
                 || self.claude_menu.is_some()
                 || self.claude_discovery.is_some()
+                || !self.model_defaults.is_empty()
             {
                 let mut flags = core.db.get("proxyTakeover")?;
                 let mut originals = core.db.get("proxyOriginalConfigs")?;
@@ -636,7 +639,24 @@ impl Plan {
                         entry.remove("aggregateMenu");
                     }
                 }
-                if self.toggle.is_some() || self.restored.is_some() || update_menu {
+                if self.members.is_some()
+                    && let Some(entry) = originals
+                        .get_mut(crate::canonical(app))
+                        .and_then(Value::as_object_mut)
+                {
+                    entry.remove("aggregateDefaults");
+                }
+                for (client, saved) in &self.model_defaults {
+                    if let Some(entry) = originals.get_mut(client).and_then(Value::as_object_mut) {
+                        entry.insert("aggregateDefaults".to_owned(), saved.clone());
+                    }
+                }
+                if self.toggle.is_some()
+                    || self.restored.is_some()
+                    || update_menu
+                    || self.members.is_some()
+                    || !self.model_defaults.is_empty()
+                {
                     self.state.push(("proxyOriginalConfigs", originals));
                     self.state.push(("proxyTakeover", flags));
                 }

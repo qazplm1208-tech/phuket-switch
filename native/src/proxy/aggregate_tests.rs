@@ -2,6 +2,9 @@
 use super::*;
 use crate::aggregation::{self, Catalog};
 
+#[path = "response_binding_tests.rs"]
+mod response_binding;
+
 fn enable(t: &Sandbox, app: &str, providers: &[&Value]) -> Catalog {
     let mut takeover = t.core.db.get("proxyTakeover").unwrap();
     let mut groups = t.core.db.get("connectionAggregates").unwrap();
@@ -110,7 +113,9 @@ async fn local_discovery_exact_routes_compact_and_fail_closed() {
         .send()
         .await
         .unwrap();
-    assert_eq!(delivery.text().await.unwrap(), raw);
+    let mut visible = complete_event("secondary");
+    visible["response"]["model"] = json!(alias);
+    assert_eq!(delivery.text().await.unwrap(), event(visible));
     mock.push(Reply::success("primary"));
     get_ok(
         t.post(&root, json!({"model":MODEL,"input":"主线路"}))

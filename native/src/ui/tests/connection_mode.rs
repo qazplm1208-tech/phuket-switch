@@ -4,20 +4,14 @@ use super::*;
 const CODEX: &str = "连接模式.codex";
 const SAVE: &str = "应用连接模式";
 const RELOAD: &str = "若 /model 未更新，请完全退出并重新打开 Codex，再选择模型。";
+const PICK: &str = "应用后在 Codex 的 /model 按来源选模型。";
 const PREVIEW: &str = "预览聚合目录";
 
 fn locate(w: &mut Window, text: &str) -> Pos2 {
     let rect = texts(&w.idle())
         .into_iter()
         .rev()
-        .filter(|(t, _)| t == text)
-        .min_by_key(|(_, pos)| {
-            if text.starts_with('#') {
-                pos.left() as i32
-            } else {
-                0
-            }
-        })
+        .find(|(t, _)| t == text)
         .unwrap_or_else(|| panic!("未找到：{text}"))
         .1;
     assert!(
@@ -32,8 +26,90 @@ fn click(w: &mut Window, text: &str) {
     w.click(point.x, point.y);
 }
 
+fn click_member(w: &mut Window, name: &str) {
+    // 同名文字也出现在右侧来源预览，不能把预览当成可勾选项。
+    let rect = texts(&w.idle())
+        .into_iter()
+        .rev()
+        .find(|(label, r)| label == name && r.right() < w.size.x / 2.)
+        .unwrap_or_else(|| panic!("成员列表中未找到：{name}"))
+        .1;
+    assert!(Rect::from_min_size(Pos2::ZERO, w.size).contains_rect(rect));
+    w.click(rect.center().x, rect.center().y);
+}
+
 fn seen(w: &mut Window, text: &str) -> bool {
     texts(&w.idle()).iter().any(|(t, _)| t.contains(text))
+}
+
+// 匹配实拍驱动的快速指针位移、按下、释放和离开。先让鼠标停在页面下方，
+// 避免只从空指针状态开始操作、漏掉底层拖拽滚动夺走点击的情况。
+fn jump_click(w: &mut Window, text: &str) {
+    let pos = locate(w, text);
+    for pressed in [true, false] {
+        let mut events = vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        if !pressed {
+            events.push(Event::PointerGone);
+        }
+        w.run(events);
+    }
+    for _ in 0..14 {
+        w.idle();
+    }
+}
+
+#[tokio::test]
+async fn small_window_can_cancel_reopen_and_switch_clients_with_help_at_the_top() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    w.idle();
+    let y = locate(&mut w, "聚合").y;
+    let origin = locate(&mut w, "客户端总览").y;
+    let approach = |w: &mut Window| {
+        w.run(vec![Event::PointerMoved(pos2(380., 586.))]);
+        w.idle();
+    };
+    approach(&mut w);
+    jump_click(&mut w, "聚合");
+    assert!(w.state.connection.open());
+    jump_click(&mut w, "Claude · 工作区");
+    assert!(seen(&mut w, "模型预览 · 6 个"));
+    jump_click(&mut w, "取消");
+    let frame = w.idle();
+    println!(
+        "920×620 操作前：入口 {y:.1}，总览 {origin:.1}；取消后：入口 {:.1}，总览 {:.1}",
+        label(&frame, "聚合").center().y,
+        label(&frame, "客户端总览").center().y
+    );
+    assert_eq!(locate(&mut w, "聚合").y, y);
+    assert_eq!(locate(&mut w, "客户端总览").y, origin);
+    jump_click(&mut w, "聚合");
+    assert!(seen(&mut w, "模型预览 · 5 个"));
+    jump_click(&mut w, "取消");
+    approach(&mut w);
+    jump_click(&mut w, "Claude Code");
+    assert_eq!(w.state.client, "claude");
+    assert_eq!(locate(&mut w, "聚合").y, y);
+    assert_eq!(locate(&mut w, "客户端总览").y, origin);
+    approach(&mut w);
+    jump_click(&mut w, "?");
+    let bounds = label(&w.idle(), "连接模式有什么区别？");
+    assert!(
+        bounds.top() >= y + 18. && bounds.right() < w.size.x,
+        "帮助层越界：{bounds:?}"
+    );
+    jump_click(&mut w, "?");
+    jump_click(&mut w, "聚合");
+    assert!(seen(&mut w, "Claude Code · 选择聚合成员"));
+    w.state.core.close().await;
 }
 
 #[tokio::test]
@@ -54,6 +130,7 @@ async fn segments_help_search_preview_and_demo_never_write() {
             w.idle();
         }
         assert!(seen(&mut w, "故障转移和格式转换"));
+        assert!(label(&w.idle(), "连接模式有什么区别？").top() > help.y + 16.);
         w.click(help.x, help.y);
         w.run(vec![Event::PointerMoved(pos2(10., 10.))]);
         assert!(seen(&mut w, "连接模式有什么区别"));
@@ -61,6 +138,7 @@ async fn segments_help_search_preview_and_demo_never_write() {
         click(&mut w, "聚合");
         assert!(seen(&mut w, "模型预览 · 5 个"));
         assert!(seen(&mut w, "已选 2 / 3 家"));
+        assert!(seen(&mut w, "主线路固定 · 3 个"));
         click(&mut w, "Only Astra");
         assert!(seen(&mut w, "已选 2 / 3 家"));
         click(&mut w, "搜索供应商或客户端");
@@ -74,10 +152,26 @@ async fn segments_help_search_preview_and_demo_never_write() {
         assert!(seen(&mut w, "claude-sonnet-5-5"));
         click(&mut w, "下一步");
         assert!(seen(&mut w, "3 家供应商 · 6 个模型"));
+        assert!(locate(&mut w, PICK).y < locate(&mut w, RELOAD).y);
+        let fields = texts(&w.idle());
+        let left = |label: &str| {
+            fields
+                .iter()
+                .rev()
+                .find(|(name, _)| name == label)
+                .unwrap()
+                .1
+                .left()
+        };
+        assert_eq!(left("Only Astra"), left("Pro 500"));
+        assert_eq!(left("Pro 500"), left("Claude · 工作区"));
         click(&mut w, "返回编辑");
         click(&mut w, "刷新");
-        assert!(seen(&mut w, "模型预览 · 5 个"));
+        assert!(seen(&mut w, "模型预览 · 6 个"));
+        assert!(seen(&mut w, "已保留你的勾选"));
+        assert!(seen(&mut w, "claude-sonnet-5-5"));
         click(&mut w, "下一步");
+        assert!(seen(&mut w, "3 家供应商 · 6 个模型"));
         click(&mut w, "完成演示");
         assert!(!w.state.connection.open());
         assert!(!w.state.busy(SAVE));
@@ -93,6 +187,10 @@ async fn segments_help_search_preview_and_demo_never_write() {
     assert!(!w.state.cache.contains_key("连接模式.gpt-native"));
     click(&mut w, "前往 Codex 聚合");
     assert_eq!(w.state.client, "codex");
+    assert!(w.state.connection.open() && seen(&mut w, "Codex · 选择聚合成员"));
+    assert!(seen(&mut w, "已选 2 / 3 家"));
+    click(&mut w, "取消");
+    assert!(!w.state.core.home.join(".codex/config.toml").exists());
     w.state.core.close().await;
 }
 
@@ -170,6 +268,7 @@ async fn load(w: &mut Window) {
 
 async fn apply(w: &mut Window, mode: &str) {
     if mode == "aggregate" {
+        locate(w, PICK);
         locate(w, RELOAD);
     }
     click(w, "确认应用");
@@ -180,6 +279,41 @@ async fn apply(w: &mut Window, mode: &str) {
     if mode == "aggregate" {
         assert!(seen(w, RELOAD), "保存后需要显示重新打开 Codex 的提示");
     }
+}
+
+#[tokio::test]
+async fn refresh_keeps_manual_deselection_and_never_substitutes_a_same_named_member() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    click(&mut w, "聚合");
+    let top = locate(&mut w, "Codex · 选择聚合成员").y;
+    let bottom = locate(&mut w, "下一步").y;
+    click_member(&mut w, "Pro 500");
+    assert!(seen(&mut w, "模型预览 · 3 个"));
+    let compact = locate(&mut w, "下一步").y - locate(&mut w, "Codex · 选择聚合成员").y;
+    assert!(compact < bottom - top - 80., "少两个模型应收起两行空白");
+    click(&mut w, "刷新");
+    assert!(seen(&mut w, "模型预览 · 3 个") && seen(&mut w, "已选 1 / 3 家"));
+    click(&mut w, "Claude · 工作区");
+    click(&mut w, "下一步");
+    click(&mut w, "刷新");
+    assert!(seen(&mut w, "模型预览 · 4 个") && seen(&mut w, "已选 2 / 3 家"));
+    // 名称、模型、协议全部不变，模拟旧配置被删后创建同名的新供应商。
+    let mut rows = (*w.state.data("providers")).clone();
+    rows[2]["id"] = json!("other-demo-id");
+    w.state.put("providers", rows);
+    click(&mut w, "刷新");
+    assert!(seen(&mut w, "1 家已选供应商不再可用"));
+    assert!(seen(&mut w, "已选 1 / 3 家") && seen(&mut w, "模型预览 · 3 个"));
+    click(&mut w, "下一步");
+    assert!(seen(&mut w, "1 家供应商 · 3 个模型"));
+    click(&mut w, "取消");
+    assert_eq!(w.state.core.proxy_status().unwrap()["running"], false);
+    println!(
+        "小窗编辑区（标题至下一步）高度：5 项 {:.1}，3 项 {compact:.1}；按编号保留勾选、排除同名替换。",
+        bottom - top
+    );
+    w.state.core.close().await;
 }
 
 #[tokio::test]
@@ -229,7 +363,7 @@ async fn same_name_members_roundtrip_via_private_api_and_old_takeover_control() 
     assert_eq!(c.proxy_status().unwrap()["takeover"]["claude"], false);
     assert!(c.home.join(".codex/config.toml").is_file());
     click(&mut w, "聚合");
-    click(&mut w, "#2  重复名称");
+    click_member(&mut w, "#2  重复名称");
     w.settle(PREVIEW).await;
     click(&mut w, "下一步");
     assert!(seen(&mut w, "移出"));

@@ -428,6 +428,301 @@ async fn claude_cli_discovery_preference_desktop_and_backup_round_trip() {
 }
 
 #[tokio::test]
+async fn claude_cli_original_default_survives_aggregate_and_restore() {
+    for (previous, mode) in [(Some("claude-opus"), "direct"), (None, "route")] {
+        let (root, c, f) = isolated();
+        add(&c, "claude", "claude-sonnet", true);
+        let other = add(&c, "claude", "claude-haiku", false);
+        let mut cli = json!({"env":{"UNRELATED":"fixture-ignored"}});
+        if let Some(name) = previous {
+            cli["env"]["ANTHROPIC_MODEL"] = json!(name);
+        }
+        write(&f.claude, &cli.to_string());
+        change(&c, "claude", "aggregate").await;
+        assert_eq!(doc(&f.claude)["env"]["ANTHROPIC_MODEL"], "claude-sonnet");
+        change(&c, "claude", "aggregate").await;
+        c.call(
+            "POST",
+            &format!("/api/providers/{other}/activate"),
+            json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(doc(&f.claude)["env"]["ANTHROPIC_MODEL"], "claude-haiku");
+        let exit = change(&c, "claude", mode).await;
+        assert_eq!(
+            doc(&f.claude)["env"].get("ANTHROPIC_MODEL"),
+            cli["env"].get("ANTHROPIC_MODEL")
+        );
+        let backup = str_field(&exit["system"], "backupId");
+        let meta = read(&c.data.join("backups").join(backup).join("workbench.json"));
+        assert!(!meta.contains("fixture-ignored") && !meta.contains(SECRET));
+        restore(&c, backup).unwrap();
+        assert_eq!(doc(&f.claude)["env"]["ANTHROPIC_MODEL"], "claude-haiku");
+        c.close().await;
+        drop(c);
+        let c = Core::isolated(root.path()).unwrap();
+        c.call(
+            "POST",
+            "/api/proxy/takeover",
+            json!({"appType":"claude-desktop","enable":false}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            doc(&f.claude)["env"].get("ANTHROPIC_MODEL"),
+            cli["env"].get("ANTHROPIC_MODEL")
+        );
+        assert_eq!(doc(&f.claude)["env"]["UNRELATED"], "fixture-ignored");
+        c.close().await;
+    }
+}
+
+#[tokio::test]
+async fn claude_cli_manual_edits_and_missing_family_mapping_survive_refresh() {
+    let (_root, c, f) = isolated();
+    let main = add(&c, "claude", "claude-sonnet", true);
+    let other = add(&c, "claude", "claude-other", false);
+    c.db.update_provider(
+        &main,
+        &json!({"claudeModelMap":{
+            "opus":"claude-new-opus","sonnet":"claude-new-sonnet","haiku":"claude-new-haiku"
+        }}),
+    )
+    .unwrap();
+    write(
+        &f.claude,
+        r#"{"env":{"ANTHROPIC_MODEL":"claude-opus","ANTHROPIC_DEFAULT_OPUS_MODEL":"opus[1m]","ANTHROPIC_DEFAULT_SONNET_MODEL":"original-sonnet","USER_PREF":"keep"}} "#,
+    );
+    change(&c, "claude", "aggregate").await;
+    let mut cli = doc(&f.claude);
+    let env = &mut cli["env"];
+    assert_eq!(env["ANTHROPIC_MODEL"], "claude-sonnet");
+    assert_eq!(env["ANTHROPIC_DEFAULT_OPUS_MODEL"], "claude-new-opus");
+    assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "claude-new-haiku");
+    env["ANTHROPIC_MODEL"] = json!("claude-manual");
+    env.as_object_mut()
+        .unwrap()
+        .remove("ANTHROPIC_DEFAULT_SONNET_MODEL");
+    env.as_object_mut()
+        .unwrap()
+        .remove("ANTHROPIC_CUSTOM_MODEL_OPTION");
+    write(&f.claude, &cli.to_string());
+    refresh_catalog(&c, std::slice::from_ref(&main)).unwrap();
+    let refreshed = doc(&f.claude);
+    assert_eq!(refreshed["env"]["ANTHROPIC_MODEL"], "claude-manual");
+    assert!(
+        refreshed["env"]
+            .get("ANTHROPIC_DEFAULT_SONNET_MODEL")
+            .is_none()
+    );
+    assert!(
+        refreshed["env"]
+            .get("ANTHROPIC_CUSTOM_MODEL_OPTION")
+            .is_none()
+    );
+    c.call(
+        "POST",
+        &format!("/api/providers/{other}/activate"),
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let changed = doc(&f.claude);
+    assert_eq!(changed["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "opus[1m]");
+    assert!(
+        changed["env"]
+            .get("ANTHROPIC_DEFAULT_HAIKU_MODEL")
+            .is_none()
+    );
+    change(&c, "claude", "direct").await;
+    let exited = doc(&f.claude);
+    assert_eq!(exited["env"]["USER_PREF"], "keep");
+    assert_eq!(exited["env"]["ANTHROPIC_MODEL"], "claude-manual");
+    assert_eq!(exited["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "opus[1m]");
+    assert!(exited["env"].get("ANTHROPIC_DEFAULT_HAIKU_MODEL").is_none());
+    assert!(
+        exited["env"]
+            .get("ANTHROPIC_DEFAULT_SONNET_MODEL")
+            .is_none()
+    );
+    c.close().await;
+}
+
+#[tokio::test]
+async fn claude_cli_explicit_maps_still_resolve_and_failed_exit_is_atomic() {
+    let (_root, c, f) = isolated();
+    let p = add(&c, "claude", "claude-sonnet", true);
+    c.db.update_provider(
+        &p,
+        &json!({"claudeModelMap":{"defaultModel":"vendor/sonnet","opus":"vendor/opus"}}),
+    )
+    .unwrap();
+    write(&f.claude, r#"{"env":{"ANTHROPIC_MODEL":"claude-opus"}}"#);
+    write(&f.meta, "{}");
+    change(&c, "claude", "aggregate").await;
+    let cli = doc(&f.claude);
+    for key in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL"] {
+        assert!(is_alias(str_field(&cli["env"], key)));
+    }
+    let before = c.db.get("proxyOriginalConfigs").unwrap();
+    let mut plan = provider_plan(&c, &c.db.provider(&p).unwrap(), &json!({})).unwrap();
+    plan.toggle = Some(("claude".to_owned(), None));
+    plan.members = Some(Vec::new());
+    plan.fail_at = Some(1);
+    assert!(
+        plan.commit(&c, "claude", "模拟解除接管失败", Policy::default())
+            .is_err()
+    );
+    assert_eq!(doc(&f.claude), cli);
+    assert_eq!(c.db.get("proxyOriginalConfigs").unwrap(), before);
+    change(&c, "claude", "direct").await;
+    let cli = doc(&f.claude);
+    assert_eq!(cli["env"]["ANTHROPIC_MODEL"], "vendor/sonnet");
+    assert_eq!(cli["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "vendor/opus");
+    assert!(!read(&f.claude).contains("pks-ag-"));
+    c.close().await;
+}
+
+#[tokio::test]
+async fn claude_cli_defaults_do_not_leak_across_official_or_replay_untrusted_fields() {
+    let (_root, c, f) = isolated();
+    add(&c, "codex", "gpt-primary", true);
+    add(&c, "claude", "claude-sonnet", true);
+    write(&f.auth, LOGIN);
+    write(&f.codex, "model='official-choice'\n");
+    write(&f.claude, r#"{"env":{"ANTHROPIC_MODEL":"claude-opus"}}"#);
+    change(&c, "claude", "aggregate").await;
+    let cli = read(&f.claude);
+    change(&c, "codex", "aggregate").await;
+    switch_official(&c).unwrap();
+    assert_eq!(read(&f.claude), cli);
+    assert_eq!(read(&f.auth), LOGIN);
+    assert_eq!(
+        toml::parse(&read(&f.codex)).unwrap()["model"],
+        "official-choice"
+    );
+    let route = change(&c, "claude", "route").await;
+    assert_eq!(doc(&f.claude)["env"]["ANTHROPIC_MODEL"], "claude-opus");
+    assert!(
+        c.db.get("proxyOriginalConfigs").unwrap()["claude"]
+            .get("aggregateDefaults")
+            .is_none()
+    );
+    let id = str_field(&route["system"], "backupId");
+    let file = c.data.join("backups").join(id).join("workbench.json");
+    let original = doc(&file);
+    let mut broken = original.clone();
+    broken["aggregate"]["defaults"]["ANTHROPIC_AUTH_TOKEN"] = json!({"written":"invalid"});
+    write(&file, &broken.to_string());
+    assert_eq!(restore_preview(&c, id).unwrap_err().status, 409);
+    write(&file, &original.to_string());
+    let review = restore_preview(&c, id).unwrap();
+    broken = original.clone();
+    broken["aggregate"]["defaults"]["ANTHROPIC_MODEL"]["before"] = json!("substitution");
+    write(&file, &broken.to_string());
+    assert_eq!(
+        c.call(
+            "POST",
+            "/api/desktop/backups/restore",
+            json!({"backupId":id,"review":review["review"]})
+        )
+        .await
+        .unwrap_err()
+        .status,
+        409
+    );
+    write(&file, &original.to_string());
+    restore(&c, id).unwrap();
+    let mut edited = doc(&f.claude);
+    edited["env"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ANTHROPIC_MODEL");
+    write(&f.claude, &edited.to_string());
+    change(&c, "claude", "route").await;
+    assert!(doc(&f.claude)["env"].get("ANTHROPIC_MODEL").is_none());
+    c.close().await;
+}
+
+#[tokio::test]
+async fn codex_implicit_default_returns_to_prior_choice_and_official_login() {
+    let (_root, c, f) = isolated();
+    let p = add(&c, "codex", "gpt-sonnet-test", true);
+    c.db.update_provider(&p, &json!({"model":null})).unwrap();
+    write(&f.auth, LOGIN);
+    write(&f.codex, "model='second-text'\n");
+    change(&c, "codex", "aggregate").await;
+    assert_eq!(
+        toml::parse(&read(&f.codex)).unwrap()["model"],
+        "gpt-sonnet-test"
+    );
+    c.call(
+        "PUT",
+        &format!("/api/providers/{p}"),
+        json!({"availableModels":["fresh-text","second-text"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(toml::parse(&read(&f.codex)).unwrap()["model"], "fresh-text");
+    let off = change(&c, "codex", "route").await;
+    assert_eq!(
+        toml::parse(&read(&f.codex)).unwrap()["model"],
+        "second-text"
+    );
+    restore(&c, str_field(&off["system"], "backupId")).unwrap();
+    change(&c, "codex", "direct").await;
+    assert_eq!(
+        toml::parse(&read(&f.codex)).unwrap()["model"],
+        "second-text"
+    );
+    change(&c, "codex", "aggregate").await;
+    switch_official(&c).unwrap();
+    assert_eq!(
+        toml::parse(&read(&f.codex)).unwrap()["model"],
+        "second-text"
+    );
+    assert_eq!(read(&f.auth), LOGIN);
+    assert!(
+        c.db.get("proxyOriginalConfigs")
+            .unwrap()
+            .get("codex")
+            .is_none()
+    );
+    c.close().await;
+}
+
+#[tokio::test]
+async fn google_only_discovered_models_do_not_leak_temporary_defaults() {
+    for previous in [Some("my-gemini"), None] {
+        let (_root, c, f) = isolated();
+        let mut settings = json!({"user":"keep"});
+        let mut env = "KEEP='user\r\nGEMINI_MODEL=not-a-setting'\r\n".to_owned();
+        if let Some(old) = previous {
+            settings["model"] = json!(old);
+            env.push_str(&format!("export GEMINI_MODEL={old} # 保留\r\n"));
+        }
+        write(&f.env, &env);
+        write(&f.agy, &settings.to_string());
+        for app in ["gemini", "antigravity"] {
+            let id = add(&c, app, "gemini-default", true);
+            c.db.update_provider(&id, &json!({"model":null})).unwrap();
+            change(&c, app, "aggregate").await;
+            change(&c, app, "route").await;
+        }
+        let actual = google::parse_env(&read(&f.env)).unwrap();
+        assert_eq!(actual.get("GEMINI_MODEL").and_then(Value::as_str), previous);
+        assert_eq!(actual["KEEP"], "user\r\nGEMINI_MODEL=not-a-setting");
+        assert_eq!(doc(&f.agy).get("model"), settings.get("model"));
+        assert_eq!(doc(&f.agy)["user"], "keep");
+        if previous.is_some() {
+            assert!(read(&f.env).contains("# 保留"));
+        }
+        c.close().await;
+    }
+}
+
+#[tokio::test]
 async fn claude_edited_discovery_and_unmanaged_cli_choices_survive_exit() {
     let (_root, c, f) = isolated();
     add(&c, "claude", "claude-opus", true);

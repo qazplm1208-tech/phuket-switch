@@ -205,34 +205,43 @@ pub(super) fn valid_discovery(saved: &Value) -> bool {
     })
 }
 
-fn cli_models(env: &mut Value, target: Target<'_>) {
+fn cli_models(core: &Core, plan: &mut Plan, env: &mut Value, target: Target<'_>) -> Result<()> {
     for (variable, field) in [
         ("ANTHROPIC_MODEL", "defaultModel"),
         ("ANTHROPIC_DEFAULT_OPUS_MODEL", "opus"),
         ("ANTHROPIC_DEFAULT_SONNET_MODEL", "sonnet"),
         ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "haiku"),
+        ("ANTHROPIC_CUSTOM_MODEL_OPTION", ""),
     ] {
-        let name = str_field(&target.p["claudeModelMap"], field);
-        if let Some(value) = target.mapped(name) {
-            env[variable] = json!(value);
-        } else if field == "defaultModel" && target.models.is_some() {
-            env[variable] = json!(target.default_model());
-        } else if is_alias(str_field(env, variable)) {
+        let desired = if field.is_empty() {
+            // CLI 只提供一个额外选项，用户已配置时不占用。
+            target
+                .models
+                .filter(|_| env.get(variable).is_none() || is_alias(str_field(env, variable)))
+                .and_then(|rows| rows.iter().find(|row| row["providerId"] != target.p["id"]))
+                .and_then(|row| row["id"].as_str())
+        } else {
+            target
+                .mapped(str_field(&target.p["claudeModelMap"], field))
+                .or_else(|| {
+                    (field == "defaultModel" && target.models.is_some())
+                        .then(|| target.default_model())
+                })
+        };
+        if let Some(value) = super::connection::model_preference(
+            core,
+            plan,
+            target,
+            variable,
+            env.get(variable),
+            desired,
+        )? {
+            env[variable] = value;
+        } else {
             env.as_object_mut().unwrap().remove(variable);
         }
     }
-    // CLI 自定义选项只有一个。已有用户选项优先，不把桌面的 inferenceModels 虚构为 CLI 菜单。
-    let option = "ANTHROPIC_CUSTOM_MODEL_OPTION";
-    if is_alias(str_field(env, option)) {
-        env.as_object_mut().unwrap().remove(option);
-    }
-    if env.get(option).is_none()
-        && let Some(row) = target
-            .models
-            .and_then(|rows| rows.iter().find(|row| row["providerId"] != target.p["id"]))
-    {
-        env[option] = row["id"].clone();
-    }
+    Ok(())
 }
 
 pub(super) fn refresh(core: &Core, f: &Paths, plan: &mut Plan, target: Target<'_>) -> Result<()> {
@@ -243,7 +252,7 @@ pub(super) fn refresh(core: &Core, f: &Paths, plan: &mut Plan, target: Target<'_
         str_field(&cli["env"], "ANTHROPIC_BASE_URL"),
         &settings,
     ) {
-        cli_models(&mut cli["env"], target);
+        cli_models(core, plan, &mut cli["env"], target)?;
         plan.put_json(core, &f.claude, &cli)?;
     }
     let mut profile = plan.json(core, &f.profile)?;
@@ -277,7 +286,7 @@ pub(super) fn plan(core: &Core, f: &Paths, plan: &mut Plan, target: Target<'_>) 
             json!(strip_v1(base))
         };
         env["ANTHROPIC_AUTH_TOKEN"] = json!(key);
-        cli_models(env, target);
+        cli_models(core, plan, env, target)?;
         plan.put_json(core, &f.claude, &settings)?;
     }
     if desktop {

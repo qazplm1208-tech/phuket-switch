@@ -1,5 +1,16 @@
 use super::*;
 
+pub(super) fn window(ctx: &egui::Context) -> egui::Modal {
+    let mut frame = Frame::popup(&ctx.style()).inner_margin(Margin::symmetric(15, 13));
+    if glass::skin(ctx).is_none() && ctx.style().visuals.dark_mode {
+        let p = colors(true);
+        frame = frame
+            .fill(p.panel.lerp_to_gamma(p.text, 0.022))
+            .stroke(Stroke::new(1_f32, p.strong_border()));
+    }
+    egui::Modal::new(Id::new("切换客户端连接")).frame(frame)
+}
+
 pub(super) fn title(ui: &mut Ui, draft: &Draft) -> bool {
     let name = app_name(draft.client());
     let action = if !draft.review {
@@ -15,7 +26,7 @@ pub(super) fn title(ui: &mut Ui, draft: &Draft) -> bool {
         section(ui, &format!("{name} · {action}"));
         right(ui, |ui| {
             button(ui, "刷新")
-                .on_hover_text("放弃本次勾选，重新读取本机配置和模型目录")
+                .on_hover_text("重新读取本机配置，保留仍可用的勾选和搜索条件")
                 .clicked()
         })
     })
@@ -48,6 +59,21 @@ fn caption(ui: &Ui, at: Pos2, width: f32, text: &str, font: FontId, color: Color
 }
 
 const ROW: f32 = 45.;
+
+fn lock(ui: &Ui, center: Pos2, ink: Color32) {
+    let shackle = Rect::from_center_size(center - vec2(0., 3.), vec2(8., 8.));
+    ui.painter().rect_stroke(
+        shackle,
+        4.,
+        Stroke::new(1.55_f32, ink),
+        egui::StrokeKind::Middle,
+    );
+    let body = Rect::from_center_size(center + vec2(0., 2.8), vec2(13., 10.));
+    ui.painter().rect_filled(body, 2.5, ink);
+    ui.painter()
+        .circle_filled(body.center(), 1.3, palette(ui).panel);
+}
+
 fn member(ui: &mut Ui, base: &Value, row: &Value, checked: bool) -> bool {
     let id = s(row, "id");
     let name = name_for(base, id);
@@ -62,7 +88,16 @@ fn member(ui: &mut Ui, base: &Value, row: &Value, checked: bool) -> bool {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, !main, checked, &name)
     });
     let bg = if checked {
-        skin.map_or(p.soft, |s| s.active_fill())
+        skin.map_or_else(
+            || {
+                if ui.visuals().dark_mode {
+                    p.panel.lerp_to_gamma(p.text, 0.105)
+                } else {
+                    p.soft
+                }
+            },
+            |s| s.active_fill(),
+        )
     } else if resp.hovered() {
         p.faint
     } else {
@@ -74,13 +109,17 @@ fn member(ui: &mut Ui, base: &Value, row: &Value, checked: bool) -> bool {
         bg,
         if resp.has_focus() {
             Stroke::new(1.2_f32, p.accent)
+        } else if checked && skin.is_none() && ui.visuals().dark_mode {
+            Stroke::new(1_f32, p.strong_border())
         } else {
             Stroke::NONE
         },
         egui::StrokeKind::Inside,
     );
     let mark = Rect::from_center_size(rect.left_center() + vec2(17., 0.), Vec2::splat(15.));
-    if checked {
+    if main {
+        lock(ui, mark.center(), p.accent);
+    } else if checked {
         ui.painter().rect_filled(mark, 4., p.primary);
         draw_icon(ui, mark.center(), 12., Icon::Check, p.contrast());
     } else {
@@ -98,7 +137,7 @@ fn member(ui: &mut Ui, base: &Value, row: &Value, checked: bool) -> bool {
     );
     let count = format!("{} 个", display(&row["modelCount"]));
     let tag = if main {
-        format!("主线路 · {count}")
+        format!("主线路固定 · {count}")
     } else {
         count
     };
@@ -140,6 +179,11 @@ fn member(ui: &mut Ui, base: &Value, row: &Value, checked: bool) -> bool {
 }
 
 fn search(ui: &mut Ui, value: &mut String, hint: &str) {
+    if ui.visuals().dark_mode && glass::skin(ui.ctx()).is_none() {
+        let p = palette(ui);
+        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1_f32, p.strong_border());
+        ui.visuals_mut().text_edit_bg_color = Some(p.rail);
+    }
     ui.add(
         TextEdit::singleline(value)
             .hint_text(hint)
@@ -186,6 +230,8 @@ pub(super) fn editor(ui: &mut Ui, draft: &mut Draft, catalog: &Value, waiting: b
             p.warn,
             format!("{} 家原成员已不可用，确认后将移出聚合。", draft.removed),
         );
+    } else if let Some(message) = &draft.refreshed {
+        hint(ui, message);
     } else if base["mode"] == "aggregate" {
         hint(
             ui,
@@ -202,12 +248,17 @@ pub(super) fn editor(ui: &mut Ui, draft: &mut Draft, catalog: &Value, waiting: b
     let capacity = ((ui.ctx().content_rect().height() - 310.) / (ROW + 3.))
         .floor()
         .clamp(2., 7.);
-    let possible = providers
+    let selected: HashSet<_> = draft.ids.iter().map(String::as_str).collect();
+    let selected_count = providers
         .iter()
+        .filter(|r| selected.contains(s(r, "id")))
         .map(|r| r["modelCount"].as_u64().unwrap_or_default().min(7))
         .sum::<u64>();
-    let height = capacity.min((possible as f32).max(providers.len() as f32)) * (ROW + 3.) - 3.;
+    let height =
+        capacity.min((selected_count as f32).max(providers.len() as f32)) * (ROW + 3.) - 3.;
     let models = arr(&catalog["models"]);
+    let line = ui.available_rect_before_wrap().center_top();
+    ui.spacing_mut().item_spacing.x = 24.;
     ui.columns(2, |cols| {
         let left = &mut cols[0];
         left.strong(format!("已选 {} / {} 家", draft.ids.len(), providers.len()));
@@ -300,10 +351,63 @@ pub(super) fn editor(ui: &mut Ui, draft: &mut Draft, catalog: &Value, waiting: b
             ));
         });
     });
+    ui.painter().vline(
+        line.x,
+        line.y + 3. ..=ui.min_rect().bottom() - 2.,
+        Stroke::new(
+            1_f32,
+            if ui.visuals().dark_mode {
+                p.strong_border()
+            } else {
+                p.border
+            },
+        ),
+    );
     if providers.len() == 1 {
         hint(ui, "目前只有主线路可用。可先在供应商页添加其他兼容来源。");
     }
     changed
+}
+
+fn review_row(ui: &mut Ui, status: &str, name: &str, client: &str, count: &str) {
+    let p = palette(ui);
+    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::hover());
+    let ink = match status {
+        "主线路" => p.accent,
+        "移出" => p.warn,
+        _ => p.muted,
+    };
+    let badge = Rect::from_min_size(r.min + vec2(0., 1.), vec2(52., 22.));
+    ui.painter().rect_filled(badge, 6., p.soft);
+    ui.painter().text(
+        badge.center(),
+        Align2::CENTER_CENTER,
+        status,
+        heading(11.8),
+        ink,
+    );
+    let count_text = format!("{count} 个模型");
+    let width = (r.width() - 64.).max(0.);
+    let provider_width = width * 0.44;
+    let client_width = width * 0.34;
+    let start = r.left_center() + vec2(64., 0.);
+    caption(ui, start, provider_width - 6., name, heading(13.), p.text);
+    caption(
+        ui,
+        start + vec2(provider_width, 0.),
+        client_width - 3.,
+        client,
+        FontId::proportional(12.5),
+        p.muted,
+    );
+    ui.painter().text(
+        r.right_center() - vec2(3., 0.),
+        Align2::RIGHT_CENTER,
+        &count_text,
+        FontId::proportional(12.),
+        p.muted,
+    );
+    response.on_hover_text(format!("{status} · {name} · {client} · {count_text}"));
 }
 
 pub(super) fn review(ui: &mut Ui, draft: &mut Draft, catalog: &Value, all: &Value) {
@@ -331,6 +435,7 @@ pub(super) fn review(ui: &mut Ui, draft: &mut Draft, catalog: &Value, all: &Valu
             .id_salt("聚合确认清单")
             .max_height((ui.ctx().content_rect().height() - 400.).clamp(68., 154.))
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 5.;
                 for row in arr(&base["providers"]) {
                     let id = s(row, "id");
                     let selected = draft.ids.iter().any(|v| v == id);
@@ -347,14 +452,13 @@ pub(super) fn review(ui: &mut Ui, draft: &mut Draft, catalog: &Value, all: &Valu
                     } else {
                         "保留"
                     };
-                    let text = format!(
-                        "{}   {} · {} · {} 个模型",
+                    review_row(
+                        ui,
                         status,
-                        name_for(base, id),
+                        &name_for(base, id),
                         app_name(s(row, "appType")),
-                        display(&row["modelCount"])
+                        &display(&row["modelCount"]),
                     );
-                    ui.add(Label::new(&text).truncate()).on_hover_text(text);
                 }
             });
         if draft.removed > 0 {
@@ -410,6 +514,7 @@ pub(super) fn review(ui: &mut Ui, draft: &mut Draft, catalog: &Value, all: &Valu
     }
     if draft.client() == "codex" && draft.target == Mode::Aggregate {
         hint(ui, "请等当前任务结束后再应用。");
+        ui.label(RichText::new(CODEX_PICK).font(heading(13.5)));
         ui.add(
             Label::new(
                 RichText::new(CODEX_RELOAD)
