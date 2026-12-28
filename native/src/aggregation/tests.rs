@@ -233,3 +233,53 @@ fn aggregation_namespace_scope_and_unsafe_components() {
         }
     }
 }
+
+#[test]
+fn duplicate_provider_names_share_the_same_visible_tag_in_every_view() {
+    let mut all = vec![
+        provider("p", "codex", "shared"),
+        provider("q", "codex", "shared"),
+        provider("r", "codex", "shared"),
+        provider("g", "gemini", "unrelated"),
+    ];
+    all[0]["name"] = json!("  Group 名称 ");
+    all[1]["name"] = json!("group 名称");
+    all[2]["name"] = json!("唯一组");
+    all[3]["name"] = json!("唯一组");
+    let group = catalog("codex", &all, &all[0], None).unwrap();
+    let tags: Vec<_> = group
+        .providers
+        .iter()
+        .map(|v| text(v, "sourceTag"))
+        .collect();
+    assert_eq!(tags.len(), 3);
+    assert_ne!(tags[0], tags[1]);
+    assert_eq!(tags[2], "");
+    assert_eq!(group.models[2]["displayName"], "shared · 唯一组");
+    for (index, tag) in tags.iter().take(2).enumerate() {
+        assert_eq!(tag.len(), 8);
+        assert!(tag.bytes().all(|b| b.is_ascii_hexdigit()));
+        let item = &group.models[index];
+        assert_eq!(item["sourceTag"], *tag);
+        assert_eq!(
+            item["displayName"],
+            format!("shared · {} [{tag}]", text(item, "providerName"))
+        );
+    }
+    let edited = catalog("codex", &all, &all[0], Some(&names(&["p"]))).unwrap();
+    assert_eq!(edited.providers, group.providers);
+    assert_eq!(edited.models[0], group.models[0]);
+    all[1]["apiKey"] = json!("changed-mock-credential");
+    let switched = catalog("codex", &all, &all[1], None).unwrap();
+    assert_eq!(switched.providers[0]["sourceTag"], tags[1]);
+    assert_eq!(
+        switched.models[1]["displayName"],
+        group.models[0]["displayName"]
+    );
+    // 不能用另一个名称伪装成已展示的同名来源。
+    all[2]["name"] = json!(format!("Group 名称 [{}]", tags[0]));
+    assert_eq!(
+        catalog("codex", &all, &all[0], None).unwrap_err().status,
+        409
+    );
+}

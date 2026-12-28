@@ -268,7 +268,21 @@ async fn codex_switch_on_existing_takeover_clear_and_restore() {
         assert!(labels.insert(str_field(entry, "display_name")));
     }
     assert_eq!(rows[0]["slug"], "gpt-6.3-astra");
-    assert_eq!(rows[0]["display_name"], "gpt-6.3-astra · 同名分组");
+    for (model, entry) in s["models"].as_array().unwrap().iter().zip(rows) {
+        let provider = s["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == model["providerId"])
+            .unwrap();
+        let marker = str_field(provider, "sourceTag");
+        assert_eq!(marker.len(), 8);
+        assert_eq!(model["sourceTag"], marker);
+        assert_eq!(
+            entry["display_name"],
+            format!("{} · 同名分组 [{marker}]", str_field(model, "model"))
+        );
+    }
     assert!(str_field(&rows[2], "display_name").contains("同名分组 ["));
     assert_eq!(expected.iter().filter(|id| is_alias(id)).count(), 4);
     assert!(!read(&f.catalog).contains("manual-choice"));
