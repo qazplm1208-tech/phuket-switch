@@ -42,6 +42,20 @@ fn seen(w: &mut Window, text: &str) -> bool {
     texts(&w.idle()).iter().any(|(t, _)| t.contains(text))
 }
 
+// 首页也展示聚合短码。只取弹窗标题之后的文本，避免把遮住的卡片当成测试目标。
+fn dialog_texts(w: &mut Window) -> Vec<(String, Rect)> {
+    let mut labels = texts(&w.idle());
+    let title = labels
+        .iter()
+        .position(|(text, _)| {
+            [" · 选择聚合成员", " · 编辑聚合", " · 确认连接方式"]
+                .iter()
+                .any(|end| text.ends_with(end))
+        })
+        .expect("找不到连接弹窗标题");
+    labels.split_off(title)
+}
+
 // 匹配实拍驱动的快速指针位移、按下、释放和离开。先让鼠标停在页面下方，
 // 避免只从空指针状态开始操作、漏掉底层拖拽滚动夺走点击的情况。
 fn jump_click(w: &mut Window, text: &str) {
@@ -356,7 +370,10 @@ async fn same_name_members_roundtrip_via_private_api_and_old_takeover_control() 
     let other_label = format!("重复名称 [{}]", tags[1]);
     for name in [&main, &other_label] {
         assert_eq!(
-            texts(&w.idle()).iter().filter(|(t, _)| t == name).count(),
+            dialog_texts(&mut w)
+                .iter()
+                .filter(|(t, _)| t == name)
+                .count(),
             2,
             "成员和模型预览都应显示同一短码"
         );
@@ -371,6 +388,11 @@ async fn same_name_members_roundtrip_via_private_api_and_old_takeover_control() 
     assert_eq!(c.proxy_status().unwrap()["running"], false);
     assert!(!c.home.join(".codex/config.toml").exists());
     apply(&mut w, "aggregate").await;
+    let overview = w.idle();
+    let primary = label(&overview, "Codex · 聚合主线路");
+    assert!(texts(&overview).iter().any(|(text, r)| text == &main
+        && (r.left() - primary.left()).abs() < 2.
+        && (r.center().y - primary.center().y - 23.).abs() < 2.));
     assert_eq!(
         db.get("connectionAggregates").unwrap()["codex"],
         json!([a["id"], b["id"], other["id"]])
@@ -465,11 +487,11 @@ async fn long_source_codes_stay_visible_searchable_and_match_preview_and_review(
         .collect::<Vec<_>>();
     let codes = tags.iter().map(|t| format!("[{t}]")).collect::<Vec<_>>();
     assert!(tags.iter().all(|t| t.len() == 8) && tags[0] != tags[1]);
-    let preview = texts(&w.idle());
+    let preview = dialog_texts(&mut w);
     for (i, code) in codes.iter().enumerate() {
         let matches = preview
             .iter()
-            .filter(|(t, _)| t == code)
+            .filter(|(t, _)| t.starts_with("同名") && t.contains('…') && t.ends_with(code))
             .map(|(_, r)| *r)
             .collect::<Vec<_>>();
         assert!(
@@ -485,25 +507,181 @@ async fn long_source_codes_stay_visible_searchable_and_match_preview_and_review(
     }
     click(&mut w, "搜索供应商或客户端");
     w.run(vec![Event::Text(tags[1].to_uppercase())]);
-    let filtered = texts(&w.idle());
+    let filtered = dialog_texts(&mut w);
     assert!(
         !filtered
             .iter()
-            .any(|(t, r)| t == &codes[0] && r.right() < 460.)
+            .any(|(t, r)| t.ends_with(&codes[0]) && r.right() < 460.)
     );
     assert!(
         filtered
             .iter()
-            .any(|(t, r)| t == &codes[1] && r.right() < 460.)
+            .any(|(t, r)| t.ends_with(&codes[1]) && r.right() < 460.)
     );
     click(&mut w, "下一步");
     for code in &codes {
-        locate(&mut w, code);
+        let fields = dialog_texts(&mut w);
+        let (name, bounds) = fields
+            .iter()
+            .find(|(t, _)| t.ends_with(code))
+            .expect("确认页短码不可见");
+        assert!(name.starts_with("同名") && name.contains('…'));
+        let client = fields
+            .iter()
+            .find(|(t, r)| t == "Codex" && (r.center().y - bounds.center().y).abs() < 2.)
+            .unwrap()
+            .1;
+        assert!(
+            client.left() - bounds.right() >= 16.,
+            "确认页短码和客户端名间隔不够：{bounds:?} / {client:?}"
+        );
     }
     click(&mut w, "取消");
     click(&mut w, "路由");
-    locate(&mut w, &codes[0]);
+    assert!(
+        dialog_texts(&mut w)
+            .iter()
+            .any(|(t, _)| t.starts_with("同名") && t.ends_with(&codes[0]))
+    );
     click(&mut w, "取消");
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn long_source_names_remain_distinct_after_scrolling_review_and_theme_changes() {
+    let mut w = Window::open();
+    let common = format!(
+        "白帆 · {} · 联席工作室演示用供应商 · ",
+        "跨客户端多模型长名称联合评审".repeat(3)
+    );
+    let mut rows = (*w.state.data("providers")).clone();
+    let equal = format!(
+        "海风 · {} · 海岛工作室内部质量检查组",
+        "同名数据".repeat(14)
+    );
+    for provider in &mut rows.as_array_mut().unwrap()[..2] {
+        provider["name"] = json!(equal);
+    }
+    rows[2]["name"] = json!(format!("{common}甲"));
+    rows.as_array_mut().unwrap().push(json!({"id":"extra","appType":"gpt-native","protocol":"openai-responses",
+        "name":format!("{common}乙"),"model":"extra-alpha","availableModels":["extra-alpha","extra-omega"],"isCurrent":true,"baseUrl":"https://example.invalid/v1"}));
+    w.state.put("providers", rows);
+    for glass in [false, true] {
+        if glass {
+            w.size = vec2(1140., 920.);
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while !w.state.appearance.ready_to_capture() {
+                    w.idle();
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            w.state.appearance.open();
+            click(&mut w, "磨砂玻璃");
+            click(&mut w, "无壁纸");
+            click(&mut w, "应用");
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while !w.state.appearance.ready_to_capture() || w.state.appearance.is_open() {
+                    w.idle();
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        for (size, theme) in [(vec2(920., 620.), "light"), (vec2(1140., 920.), "dark")] {
+            w.size = size;
+            w.state.apply_theme(theme);
+            let home = texts(&w.idle());
+            assert_eq!(glass::skin(&w.state.ctx).is_some(), glass);
+            let matching = |text: &str, ending: char| {
+                text.starts_with("白帆") && text.contains('…') && text.ends_with(ending)
+            };
+            for end in ['甲', '乙'] {
+                assert!(home.iter().any(|(t, _)| matching(t, end)));
+            }
+            let codex = w.state.data(CODEX);
+            let tag = format!("[{}]", s(&codex["providers"][0], "sourceTag"));
+            assert_eq!(tag.len(), 10);
+            assert!(
+                home.iter()
+                    .filter(|(t, r)| t.starts_with("海风")
+                        && t.ends_with(&tag)
+                        && t.contains("检查组")
+                        && r.bottom() < size.y)
+                    .count()
+                    >= 2,
+                "首页卡片和摘要应使用相同主线短码"
+            );
+            click(&mut w, "聚合");
+            for end in ['甲', '乙'] {
+                let (title, _) = dialog_texts(&mut w)
+                    .into_iter()
+                    .find(|(t, r)| matching(t, end) && r.right() < size.x / 2.)
+                    .unwrap();
+                click_member(&mut w, &title);
+            }
+            let point = locate(&mut w, "模型预览 · 8 个 · 可滚动") + vec2(0., 100.);
+            w.run(vec![
+                Event::PointerMoved(point),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -205.),
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            for _ in 0..20 {
+                w.idle();
+            }
+            let fields = dialog_texts(&mut w);
+            for end in ['甲', '乙'] {
+                let found = fields
+                    .iter()
+                    .find(|(t, r)| matching(t, end) && r.left() > size.x / 2.)
+                    .expect("右侧模型来源尾字不可见");
+                assert!(found.1.right() <= size.x - 10.);
+            }
+            // 真实滚轮停止后悬停到完整提示出现。直接在下一帧按下按钮，
+            // 不预先移开指针、不等提示消失，也不补点第二次。
+            let (next, detail) = (0..50)
+                .find_map(|_| {
+                    let frame = w.run(vec![]);
+                    let (_, tip) = texts(&frame)
+                        .into_iter()
+                        .find(|(t, _)| t.contains("客户端模型 ID："))?;
+                    Some((label(&frame, "下一步"), tip))
+                })
+                .expect("长名悬停应能看到完整来源和客户端模型标识");
+            assert!(!detail.intersects(next), "说明文字遮住了下一步");
+            w.click(next.center().x, next.center().y);
+            let review = dialog_texts(&mut w);
+            assert_eq!(
+                review[0].0, "Codex · 确认连接方式",
+                "滚动后的首击未进入确认页"
+            );
+            for end in ['甲', '乙'] {
+                assert!(review.iter().any(|(t, _)| matching(t, end)));
+            }
+            let gaps = review
+                .iter()
+                .filter(|(t, _)| t.starts_with("海风") && t.ends_with(']'))
+                .map(|(_, r)| {
+                    let client = review
+                        .iter()
+                        .find(|(label, c)| {
+                            label == "Codex" && (c.center().y - r.center().y).abs() < 2.
+                        })
+                        .expect("来源标题和客户端列未对齐")
+                        .1;
+                    client.left() - r.right()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(gaps.len(), 2);
+            assert!(gaps.iter().all(|g| *g >= 16.));
+            click(&mut w, "取消");
+        }
+    }
     w.state.core.close().await;
 }
 
@@ -555,6 +733,7 @@ async fn fixed_member_positions_survive_scroll_empty_filters_wait_and_refresh() 
             .count(),
         2
     );
+    assert!(!seen(&mut w, "可滚动"), "空结果不应提示仍有隐藏项目");
     assert_eq!(origin(&mut w), before);
     w.state.cache.get_mut(PREVIEW).unwrap().busy = true;
     assert!(seen(&mut w, "正在读取模型"));

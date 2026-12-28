@@ -430,7 +430,17 @@ fn overview(app: &mut Studio, ui: &mut Ui) {
                     if official {
                         chip(ui, "官方订阅", p.accent);
                     } else if let Some(current) = current {
-                        hint(ui, &short(s(current, "name"), 16));
+                        let source = connection::Source::provider(app, app_id, current);
+                        let galley = source.layout(
+                            ui,
+                            (ui.available_width() - 155.).max(110.),
+                            FontId::proportional(13.),
+                            p.muted,
+                        );
+                        let (rect, response) =
+                            ui.allocate_exact_size(galley.size(), Sense::hover());
+                        ui.painter().galley(rect.min, galley, p.muted);
+                        response.on_hover_text(source.full());
                     } else {
                         hint(ui, "未启用供应商");
                     }
