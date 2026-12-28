@@ -160,9 +160,11 @@ impl Outline {
         feather: f32,
     ) -> Shape {
         if self.points.is_empty() {
-            return Shape::Rect(
-                egui::epaint::RectShape::filled(self.rect, 0., tint).with_texture(id, uv),
-            );
+            // 矩形画笔会独自取整到物理像素。直角图像和护光层必须使用完全相同的顶点，
+            // 否则在分数缩放下会露出一行未经校正的锐图。
+            let mut mesh = Mesh::with_texture(id);
+            mesh.add_rect_with_uv(self.rect, uv, tint);
+            return Shape::mesh(mesh);
         }
         let mut mesh = Mesh::with_texture(id);
         let count = self.points.len() as u32;

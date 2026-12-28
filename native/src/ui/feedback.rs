@@ -182,6 +182,11 @@ impl State {
         ui.add_space(3.);
         ui.label(RichText::new("可选诊断").font(heading(14.)));
         ui.horizontal_wrapped(|ui| {
+            if glass::skin(ui.ctx()).is_some() {
+                let idle = &mut ui.visuals_mut().widgets.inactive;
+                idle.bg_stroke = Stroke::new(1.3_f32, p.panel.lerp_to_gamma(p.text, 0.64));
+                idle.bg_fill = p.panel.lerp_to_gamma(p.text, 0.07);
+            }
             for (i, label) in ["版本与系统", "请求表现", "缓存与用量", "更新状态"]
                 .into_iter()
                 .enumerate()

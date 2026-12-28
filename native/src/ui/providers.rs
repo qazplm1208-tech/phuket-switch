@@ -119,56 +119,120 @@ const CLIENT_GAP: f32 = 9.;
 const CLIENT_TITLE_Y: f32 = 23.;
 const CLIENT_LINE_Y: f32 = 48.;
 
-fn client_hint(response: &Response, title: &str, state: &str, provider: &str, model: &str) {
-    use egui::emath::RectAlign;
-    let screen = response.ctx.content_rect();
-    let left = response.rect.left() - screen.left();
-    let right = screen.right() - response.rect.right();
-    let side = if right >= left {
-        RectAlign::RIGHT_END
-    } else {
-        RectAlign::LEFT_END
-    };
-    let frame = Frame::popup(&response.ctx.style()).inner_margin(Margin::symmetric(10, 8));
-    let margins = frame.total_margin().sum();
-    let card = response.rect.size();
-    // 宽度跟随卡片，短提示的顶边放在标题与正文之间。长内容占满邻卡后继续向上展开。
-    let lateral = left.max(right) >= card.x + CLIENT_GAP;
-    let width = (card.x - margins.x).max(1.);
-    let mut tip = egui::Tooltip::for_enabled(response)
-        .width(width)
-        .gap(CLIENT_GAP);
-    tip.popup = tip
-        .popup
-        .frame(frame)
-        .align(if lateral { side } else { RectAlign::TOP })
-        .align_alternatives(&[]);
-    tip.show(|ui| {
-        ui.set_opacity(1.);
-        ui.set_width(width);
-        let content = ui.painter().layout(
-            format!("{title} · {state}\n{provider} / {model}"),
-            egui::TextStyle::Body.resolve(ui.style()),
-            palette(ui).text,
-            width,
-        );
-        let body = card.y - (CLIENT_TITLE_Y + CLIENT_LINE_Y) * 0.5;
-        let required = content.size().y + margins.y;
-        let height = if !lateral {
-            required
-        } else if required <= body {
-            body
+struct ClientHint<'a> {
+    title: &'a str,
+    state: &'a str,
+    route: &'a str,
+    provider: &'a str,
+    model: &'a str,
+    selected: bool,
+    icon: Icon,
+}
+
+// 在来源卡自己的内容区显示详情，不借用邻卡，也不改变卡片或滚动区的布局。
+// 保留原生 Tooltip 层和等待时长。浮层不参与命中，点击仍然交给原卡片。
+fn client_hint(parent: &Ui, response: &Response, item: ClientHint<'_>) -> bool {
+    if !response.hovered()
+        || response.is_pointer_button_down_on()
+        || !egui::Tooltip::should_show_tooltip(response, false)
+    {
+        return false;
+    }
+    let ctx = &response.ctx;
+    let original = response.rect;
+    let rect = original.shrink(2.5);
+    let clip = parent.clip_rect().intersect(rect);
+    if !clip.is_positive() {
+        return false;
+    }
+    let p = palette(parent);
+    let radius = glass::skin(ctx).map_or(9., |s| s.radius());
+    let id = egui::Tooltip::tooltip_id(response.id, 0);
+    // 只登记绘制层，不创建会参与 egui 命中测试的额外窗口或控件。
+    let layer = egui::LayerId::new(egui::Order::Tooltip, id);
+    ctx.move_to_top(layer);
+    let painter = ctx.layer_painter(layer).with_clip_rect(clip);
+    painter.rect_filled(rect, (radius - 2.5).max(0.), p.panel);
+    let pad = (radius * 0.5).clamp(11., 15.);
+    let body = rect.shrink2(vec2(pad, 8.));
+    let mut heading_job = egui::text::LayoutJob::default();
+    heading_job.wrap.max_width = body.width() - if item.selected { 20. } else { 0. };
+    heading_job.append(
+        item.title,
+        22.,
+        egui::TextFormat::simple(heading(13.2), p.text),
+    );
+    heading_job.append(
+        &format!("\n{}  ·  {}", item.state, item.route),
+        0.,
+        egui::TextFormat::simple(FontId::proportional(12.2), p.text),
+    );
+    let header = painter.layout_job(heading_job);
+    let top = body.left_top();
+    let mid = top + vec2(8., header.rows[0].rect().center().y);
+    paint_icon(
+        &painter,
+        mid,
+        16.,
+        item.icon,
+        if item.selected {
+            p.accent
         } else {
-            card.y.max(required)
-        };
-        ui.allocate_ui_with_layout(
-            vec2(width, height - margins.y),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.add(Label::new(content).wrap());
-            },
+            p.secondary()
+        },
+    );
+    if item.selected {
+        let mark = pos2(body.right() - 8., mid.y);
+        painter.circle_filled(mark, 7.5, p.primary);
+        paint_icon(&painter, mark, 11., Icon::Check, p.contrast());
+    }
+    let below = top.y + header.size().y + 4.;
+    painter.galley(top, header, p.text);
+    let details = format!("{} / {}", item.provider, item.model);
+    let mut job = egui::text::LayoutJob::simple(
+        details,
+        FontId::proportional(12.2),
+        p.secondary(),
+        body.width() - 5.,
+    );
+    job.wrap.break_anywhere = true;
+    let lines = painter.layout_job(job);
+    if lines.rows.is_empty() {
+        return true;
+    }
+    let line_h = lines.rows[0].rect().height().max(1.);
+    let fit = (((body.bottom() - below) / line_h).floor() as usize)
+        .max(1)
+        .min(lines.rows.len());
+    let extra = lines.rows.len() - fit;
+    let mut first = 0;
+    if extra > 0 {
+        // 特长名称只在指针向卡片下端移动时逐行查看；标题和接管状态始终固定。
+        let y = response.hover_pos().map_or(rect.center().y, |q| q.y);
+        let fraction = egui::remap_clamp(y, rect.center().y..=rect.bottom() - 5., 0.0..=1.0);
+        first = (fraction * extra as f32).round() as usize;
+        let rail = Rect::from_min_max(pos2(body.right() - 1.5, below), body.right_bottom());
+        let length = (rail.height() * fit as f32 / lines.rows.len() as f32).max(4.);
+        let offset = (rail.height() - length) * first as f32 / extra as f32;
+        painter.rect_filled(rail, 1., p.border);
+        painter.rect_filled(
+            Rect::from_min_size(rail.min + vec2(0., offset), vec2(1.5, length)),
+            1.,
+            p.accent,
         );
-    });
+    }
+    let start = lines.rows[first].rect().top();
+    let end = lines.rows[first + fit - 1].rect().bottom();
+    let visible = Rect::from_min_max(
+        pos2(body.left(), below),
+        pos2(body.right(), (below + end - start).min(body.bottom())),
+    );
+    painter.with_clip_rect(visible.expand(0.5)).galley(
+        pos2(body.left(), below - start),
+        lines,
+        p.secondary(),
+    );
+    true
 }
 
 fn client_cards(
@@ -234,7 +298,6 @@ fn client_cards(
                 let (state, color) = local_state(client, live, status["running"] == true, p);
                 let (rect, response) = ui.allocate_exact_size(size, Sense::click());
                 let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                client_hint(&response, app_name(client), state, provider, model);
                 if response.clicked() && !selected {
                     app.client = client.into();
                     app.providers.select_client();
@@ -261,12 +324,6 @@ fn client_cards(
                     Stroke::new(if selected { 1.6_f32 } else { 1. }, line),
                     egui::StrokeKind::Inside,
                 );
-                if selected {
-                    let marker = rect.right_top() + vec2(-36., 23.);
-                    painter.circle_filled(marker, 8., p.primary);
-                    draw_icon(ui, marker, 11., Icon::Check, p.contrast());
-                }
-                let left = rect.left_top();
                 let icon = match client {
                     "claude" => Icon::Claude,
                     "gemini" => Icon::Star,
@@ -275,6 +332,27 @@ fn client_cards(
                     "deepseek-harness" => Icon::Nodes,
                     _ => Icon::Boxes,
                 };
+                if client_hint(
+                    ui,
+                    &response,
+                    ClientHint {
+                        title: app_name(client),
+                        state,
+                        route,
+                        provider,
+                        model,
+                        selected,
+                        icon,
+                    },
+                ) {
+                    continue;
+                }
+                if selected {
+                    let marker = rect.right_top() + vec2(-36., 23.);
+                    painter.circle_filled(marker, 8., p.primary);
+                    draw_icon(ui, marker, 11., Icon::Check, p.contrast());
+                }
+                let left = rect.left_top();
                 let icon_at = left + vec2(if material.is_some() { 25. } else { 22. }, 23.);
                 let indent = if material.is_some() { 43. } else { 38. };
                 draw_icon(
@@ -719,8 +797,16 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
                             app.edit_provider(None)
                         }
                     });
-                    if app.client == "codex" && ui.link("使用 Codex 官方账号").clicked() {
-                        app.go_tab(Page::Usage, 1)
+                    if app.client == "codex" {
+                        let text = RichText::new("使用 Codex 官方账号");
+                        let link = if glass::skin(ui.ctx()).is_some() {
+                            text.underline()
+                        } else {
+                            text
+                        };
+                        if ui.link(link).clicked() {
+                            app.go_tab(Page::Usage, 1)
+                        }
                     }
                     ui.add_space(8.);
                 });
@@ -1971,8 +2057,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn client_hint_covers_adjacent_rows_without_cutting_text() {
-        // 从左右两侧真正悬停，按提示窗口的实际边界检查短内容和换行内容。
+    fn client_hint_stays_in_source_for_short_and_wrapped_text_and_clicks_through() {
+        // 从左右侧的来源卡真正悬停，检查短内容和换行内容均不再占用相邻卡。
         for (w, h) in [(920., 620.), (1280., 820.)] {
             for from_left in [false, true] {
                 for model in [
@@ -1993,12 +2079,21 @@ mod tests {
                         (card_w + CLIENT_GAP) * if from_left { 1. } else { -1. },
                         0.,
                     ));
-                    for step in 0..47 {
+                    let mut clicked = 0;
+                    let mut plate = None;
+                    for step in 0..50 {
                         let raw = egui::RawInput {
                             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, h))),
                             time: Some(step as f64 / 60.),
                             events: if step == 2 {
                                 vec![egui::Event::PointerMoved(card.center())]
+                            } else if (47..=48).contains(&step) {
+                                vec![egui::Event::PointerButton {
+                                    pos: card.center(),
+                                    button: egui::PointerButton::Primary,
+                                    pressed: step == 47,
+                                    modifiers: egui::Modifiers::NONE,
+                                }]
                             } else {
                                 vec![]
                             },
@@ -2008,35 +2103,53 @@ mod tests {
                         let _ = ctx.run(raw, |ctx| {
                             egui::CentralPanel::default().show(ctx, |ui| {
                                 let r = ui.interact(card, Id::new("相邻行悬停"), Sense::click());
-                                client_hint(&r, "测试客户端", "未启用", "参考服务", model);
+                                if r.clicked() {
+                                    clicked += 1;
+                                }
+                                let visible = client_hint(
+                                    ui,
+                                    &r,
+                                    ClientHint {
+                                        title: "测试客户端",
+                                        state: "未启用",
+                                        route: "未接管",
+                                        provider: "参考服务",
+                                        model,
+                                        selected: false,
+                                        icon: Icon::Terminal,
+                                    },
+                                );
+                                if step == 46 {
+                                    assert!(visible, "点击之前提示应已稳定显示");
+                                    let id = egui::LayerId::new(
+                                        egui::Order::Tooltip,
+                                        egui::Tooltip::tooltip_id(r.id, 0),
+                                    );
+                                    plate = ctx.graphics(|layers| {
+                                        layers.get(id).and_then(|list| {
+                                            list.all_entries().find_map(|entry| {
+                                                if let egui::Shape::Rect(bg) = &entry.shape {
+                                                    Some(bg.rect)
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                        })
+                                    });
+                                }
                             });
                             glass::finish_frame(ctx);
                         });
                     }
-                    let panel = ctx
-                        .memory(|m| {
-                            m.layer_ids()
-                                .find(|id| id.order == egui::Order::Tooltip)
-                                .and_then(|id| m.area_rect(id.id))
-                        })
-                        .expect("没有出现悬停提示");
+                    let panel = plate.expect("没有出现悬停提示");
+                    assert_eq!(clicked, 1, "悬停层拦截了来源卡点击");
                     assert!(
-                        (panel.left() - neighbor.left()).abs() <= 1.
-                            && (panel.right() - neighbor.right()).abs() <= 1.,
-                        "相邻卡片横向未对齐：{panel:?} / {neighbor:?}"
+                        card.contains_rect(panel) && !panel.intersects(neighbor),
+                        "提示不应超出来源卡：{panel:?} / {card:?}"
                     );
-                    assert!(panel.bottom() <= neighbor.bottom() + 1.);
-                    assert!(
-                        panel.top() <= neighbor.top() + 1.
-                            || (panel.top()
-                                - neighbor.top()
-                                - (CLIENT_TITLE_Y + CLIENT_LINE_Y) * 0.5)
-                                .abs()
-                                <= 1.,
-                        "提示顶边切入文字行：{panel:?} / {neighbor:?}"
-                    );
+                    assert!(panel.contains(card.center()));
                     println!(
-                        "窗口 {w}，从左侧悬停={from_left}，模型字数={}，邻卡={neighbor:?}，提示={panel:?}",
+                        "窗口 {w}，从左侧悬停={from_left}，模型字数={}，来源={card:?}，邻卡={neighbor:?}，提示={panel:?}，点击通过={clicked}",
                         model.chars().count()
                     );
                 }

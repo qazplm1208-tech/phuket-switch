@@ -439,8 +439,7 @@ fn tooltip_paint(frame: &egui::FullOutput, name: &str) -> Option<(u8, f32, Rect)
                     }
                     _ => return None,
                 };
-                (rect.contains_rect(bounds) && rect.height() < bounds.height() + 32.)
-                    .then_some((fill.a(), rect))
+                (rect.contains_rect(bounds) && fill.a() > 0).then_some((fill.a(), rect))
             })
             .expect("提示文字出现时没有可识别的底板");
         return Some((
@@ -475,9 +474,26 @@ async fn r3_hover_keeps_the_backplate_opaque_before_text_on_every_frame() {
         wait_ready(&mut w).await;
         for size in [vec2(920., 620.), vec2(1280., 820.)] {
             w.size = size;
-            for name in ["Codex", "Antigravity CLI", "DeepSeek Harness"] {
+            for name in [
+                "Claude Code",
+                "Codex",
+                "Antigravity CLI",
+                "DeepSeek Harness",
+            ] {
                 let idle = w.idle();
                 let center = label(&idle, name).center();
+                let neighbors: Vec<_> = [
+                    "Claude Code",
+                    "Codex",
+                    "GPT Native",
+                    "Gemini CLI",
+                    "Antigravity CLI",
+                    "DeepSeek Harness",
+                ]
+                .into_iter()
+                .filter(|other| *other != name)
+                .map(|other| (other, label(&idle, other)))
+                .collect();
                 let account = label(&idle, "账号与对话").expand2(vec2(16., 7.));
                 let mut plate_bounds = Rect::NOTHING;
                 w.run(vec![Event::PointerMoved(center)]);
@@ -491,7 +507,14 @@ async fn r3_hover_keeps_the_backplate_opaque_before_text_on_every_frame() {
                             !plate.intersects(account),
                             "{name} 截断账号入口：{plate:?} 与 {account:?}"
                         );
-                        assert!(!plate.contains(center), "{name} 提示挡住了指针所在位置");
+                        assert!(plate.contains(center), "{name} 提示没有留在来源卡片");
+                        for &(other, bounds) in &neighbors {
+                            assert_eq!(label(&frame, other), bounds, "悬停时发生重排");
+                            assert!(
+                                !plate.intersects(bounds),
+                                "{name} 提示遮住了邻卡标题 {other}"
+                            );
+                        }
                         assert!(Rect::from_min_size(Pos2::ZERO, size).contains_rect(plate));
                         plate_bounds = plate;
                         observed.push(text);

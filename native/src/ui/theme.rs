@@ -17,6 +17,8 @@ pub(super) struct Palette {
     pub faint: Color32,
     pub rail: Color32,
     pub primary: Color32,
+    pub live_dot: Color32,
+    pub idle_dot: Color32,
 }
 const fn rgb(n: u32) -> Color32 {
     Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)
@@ -38,6 +40,8 @@ pub(super) fn colors(dark: bool) -> Palette {
             faint: rgb(0x18181b),
             rail: rgb(0x0c0c0e),
             primary: rgb(0xfafafa),
+            live_dot: rgb(0x22c55e),
+            idle_dot: rgb(0xa1a1aa),
         }
     } else {
         Palette {
@@ -55,6 +59,8 @@ pub(super) fn colors(dark: bool) -> Palette {
             faint: rgb(0xf4f4f5),
             rail: rgb(0xf4f4f5),
             primary: rgb(0x09090b),
+            live_dot: rgb(0x22c55e),
+            idle_dot: rgb(0xa1a1aa),
         }
     }
 }
@@ -73,10 +79,10 @@ impl Palette {
         self.panel.lerp_to_gamma(self.text, self.secondary_weight)
     }
     pub(super) fn live(self) -> Color32 {
-        rgb(0x22c55e)
+        self.live_dot
     }
     pub(super) fn idle(self) -> Color32 {
-        rgb(0xa1a1aa)
+        self.idle_dot
     }
 }
 pub(super) fn palette(ui: &Ui) -> Palette {
@@ -126,7 +132,14 @@ pub(super) fn set_style(ctx: &egui::Context, dark: bool) {
     v.widgets.hovered.fg_stroke = Stroke::new(1.4_f32, p.accent);
     v.widgets.hovered.bg_fill = p.soft;
     v.widgets.active.bg_stroke = Stroke::new(1.25_f32, p.accent);
-    v.widgets.active.fg_stroke = Stroke::new(1.4_f32, p.accent);
+    v.widgets.active.fg_stroke = Stroke::new(
+        1.4_f32,
+        if dark {
+            material.map_or(p.accent, |s| s.link_ink())
+        } else {
+            p.accent
+        },
+    );
     v.widgets.active.weak_bg_fill = p.soft;
     v.widgets.open.weak_bg_fill = p.soft;
     for w in [
@@ -761,7 +774,16 @@ fn icon_button_inner(ui: &mut Ui, icon: Icon, title: &str, standalone: bool) -> 
     resp
 }
 pub(super) fn draw_icon(ui: &Ui, center: Pos2, size: f32, icon: Icon, color: Color32) {
-    let painter = ui.painter();
+    paint_icon(ui.painter(), center, size, icon, color);
+}
+
+pub(super) fn paint_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    size: f32,
+    icon: Icon,
+    color: Color32,
+) {
     let scale = size / 24.;
     let pos = |x: f32, y: f32| center + vec2(x - 12., y - 12.) * scale;
     let stroke = Stroke::new((1.65 * scale).max(1.1), color);

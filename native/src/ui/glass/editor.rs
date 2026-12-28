@@ -402,6 +402,81 @@ fn controls(ui: &mut Ui, draft: &mut Draft, has_custom: bool, action: &mut Optio
     }
 }
 
+// 预览抽屉覆盖的文本不能只留下后半句。仅处理背后已绘制的文字，不改变布局和热区。
+fn protect_underlay(ctx: &egui::Context, panel: Rect, color: Color32) {
+    fn visit(
+        shape: &mut egui::Shape,
+        clip: Rect,
+        panel: Rect,
+        color: Color32,
+        cards: &mut Vec<Rect>,
+    ) {
+        match shape {
+            egui::Shape::Vec(parts) => {
+                for part in parts {
+                    visit(part, clip, panel, color, cards);
+                }
+            }
+            egui::Shape::Rect(r)
+                if r.fill == color && r.brush.is_none() && r.rect.intersects(panel) =>
+            {
+                cards.push(r.rect.intersect(clip));
+            }
+            egui::Shape::Circle(dot) if !panel.contains(dot.center) => {
+                if cards
+                    .iter()
+                    .rev()
+                    .any(|card| card.contains(dot.center) && panel.contains(card.center()))
+                {
+                    // 大半张卡片已经被抽屉挡住，不让孤立状态点留在可见的窄边上。
+                    *shape = egui::Shape::Noop;
+                }
+            }
+            egui::Shape::Text(text) => {
+                let bounds = text.visual_bounding_rect().intersect(clip);
+                if !bounds.is_positive() || !bounds.intersects(panel) || panel.contains_rect(bounds)
+                {
+                    return;
+                }
+                // 单独居中的说明如仍有余量，只平移文字至可见区。标签、分栏和短状态
+                // 没有安全余量则整项隐去，特别是不能把否定词和后续状态拆开显示。
+                let pad = bounds.height() * 0.5;
+                if let Some(owner) = cards.iter().rev().find(|r| r.contains_rect(bounds))
+                    && bounds.left() < panel.right()
+                    && bounds.right() > panel.right()
+                    && (owner.center().x - bounds.center().x).abs() < pad
+                    && owner.right() - panel.right() > bounds.width() + 2. * pad
+                    && bounds.width() > bounds.height() * 6.
+                {
+                    text.pos.x += panel.right() + pad - bounds.left();
+                } else {
+                    *shape = egui::Shape::Noop;
+                }
+            }
+            _ => {}
+        }
+    }
+    let layers = ctx.memory(|m| {
+        m.layer_ids()
+            .filter(|l| l.order == egui::Order::Background)
+            .collect::<Vec<_>>()
+    });
+    ctx.graphics_mut(|graphics| {
+        for id in layers {
+            let Some(layer) = graphics.get_mut(id) else {
+                continue;
+            };
+            let mut cards = Vec::new();
+            let count = layer.all_entries().len();
+            for index in 0..count {
+                layer.mutate_shape(egui::layers::ShapeIdx(index), |entry| {
+                    visit(&mut entry.shape, entry.clip_rect, panel, color, &mut cards);
+                });
+            }
+        }
+    });
+}
+
 impl Appearance {
     pub(in crate::ui) fn editor(&mut self, ctx: &egui::Context) {
         if self.draft.is_none() {
@@ -548,6 +623,7 @@ impl Appearance {
                     });
                 });
             });
+        protect_underlay(ctx, popup.response.rect, p.panel);
         if popup.should_close() && work != Some(Work::Save) {
             action = Some(Action::Cancel);
         }

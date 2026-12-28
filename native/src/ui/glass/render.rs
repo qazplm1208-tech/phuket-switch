@@ -331,6 +331,9 @@ fn palette_for(prefs: GlassPrefs, dark: bool) -> Palette {
     } else {
         color([19, 97, 151])
     };
+    // 未就绪点也要与表面分开。状态名称留在提示中，不靠红绿区分语义。
+    p.idle_dot = p.muted.lerp_to_gamma(p.panel, 0.08);
+    p.live_dot = p.good;
     p
 }
 
@@ -564,6 +567,13 @@ impl Skin {
         if !rect.is_positive() || !rect.is_finite() {
             return Shape::Noop;
         }
+        let rect = if radius < 0.5 {
+            // 对整个材质只取整一次，确保四条直边在任意缩放比例下都同相。
+            let snap = |p: Pos2| ((p.to_vec2() / self.feather).round() * self.feather).to_pos2();
+            Rect::from_min_max(snap(rect.min), snap(rect.max))
+        } else {
+            rect
+        };
         let mut shapes = Vec::with_capacity(6);
         if role == Role::Rail {
             let shadow = egui::Shadow {
@@ -610,12 +620,29 @@ impl Skin {
         } else {
             self.palette.panel
         };
-        shapes.push(curve.paint(base.gamma_multiply(opacity), Stroke::NONE));
+        let footprint = rect.area() / self.screen.area().max(1.);
+        let relief = if self.dark && role == Role::Card {
+            let t = ((footprint - 0.06) / 0.14).clamp(0., 1.);
+            t * t * (3. - 2. * t)
+        } else {
+            0.
+        };
+        if relief > 0. && opacity > 0. && opacity < 1. {
+            // 大面板的迎光边透出少量环境色，正文中心仍用用户选定的染色与保护光。
+            // 两个透明度端点保持不变，表面处理不改变面板尺寸和裁切。
+            shapes.push(curve.coating(|at| {
+                let edge = (at - Vec2::splat(0.5)).abs().max_elem() * 2.;
+                let transmission = relief * (1. - opacity) * edge * (0.14 + 0.21 * (1. - at.y));
+                base.gamma_multiply(opacity * (1. - transmission))
+            }));
+        } else {
+            shapes.push(curve.paint(base.gamma_multiply(opacity), Stroke::NONE));
+        }
         // 反射随表面方向和透光率变化；全透及完全不透明时都回到用户设定。
         let reflection = 4. * opacity * (1. - opacity);
         if reflection > 0. {
             let cool = if self.dark {
-                Color32::from_rgba_unmultiplied(138, 176, 255, 49)
+                Color32::from_rgba_unmultiplied(138, 176, 255, (49. - 17. * relief) as u8)
             } else {
                 Color32::from_white_alpha(80)
             };
@@ -707,7 +734,7 @@ fn cover_tooltip(shape: &mut Shape, fill: Color32, state: Option<Skin>) -> bool 
             .any(|part| cover_tooltip(part, fill, state)),
         Shape::Rect(r) if r.brush.is_none() && r.blur_width == 0. && r.rect.is_positive() => {
             if let Some(skin) = state {
-                let radius = skin.control_radius().min(r.rect.height() * 0.27);
+                let radius = (r.corner_radius.nw as f32).min(r.rect.height() * 0.48);
                 let edge = Stroke::new(0.85_f32, skin.palette.border);
                 *shape = Outline::new(r.rect, radius).paint(fill, edge);
             } else {
