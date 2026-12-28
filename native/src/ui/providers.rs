@@ -290,6 +290,8 @@ fn client_cards(
                     } else {
                         "代理已停"
                     }
+                } else if managed && connection::aggregate(app, client).is_some() {
+                    "已聚合"
                 } else if managed {
                     "代理接管"
                 } else {
@@ -1147,7 +1149,10 @@ fn provider_card(app: &mut Studio, ui: &mut Ui, row: &Value, official: bool) {
                             &["providers", "overview"],
                         );
                     }
-                    if !activated && button(ui, "仅启用，不写入客户端").clicked() {
+                    if !activated
+                        && connection::aggregate(app, &app.client).is_none()
+                        && button(ui, "仅启用，不写入客户端").clicked()
+                    {
                         activate = Some(false)
                     }
                 });
@@ -1159,12 +1164,29 @@ fn provider_card(app: &mut Studio, ui: &mut Ui, row: &Value, official: bool) {
 }
 fn confirm_switch(app: &mut Studio, row: &Value, activated: bool, apply: bool) {
     let root = format!("/api/providers/{}", s(row, "id"));
+    let official = apply
+        && app.client == "codex"
+        && arr(&app.data("overview")["liveCliStates"])
+            .iter()
+            .any(|v| v["appType"] == "codex" && v["codexOfficial"] == true);
+    let aggregate = connection::aggregate(app, &app.client);
+    if let Some(data) = &aggregate
+        && !activated
+        && (!apply || !arr(&data["providerIds"]).contains(&row["id"]))
+    {
+        app.warn("请先在「聚合」中勾选这家供应商并应用，或退出聚合再切换。");
+        return;
+    }
     let title = if activated {
         "同步写入客户端"
     } else {
         "切换供应商"
     };
-    let action = if apply {
+    let action = if official {
+        "将从官方订阅切到供应商 API，按供应商计费。请在应用后重载 Codex。"
+    } else if aggregate.is_some() && !activated {
+        "将改用此主线路并同步聚合目录。原名模型会切到新主线路，旧模型别名可能失效。请重载客户端后重新选模型。"
+    } else if apply {
         "将按偏好备份并更新客户端配置，重启对应客户端后生效。"
     } else {
         "仅修改工作台的当前供应商，不写入客户端文件。"
@@ -1183,6 +1205,9 @@ fn confirm_switch(app: &mut Studio, row: &Value, activated: bool, apply: bool) {
         },
         &["providers", "overview", "status", "accounts", "fast"],
     );
+    if official && let Some(confirm) = &mut app.modal {
+        confirm.api_consent = Some(false);
+    }
 }
 fn saved_actions(app: &mut Studio, ui: &mut Ui, row: &Value, official: bool) {
     let active = row["isCurrent"] == true && !official;

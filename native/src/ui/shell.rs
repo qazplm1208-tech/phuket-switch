@@ -64,6 +64,11 @@ const SHORTCUTS: &[(&str, &str, Destination)] = &[
         Destination::tab(Page::Proxy, 2),
     ),
     (
+        "供应商连接模式",
+        "直连 路由 聚合 代理接管 供应商",
+        Destination::tab(Page::Providers, 0),
+    ),
+    (
         "请求日志",
         "错误 报错 日志 log 断流",
         Destination::tab(Page::Proxy, 5),
@@ -987,8 +992,15 @@ impl Studio {
                 p.bg
             }))
             .show(ctx, |ui| {
-                ScrollArea::vertical()
-                    .auto_shrink([false, false])
+                let main = ScrollArea::vertical();
+                let reveal =
+                    self.page == Page::Providers && std::mem::take(&mut self.connection.reveal);
+                let area = if reveal {
+                    main.vertical_scroll_offset(0.)
+                } else {
+                    main
+                };
+                area.auto_shrink([false, false])
                     .id_salt((
                         "主区",
                         self.page,
@@ -1049,6 +1061,9 @@ impl Studio {
                                     heading(22.),
                                     p.text,
                                 );
+                                if self.page == Page::Providers {
+                                    connection::header(self, ui, rect);
+                                }
                                 ui.add_space(14.);
                                 ui.push_id(self.page, |ui| match self.page {
                                     Page::Providers => providers::show(self, ui),
@@ -1147,6 +1162,14 @@ impl Studio {
                                     self.client = client;
                                     self.providers.select_client();
                                 }
+                                if target.page == Page::Providers {
+                                    self.connection.reveal = true;
+                                    if label == "供应商连接模式" && self.client == "gpt-native"
+                                    {
+                                        self.client = "codex".into();
+                                        self.providers.select_client();
+                                    }
+                                }
                                 target.open(self);
                                 keep = false;
                             }
@@ -1163,7 +1186,7 @@ impl Studio {
         if self.feedback_box.visible {
             feedback::show(self, ctx);
         }
-        if let Some(confirm) = self.modal.take() {
+        if let Some(mut confirm) = self.modal.take() {
             let mut keep = true;
             let modal = egui::Modal::new(Id::new("确认操作")).show(ctx, |ui| {
                 ui.set_width(435_f32.min((ctx.content_rect().width() - 64.).max(220.)));
@@ -1173,10 +1196,19 @@ impl Studio {
                     .show(ui, |ui| {
                         ui.label(&confirm.body);
                     });
+                if let Some(approved) = &mut confirm.api_consent {
+                    ui.checkbox(approved, "我确认从官方订阅切到 API");
+                }
                 ui.add_space(6.);
                 ui.horizontal(|ui| {
                     right(ui, |ui| {
-                        if primary(ui, "确认").clicked() {
+                        if ui
+                            .add_enabled_ui(confirm.api_consent != Some(false), |ui| {
+                                primary(ui, "确认")
+                            })
+                            .inner
+                            .clicked()
+                        {
                             keep = false;
                             self.send(Query {
                                 key: confirm.query.key.clone(),
@@ -1291,6 +1323,12 @@ impl Studio {
                 1,
             ),
             (
+                "直连、路由与聚合",
+                "在「供应商」页选客户端，右上角可切换连接方式。直连只用当前供应商，路由由本地代理转发。想在同一个客户端切换多家的模型，点「聚合」，勾选成员、预览模型，确认后重载客户端。",
+                Page::Providers,
+                0,
+            ),
+            (
                 "本地代理",
                 "普通 Fast 使用当前分组，UltraFast 使用已绑定的专属通道。切换代理端口前需解除接管。客户端重复提交会原样转发，可能重复计费。",
                 Page::Proxy,
@@ -1347,7 +1385,14 @@ impl Studio {
                             );
                             ui.label(*desc);
                             if button(ui, "前往页面").clicked() {
-                                if *page == Page::Settings && *tab == 1 {
+                                if *page == Page::Providers {
+                                    self.connection.reveal = true;
+                                    if self.client == "gpt-native" {
+                                        self.client = "codex".to_owned();
+                                        self.providers.select_client();
+                                    }
+                                    self.goto(Page::Providers);
+                                } else if *page == Page::Settings && *tab == 1 {
                                     BACKUP_PAGE.open(self);
                                 } else {
                                     self.go_tab(*page, *tab);

@@ -1,0 +1,431 @@
+use super::*;
+
+pub(super) fn title(ui: &mut Ui, draft: &Draft) -> bool {
+    let name = app_name(draft.client());
+    let action = if !draft.review {
+        if draft.base["mode"] == "aggregate" {
+            "编辑聚合"
+        } else {
+            "选择聚合成员"
+        }
+    } else {
+        "确认连接方式"
+    };
+    ui.horizontal(|ui| {
+        section(ui, &format!("{name} · {action}"));
+        right(ui, |ui| {
+            button(ui, "刷新")
+                .on_hover_text("放弃本次勾选，重新读取本机配置和模型目录")
+                .clicked()
+        })
+    })
+    .inner
+}
+
+// 同名且同客户端的成员仍按 ID 操作。序号跟随原始快照，不随搜索、勾选或预览重排。
+fn name_for(base: &Value, id: &str) -> String {
+    let providers = arr(&base["providers"]);
+    let Some(row) = providers.iter().find(|r| r["id"] == id) else {
+        return "已失效的供应商".into();
+    };
+    let name = s(row, "name");
+    let mut matches = providers.iter().filter(|r| r["name"] == name);
+    if matches.clone().nth(1).is_none() {
+        return name.to_owned();
+    }
+    let index = matches.position(|r| r["id"] == id).unwrap_or_default() + 1;
+    format!("#{index}  {name}")
+}
+
+fn caption(ui: &Ui, at: Pos2, width: f32, text: &str, font: FontId, color: Color32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
+    job.wrap.max_width = width.max(10.);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.painter().layout_job(job);
+    ui.painter()
+        .galley(at - vec2(0., galley.size().y / 2.), galley, color);
+}
+
+const ROW: f32 = 45.;
+fn member(ui: &mut Ui, base: &Value, row: &Value, checked: bool) -> bool {
+    let id = s(row, "id");
+    let name = name_for(base, id);
+    let p = palette(ui);
+    let skin = glass::skin(ui.ctx());
+    let main = base["currentProviderId"] == id;
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(ui.available_width(), ROW),
+        if main { Sense::hover() } else { Sense::click() },
+    );
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, !main, checked, &name)
+    });
+    let bg = if checked {
+        skin.map_or(p.soft, |s| s.active_fill())
+    } else if resp.hovered() {
+        p.faint
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect(
+        rect,
+        skin.map_or(8., |s| s.control_radius()),
+        bg,
+        if resp.has_focus() {
+            Stroke::new(1.2_f32, p.accent)
+        } else {
+            Stroke::NONE
+        },
+        egui::StrokeKind::Inside,
+    );
+    let mark = Rect::from_center_size(rect.left_center() + vec2(17., 0.), Vec2::splat(15.));
+    if checked {
+        ui.painter().rect_filled(mark, 4., p.primary);
+        draw_icon(ui, mark.center(), 12., Icon::Check, p.contrast());
+    } else {
+        ui.painter().rect_stroke(
+            mark,
+            4.,
+            Stroke::new(1_f32, p.muted),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let detail = format!(
+        "{} · {}",
+        app_name(s(row, "appType")),
+        protocol_name(s(row, "protocol"))
+    );
+    let count = format!("{} 个", display(&row["modelCount"]));
+    let tag = if main {
+        format!("主线路 · {count}")
+    } else {
+        count
+    };
+    let badge = ui.painter().text(
+        rect.right_top() + vec2(-9., 13.),
+        Align2::RIGHT_CENTER,
+        &tag,
+        FontId::proportional(11.8),
+        if main { p.accent } else { p.muted },
+    );
+    caption(
+        ui,
+        rect.min + vec2(33., 13.),
+        badge.left() - rect.left() - 40.,
+        &name,
+        heading(13.),
+        p.text,
+    );
+    caption(
+        ui,
+        rect.min + vec2(33., 31.),
+        rect.width() - 42.,
+        &detail,
+        FontId::proportional(11.8),
+        p.muted,
+    );
+    let resp = resp.on_hover_text(format!(
+        "{name}\n{detail} · {tag}\n供应商编号：{id}{}",
+        if main {
+            "\n保留当前供应商作为主线路。"
+        } else {
+            ""
+        }
+    ));
+    !main
+        && resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+}
+
+fn search(ui: &mut Ui, value: &mut String, hint: &str) {
+    ui.add(
+        TextEdit::singleline(value)
+            .hint_text(hint)
+            .margin(Margin::symmetric(9, 6))
+            .desired_width((ui.available_width() - 18.).max(80.)),
+    );
+}
+
+fn show_list(
+    ui: &mut Ui,
+    key: &str,
+    rows: &[&Value],
+    height: f32,
+    mut paint: impl FnMut(&mut Ui, &Value),
+) {
+    if rows.is_empty() {
+        hint(ui, "没有匹配项");
+        ui.add_space((height - 25.).max(0.));
+        return;
+    }
+    ui.spacing_mut().item_spacing.y = 3.;
+    ScrollArea::vertical()
+        .id_salt(key)
+        .max_height(height)
+        .auto_shrink([false, false])
+        .show_rows(ui, ROW, rows.len(), |ui, visible| {
+            for row in &rows[visible] {
+                ui.push_id(s(row, "id"), |ui| paint(ui, row));
+            }
+        });
+}
+
+pub(super) fn editor(ui: &mut Ui, draft: &mut Draft, catalog: &Value, waiting: bool) -> bool {
+    let p = palette(ui);
+    let base = &draft.base;
+    let providers = arr(&base["providers"]);
+    let current = s(base, "currentProviderId");
+    if !providers.iter().any(|r| r["id"] == current) || !draft.ids.iter().any(|id| id == current) {
+        ui.label("当前主线路没有可聚合的模型。请先在供应商页更新模型或切换主线路。");
+        return false;
+    }
+    if draft.removed > 0 {
+        ui.colored_label(
+            p.warn,
+            format!("{} 家原成员已不可用，确认后将移出聚合。", draft.removed),
+        );
+    } else if base["mode"] == "aggregate" {
+        hint(
+            ui,
+            "已勾选当前成员。主线路固定，取消勾选会移除该来源的模型。",
+        );
+    } else {
+        hint(
+            ui,
+            "已推荐同一客户端的可用线路。可再勾选其他兼容来源，不用重填密钥。",
+        );
+    }
+    let mut changed = false;
+    // 以完整行计算视口，避免最后一个来源只露半行；筛选时不挪动确认按钮。
+    let capacity = ((ui.ctx().content_rect().height() - 310.) / (ROW + 3.))
+        .floor()
+        .clamp(2., 7.);
+    let possible = providers
+        .iter()
+        .map(|r| r["modelCount"].as_u64().unwrap_or_default().min(7))
+        .sum::<u64>();
+    let height = capacity.min((possible as f32).max(providers.len() as f32)) * (ROW + 3.) - 3.;
+    let models = arr(&catalog["models"]);
+    ui.columns(2, |cols| {
+        let left = &mut cols[0];
+        left.strong(format!("已选 {} / {} 家", draft.ids.len(), providers.len()));
+        search(left, &mut draft.provider_filter, "搜索供应商或客户端");
+        let term = draft.provider_filter.trim().to_lowercase();
+        let rows = providers
+            .iter()
+            .filter(|r| {
+                term.is_empty()
+                    || [
+                        s(r, "name"),
+                        app_name(s(r, "appType")),
+                        protocol_name(s(r, "protocol")),
+                    ]
+                    .iter()
+                    .any(|value| value.to_lowercase().contains(&term))
+            })
+            .collect::<Vec<_>>();
+        show_list(left, "聚合来源", &rows, height, |ui, row| {
+            let id = s(row, "id");
+            let checked = draft.ids.iter().any(|v| v == id);
+            if member(ui, base, row, checked) {
+                if checked {
+                    draft.ids.retain(|v| v != id);
+                } else {
+                    draft.ids.push(id.to_owned());
+                }
+                changed = true;
+            }
+        });
+        let right = &mut cols[1];
+        if changed || waiting {
+            right.strong("正在更新模型目录…");
+        } else {
+            right.strong(format!("模型预览 · {} 个", models.len()));
+        }
+        search(right, &mut draft.model_filter, "搜索模型或来源");
+        if changed || waiting {
+            right.spinner();
+            return;
+        }
+        if models.is_empty() {
+            hint(right, "暂时没有可用模型，请调整成员或刷新。");
+            return;
+        }
+        let query = draft.model_filter.trim().to_lowercase();
+        let rows = models
+            .iter()
+            .filter(|r| {
+                query.is_empty()
+                    || ["displayName", "id", "model", "providerName"]
+                        .iter()
+                        .any(|k| s(r, k).to_lowercase().contains(&query))
+            })
+            .collect::<Vec<_>>();
+        show_list(right, "聚合模型", &rows, height, |ui, row| {
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+            let provider = s(row, "providerId");
+            let main = provider == current;
+            let label = name_for(base, provider);
+            let origin = if main {
+                format!("{label} · 主线路")
+            } else {
+                label
+            };
+            let color = if main { p.accent } else { p.muted };
+            ui.painter()
+                .circle_filled(rect.left_center() + vec2(10., 0.), 2.7, color);
+            caption(
+                ui,
+                rect.min + vec2(22., 13.),
+                rect.width() - 30.,
+                s(row, "model"),
+                FontId::monospace(13.),
+                p.text,
+            );
+            caption(
+                ui,
+                rect.min + vec2(22., 31.),
+                rect.width() - 30.,
+                &origin,
+                FontId::proportional(12.),
+                p.muted,
+            );
+            response.on_hover_text(format!(
+                "{}\n客户端模型 ID：{}",
+                s(row, "displayName"),
+                s(row, "id")
+            ));
+        });
+    });
+    if providers.len() == 1 {
+        hint(ui, "目前只有主线路可用。可先在供应商页添加其他兼容来源。");
+    }
+    changed
+}
+
+pub(super) fn review(ui: &mut Ui, draft: &mut Draft, catalog: &Value, all: &Value) {
+    let base = &draft.base;
+    let current = s(base, "currentProviderId");
+    let official = base["official"] == true;
+    let from = if official {
+        "官方订阅"
+    } else {
+        Mode::parse(base).map_or("未确定", Mode::label)
+    };
+    let to = draft.target.label();
+    ui.strong(if from == to {
+        format!("更新{to}配置")
+    } else {
+        format!("{from}  →  {to}")
+    });
+    if draft.target == Mode::Aggregate {
+        ui.label(format!(
+            "{} 家供应商 · {} 个模型",
+            draft.ids.len(),
+            arr(&catalog["models"]).len()
+        ));
+        ScrollArea::vertical()
+            .id_salt("聚合确认清单")
+            .max_height((ui.ctx().content_rect().height() - 400.).clamp(68., 154.))
+            .show(ui, |ui| {
+                for row in arr(&base["providers"]) {
+                    let id = s(row, "id");
+                    let selected = draft.ids.iter().any(|v| v == id);
+                    let saved = base["mode"] == "aggregate" && ids_of(base).any(|v| v == id);
+                    if !saved && !selected {
+                        continue;
+                    }
+                    let status = if current == id {
+                        "主线路"
+                    } else if !selected {
+                        "移出"
+                    } else if !saved {
+                        "加入"
+                    } else {
+                        "保留"
+                    };
+                    let text = format!(
+                        "{}   {} · {} · {} 个模型",
+                        status,
+                        name_for(base, id),
+                        app_name(s(row, "appType")),
+                        display(&row["modelCount"])
+                    );
+                    ui.add(Label::new(&text).truncate()).on_hover_text(text);
+                }
+            });
+        if draft.removed > 0 {
+            ui.colored_label(
+                palette(ui).warn,
+                format!("另有 {} 家原成员已失效，将一并移出。", draft.removed),
+            );
+        }
+    } else if !current.is_empty() {
+        if let Some(row) = arr(&base["providers"])
+            .iter()
+            .chain(arr(all))
+            .find(|r| r["id"] == current && r["appType"] == draft.client())
+        {
+            let label = format!("当前供应商：{}", s(row, "name"));
+            ui.add(Label::new(&label).truncate()).on_hover_text(label);
+        }
+        if base["mode"] == "aggregate" {
+            ui.label("将移除聚合专用模型。供应商配置和已有路由规则保留。");
+        }
+    }
+    if draft.target == Mode::Direct {
+        ui.label(if current.is_empty() {
+            "将解除接管，并尝试从备份恢复原配置。"
+        } else {
+            "客户端将直接连接当前供应商，不再经过本地代理。"
+        });
+    } else {
+        let proxy = if base["running"] == true {
+            "复用"
+        } else {
+            "启动"
+        };
+        let effect = if draft.target == Mode::Aggregate {
+            "按所选模型的来源转发，不会自动换到其他供应商。"
+        } else {
+            "可使用故障转移和格式转换。"
+        };
+        ui.label(format!("将{proxy}本地代理，{effect}"));
+    }
+    if official {
+        ui.colored_label(
+            palette(ui).warn,
+            "切换后使用供应商 API 计费，不再使用官方订阅额度。",
+        );
+        ui.checkbox(&mut draft.approved, "我确认从官方订阅切到 API");
+    }
+    if draft.client() == "gemini" && draft.target == Mode::Aggregate {
+        hint(
+            ui,
+            "Gemini CLI 只写入默认模型。其余模型由客户端从本地代理发现。",
+        );
+    }
+    if draft.client() == "codex" && draft.target == Mode::Aggregate {
+        hint(ui, "请等当前任务结束后再应用。");
+        ui.add(
+            Label::new(
+                RichText::new(CODEX_RELOAD)
+                    .font(heading(13.))
+                    .color(palette(ui).accent),
+            )
+            .wrap(),
+        );
+        return;
+    }
+    hint(
+        ui,
+        if draft.client() == "claude" {
+            "将同步 Claude Code 与桌面端。请等当前任务结束，应用后重载客户端。"
+        } else {
+            "请等当前任务结束再应用。应用后重载客户端，必要时新开会话。"
+        },
+    );
+}

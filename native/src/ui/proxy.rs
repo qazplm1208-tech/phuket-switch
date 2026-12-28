@@ -394,7 +394,7 @@ fn overview(app: &mut Studio, ui: &mut Ui) {
     section(ui, "客户端接管");
     hint(
         ui,
-        "开启后将客户端指向本机代理。原配置自动备份，关闭接管可恢复直连。",
+        "开启使用路由，关闭恢复直连。聚合也需要本地代理，可在「供应商」选择成员。",
     );
     card(ui, |ui| {
         for (index, app_id) in [
@@ -410,7 +410,6 @@ fn overview(app: &mut Studio, ui: &mut Ui) {
             if index > 0 {
                 ui.separator();
             }
-            let mut enabled = state["takeover"][app_id] == true;
             let current = arr(&providers)
                 .iter()
                 .find(|v| v["appType"] == app_id && v["isCurrent"] == true);
@@ -431,44 +430,15 @@ fn overview(app: &mut Studio, ui: &mut Ui) {
                     if official {
                         chip(ui, "官方订阅", p.accent);
                     } else if let Some(current) = current {
-                        hint(ui, &short(s(current, "name"), 25));
+                        hint(ui, &short(s(current, "name"), 16));
                     } else {
                         hint(ui, "未启用供应商");
                     }
-                    right(ui, |ui| {
-                        if current.is_none() && !enabled {
-                            if button(ui, "添加配置").clicked() {
-                                app.client = app_id.to_owned();
-                                app.goto(Page::Providers);
-                            }
-                        } else if ui
-                            .add_enabled_ui(!app.busy("调整接管"), |ui| {
-                                toggle(ui, &mut enabled, "")
-                            })
-                            .inner
-                        {
-                            let action = if enabled { "接管" } else { "解除接管" };
-                            app.confirm(
-                                &format!("{action} {name}"),
-                                if enabled {
-                                    "将启动本地代理并改写客户端配置。请在切换后重启客户端。"
-                                } else {
-                                    "将恢复客户端的直连配置。请确认没有正在运行的任务。"
-                                },
-                                "调整接管",
-                                "POST",
-                                "/api/proxy/takeover",
-                                json!({"appType":app_id,"enable":enabled}),
-                                "已更新接管状态。",
-                                PROXY_REFRESH,
-                            )
-                        }
-                    });
+                    right(ui, |ui| connection::proxy_control(app, ui, app_id));
                 })
             });
         }
     });
-    app.feedback(ui, "调整接管");
 }
 fn sync_speed(status: &Value, overview: &Value, providers: &Value) -> bool {
     status["takeover"]["codex"] == true
