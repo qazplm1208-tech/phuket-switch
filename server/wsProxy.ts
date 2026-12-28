@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { Provider } from '../shared/types.js';
 import { ApiError, bad, createIdleTimeout, elapsed, isRecord, own, redactRecognizable, upstreamError } from './common.js';
@@ -187,11 +187,29 @@ async function* httpEvents(a: Attempt, safeHeaders: Record<string, string>, mode
   const json = await readJson(response, a.toClaude ? 16 * 1024 * 1024 : MAX_WS_MESSAGE, touch);
   if (!isRecord(json)) throw upstreamError();
   const syntheticId = typeof (json.response?.id ?? json.id) !== 'string';
+  if (!a.toClaude && !terminal.has(json.type) && !isRecord(json.error) && json.status !== 'failed') metrics.noteSnapshot(json);
   for (const event of snapshotEvents(a.toClaude ? anthropicToResponsesResponse(json, model) : json, model)) yield { event, syntheticId };
 }
 
 const historyLimit = 32 * 1024 * 1024;
-interface LastResponse { id: string; provider: string; items: unknown[]; bytes: number; cacheSession?: string }
+interface LastResponse { id: string; provider: string; items: unknown[]; bytes: number }
+interface TurnAffinity {
+  identity: string;
+  session_id?: string;
+  thread_id?: string;
+  cacheSession?: string;
+  windowHash?: string;
+}
+
+// 只有明确引用本连接已见的响应，才能沿用被简写的字段。不能按共享缓存键拼接历史。
+function linkedId(value: unknown, previous?: string) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  // 超长标识只保留不可提升为请求头的摘要，不能把不同线程都当成缺失。
+  const current = Buffer.byteLength(text) > 8192 || text.startsWith('\0')
+    ? '\0' + createHash('sha256').update(JSON.stringify(text)).digest('hex') : text;
+  if (current && previous && current !== previous) throw resendHistory();
+  return current || previous;
+}
 interface Prewarm {
   items: unknown[];
   bytes: number;
@@ -246,18 +264,20 @@ class ResponsesSession {
   private readonly headers: Record<string, string>;
   private readonly sessionVideoIds = new Set<string>();
   private sessionIdentity?: string;
+  private affinity?: TurnAffinity;
   private turnState?: string;
   private turnScope?: string;
-  private upstream?: { provider: Provider; url: string; network: string; windowId?: string; ws: WebSocketConnection };
+  private upstream?: { provider: Provider; url: string; connectionKey: string; ws: WebSocketConnection };
   private previousProvider?: string;
   // Only the last continuation is cached, in memory. Stateless HTTP providers (especially
   // Messages) cannot resolve Codex's incremental previous_response_id + new-input turn.
   private last?: LastResponse;
-  // Older IDs need only their owner, so a provider switch never leaks another group's ID.
-  private readonly owners = new Map<string, string | null>();
+  // 旧响应只保留有限的路由信息；完整历史仍只留最近一轮。
+  private readonly owners = new Map<string, { provider: string | null; affinity?: TurnAffinity }>();
   private remember(id: unknown, provider: string | null) {
     if (typeof id !== 'string' || !id || id.length > 512) return;
-    this.owners.set(id, provider);
+    this.owners.delete(id);
+    this.owners.set(id, { provider, affinity: this.affinity });
     if (this.owners.size > 128) this.owners.delete(this.owners.keys().next().value!);
   }
   private cancelTurn?: (frame: string) => void;
@@ -272,6 +292,14 @@ class ResponsesSession {
   private async retire() {
     const old = this.upstream; this.upstream = undefined; await old?.ws.close();
   }
+  private clearSticky(...copies: Record<string, string>[]) {
+    this.turnState = undefined;
+    // HTTP 回退会合并多份头，必须连同计划中的副本一起撤掉旧路由。
+    for (const headers of [this.headers, ...copies]) {
+      delete headers['x-codex-turn-state'];
+      delete headers['x-codex-routing-hint'];
+    }
+  }
   private async connection(p: Provider, a: Attempt, signal: AbortSignal, budgetMs: number, headers = this.headers) {
     // 仅在新一轮开始时检查出口。已经发送的帧不因测速或策略变更而中断、重放。
     const url = new URL(a.url);
@@ -284,8 +312,9 @@ class ResponsesSession {
       return 'ws_interrupted' as const;
     }
     this.fallbackUntil.delete(key);
-    const windowId = headers['x-codex-window-id'];
-    if (this.upstream?.ws.isOpen && this.upstream.network === network && this.upstream.windowId === windowId) {
+    const connectionKey = JSON.stringify([network, headers['session-id'] || headers.session_id,
+      headers['x-codex-window-id'], this.affinity?.cacheSession, this.affinity?.windowHash]);
+    if (this.upstream?.ws.isOpen && this.upstream.connectionKey === connectionKey) {
       return { ws: this.upstream.ws, key };
     }
     if (this.upstream) await this.retire();
@@ -298,7 +327,7 @@ class ResponsesSession {
         (endpoint, deadline) => dialUpstreamSocket(endpoint, deadline, async () => policy));
       const upstreamTurnState = ws.responseHeaders['x-codex-turn-state'];
       if (typeof upstreamTurnState === 'string' && upstreamTurnState.trim()) this.turnState = upstreamTurnState.trim();
-      this.upstream = { provider: p, url: a.url, network, windowId, ws }; return { ws, key };
+      this.upstream = { provider: p, url: a.url, connectionKey, ws }; return { ws, key };
     } catch {
       signal.throwIfAborted();
       // No application frame was sent. Includes non-101 handshakes and unreachable WS endpoints.
@@ -318,6 +347,9 @@ class ResponsesSession {
     if (!prewarm) this.onTurn();
     const { type: _type, ...body } = raw;
     const id = raw.previous_response_id, prewarmed = this.prewarms.get(id);
+    const linked = this.owners.get(id)?.affinity, meta = own(body.client_metadata);
+    const session_id = linkedId(meta.session_id, linked?.session_id);
+    const thread_id = linkedId(meta.thread_id, linked?.thread_id);
     if (prewarmed) {
       body.input = prewarmed.items.concat(inputItems(raw.input));
       for (const field of ['instructions', 'tools', 'prompt_cache_key', 'prompt_cache_retention', 'prompt_cache_options', 'reasoning', 'text', 'parallel_tool_calls', 'tool_choice', 'include', 'service_tier'] as const) {
@@ -325,32 +357,37 @@ class ResponsesSession {
       }
     }
     if (!id && !prewarm) this.sessionVideoIds.clear();
-    const meta = own(body.client_metadata);
     const windowId = !id ? nextCodexWindow(this.headers, meta) : undefined;
-    if (windowId) {
-      this.headers['x-codex-window-id'] = windowId;
-      this.turnState = undefined;
-      delete this.headers['x-codex-routing-hint'];
+    if (windowId) this.headers['x-codex-window-id'] = windowId;
+    const sessionHeader = extractSessionHeader(k => this.headers[k], 'session');
+    const sameLink = linked && session_id === linked.session_id && thread_id === linked.thread_id;
+    const cacheSession = sameLink ? linked.cacheSession : sessionFingerprint(sessionHeader,
+      this.headers.thread_id || this.headers['thread-id'] || this.headers['x-thread-id'] || this.headers.conversation_id,
+      { session_id, thread_id });
+    const headerWindow = this.headers['x-codex-window-id'];
+    const windowHash = linked && !headerWindow && !meta['x-codex-window-id'] ? linked.windowHash
+      : CacheMonitor.windowHash(headerWindow, meta);
+    // 下游已指定的握手头始终优先。正文中的缓存键仅作缺少身份时的握手回退，不改写它。
+    const bodyIdentity = [session_id, thread_id, body.prompt_cache_key]
+      .find(v => typeof v === 'string' && v.trim() && /^[\x20-\x7e]{1,8192}$/.test(v));
+    const identity = sessionHeader || (sameLink && !prewarmed && linked.identity)
+      || bodyIdentity?.trim() || linked?.identity || (this.sessionIdentity ??= randomUUID());
+    const old = this.affinity;
+    if (windowId || (old && (old.identity !== identity || old.cacheSession !== cacheSession || old.windowHash !== windowHash))) {
+      this.clearSticky();
+      this.sessionVideoIds.clear();
     }
-    const bodyIdentity = (typeof body.prompt_cache_key === 'string' && body.prompt_cache_key.trim())
-      || (typeof meta.session_id === 'string' && meta.session_id.trim())
-      || (typeof meta.thread_id === 'string' && meta.thread_id.trim())
-      || undefined;
-    if (bodyIdentity) this.sessionIdentity = bodyIdentity;
-    else if (!this.sessionIdentity) this.sessionIdentity = randomUUID();
-    // Reset turn-scoped sticky token when a new root turn starts without a client-supplied token.
+    this.affinity = { identity, session_id, thread_id, cacheSession, windowHash };
+    // 独立新轮次不能沿用上轮返回的粘性令牌。
     if (!id && !prewarm && this.turnScope) this.turnState = undefined;
     const baseTurnHeaders: Record<string, string> = {
       ...this.headers,
-      ...(!this.headers['session_id'] && !this.headers['session-id'] && this.sessionIdentity ? { session_id: this.sessionIdentity } : {}),
+      ...(!this.headers['session_id'] && !this.headers['session-id'] ? { session_id: identity } : {}),
     };
     const plan = planInference(this.db, { method: 'POST', path: this.path, originalUrl: this.originalUrl,
-      body: { ...body, stream: true }, get: k => baseTurnHeaders[k.toLowerCase()] }, settings);
+      body: { ...body, stream: true }, get: k => baseTurnHeaders[k.toLowerCase()] }, settings, {cacheSession});
     const { log } = plan; log.transport = 'websocket'; log.streaming = true;
-    const cacheSession = sessionFingerprint(extractSessionHeader(k => this.headers[k]),
-      this.headers.thread_id || this.headers['thread-id'] || this.headers['x-thread-id'] || this.headers.conversation_id, meta)
-      ?? (id && this.last?.id === id ? this.last?.cacheSession : undefined);
-    const monitor = new CacheMonitor(this.db, log, cacheSession, settings.logRequests);
+    const monitor = new CacheMonitor(this.db, log, cacheSession, settings.logRequests, windowHash);
     const metrics = new StreamMetrics(start), idle = prewarm ? undefined : createIdleTimeout(settings.requestTimeoutMs);
     const active = new AbortController();
     let cancellationRequested = false;
@@ -377,15 +414,13 @@ class ResponsesSession {
       if (!list.length) throw new ApiError(503, 'NO_PROVIDER', 'No active provider is available for this protocol.');
       for (const [i, p] of list.entries()) {
         const scope = providerScope(p);
-        if (!prewarmed && this.owners.get(id) === null) throw resendHistory();
-        const owner = this.owners.get(id) ?? this.previousProvider;
+        if (!prewarmed && this.owners.get(id)?.provider === null) throw resendHistory();
+        const owner = this.owners.get(id)?.provider ?? this.previousProvider;
         const stale = !!id && !prewarmed && (owner !== undefined ? owner !== scope : i > 0);
         const prior = id && !prewarmed && this.last?.id === id ? this.last : undefined;
         if (stale && !prior) throw resendHistory();
         if (this.turnScope && this.turnScope !== scope) {
-          this.turnState = undefined;
-          delete this.headers['x-codex-routing-hint'];
-          delete baseTurnHeaders['x-codex-routing-hint'];
+          this.clearSticky(baseTurnHeaders);
           this.sessionVideoIds.clear();
         }
         this.turnScope = scope;
@@ -604,7 +639,7 @@ class ResponsesSession {
               if (finalEvents.at(-1)?.event.type === 'response.completed' && typeof finalCompletedResponse?.id === 'string' && (!id || prior || prewarmed)) {
                 const finalBytes = cacheBytes + Buffer.byteLength(JSON.stringify(finalOutputItems));
                 this.last = finalBytes <= historyLimit
-                  ? { id: finalCompletedResponse.id, provider: scope, items: accumulatedInput.concat(finalOutputItems), bytes: finalBytes, cacheSession }
+                  ? { id: finalCompletedResponse.id, provider: scope, items: accumulatedInput.concat(finalOutputItems), bytes: finalBytes }
                   : undefined;
               }
               return;
@@ -644,7 +679,7 @@ class ResponsesSession {
                 const lostTool = !hasOutput && pendingTool && !outputItems.some(item => item.type === 'function_call');
                 const finalBytes = cacheBytes + (hasOutput ? Buffer.byteLength(payload) : outputItemsBytes);
                 this.last = !lostText && !lostTool && typeof r?.id === 'string' && (!id || prior || prewarmed) && finalBytes <= historyLimit
-                  ? { id: r.id, provider: scope, items: fullInput().concat(hasOutput ? r.output : outputItems), bytes: finalBytes, cacheSession } : undefined;
+                  ? { id: r.id, provider: scope, items: fullInput().concat(hasOutput ? r.output : outputItems), bytes: finalBytes } : undefined;
               }
             }
             return;
@@ -688,9 +723,7 @@ class ResponsesSession {
                 // 明确未接单。仅回退同一供应商，未知断线仍不重放。
                 this.fallback.set(scope, 'ws_no_account');
                 recordRetry(log,'ws',e.status);
-                this.turnState = undefined;
-                delete turnHeaders['x-codex-turn-state'];
-                delete turnHeaders['x-codex-routing-hint'];
+                this.clearSticky(baseTurnHeaders, a.headers, turnHeaders);
                 log.retryCount = (log.retryCount ?? 0) + 1;
                 continue;
               }
@@ -699,10 +732,13 @@ class ResponsesSession {
                 idle.touch();
                 if (bridge.usedVideoFallback) this.sessionVideoIds.clear();
                 if (turnHeaders['session-id'] && turnHeaders['session-id'] !== baseTurnHeaders['session-id']) {
-                  this.turnState = undefined;
+                  this.clearSticky(baseTurnHeaders, a.headers, turnHeaders);
                   this.sessionIdentity = turnHeaders['session-id'];
+                  // 续接应回到实际成功的握手，不能从旧快照恢复轮换前的身份。
+                  this.affinity = { ...this.affinity, identity: this.sessionIdentity };
                   for (const name of ['session_id','session-id','thread_id','thread-id','x-session-id','x-thread-id','conversation_id','x-codex-routing-hint']) {
                     delete this.headers[name];
+                    delete a.headers[name];
                   }
                 }
                 currentTurnInput = inputItems(a.body.input).slice(forceExpanded ? history?.length ?? 0 : 0);
@@ -716,9 +752,7 @@ class ResponsesSession {
                 recordRetry(log,'continuation',e.status);
                 a.body.input = fullInput();
                 delete a.body.previous_response_id;
-                this.turnState = undefined;
-                delete turnHeaders['x-codex-turn-state'];
-                delete turnHeaders['x-codex-routing-hint'];
+                this.clearSticky(baseTurnHeaders, a.headers, turnHeaders);
                 log.retryCount = (log.retryCount ?? 0) + 1;
                 continue;
               }

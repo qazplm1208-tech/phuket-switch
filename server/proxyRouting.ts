@@ -12,6 +12,7 @@ import { deriveConversationCacheKey } from './protocolJson.js';
 import type { StreamMetrics } from './streamMetrics.js';
 import { recordRetry } from './inferenceRetry.js';
 import { retryAfterMs } from './inferenceOutcome.js';
+import { responseHistoryKey, sessionFingerprint } from './cacheMonitor.js';
 
 // 仅为本次代理进程生成不可逆的短标签。不把会话原文、提示词哈希或密钥写入日志。
 const logSalt = randomBytes(32);
@@ -66,8 +67,10 @@ export function pickSafeHeaders(get: (name: string) => string | undefined, names
   return out;
 }
 
-export function extractSessionHeader(get: (name: string) => string | undefined): string | undefined {
-  for (const name of ['session-id', 'session_id', 'thread-id', 'thread_id', 'x-session-id', 'x-thread-id', 'conversation_id', 'x-claude-code-session-id']) {
+export function extractSessionHeader(get: (name: string) => string | undefined, kind: 'any' | 'session' = 'any'): string | undefined {
+  const names = kind === 'session' ? ['session-id', 'session_id', 'x-session-id', 'x-claude-code-session-id']
+    : ['session-id', 'session_id', 'thread-id', 'thread_id', 'x-session-id', 'x-thread-id', 'conversation_id', 'x-claude-code-session-id'];
+  for (const name of names) {
     const value = get(name)?.trim();
     if (value) return value;
   }
@@ -184,7 +187,7 @@ interface InferenceRequest {
   path: string; originalUrl: string; method: string; body?: unknown; get(name: string): string | undefined;
 }
 /** Snapshot routing once per request/WS turn; prepare each candidate with that same snapshot. */
-export function planInference(db: SwitchDb, req: InferenceRequest, settings: ProxySettings) {
+export function planInference(db: SwitchDb, req: InferenceRequest, settings: ProxySettings, ws?: {cacheSession?: string}) {
   const isDesktop = isDesktopPath(req.path);
   const native = geminiRoute.exec(req.path), gemini = !!native, dsh = isDshPath(req.path);
   const geminiApp: GeminiApp = native?.[1] === 'antigravity' ? 'antigravity' : 'gemini';
@@ -250,7 +253,12 @@ export function planInference(db: SwitchDb, req: InferenceRequest, settings: Pro
   log.inference = !readOnly && route !== '/v1/messages/count_tokens';
   const owner = settings.logRequests && log.inference ? db.state('phuketSession')?.account.id : undefined;
   if (owner != null) billingOwners.set(log, owner);
-  log.conversationTag = conversationTag(headerIdentity || input.client_metadata?.session_id || input.client_metadata?.thread_id || input.prompt_cache_key);
+  // Responses 的日志与缓存监测共用客户端身份。WS 可能已补入握手头，匿名时也不能回退到该头或共享缓存键。
+  const cacheSession = !responses ? undefined : ws ? ws.cacheSession : sessionFingerprint(
+    extractSessionHeader(k => req.get(k), 'session'),
+    req.get('thread_id') || req.get('thread-id') || req.get('x-thread-id') || req.get('conversation_id'), input.client_metadata);
+  log.conversationTag = conversationTag(responses ? responseHistoryKey(client, cacheSession) :
+    headerIdentity || input.client_metadata?.session_id || input.client_metadata?.thread_id || input.prompt_cache_key);
   if (gptRequest) {
     const tier = virtual.forcedMode ?? raw.service_tier;
     log.clientServiceTier = tier == null ? 'unspecified'
@@ -359,7 +367,7 @@ export function planInference(db: SwitchDb, req: InferenceRequest, settings: Pro
     }
     return { countTokens, toClaude, translated, modelOnPath, baseModel, url, body, headers, retryModel, updateModelLog };
   }
-  return { log, all, input, model, localNames, discovery, googleDiscovery, gemini, dsh, anthropic, responses, prepare, selectProviders };
+  return { log, all, input, model, localNames, discovery, googleDiscovery, gemini, dsh, anthropic, responses, cacheSession, prepare, selectProviders };
 }
 
 export function recordInferenceLog(db: SwitchDb, log: ProxyRequestLog, all: Provider[], metrics: StreamMetrics, start: number) {

@@ -8,19 +8,23 @@
 .usage-view .metric small { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .usage-view td { white-space: nowrap; }
 .usage-view td code { display: block; max-width: 36ch; overflow: hidden; text-overflow: ellipsis; }
-.usage-view .proxy-kpis { grid-auto-flow: row; grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.usage-view .local-cache-summary.strip { grid-auto-flow: column; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: auto auto auto; gap: 3px 0; }
+.usage-view .local-cache-summary .metric { display: grid; grid-template-rows: subgrid; grid-row: 1 / -1; padding-inline: clamp(7px, 1.6vw, 16px); }
+.usage-view .local-cache-summary .metric span { text-wrap: balance; }
+.usage-view .local-cache-summary .metric strong { font-size: 18px; }
+.usage-view .cache-trend button:disabled { cursor: default; opacity: 1; }
+.usage-view .cache-trend button span { min-height: 1px; }
+.usage-view .proxy-kpis.strip, .usage-view .billing-summary.strip { grid-auto-flow: row; grid-template-columns: repeat(4, minmax(0, 1fr)); }
 @media (min-width: 601px) and (max-width: 1100px) {
-  .usage-view .strip { grid-auto-flow: row; grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 12px; }
-  .usage-view .strip .metric:nth-child(3n + 1) { border-left: none; }
-  .usage-view .billing-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .usage-view .billing-summary .metric:nth-child(odd) { border-left: none; }
-  .usage-view .billing-summary .metric:nth-child(even) { border-left: 1px solid var(--border); }
-  /* 上三下二，充分利用两行可用空间。 */
-  .usage-view .proxy-kpis { grid-template-columns: repeat(6, minmax(0, 1fr)); }
-  .proxy-kpis .metric { grid-column: span 2; }
-  .proxy-kpis .metric:nth-last-child(-n + 2) { grid-column: span 3; }
+  .usage-view .strip:not(.proxy-kpis, .billing-summary, .local-cache-summary) { grid-auto-flow: row; grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 12px; }
+  .usage-view .strip:not(.proxy-kpis, .billing-summary, .local-cache-summary) .metric:nth-child(3n + 1) { border-left: none; }
 }
-@media (max-width: 600px) {
-  .usage-view .proxy-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .proxy-kpis .metric:last-child { grid-column: 1 / -1; }
+@media (max-width: 835px) {
+  .usage-view .proxy-kpis.strip, .usage-view .billing-summary.strip { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 10px; }
+  .usage-view .proxy-kpis.strip .metric:nth-child(odd), .usage-view .billing-summary.strip .metric:nth-child(odd) { border-left: 0; }
+}
+@media (max-width: 520px) {
+  /* 高缩放下先展示三个读数，再放刷新操作与日志范围说明。 */
+  .usage-view .local-cache-summary.strip { order: -1; padding-block: 9px; }
+  .usage-view [role="tabpanel"]:has(.local-cache-summary) > .notice { order: -2; }
 }

@@ -226,3 +226,206 @@ test('只允许官方 HTTPS 登录页，无凭据和任意端口', () => {
     assert.throws(() => officialLoginUrl(url), /非官方/);
   }
 });
+
+const sourceId = 'cfc78a43-567b-4199-bdee-666666666666';
+const destId = 'caf81e23-89c9-4003-92e3-333333333333';
+const src = { id: sourceId, modelProvider:'custom', updatedAt:13, status:{type:'notLoaded'}, name:'例子 sk-do-not-expose',
+  preview:'私有正文', cwd:'私有目录', projectId:'mock-project' };
+const branch = { id:destId, modelProvider:'openai',forkedFromId:sourceId,updatedAt:18,status:{type:'notLoaded'} };
+const tail = {data:[{id:'last-turn',status:'completed'}],nextCursor:null};
+type HistoryRunner = import('./codexHistory.js').HistoryRunner;
+function mockHistory() {
+  const calls: Array<{method:string;params:Record<string,any>}> = [];
+  const replies: Array<Record<string,any>> = [];
+  const runner: HistoryRunner = async (_,dir,signal,work) => {
+    assert.equal(dir,home);assert.equal(signal.aborted,false);
+    return work(async (method,params)=>{
+      calls.push({method,params});
+      assert.notEqual(method,'turn/start');
+      if (method==='thread/list') assert.equal(params.currentAccountOnly,true);
+      const next=replies.shift();
+      if (!next) throw new Error('模拟命令中断');
+      return next;
+    });
+  };
+  const service=new CodexAccounts({encryption,open:async()=>{},locate:()=>'codex',historyRunner:runner});
+  const list=async()=>{
+    replies.push({data:[src],nextCursor:'私有游标'});
+    const page=await service.history('threads','');
+    if (!('items' in page)) throw new Error('缺少本地对话');
+    return page;
+  };
+  return {calls,replies,service,list};
+}
+test('对话列表仅显示另一线路可见主对话，不返回正文、目录或内部游标；换账号或配置必须重选',async()=>{
+  const {calls,replies,service}=mockHistory();
+  const input={data:[src,{...src,parentThreadId:'parent'},{...src,attachedToThreadId:'parent'},{...src,archived:true},
+    {...src,ephemeral:true},branch,{...src,id:'bad'}],nextCursor:'私有游标'};
+  replies.push(input);
+  const page=await service.history('threads','codex://threads/'+sourceId);
+  assert.ok('items' in page);
+  assert.equal(page.target,'openai');
+  assert.equal(page.items.length,1);
+  assert.deepEqual(calls[0].params.includedThreadIds,[sourceId]);
+  assert.deepEqual(calls[0].params.modelProviders,['custom']);
+  for (const word of [src.cwd,src.preview,sourceId,'私有游标','sk-do-not-expose']) assert.ok(!JSON.stringify(page).includes(word));
+  const ticket=page.items[0].ticket;
+  await assert.rejects(service.history('continue',ticket,false),/确认/);
+  await assert.rejects(service.history('continue',sourceId,true),/刷新/);
+  await assert.rejects(service.history('threads','changed',page.next),/刷新/);
+  await assert.rejects(service.history('threads','codex://threads/../../a'),/有效/);
+  fs.writeFileSync(files.auth,auth('two'));
+  await assert.rejects(service.history('continue',ticket,true),/刷新/);
+  fs.writeFileSync(files.auth,auth('one'));
+  fs.appendFileSync(files.codex,'\n# 变化\n');
+  await assert.rejects(service.history('transcript',ticket,true),/刷新/);
+  assert.equal(calls.length,1);
+  await service.close();
+});
+test('对话在官方和 API 间接续：只分支一次；重复点击、重启后定位已有分支，不启动新一轮', async()=>{
+  for (const dir of ['openai','custom']) {
+    const from=dir==='openai'?src:{...src,modelProvider:'openai'};
+    const to={...branch,modelProvider:dir};
+    fs.writeFileSync(files.codex,'model_provider="'+dir+'"\n[model_providers.custom]\nname="示例"\nbase_url="http://127.0.0.1:1/v1"\n');
+    for (let n=0;n<2;n++){
+      const {calls,replies,service}=mockHistory();
+      replies.push({data:[from]});
+      const page=await service.history('threads','');
+      assert.ok('items' in page);
+      if (!n) replies.push({data:[from]},tail,{config:{model_provider:dir}},{thread:to,modelProvider:dir},tail,{data:[to]},{},{},tail);
+      else replies.push({data:[from]},tail,{data:[to]},tail);
+      const result=await service.history('continue',page.items[0].ticket,true);
+      assert.deepEqual(result,{id:destId,existing:!!n,warning:''});
+      const forks=calls.filter(c=>c.method==='thread/fork');
+      assert.equal(forks.length,n?0:1);
+      if (!n) {
+        assert.deepEqual(forks[0].params,{threadId:sourceId,modelProvider:dir,lastTurnId:'last-turn',excludeTurns:true,deferGoalContinuation:true});
+        const rename=calls.find(c=>c.method==='thread/name/set');
+        assert.equal(rename?.params.threadId,destId);
+        assert.ok(!rename?.params.name.includes('sk-do-not-expose'));
+        assert.equal(calls.find(c=>c.method==='thread/metadata/update')?.params.projectId,'mock-project');
+      }
+      await service.close();
+    }
+  }
+  const db=new SwitchDb();
+  try {
+    const rows=db.state('codexThreadCopies');
+    assert.equal(rows.length,2);
+    assert.deepEqual(Object.keys(rows[0]).sort(),['id','source','target','turn']);
+  }finally{db.close();}
+});
+function saveCopy() {
+  const db = new SwitchDb();
+  try { db.setState('codexThreadCopies',[{source:sourceId,turn:'last-turn',target:'openai',id:destId}]); }
+  finally { db.close(); }
+}
+const turnPage = (ids:string[], nextCursor:string|null=null) => ({
+  data:ids.map(id=>({id,status:'completed',itemsView:'notLoaded',items:[]})),nextCursor,
+});
+test('接续校验：已回退的分支不能冒充完整历史，留旧分支并从源另建一次',async()=>{
+  saveCopy();
+  const {calls,replies,service,list}=mockHistory();
+  const ticket=(await list()).items[0].ticket;
+  const listed={data:[{...branch,forkedFromId:null}]};
+  const replacement={...branch,id:'54106bc7-1425-4c19-969e-df8495ac924c',projectId:src.projectId};
+  replies.push({data:[src]},tail,listed,{thread:branch},turnPage(['second','first']),
+    listed,turnPage(['second'],'older'),tail,{config:{model_provider:'openai'}},
+    {thread:replacement,modelProvider:'openai'},tail,{data:[replacement]}, {},tail);
+  const made=await service.history('continue',ticket,true);
+  assert.ok('id' in made && !made.existing && made.id===replacement.id);
+  assert.match(made.warning,/旧分支.*保留|保留.*旧分支/);
+  replies.push({data:[src]},tail,{data:[replacement]},turnPage(['newer','last-turn']));
+  const reused=await service.history('continue',ticket,true);
+  assert.deepEqual(reused,{id:replacement.id,existing:true,warning:''});
+  const forks=calls.filter(c=>c.method==='thread/fork');
+  assert.deepEqual(forks.map(c=>c.params),[{threadId:sourceId,modelProvider:'openai',
+    lastTurnId:'last-turn',excludeTurns:true,deferGoalContinuation:true}]);
+  assert.deepEqual(calls.filter(c=>c.method==='thread/read').map(c=>c.params),[{threadId:destId,includeTurns:false}]);
+  assert.deepEqual(calls.filter(c=>c.method==='thread/name/set').map(c=>c.params.threadId),[replacement.id]);
+  assert.ok(!calls.some(c=>['thread/items/list','thread/resume','thread/revert','turn/start'].includes(c.method)));
+  assert.ok(calls.filter(c=>c.method==='thread/turns/list').every(c=>c.params.itemsView==='notLoaded'&&c.params.sortDirection==='desc'));
+  await service.close();
+});
+
+test('接续校验：跨页定位源末轮而不是只看最新轮次，保留后续内容',async()=>{
+  saveCopy();
+  const {calls,replies,service,list}=mockHistory();
+  const ticket=(await list()).items[0].ticket;
+  const target={data:[branch]};
+  const first={...turnPage(['later'],'older'),itemsRevision:'v1'};
+  replies.push({data:[src]},tail,target,first,{...turnPage(['last-turn','first']),itemsRevision:'v1'},
+    target,first,tail);
+  const result=await service.history('continue',ticket,true);
+  assert.deepEqual(result,{id:destId,existing:true,warning:''});
+  const pages=calls.filter(c=>c.method==='thread/turns/list'&&c.params.threadId===destId);
+  assert.deepEqual(pages.map(c=>c.params.cursor),[null,'older',null]);
+  assert.ok(calls.every(c=>['thread/list','thread/turns/list'].includes(c.method)));
+  await service.close();
+});
+
+test('接续校验：不可见、来源不符、在途、不完整分页或验证中发生变化均禁止复用和另建',async()=>{
+  saveCopy();
+  const {calls,replies,service,list}=mockHistory();
+  const ticket=(await list()).items[0].ticket;
+  const target={data:[branch]}, noParent={data:[{...branch,forkedFromId:null}]};
+  const older=turnPage(['later'],'older'), missing=turnPage(['second','first']);
+  const cases=[
+    [],[{data:[]}],[{data:[{...branch,archived:true}]}],[{data:[{...branch,forkedFromId:destId}]}],
+    [noParent],[noParent,{thread:{...branch,forkedFromId:null}}],[noParent,{thread:{...branch,id:sourceId}}],
+    [{data:[{...branch,status:{type:'active'}}]}],[{data:[{...branch,status:{type:'systemError'}}]}],
+    [target],[target,{data:[{id:'last-turn',status:'inProgress'}],nextCursor:null}],
+    [target,{data:[{id:'bad',status:'unknown'}],nextCursor:null}],
+    [target,{data:[{id:'last-turn',status:'completed',itemsView:'full'}],nextCursor:null}],
+    [target,{data:[]}],[target,turnPage([],'bad')],[target,{data:null,nextCursor:null}],
+    [target,older],[target,older,turnPage(['other'],'older')],[target,older,turnPage(['later'])],
+    [target,{...older,itemsRevision:'v1'},{...tail,itemsRevision:'v2'}],
+    [target,missing,{data:[{...branch,updatedAt:22}]}],[target,missing,target,turnPage(['changed'])],
+    [target,missing,target,turnPage(['second']),turnPage(['changed'])],
+    [target,...Array.from({length:32},(_,i)=>turnPage(['later-'+i],'cursor-'+i))],
+  ];
+  for(const test of cases) {
+    calls.length=0;
+    replies.push({data:[src]},tail,...test);
+    await assert.rejects(service.history('continue',ticket,true),/仅文字|刷新/);
+    assert.ok(calls.every(c=>['thread/list','thread/turns/list','thread/read'].includes(c.method)));
+    assert.ok(calls.filter(c=>c.method==='thread/turns/list'&&c.params.threadId===destId).length<=32);
+    replies.length=0;
+  }
+  const db=new SwitchDb();
+  try { assert.equal(db.state('codexThreadCopies')[0].id,destId); } finally { db.close(); }
+  await service.close();
+});
+
+test('进行中、刷过的新轮次、失效和拒绝确认的条目不能接续；创建结果不明不自动重发', async()=>{
+  const {calls,replies,service,list}=mockHistory();
+  const page=await list();
+  const ticket=page.items[0].ticket;
+  replies.push({data:[src]},{data:[{id:'now',status:'inProgress'}]});
+  await assert.rejects(service.history('continue',ticket,true),/仍在运行/);
+  replies.push({data:[{...src,status:{type:'systemError'}}]});
+  await assert.rejects(service.history('continue',ticket,true),/刷新/);
+  replies.push({data:[{...src,updatedAt:77}]});
+  await assert.rejects(service.history('continue',ticket,true),/刷新/);
+  replies.push({data:[src]},tail,{config:{model_provider:'custom'}});
+  await assert.rejects(service.history('continue',ticket,true),/刷新/);
+  assert.equal(calls.filter(c=>c.method==='thread/fork').length,0);
+  replies.push({data:[src]},tail,{config:{model_provider:'openai'}});
+  await assert.rejects(service.history('continue',ticket,true),/未确认/);
+  await assert.rejects(service.history('continue',ticket,true),/刷新/);
+  assert.equal(calls.filter(c=>c.method==='thread/fork').length,1);
+  await service.close();
+});
+test('仅文字退路按页读取，忽略推理、工具、进度、文件、图片及其他非文字内容',async()=>{
+  const {calls,replies,service,list}=mockHistory();
+  const page=await list();
+  const ticket=page.items[0].ticket;
+  replies.push({data:[src]},tail,{data:[{item:{type:'agentMessage',phase:'final_answer',text:'结果'}},
+    {item:{type:'agentMessage',phase:'commentary',text:'不复制'}},{item:{type:'reasoning',text:'不复制'}}],nextCursor:'older'},
+    {data:[{item:{type:'commandExecution',text:'不复制'}},{item:{type:'userMessage',content:[{type:'text',text:'问题'},{type:'localImage',path:'不复制'}]}}]},tail);
+  const r=await service.history('transcript',ticket,true);
+  assert.deepEqual(r,{text:'用户：问题\n\n助手：结果',partial:false});
+  assert.ok(!calls.some(c=>c.method==='thread/fork'));
+  assert.deepEqual(calls.filter(c=>c.method==='thread/items/list').map(c=>c.params.cursor),[null,'older']);
+  await service.close();
+});

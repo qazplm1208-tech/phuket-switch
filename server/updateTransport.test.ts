@@ -12,6 +12,7 @@ import { gzipSync } from 'node:zlib';
 
 const { createUpdateFeed, trustedUpdateUrl } = await import(new URL('../electron/updateFeed.mjs', import.meta.url).href);
 const { SwitchUpdater } = await import(new URL('../electron/updateInstaller.mjs', import.meta.url).href);
+const { createUpdater } = await import(new URL('../electron/updater.mjs', import.meta.url).href);
 const options = { owner: 'example', repo: 'phuket-switch', currentVersion: '1.0.0' };
 const downloads = 'https://github.com/example/phuket-switch/releases';
 const api = 'https://api.github.com/repos/example/phuket-switch/releases';
@@ -52,6 +53,18 @@ async function environment(t: TestContext) {
     await writeFile(partial,data);
   };
   return { make, pending, partial, cache, seed };
+}
+
+function controller(t: TestContext, nativeUpdater: InstanceType<typeof SwitchUpdater>) {
+  const previous = process.env.PORTABLE_EXECUTABLE_DIR;
+  delete process.env.PORTABLE_EXECUTABLE_DIR;
+  t.after(() => { if (previous !== undefined) process.env.PORTABLE_EXECUTABLE_DIR = previous; });
+  const updater = createUpdater({ ...options, nativeUpdater, platform: 'win32', arch: 'x64',
+    app: { isPackaged: true, quit: () => assert.fail('不应退出') },
+    net: { fetch: () => assert.fail('只能访问模拟更新源') }, notify() {},
+    prepareQuit: () => assert.fail('坏包不能进入退出流程'), showInstallError: () => assert.fail('不应开始安装') });
+  updater.syncPreferences({ autoSilentUpdate: false });
+  return updater;
 }
 
 const sliced = (start: number,end=content.length,bytes=content) =>
@@ -121,6 +134,129 @@ test('预发布版本、外站链接、摘要错误、路径错配或体积异�
     await assert.rejects(feed(url=>Response.json(url===api+'/latest'?{...metadata,prerelease:true}:invalid)).windows());
   }
   await assert.rejects(feed(url=>url===latest?new Response('x'.repeat(1048577)):Response.json(url===api+'/latest'?{...metadata,tag_name:'v1.0.2'}:info)).windows());
+});
+
+test('1.x 安装清单、备用 API 和二进制入口都不接收预览版及 2.x 附件', async () => {
+  const other = '2.0.0', exe = 'Phuket.Switch.Setup.2.0.0.exe';
+  const wrong = { ...info, version:other, path:exe, files:[{ ...file, url:exe }] };
+  for (const data of [wrong, { ...info, draft:true }, { ...info, prerelease:true }, { ...info, files:[file,file] }]) {
+    const hits: string[] = [];
+    const net = feed(url => {
+      hits.push(url);
+      return Response.json(url === latest ? data : { ...metadata, tag_name:'v2.0.0' });
+    });
+    await assert.rejects(net.windows(), { kind:'channel' });
+    assert.deepEqual(hits, [latest, api + '/latest']);
+    assert.equal(await net.manual(), null);
+    await assert.rejects(net.asset(other, exe, {}), { kind:'manifest' });
+    assert.equal(hits.length, 3);
+  }
+  for (const tag of ['v1.0.2-preview.1', 'v2.0.0-preview.2', 'v2.0.0']) {
+    const hits: string[] = [];
+    const net = feed(url => {
+      hits.push(url);
+      return Response.json({ ...metadata, tag_name:tag });
+    });
+    assert.equal(await net.manual(), null);
+    assert.deepEqual(hits, [api + '/latest']);
+  }
+});
+
+test('同一进程重查不会重复下载，删除、截断及等长损坏后可重下，坏包不触发退出', async t => {
+  const { make } = await environment(t);
+  let calls = 0;
+  const native = await make(url => {
+    if (url === latest) return Response.json(info);
+    assert.equal(url, source); calls++;
+    return new Response(content);
+  });
+  const u = controller(t, native);
+  assert.equal((await u.check()).status, 'available');
+  assert.equal((await u.download()).status, 'downloaded');
+  const filename = native.installerPath;
+  assert.equal((await u.check()).status, 'downloaded');
+  assert.equal(calls, 1);
+  assert.ok(!JSON.stringify(u.getState()).includes(filename));
+  await rm(filename);
+  assert.equal(u.getState().status, 'available');
+  assert.equal(native.installerPath, null);
+  assert.equal((await u.download()).status, 'downloaded');
+  await writeFile(filename, content.subarray(0, 2));
+  assert.equal((await u.check()).status, 'available');
+  assert.equal((await u.download()).status, 'downloaded');
+  await writeFile(filename, Buffer.alloc(content.length));
+  assert.equal((await u.check()).status, 'available');
+  assert.equal((await u.download()).status, 'downloaded');
+  assert.deepEqual(await readFile(filename), content);
+  assert.equal(calls, 4);
+  await writeFile(filename, Buffer.alloc(content.length, 1));
+  await assert.rejects(u.install(), /重新下载/);
+  assert.equal(u.getState().status, 'available');
+  assert.equal(native.autoInstallOnAppQuit, false);
+});
+
+test('换版时下载或签名失败保留旧包，验证成功才切换；重启仍复用新包并复查签名', async t => {
+  const { make, cache } = await environment(t);
+  const nextName = 'Phuket.Switch.Setup.1.0.2.exe';
+  const nextBytes = Buffer.from('下一个安装包');
+  const nextDigest = checksum(nextBytes);
+  const next = { version:'1.0.2', path:nextName, sha512:nextDigest,
+    files:[{ url:nextName, size:nextBytes.length, sha512:nextDigest }] };
+  let newer = false, offline = false, rejectSignature = false, hits = 0;
+  const fetch: Network = url => {
+    if (url === latest) return Response.json(newer ? next : info);
+    if (offline) return new Response('连接中断', { status:503 });
+    hits++; return new Response(newer ? nextBytes : content);
+  };
+  const native = await make(fetch);
+  const u = controller(t, native);
+  await u.check(); await u.download();
+  const old = native.installerPath;
+  newer = true; offline = true;
+  // 新进程里上一版不再有内存记录，也不能让缓存清理误删它。
+  const restarted = await make(fetch);
+  await assert.rejects(restarted.downloadUpdate());
+  assert.deepEqual(await readFile(old), content);
+  const candidate = await u.check();
+  assert.equal(candidate.latestVersion, next.version);
+  assert.equal(candidate.readyVersion, version);
+  assert.equal((await u.download()).readyVersion, version);
+  assert.equal(native.installerPath, old); assert.deepEqual(await readFile(old), content);
+  offline = false; rejectSignature = true;
+  native.verifySignature = async () => rejectSignature ? '测试拒绝' : null;
+  const failed = await u.download();
+  assert.equal(failed.readyVersion, version); assert.match(failed.error, /签名/);
+  assert.equal(native.installerPath, old); assert.deepEqual(await readFile(old), content);
+  rejectSignature = false;
+  const success = await u.download();
+  assert.equal(success.status, 'downloaded'); assert.equal(success.latestVersion, next.version);
+  const saved = native.installerPath;
+  assert.notEqual(old, saved); assert.deepEqual(await readFile(saved), nextBytes);
+  assert.equal(hits, 3);
+  const again = await make(fetch);
+  assert.deepEqual(await again.downloadUpdate(), [saved]);
+  assert.equal(hits, 3);
+  const cfg = path.join(path.dirname(cache), 'app-update.yml');
+  await writeFile(cfg, 'updaterCacheDirName: cache\npublisherName: Fixture Publisher\n');
+  const blocked = await make(fetch);
+  blocked.verifyUpdateCodeSignature = async () => '测试拒绝';
+  await assert.rejects(blocked.downloadUpdate(), { code:'ERR_UPDATER_INVALID_SIGNATURE' });
+  assert.equal(blocked.installerPath, null);
+  assert.deepEqual(await readFile(old), content);
+});
+
+test('原生退出钩子复核安装包摘要，文件被替换时不交给安装器', async t => {
+  const { make } = await environment(t);
+  const native = await make(url => url === latest ? Response.json(info) : new Response(content));
+  const [filename] = await native.downloadUpdate();
+  const install = t.mock.fn(() => true);
+  native.doInstall = install;
+  await writeFile(filename, Buffer.alloc(content.length, 42));
+  assert.equal(native.install(true, false), false);
+  assert.equal(install.mock.callCount(), 0);
+  await writeFile(filename, content);
+  assert.equal(native.install(true, false), true);
+  assert.equal(install.mock.callCount(), 1);
 });
 
 test('下载中断后即使应用重启也从落盘位置续传，校验后才触发就绪', async t=>{
@@ -227,6 +363,84 @@ test('差分下载在变化块内部中断：重启只补剩余区间，本地�
   assert.deepEqual(await readFile(filename),content);
   assert.deepEqual(await readFile(path.join(cache,'current.blockmap')),next);
   assert.deepEqual(hits,['bytes=5-12','bytes=9-12']);
+});
+
+test('差分块表在每个入口验证，旧表回源同样受限，双坏只传一个可续传的完整包',async t=>{
+  const oldVersion=options.currentVersion, oldName='Phuket.Switch.Setup.'+oldVersion+'.exe';
+  const oldUrl=downloads+'/download/v'+oldVersion+'/'+oldName+'.blockmap';
+  const oldAsset=api+'/assets/21', nextAsset=api+'/assets/20', nextUrl=source+'.blockmap';
+  const map=(change:string,middle:number,format='2')=>gzipSync(JSON.stringify({version:format,
+    files:[{name:'file',offset:0,sizes:[5,middle,content.length-13],checksums:['same',change,'tail']}]}));
+  const previous=Buffer.concat([content.subarray(0,5),Buffer.alloc(9),content.subarray(13)]);
+  const oldMap=map('old',9),newMap=map('new',8);
+  for(const stage of ['网页','截断','长度错','结构错','格式不匹配','备用优先','旧表回源','旧表双坏','旧表错版','忽略范围','双坏','双坏续传','限流']) {
+    const {make,cache,seed}=await environment(t);
+    await mkdir(cache,{recursive:true});
+    await writeFile(path.join(cache,'installer.exe'),previous);
+    await writeFile(path.join(cache,'current.blockmap'),stage.startsWith('旧表')?newMap:oldMap);
+    if(stage==='双坏续传')await seed(content.subarray(0,3));
+    const maps:string[]=[],ranges:string[]=[],unexpected:string[]=[];
+    const native=await make((url,init)=>{
+      if(url===latest)return stage==='备用优先'?new Response(null,{status:503}):Response.json(info);
+      if(url===api+'/latest'||url===api+'/tags/v'+version)return Response.json({...metadata,
+        assets:[...metadata.assets,{name:name+'.blockmap',id:20}]});
+      if(url===api+'/tags/v'+oldVersion)return Response.json({
+        tag_name:'v'+(stage==='旧表错版'?version:oldVersion), assets:[{name:oldName+'.blockmap',id:21}],
+      });
+      if(url===api+'/assets/18')return Response.json(info);
+      if([oldUrl,oldAsset,nextUrl,nextAsset].includes(url)){
+        maps.push(url);
+        if(url===oldUrl)return new Response('<html>旧表不可用</html>');
+        if(url===oldAsset)return new Response(stage==='旧表双坏'?newMap:oldMap);
+        if(stage==='限流')return url===nextUrl?new Response(null,{status:429,headers:{'retry-after':'90'}}):new Response('无效');
+        if(stage.startsWith('双坏'))return new Response('无效');
+        if(stage==='旧表回源'||url===(stage==='备用优先'?nextUrl:nextAsset))return new Response(newMap);
+        if(stage==='截断')return new Response(newMap.subarray(0,9));
+        if(stage==='长度错')return new Response(oldMap);
+        if(stage==='结构错')return new Response(gzipSync(JSON.stringify({version:'2',files:[]})));
+        if(stage==='格式不匹配')return new Response(map('new',8,'other'));
+        return new Response('<html>网关提示</html>',{headers:{'Content-Type':'application/octet-stream'}});
+      }
+      if(url!==source&&url!==api+'/assets/17'){unexpected.push(url);return new Response(null,{status:404});}
+      const range=init.headers.Range??'';
+      ranges.push(range);
+      if(!range||stage==='忽略范围')return new Response(content);
+      return range==='bytes=5-12'?sliced(5,13):sliced(3);
+    });
+    if(stage==='限流'){
+      await assert.rejects(native.downloadUpdate(),{retryAfterMs:90_000});
+      assert.deepEqual(ranges,[]);
+    }else{
+      const [filename]=await native.downloadUpdate();
+      assert.deepEqual(await readFile(filename),content);
+      const full=['双坏','旧表双坏','旧表错版'].includes(stage);
+      assert.deepEqual(ranges,[full?'':stage==='双坏续传'?'bytes=3-'+(file.size-1):'bytes=5-12'],stage);
+    }
+    assert.deepEqual(unexpected,[]);
+    const expected:Record<string,string[]>={
+      旧表回源:[oldUrl,oldAsset,nextAsset],旧表双坏:[oldUrl,oldAsset],
+      旧表错版:[oldUrl],备用优先:[nextAsset,nextUrl],
+    };
+    assert.deepEqual(maps,expected[stage]??[nextUrl,nextAsset],stage);
+  }
+});
+
+test('差分块表读取期间取消，不切换入口、不发送安装包请求',async t=>{
+  const {make,cache}=await environment(t);
+  await mkdir(cache,{recursive:true});
+  await writeFile(path.join(cache,'installer.exe'),content);
+  const hits:string[]=[];
+  const native=await make(url=>{
+    if(url===latest)return Response.json(info);
+    hits.push(url);
+    return new Response(new ReadableStream({start(c){c.enqueue(Buffer.from('未完成'));}}));
+  });
+  const pending=assert.rejects(native.downloadUpdate(),{kind:'cancelled'});
+  for(let i=0;i<200&&!hits.length;i++)await delay(10);
+  native.cancelTransfer();
+  await pending;
+  assert.deepEqual(hits,[downloads+'/download/v1.0.0/Phuket.Switch.Setup.1.0.0.exe.blockmap']);
+  assert.equal(native.installerPath,null);
 });
 
 test('差分块表损坏时回退完整包，旧摘要的断点不会拼到新包或清理无关文件',async t=>{

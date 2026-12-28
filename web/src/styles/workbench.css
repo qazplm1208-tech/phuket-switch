@@ -120,7 +120,19 @@
 .chapter-body p, .guide-highlight p { font-size: 13px; line-height: 1.7; color: var(--secondary); }
 .guide-highlight { display: flex; align-items: start; gap: 9px; margin-bottom: 11px; padding: 10px 12px; border: 1px solid var(--strong-border); border-inline-start: 2px solid var(--text); border-radius: var(--radius-sm); color: var(--text); background: var(--soft); }
 .guide-highlight p { margin-top: 2px; }
-.guide-chapters + .notice { margin-top: 10px; }
+/* 错误和退出操作不随教程正文滚走；长错误只在提示区内滚动。 */
+.tutorial-modal .modal-footer { display: grid; flex: none; grid-template-columns: minmax(0, 1fr); }
+.tutorial-modal .guide-error { max-height: min(112px, 22dvh); overflow: auto; align-items: flex-start; }
+.tutorial-modal .guide-error:focus-visible { outline-offset: 1px; }
+.tutorial-modal .guide-actions { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 8px; }
+.tutorial-modal .guide-actions small { flex: 1 1 160px; overflow-wrap: anywhere; }
+.tutorial-modal .guide-actions .btn { height: auto; min-height: 32px; padding-block: 5px; }
+.tutorial-modal .chapter-body .spread { flex-wrap: wrap; }
+@media (max-height: 480px), (max-width: 460px) {
+  .tutorial-modal .modal-head, .tutorial-modal .modal-footer { padding: 8px 12px; }
+  .tutorial-modal .guide-actions small { flex-basis: 100%; }
+  .tutorial-modal .guide-error { padding: 6px 8px; }
+}
 .login-target { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-canvas); }
 .login-target .symbol-tile { width: 34px; height: 34px; }
 .login-target .grow { display: grid; }

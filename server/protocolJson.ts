@@ -145,7 +145,101 @@ export function responsesToAnthropicRequest(body: Wire, targetModel: string, hea
   return out;
 }
 
-export const messageUsage = (usage?: Wire) => ({ input_tokens: usage?.input_tokens ?? 0, output_tokens: usage?.output_tokens ?? 0 });
+export function tokens(value: unknown): number | null {
+  if (typeof value === 'string' && /^\+?\d+$/.test(value.trim())) value = Number(value);
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function includedRead(u: Wire) {
+  return tokens(u.cachedContentTokenCount) ?? tokens(u.input_tokens_details?.cached_tokens) ??
+    tokens(u.prompt_tokens_details?.cached_tokens) ?? tokens(u.prompt_cache_hit_tokens);
+}
+
+// Messages 的裸输入不含读写；双格式网关的 Responses / Chat 明细已包含在输入里。
+// 计数可能分散在首帧和末帧，不能因为只更新了输出而丢失前面读到的用量。
+export class InputUsage {
+  private raw: number | null = null;
+  private read: number | null = null;
+  private included: number | null = null;
+  private creation: number | null = null;
+  private baseOutput: number | null = null;
+  private thoughts: number | null = null;
+  private reportedTotal: number | null = null;
+  private totalPending = false;
+  private detailed = false;
+  private confirmed = false;
+  input: number | null = null;
+  cached: number | null = null;
+  output: number | null = null;
+  total: number | null = null;
+  written?: number;
+  get rawInput() { return this.raw; }
+  get includedTokens() { return this.detailed || this.confirmed || this.cached === 0 ? this.cached : null; }
+
+  observe(u?: Wire) {
+    if (!isRecord(u)) return;
+    const raw = tokens(u.promptTokenCount) ?? tokens(u.input_tokens) ?? tokens(u.prompt_tokens) ?? this.raw;
+    const base = tokens(u.candidatesTokenCount) ?? tokens(u.output_tokens) ?? tokens(u.completion_tokens) ?? this.baseOutput;
+    const thoughts = tokens(u.thoughtsTokenCount) ?? this.thoughts;
+    const total = tokens(u.totalTokenCount) ?? tokens(u.total_tokens);
+    const wasClosed = this.input !== null && this.output !== null && this.reportedTotal === this.input + this.output;
+    const changedInput = this.raw !== null && raw !== this.raw;
+    const revised = changedInput || (this.baseOutput !== null && this.baseOutput !== base) ||
+      (this.thoughts !== null && this.thoughts !== thoughts);
+    this.raw = raw;
+    this.baseOutput = base;
+    this.thoughts = thoughts;
+    this.reportedTotal = total ?? this.reportedTotal;
+    // Gemini 两个分量可能跨帧，各自使用最新快照。只有思考量时，必须和已报总量完全对上。
+    this.output = base !== null ? tokens(base + (thoughts ?? 0)) :
+      raw !== null && thoughts !== null && this.reportedTotal === raw + thoughts ? thoughts : null;
+    this.included = includedRead(u) ?? this.included;
+    this.read = tokens(u.cache_read_input_tokens) ?? this.read;
+    this.creation = tokens(u.cache_creation_input_tokens) ?? this.creation;
+    // 只用上游明确给出的总量核对，不能让本地推算的总量证明自己。没有读取但有写入时也适用。
+    const exact = raw !== null && this.output !== null && this.reportedTotal === raw + this.output;
+    if (total !== null || exact) {
+      this.totalPending = false;
+    } else if (this.reportedTotal !== null) {
+      // 占位零会逐个补齐。尚未闭合的总量只作待核对证据，不用来覆盖当前计数。
+      // 下界已经超过它，或已闭合的快照被修订时，旧证据彻底失效。
+      const exceeded = (raw ?? 0) + (base ?? 0) + (thoughts ?? 0) > this.reportedTotal;
+      if (exceeded || (wasClosed && revised)) {
+        this.reportedTotal = null;
+        this.totalPending = false;
+      } else if (revised) this.totalPending = true;
+    }
+    if (changedInput || total !== null) this.confirmed = false;
+    this.confirmed ||= exact && ((this.read ?? 0) > 0 || (this.creation ?? 0) > 0);
+    this.detailed ||= this.included !== null || isRecord(u.input_tokens_details) || isRecord(u.prompt_tokens_details) ||
+      tokens(u.promptTokenCount) !== null || tokens(u.prompt_tokens) !== null;
+    if (raw !== null) this.input = this.detailed || this.confirmed ? raw : tokens(raw + (this.read ?? 0) + (this.creation ?? 0));
+    const read = this.included ?? this.read;
+    this.cached = read !== null && this.input !== null && read > this.input ? null : read;
+    this.written = tokens(u.input_tokens_details?.cache_write_tokens) ?? tokens(u.cache_creation_input_tokens) ?? this.written;
+    const current = this.totalPending ? null : this.reportedTotal;
+    this.total = current ?? (this.input !== null && this.output !== null ? tokens(this.input + this.output) : null);
+  }
+}
+
+function usageCounts(usage?: Wire | InputUsage) {
+  if (usage instanceof InputUsage) return usage;
+  const counts = new InputUsage();
+  counts.observe(usage);
+  return counts;
+}
+
+export function messageUsage(usage?: Wire | InputUsage, requireInput = false) {
+  const counts = usageCounts(usage), input = counts.rawInput, output = counts.output;
+  // 只更新输出的 message_delta 不应拿占位零覆盖 message_start 中的输入。
+  if (!requireInput && input === null && output !== null) return { output_tokens: output };
+  const read = counts.includedTokens, output_tokens = output ?? 0;
+  // 只在总输入和读缓存同时有效时拆分；否则保留总输入，不猜命中量。
+  if (input !== null && read !== null && read <= input) {
+    return { input_tokens: input - read, cache_read_input_tokens: read, output_tokens };
+  }
+  return { input_tokens: input ?? 0, output_tokens };
+}
 export const stopReason = (hasTool: boolean, status: string) => hasTool ? 'tool_use' : status === 'incomplete' ? 'max_tokens' : 'end_turn';
 export function responsesToAnthropicResponse(r: Wire, model: string): Wire {
   if (r.status === 'failed' || (!Array.isArray(r.output) && typeof r.output_text !== 'string')) throw upstreamError();
@@ -159,12 +253,13 @@ export function responsesToAnthropicResponse(r: Wire, model: string): Wire {
     if (item.type === 'reasoning') for (const b of records(item.summary)) content.push({ type: 'thinking', thinking: b.text, signature: '' });
   }
   if (!content.length && r.output_text) content.push({ type: 'text', text: r.output_text });
-  return { id: wireId('msg', r.id), type: 'message', role: 'assistant', model, content, stop_reason: stopReason(content.some(b => b.type === 'tool_use'), r.status), stop_sequence: null, usage: messageUsage(r.usage) };
+  return { id: wireId('msg', r.id), type: 'message', role: 'assistant', model, content, stop_reason: stopReason(content.some(b => b.type === 'tool_use'), r.status), stop_sequence: null, usage: messageUsage(r.usage, true) };
 }
-export function responseUsage(usage: Wire) {
-  const cached = usage.cache_read_input_tokens ?? 0;
-  const input = (usage.input_tokens ?? 0) + cached + (usage.cache_creation_input_tokens ?? 0), output = usage.output_tokens ?? 0;
-  return { input_tokens: input, input_tokens_details: { cached_tokens: cached }, output_tokens: output, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: input + output };
+export function responseUsage(usage: Wire | InputUsage) {
+  const counts = usageCounts(usage);
+  const input = counts.input ?? 0, output = counts.output ?? 0;
+  const details = counts.cached !== null && counts.cached <= input ? { cached_tokens: counts.cached } : {};
+  return { input_tokens: input, input_tokens_details: details, output_tokens: output, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: counts.total ?? input + output };
 }
 export const outputText = (t: string) => ({ type: 'output_text', text: t, annotations: [] });
 export const summaryText = (t: string) => ({ type: 'summary_text', text: t });
@@ -176,7 +271,7 @@ export function responseItem(block: Wire, id: string): Wire | undefined {
   if (block.type === 'thinking') return { id: wireId('rs', id), type: 'reasoning', summary: [summaryText(block.thinking)] };
   if (block.type === 'tool_use') return { id: wireId('fc', id), type: 'function_call', status: 'completed', call_id: block.id, name: block.name, arguments: JSON.stringify(block.input ?? {}) };
 }
-export function finishResponse(shell: Wire, output: Wire[], usage: Wire, reason: string): Wire {
+export function finishResponse(shell: Wire, output: Wire[], usage: Wire | InputUsage, reason: string): Wire {
   const incomplete = reason === 'max_tokens' || reason === 'model_context_window_exceeded';
   return { ...shell, status: incomplete ? 'incomplete' : 'completed', incomplete_details: incomplete ? { reason: 'max_output_tokens' } : null, output, output_text: output.flatMap(i => records(i.content).map(b => b.text)).join(''), usage: responseUsage(usage) };
 }

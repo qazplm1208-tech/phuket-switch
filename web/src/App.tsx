@@ -5,6 +5,7 @@ import { isMacElectron, NAV } from './lib/display';
 import { useStudio } from './lib/studio';
 import Titlebar from './components/Titlebar';
 import Sidebar from './components/Sidebar';
+import FeedbackCenter from './components/FeedbackCenter';
 import LoginModal from './components/LoginModal';
 import TutorialModal from './components/TutorialModal';
 import { Btn, Empty, Modal, Skeleton } from './components/ui';
@@ -42,11 +43,12 @@ function Jump({ close }: { close: () => void }) {
 
 export default function App() {
   const s = useStudio(), [jump, setJump] = useState(false), [manual, setManual] = useState(false);
+  const [skippedVersion, skipVersion] = useState<string>();
   const version = window.phuketDesktop?.appVersion || APP_VERSION;
   const settings = s.prefs.data;
-  // Wait for the database: a browser mirror may belong to a restored or previous install.
-  const tutorial = settings && settings.seenTutorialVersion !== version
-    ? settings.seenTutorialVersion ? 'update' : 'welcome' : manual ? 'manual' : null;
+  // 仅本次跳过不写数据库或本地镜像。重开工作台、升级后仍以数据库中的版本为准。
+  const tutorial = manual ? 'manual' : settings && settings.seenTutorialVersion !== version && skippedVersion !== version
+    ? settings.seenTutorialVersion ? 'update' : 'welcome' : null;
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !document.querySelector('dialog[open]')) {
@@ -79,9 +81,11 @@ export default function App() {
           </Suspense>
         </div>
       </main>
+      <FeedbackCenter />
       {s.loginOpen && <LoginModal />}
       {jump && <Jump close={() => setJump(false)} />}
-      {tutorial && !s.loginOpen && !jump && <TutorialModal mode={tutorial} version={version} close={() => setManual(false)} />}
+      {tutorial && !s.loginOpen && !jump && <TutorialModal key={version} mode={tutorial} version={version}
+        close={skipped => { if (skipped) skipVersion(version); setManual(false); }} />}
     </div>
   );
 }

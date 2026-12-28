@@ -76,9 +76,8 @@ function rpcFailure(error: unknown) {
   return new AccountError('无法访问 Codex 官方服务，请检查网络和登录状态后重试。');
 }
 
-// 每次操作独占一条 stdio 通道。登录由 Codex 处理回调，额度查询不创建对话、不发推理请求。
-export const runCodex: CodexRunner = async (binary, home, task, signal) => {
-  signal.throwIfAborted();
+// 登录、额度和对话管理复用同一套进程隔离规则，不从父进程继承模型密钥。
+export function startCodexProcess(binary: string, home: string, official: boolean) {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (/^(path|systemroot|windir|userprofile|home|appdata|localappdata|temp|tmp|tmpdir|lang|lc_all|programfiles|programfiles\(x86\)|programdata|user|username|https?_proxy|all_proxy|no_proxy|ssl_cert_file|ssl_cert_dir)$/i.test(key)) env[key] = value;
@@ -86,10 +85,17 @@ export const runCodex: CodexRunner = async (binary, home, task, signal) => {
   env.CODEX_HOME = home;
   let child;
   try {
-    child = spawn(binary, ['app-server', '-c', 'model_provider="openai"', '-c', 'analytics.enabled=false'], {
+    child = spawn(binary, ['app-server', '-c', 'analytics.enabled=false', ...(official ? ['-c', 'model_provider="openai"'] : ['-c', 'check_for_update_on_startup=false'])], {
       cwd: home, env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
     });
   } catch (e) { throw new CodexLaunchError((e as NodeJS.ErrnoException).code); }
+  return child;
+}
+
+// 每次操作独占一条 stdio 通道。登录由 Codex 处理回调，额度查询不创建对话、不发推理请求。
+export const runCodex: CodexRunner = async (binary, home, task, signal) => {
+  signal.throwIfAborted();
+  const child = startCodexProcess(binary, home, true);
   const lines = createInterface({ input: child.stdout });
   const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
   let loginId: string | undefined, done = false;

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { ArrowLeftRight, ArrowRight, Eye, EyeOff, LockKeyhole, Plus, RefreshCw, Trash2, UserRound, UsersRound } from 'lucide-react';
 import type { CodexAccountView, CodexQuotaWindow } from '@shared/types';
 import { Badge, Btn, Empty, IconBtn, Modal, Notice, Section, Skeleton } from '../../components/ui';
@@ -6,6 +6,7 @@ import { useAction, useFeedback } from '../../lib/feedback';
 import { usePoll, useResource } from '../../lib/resource';
 import { useStudio } from '../../lib/studio';
 import { num } from '../../lib/display';
+import CodexHistory from './CodexHistory';
 import '../../styles/codexAccounts.css';
 
 const date = (n: number) => new Date(n).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
@@ -33,10 +34,18 @@ export default function CodexAccounts() {
   const s = useStudio(), { notify, confirm } = useFeedback(), { pending, run } = useAction();
   const { data, error, loading, replace, reload } = useResource(bridge ? 'codex-accounts' : null, () => bridge!.list());
   const [visible, reveal] = useState(false), [selected, choose] = useState<CodexAccountView | null>(null);
+  const activity = s.threadActivity;
+  const task = useSyncExternalStore(activity.subscribe, activity.snapshot);
+  const recovering = useRef(task.pending || !!task.notice);
+  const [activatedId, setActivatedId] = useState<string>();
   const auto = useRef(''), cancelled = useRef(false);
   const current = data?.accounts.find(a => a.current);
+  const owner = (current?.id ?? '-') + ':' + String(data?.official);
+  useLayoutEffect(() => {
+    if (data || error) activity.reconcile(error || data?.unavailable ? undefined : owner);
+  }, [activity, data, error, owner]);
   const adding = pending === 'add' || data?.signingIn;
-  const busy = !!pending || !!adding || !!data?.unavailable;
+  const busy = !!pending || !!adding || !!data?.unavailable || task.pending;
   const label = (account: CodexAccountView) => visible ? account.label : hiddenEmail(account.label);
   function refresh(id: string) {
     void run('quota-' + id, async () => { replace(await bridge!.refresh(id)); });
@@ -44,6 +53,8 @@ export default function CodexAccounts() {
   useEffect(() => {
     if (!current || busy || auto.current === current.id) return;
     auto.current = current.id;
+    // 跨页恢复只核对本机账号，不因回执返回而额外发起额度请求。
+    if (recovering.current) { recovering.current = false; return; }
     if (Date.now() - (current.quota?.checkedAt ?? 0) > 60_000) refresh(current.id);
   }, [current, busy]);
   usePoll(reload, 2000, !!data?.signingIn && !pending);
@@ -52,7 +63,7 @@ export default function CodexAccounts() {
     window.addEventListener('focus', check);
     return () => window.removeEventListener('focus', check);
   }, [pending, selected, reload]);
-  if (!bridge) return <Empty icon={UsersRound} title="请在 Phuket Switch 桌面端管理 Codex 账号" note="网页端无法访问系统加密存储。" />;
+  if (!bridge) return <Empty icon={UsersRound} title="请在 Phuket Switch 桌面端管理 Codex 账号或接续旧对话" note="网页端无法读取本机对话或访问系统加密存储。" />;
   if (!data) return error ? <Notice retry={reload}>{error}</Notice> : <Skeleton rows={3} />;
 
   const add = () => void run('add', async () => {
@@ -73,7 +84,7 @@ export default function CodexAccounts() {
       const result = await bridge.activate(selected.id, current?.id ?? null);
       replace(result);
       s.refreshProviders(); s.proxyResource.reload();
-      notify('已切换到 Codex 官方账号', '请在手头的任务结束后，完全退出并重新打开 Codex。');
+      setActivatedId(selected.id);
     } finally { choose(null); reload(); }
   });
   const remove = (account: CodexAccountView) => void run('remove', async () => {
@@ -94,6 +105,12 @@ export default function CodexAccounts() {
     {data.unavailable && <Notice retry={reload}>{data.unavailable}</Notice>}
     {data.storageWarning && <Notice retry={reload}>{data.storageWarning}</Notice>}
     {adding && <div className="cq-wait card spread" role="status"><div><b>等待浏览器授权</b><p>在官方页面选择要添加的账号，完成后自动返回。</p></div><Btn onClick={() => void cancel()}>取消登录</Btn></div>}
+    <CodexHistory key={owner + ':' + task.revision + ':' + !!(data.unavailable || error)} owner={owner} activity={activity} task={task}
+      switched={!!activatedId && activatedId === current?.id && data.official}
+      blocked={data.unavailable || error ? '暂时无法读取 Codex 配置。请按上方提示处理后重试。'
+        : adding ? '请先完成或取消账号登录。'
+        : pending?.startsWith('quota-') || pending === 'all' ? '额度刷新完成后即可选择对话。'
+        : pending ? '正在处理账号操作，请稍候。' : ''} />
     {!data.accounts.length && !adding && <Empty icon={UsersRound} title="添加你的 ChatGPT 账号" note="使用系统浏览器登录，无需填写 API Key。已有 Codex 登录会自动显示。" action={addButton} />}
     {data.accounts.map(account => {
       const quota = account.quota, isActive = account.current && data.official;
@@ -133,7 +150,7 @@ export default function CodexAccounts() {
       <div className="form-stack">
         <p>将使用 <b>{label(selected)}</b>（{selected.id.slice(0, 6)}）的官方订阅。</p>
         {!data.official && <p>Codex 将改用官方线路。原供应商配置会保留，切回时恢复此前的接管方式。</p>}
-        <p className="muted">切换不会关闭正在运行的客户端。请等当前任务结束，再完全退出并重启 Codex，让新登录生效。</p>
+        <p className="muted">切换不会关闭客户端。请等任务结束后重启 Codex。旧对话仍属于原线路，如需带到新线路，请选择「接续旧对话」。</p>
         <div className="modal-foot"><Btn onClick={() => choose(null)} disabled={!!pending}>取消</Btn>
           <Btn kind="primary" icon={ArrowLeftRight} busy={pending === 'switch'} disabled={loading} onClick={activate}>确认切换</Btn></div>
       </div>

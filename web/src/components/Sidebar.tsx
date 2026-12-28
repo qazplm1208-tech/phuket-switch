@@ -1,6 +1,7 @@
 import { BookOpen, CircleArrowUp, Tag } from 'lucide-react';
 import { NAV } from '../lib/display';
 import { useStudio } from '../lib/studio';
+import { FeedbackEntry } from './FeedbackCenter';
 
 export default function Sidebar({ version, tutorial }: { version: string; tutorial: () => void }) {
   const s = useStudio();
@@ -36,6 +37,7 @@ export default function Sidebar({ version, tutorial }: { version: string; tutori
         ))}
       </nav>
       <footer>
+        <FeedbackEntry sidebar />
         <button type="button" className="tutorial-link" title="使用教程" aria-label="使用教程" onClick={tutorial}>
           <BookOpen size={16} /><span>使用教程</span>
         </button>

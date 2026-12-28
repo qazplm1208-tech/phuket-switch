@@ -29,11 +29,12 @@ import {
   prepareMediaBridge,
 } from './mediaBridge.js';
 import { StreamMetrics } from './streamMetrics.js';
-import { CacheMonitor, clearCacheMonitor, sessionFingerprint } from './cacheMonitor.js';
+import { JsonProbe } from './protocolStream.js';
+import { CacheMonitor, clearCacheMonitor } from './cacheMonitor.js';
 import { sseFrames, type Wire } from './translatedSse.js';
 import { responsesToAnthropicResponse, anthropicToResponsesResponse, streamResponsesToAnthropicSse, streamAnthropicToResponsesSse } from './protocolTranslator.js';
 
-import { dshPrefix, extractSessionHeader, geminiRoute, isClaude, isDesktopPath, isDshPath, planInference, providerRetries, recordInferenceLog, rejectBackup, retryable } from './proxyRouting.js';
+import { dshPrefix, geminiRoute, isClaude, isDesktopPath, isDshPath, planInference, providerRetries, recordInferenceLog, rejectBackup, retryable } from './proxyRouting.js';
 
 function mediaError(value: unknown): value is Wire {
   return isRecord(value) && (value.type === 'error' || value.type === 'response.failed' || value.status === 'failed' || isRecord(value.error));
@@ -319,12 +320,11 @@ export class ProxyServer {
   }
   private async forward(req: Request, res: LocalResponse) {
     const start = performance.now(), settings = this.db.state('proxySettings');
-    const { log, all, input, model, localNames, discovery, googleDiscovery, gemini, dsh, anthropic, responses, prepare, selectProviders } = planInference(this.db, req, settings);
+    const { log, all, input, model, localNames, discovery, googleDiscovery, gemini, dsh, anthropic, responses, cacheSession, prepare, selectProviders } = planInference(this.db, req, settings);
     log.transport = 'http';
     log.streaming = !!input.stream || /:streamGenerateContent/.test(req.path);
-    const session = responses ? sessionFingerprint(extractSessionHeader(k => req.get(k)),
-      req.get('thread_id') || req.get('thread-id') || req.get('x-thread-id') || req.get('conversation_id'), input.client_metadata) : undefined;
-    const monitor = responses && req.method === 'POST' ? new CacheMonitor(this.db, log, session, settings.logRequests) : undefined;
+    const monitor = responses && req.method === 'POST' ? new CacheMonitor(this.db, log, cacheSession, settings.logRequests,
+      CacheMonitor.windowHash(req.get('x-codex-window-id'), input.client_metadata)) : undefined;
     this.count++;
     const disconnected = new AbortController(), idle = createIdleTimeout(settings.requestTimeoutMs);
     const signal = AbortSignal.any([disconnected.signal, idle.signal]);
@@ -553,13 +553,14 @@ export class ProxyServer {
             res.setHeader('X-Accel-Buffering', 'no');
           }
           res.flushHeaders();
-          const reader = upstream.body?.getReader(); const json: Uint8Array[] = []; let size = 0;
+          const reader = upstream.body?.getReader(), json = new JsonProbe();
+          let size = 0;
           if (reader) try {
             for (;;) {
               const { value, done } = await reader.read(); if (done) break;
               idle.touch();
               metrics.firstByteMs ??= elapsed(start);
-              if (isSse) metrics.push(value); else if ((size += value.length) <= 256 * 1024) json.push(value);
+              if (isSse) metrics.push(value); else { size += value.length; json.push(value); }
               const accepted = res.write(value);
               if (!accepted) await once(res, 'drain', { signal });
               // 失败事件已交付就结束本轮，部分网关会继续发送心跳而不关闭连接。
@@ -569,21 +570,33 @@ export class ProxyServer {
               }
             }
           } finally { reader.releaseLock(); }
-          if (isSse) metrics.finish(); else if (size && size <= 256 * 1024) try { metrics.observe(JSON.parse(Buffer.concat(json).toString('utf8'))); } catch { /* opaque upstream payload */ }
+          const projected = json.projected, info = isSse ? undefined : json.finish();
+          if (isSse) metrics.finish();
+          else if (isRecord(info)) {
+            if (responses && !readOnly && upstream.status === 200) {
+              metrics.noteSnapshot(info);
+              // 大帧投影为空不等于原文为空。这里已经完成原样交付，只修正日志，不再发起上游请求。
+              if (!projected && !Object.keys(info).length) {
+                log.statusCode = 502; log.outcome = 'truncated'; log.error = '上游只返回空对象，未收到有效的响应。';
+              }
+            }
+            metrics.observe(info);
+          } else if (size && responses && !readOnly && upstream.ok && /json/i.test(contentType)) {
+            log.statusCode = 502; log.outcome = 'truncated'; log.error = '上游未返回完整的 JSON 响应。';
+          }
           if (!readOnly && upstream.ok && !isSse && !size) {
             log.statusCode = 502; log.outcome = 'failed'; log.error = '上游未返回任何数据。'; log.retryBlocked = 'uncertain';
           }
           if (!upstream.ok) {
             let code = '', mediaReason = '';
-            try {
-              const info = JSON.parse(Buffer.concat(json).toString('utf8'));
+            if (!projected && isRecord(info)) {
               // 日志只写已知的能力错误，不记录上游可能回显的文件或正文。
               if ((bridge.hasAudio || bridge.hasServerVideo) && isAudioUnsupportedRouteError(upstream.status, extractEventErrorDetail(info))) {
                 mediaReason = bridge.hasAudio ? ' · 上游模型不支持音频输入' : ' · 上游模型不支持视频中的音轨';
               }
               const raw = info?.error?.code ?? info?.code;
               if (typeof raw === 'string' && /^[a-z][a-z0-9_]{1,63}$/i.test(raw)) code = ' · ' + raw;
-            } catch { /* 非结构化错误不写入日志 */ }
+            }
             log.error = `上游 HTTP ${upstream.status}${code}${mediaReason}`;
           }
           res.end(); return;

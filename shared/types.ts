@@ -1260,6 +1260,15 @@ export interface CodexAccountView {
   quota?: CodexQuota;
   error?: string;
 }
+/** 桌面端短时选择票据；列表不暴露本地路径、会话正文或用户标识。 */
+export interface CodexThreadPage {
+  target: 'openai' | 'custom';
+  items: Array<{ ticket: string; title: string; updatedAt: number; busy: boolean; shortId: string }>;
+  next: string | null;
+}
+export interface CodexThreadResult { id: string; existing: boolean; warning: string }
+export interface CodexTranscript { text: string; partial: boolean }
+
 export interface CodexAccountsView {
   accounts: CodexAccountView[];
   official: boolean;

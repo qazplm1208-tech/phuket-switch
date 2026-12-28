@@ -15,6 +15,7 @@ import { api } from '../api/client';
 import { lastWeek, NAV, type PagePath } from './display';
 import { messageOf, usePoll, useResource } from './resource';
 import { useFeedback } from './feedback';
+import { ThreadActivity } from './threadActivity';
 
 function locationView() {
   const path = location.pathname.replace(/\/$/, '') || '/';
@@ -23,6 +24,7 @@ function locationView() {
     : { path, tab: location.hash.slice(1) };
 }
 function useStudioState() {
+  const [threadActivity] = useState(() => new ThreadActivity());
   const [{ path, tab }, setLocation] = useState(locationView);
   const [client, setClient] = useState<AppType>('codex');
   const [loginOpen, setLogin] = useState(false);
@@ -194,11 +196,19 @@ function useStudioState() {
     if (updateState.mode === 'nsis') await bridge?.download();
     else await window.phuketDesktop?.openExternal(updateState.downloadUrl || updateState.releaseUrl || GITHUB_RELEASES_URL);
   }
-  async function installUpdate() { await bridge?.install(); }
+  async function installUpdate(version: string) { await bridge?.install(version); }
   const proxy = proxyResource.data ?? overview.data?.proxy ?? null;
   const [pendingFast, setPendingFast] = useState<GptFastConfig | null>(null);
   const storedFast = fastResource.data ?? overview.data?.fastMode ?? prefs.data?.defaultGptFastConfig;
   const fast = pendingFast ?? storedFast ?? DEFAULT_GPT_FAST_CONFIG;
+  const codex = providers.data?.find(item => item.appType === 'codex' && item.isCurrent);
+  const liveCodex = overview.data?.liveCliStates.find(item => item.appType === 'codex');
+  // 只利用现有读数识别身份或配置变化，不轮询对话。忽略轮询时间、额度和测速值。
+  useLayoutEffect(() => {
+    threadActivity.invalidate();
+  }, [threadActivity, identity, codex?.id, codex?.updatedAt, codex?.baseUrl, codex?.model,
+    liveCodex?.codexOfficial, liveCodex?.providerId, liveCodex?.baseUrl, liveCodex?.model,
+    proxyResource.data?.takeover?.codex, JSON.stringify(storedFast)]);
   const [pendingTheme, setPendingTheme] = useState<AppSettings['theme'] | null>(null);
   const preference = pendingTheme ?? prefs.data?.theme ?? 'system';
   const [systemDark, setSystemDark] = useState(() => matchMedia('(prefers-color-scheme: dark)').matches);
@@ -226,12 +236,19 @@ function useStudioState() {
     );
     return next;
   }
-  async function saveSettings(patch: Partial<AppSettings>) {
+  async function saveSettings(patch: Partial<AppSettings>, signal?: AbortSignal) {
     if (patch.theme) setPendingTheme(patch.theme);
     try {
       await serialize(async () => {
-        const current = await api.settings();
-        const result = await api.updateSettings({ ...current, ...patch });
+        // 跳过教程时，排队中的保存不能再发起写入，迟到的响应也不能覆盖当前界面。
+        signal?.throwIfAborted();
+        const current = await api.settings(signal);
+        signal?.throwIfAborted();
+        const result = await api.updateSettings({ ...current, ...patch }, signal);
+        signal?.throwIfAborted();
+        if (patch.seenTutorialVersion !== undefined && result?.seenTutorialVersion !== patch.seenTutorialVersion) {
+          throw new Error('未收到当前版本的保存确认。');
+        }
         prefs.replace(result);
         fastResource.replace(result.defaultGptFastConfig);
         if (patch.autoCheckUpdates !== undefined || patch.autoSilentUpdate !== undefined) {
@@ -274,6 +291,7 @@ function useStudioState() {
   }
   return {
     path,
+    threadActivity,
     tab,
     navigate,
     client,

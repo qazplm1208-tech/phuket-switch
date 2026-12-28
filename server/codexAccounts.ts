@@ -6,6 +6,7 @@ import { ApiError, getDataDir, isRecord, own } from './common.js';
 import { cliPaths, checkUnlinkedPath, managedText, parseJson } from './configFiles.js';
 import { parseToml } from './surgicalToml.js';
 import { SwitchDb } from './db.js';
+import { CodexHistory, type HistoryAction, type HistoryRunner } from './codexHistory.js';
 import { officialConfig, officialConfigIssue, useOfficialAccount } from './codexOfficialRoute.js';
 import { AccountError, accountMessage, CodexLaunchError, findCodex, isCodexExecutable, missingCodex, runCodex, type CodexRunner, type CodexTask } from './codexRpc.js';
 
@@ -20,6 +21,7 @@ interface Options {
   open: (url: string) => Promise<void>;
   locate?: () => string | undefined;
   run?: CodexRunner;
+  historyRunner?: HistoryRunner;
 }
 
 const cleanPlan = (v: unknown) => typeof v === 'string' && /^[\w -]{1,40}$/.test(v) ? v : null;
@@ -86,6 +88,7 @@ export class CodexAccounts {
   private job?: { controller: AbortController; login: boolean; finished: Promise<unknown> };
   private binary?: string;
   private closing = false;
+  private readonly conversations = new CodexHistory();
 
   constructor(private readonly options: Options) {}
   private executable() {
@@ -164,6 +167,13 @@ export class CodexAccounts {
       if (e instanceof ApiError && /[\u4e00-\u9fff]/.test(e.message)) throw new AccountError(e.message);
       throw new AccountError(accountMessage(e));
     } finally { this.job = undefined; }
+  }
+  async history(action: HistoryAction, value: unknown, arg?: unknown) {
+    return this.perform(false, async signal => {
+      const binary = this.executable();
+      if (!binary) throw new AccountError(missingCodex);
+      return this.conversations.request(action, value, arg, signal, binary, live, this.options.historyRunner);
+    });
   }
   async cancel() {
     if (this.job?.login) { this.job.controller.abort(); await this.job.finished.catch(() => {}); }

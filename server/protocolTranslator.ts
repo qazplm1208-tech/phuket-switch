@@ -1,6 +1,6 @@
 import type { ServerResponse } from 'node:http';
 import { upstreamError } from './common.js';
-import { finishResponse, messageUsage, outputText, records, responseItem, responseShell, stopReason, summaryText, wireId } from './protocolJson.js';
+import { finishResponse, InputUsage, messageUsage, outputText, records, responseItem, responseShell, stopReason, summaryText, wireId } from './protocolJson.js';
 import { translateSse, type StreamBody, type StreamOptions, type Wire } from './translatedSse.js';
 export { anthropicToResponsesRequest, responsesToAnthropicRequest, anthropicToResponsesResponse, responsesToAnthropicResponse } from './protocolJson.js';
 
@@ -10,6 +10,7 @@ interface Segment {
 const anthropicFailure = () => [{ type: 'error', error: { type: 'api_error', message: 'Provider stream failed.' } }];
 
 export function streamResponsesToAnthropicSse(body: StreamBody, res: ServerResponse, model: string, options: StreamOptions) {
+  const usage = new InputUsage();
   const segments = new Map<string, Segment>(), pending: Segment[] = [], indices = new Map<string, number>();
   let started = false, hasTool = false;
   function segment(output: number, part: number, block: Wire) {
@@ -52,8 +53,9 @@ export function streamResponsesToAnthropicSse(body: StreamBody, res: ServerRespo
   function convert(v: Wire) {
     const events: Wire[] = [], t: string = v.type, r = v.response ?? {};
     if (t === 'response.failed' || t === 'error' || r.status === 'failed') return anthropicFailure();
+    usage.observe(r.usage ?? v.usage);
     if (!started) {
-      events.push({ type: 'message_start', message: { id: wireId('msg', r.id), type: 'message', role: 'assistant', model, content: [], stop_reason: null, stop_sequence: null, usage: messageUsage(r.usage) } });
+      events.push({ type: 'message_start', message: { id: wireId('msg', r.id), type: 'message', role: 'assistant', model, content: [], stop_reason: null, stop_sequence: null, usage: messageUsage(usage) } });
       started = true;
     }
     const item = v.item ?? {}, id = item.id ?? v.item_id;
@@ -78,7 +80,7 @@ export function streamResponsesToAnthropicSse(body: StreamBody, res: ServerRespo
       if (!segments.size && r.output_text) snapshot(segment(0, 0, plain()), r.output_text);
       for (const s of pending) s.done = true;
       drain(events);
-      events.push({ type: 'message_delta', delta: { stop_reason: stopReason(hasTool, r.status ?? t.slice(9)), stop_sequence: null }, usage: messageUsage(r.usage) }, { type: 'message_stop' });
+      events.push({ type: 'message_delta', delta: { stop_reason: stopReason(hasTool, r.status ?? t.slice(9)), stop_sequence: null }, usage: messageUsage(usage) }, { type: 'message_stop' });
       return events;
     }
     drain(events); return events;
@@ -89,7 +91,8 @@ export function streamResponsesToAnthropicSse(body: StreamBody, res: ServerRespo
 interface OutputBlock { index: number; item: Wire; value: string; closed: boolean }
 export function anthropicEventTranslator(model: string) {
   const blocks = new Map<number, OutputBlock>();
-  let shell: Wire, usage: Wire = {}, reason = '', sequence = 0;
+  const usage = new InputUsage();
+  let shell: Wire, reason = '', sequence = 0;
   const event = (type: string, fields: Wire) => ({ type, sequence_number: sequence++, ...fields });
   const failure = () => [event('response.failed', { response: { ...(shell ?? responseShell(model)), status: 'failed', error: { code: 'server_error', message: 'Provider stream failed.' } } })];
   function start(block: Wire, sourceIndex: number, events: Wire[]) {
@@ -140,15 +143,15 @@ export function anthropicEventTranslator(model: string) {
       events.push(event('response.created', { response: shell }), event('response.in_progress', { response: shell }));
     }
     const b = blocks.get(v.index);
+    usage.observe(v.message?.usage ?? v.usage);
     switch (v.type) {
       case 'message_start':
-        usage = { ...v.message?.usage };
         for (const [i, block] of records(v.message?.content).entries()) start(block, i, events);
         break;
       case 'content_block_start': start(v.content_block, v.index, events); break;
       case 'content_block_delta': if (b) delta(b, v.delta?.text ?? v.delta?.thinking ?? v.delta?.partial_json, events); break;
       case 'content_block_stop': if (b) stop(b, events); break;
-      case 'message_delta': usage = { ...usage, ...v.usage }; reason = v.delta?.stop_reason; break;
+      case 'message_delta': reason = v.delta?.stop_reason; break;
       case 'message_stop': {
         for (const b of blocks.values()) stop(b, events);
         const response = finishResponse(shell, [...blocks.values()].map(b => b.item), usage, reason);

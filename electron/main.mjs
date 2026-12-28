@@ -6,6 +6,7 @@ import { createUpdater } from './updater.mjs';
 import { createWebLogin } from './web-login.mjs';
 import { CodexAccounts } from '../dist/server/codexAccounts.js';
 import { accountMessage } from '../dist/server/codexRpc.js';
+import { FeedbackClient } from '../dist/server/feedback.js';
 
 const isMac = process.platform === 'darwin';
 const isWin = process.platform === 'win32';
@@ -67,6 +68,9 @@ function registerIPC() {
     if (isQuitting) return { error: '应用正在退出。' };
     try {
       if (action === 'list') return { data: await codexAccounts.list() };
+      if (action === 'threads' || action === 'continue' || action === 'transcript') {
+        return { data: await codexAccounts.history(action, id, expected) };
+      }
       if (action === 'add') return { data: await codexAccounts.add() };
       if (action === 'cancel') { await codexAccounts.cancel(); return { data: await codexAccounts.list() }; }
       const valid = value => typeof value === 'string' && /^[a-f0-9]{24}$/.test(value);
@@ -78,11 +82,18 @@ function registerIPC() {
       return { error: '无效的账号操作，请刷新后重试。' };
     } catch (error) { return { error: accountMessage(error) }; }
   });
+  // 只允许现有主窗口经受信任的 IPC 使用本机反馈，不注册管理接口。
+  const feedback = new FeedbackClient({ encryption: safeStorage, version: () => app.getVersion(), fetch: globalThis.fetch });
+  handle('feedback:local', (_win, action, input, updateStatus) => isQuitting
+    ? { error: '应用正在退出。' } : feedback.handle(action, input, updateStatus));
   handle('app:getVersion', () => app.getVersion());
   handle('updater:getState', () => updater.getState());
   handle('updater:check', () => updater.check());
   handle('updater:download', () => updater.download());
-  handle('updater:install', () => updater.install());
+  handle('updater:install', (_win, version) => {
+    if (typeof version !== 'string' || !version) throw new Error('请确认要安装的版本。');
+    return updater.install(version);
+  });
   handle('updater:syncPreferences', (_win, prefs) => updater.syncPreferences(prefs));
   handle('app:quit', quit);
 }
