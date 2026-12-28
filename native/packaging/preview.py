@@ -1,4 +1,4 @@
-"""原生预发布只提升来自同仓库、同提交且已通过验收的附件；不创建或移动标签。"""
+"""原生发布只提升来自同仓库、同提交且已通过验收的附件；不创建或移动标签。"""
 import argparse
 import hashlib
 import http.client
@@ -22,7 +22,7 @@ NOTES = a.NATIVE / "发行说明.md"
 
 def validate_version():
     version = a.version()
-    a.require(re.fullmatch(r"2\.\d+\.\d+-preview\.\d+", version), "只允许发布 2.x 原生预览版。")
+    a.require(re.fullmatch(r"2\.\d+\.\d+(?:-preview\.\d+)?", version), "只接受原生 2.x 正式版或编号预览版。")
     a.require(f"Phuket Switch {version} " in NOTES.read_text(encoding="utf-8").splitlines()[0],
               "发行说明与原生版本不一致。")
     return "v" + version
@@ -56,7 +56,7 @@ def api(path, *args):
 
 
 def resuming():
-    return os.environ.get("PREVIEW_RESUME") == "1"
+    return os.environ.get("NATIVE_RESUME") == "1"
 
 
 def git(*args):
@@ -75,7 +75,7 @@ def context():
     commit = api("commits/" + tag)["sha"]
     if resume:
         # 仅在发布脚本本身出错时续发。应用、包清单、说明、校验器和版本必须与标签完全一致。
-        a.require(git("show", "-s", "--format=%s", head) == "续发原生预览 " + tag, "续发指令与版本不符。")
+        a.require(git("show", "-s", "--format=%s", head) == "续发原生版本 " + tag, "续发指令与版本不符。")
         a.require(git("rev-parse", "refs/tags/" + tag + "^{}") == commit, "本地及线上标签不一致。")
         git("merge-base", "--is-ancestor", commit, head)
         changed = set(git("diff", "--name-only", "--no-renames", commit, head).splitlines())
@@ -110,7 +110,7 @@ def match_assets(release, expected):
             and {item["name"]: (item["size"], item.get("digest")) for item in assets} == expected)
 
 
-def resolve_release(tag, commit, title):
+def resolve_release(tag, commit, title, preview):
     # 通过标签查询待发布草稿。刚创建的草稿可能尚未出现在 REST 列表，切勿重复创建。
     owner, project = REPOSITORY.split("/")
     query = """query($owner:String!,$project:String!,$tag:String!){
@@ -127,29 +127,29 @@ def resolve_release(tag, commit, title):
     if matches:
         a.require(len(matches) == 1, "存在多个候选草稿，暂停上传。")
         return matches[0]
-    a.require(not resuming(), "未找到可续发的草稿，未新建预发布。")
+    a.require(not resuming(), "未找到可续发的草稿，未新建发布记录。")
     # 直接使用创建响应的数据库编号，不再依赖刚被读取过的列表。
     return api("releases", "--method", "POST", "-f", "tag_name=" + tag, "-f", "target_commitish=" + commit,
                "-f", "name=" + title, "-F", "body=@" + str(NOTES), "-F", "draft=true",
-               "-F", "prerelease=true", "-f", "make_latest=false")
+               "-F", f"prerelease={str(preview).lower()}", "-f", "make_latest=false")
 
 
 def publish(directory):
     expected = check(directory)
     tag, commit = context()
-    title = f"Phuket Switch {tag} · Rust 原生预览版"
-    release = resolve_release(tag, commit, title)
+    # 发布通道只由 Cargo 版本和完全相同的 Git 标签决定，不接受手工切换。
+    preview = "-preview." in tag
+    channel = "预览版" if preview else "正式版"
+    title = f"Phuket Switch {tag} · Rust 原生{channel}"
+    release = resolve_release(tag, commit, title, preview)
     endpoint = "releases/" + str(int(release["id"]))
     a.require(release["tag_name"] == tag, "草稿标签不符，停止操作。")
     if release["draft"]:
         a.require(release["name"] == title and release["body"].replace("\r\n", "\n").strip()
                   == NOTES.read_text(encoding="utf-8").strip(), "草稿不属于本次构建。")
-        if not release["prerelease"]:
-            release = api(endpoint, "--method", "PATCH", "-F", "draft=true", "-F", "prerelease=true",
-                          "-f", "make_latest=false")
-        a.require(release["draft"] and release["prerelease"], "草稿未被标为预发布。")
+        a.require(release["prerelease"] is preview, "已有草稿的发布通道不符，停止上传。")
         present = {item["name"]: item for item in release["assets"]}
-        a.require(set(present) <= expected.keys(), "草稿存在不属于预览版的附件，未修改。")
+        a.require(set(present) <= expected.keys(), "草稿存在不属于本次发布的附件，未修改。")
         for name, pair in expected.items():
             if name in present:
                 a.require((present[name]["size"], present[name].get("digest")) == pair,
@@ -161,16 +161,28 @@ def publish(directory):
             if match_assets(release, expected):
                 break
             time.sleep(3)
-        a.require(release["tag_name"] == tag and release["draft"] and release["prerelease"] and match_assets(release, expected),
+        a.require(release["tag_name"] == tag and release["draft"] and release["prerelease"] is preview and match_assets(release, expected),
                   "GitHub 附件大小或摘要与验收结果不符，保留草稿。")
         a.require(context() == (tag, commit), "上传期间标签发生了变化。")
-        release = api(endpoint, "--method", "PATCH", "-F", "draft=false", "-F", "prerelease=true", "-f", "make_latest=false")
-    result = release
-    a.require(not result["draft"] and result["tag_name"] == tag and result["prerelease"] and match_assets(result, expected),
-              "公开预发布状态或附件校验失败。")
-    latest = api("releases/latest")
-    a.require(latest["tag_name"] != tag, "预览版不应进入正式升级通道。")
-    print(f'已核对预发布 {result["html_url"]}；当前正式版 {latest["tag_name"]}。')
+        if not preview:
+            # 即便旧标签稍后被重新运行，也不允许把正式通道倒退到历史版本。
+            latest = api("releases/latest")["tag_name"]
+            a.require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", latest) and
+                      tuple(map(int, latest[1:].split("."))) < tuple(map(int, tag[1:].split("."))),
+                      "正式通道已有同版本或更新版本，保留草稿。")
+        release = api(endpoint, "--method", "PATCH", "-F", "draft=false",
+                      "-F", f"prerelease={str(preview).lower()}", "-f", f"make_latest={str(not preview).lower()}")
+    a.require(not release["draft"] and release["tag_name"] == tag
+              and release["prerelease"] is preview and match_assets(release, expected),
+              "公开版本状态或附件校验失败。")
+    for attempt in range(7):
+        latest = api("releases/latest")
+        if (latest["tag_name"] == tag) != preview:
+            break
+        if attempt != 6:
+            time.sleep(3)
+    a.require((latest["tag_name"] == tag) != preview, "GitHub 最新正式版与预期通道不一致。")
+    print(f'已核对{channel} {release["html_url"]}；当前正式版 {latest["tag_name"]}。')
 
 
 def check_public(directory):
@@ -218,5 +230,5 @@ if __name__ == "__main__":
     except (OSError, ValueError, subprocess.SubprocessError, KeyError) as exc:
         if os.environ.get("GITHUB_ACTIONS") == "true":
             msg = str(exc).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-            print(f"::error title=原生预发布失败::{msg}")
-        sys.exit(f"原生预发布检查失败：{exc}")
+            print(f"::error title=原生发布失败::{msg}")
+        sys.exit(f"原生发布检查失败：{exc}")

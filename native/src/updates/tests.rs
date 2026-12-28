@@ -1633,6 +1633,35 @@ fn merged_packaging_yaml_selects_only_the_matching_native_asset() {
             mode == Mode::Nsis
         );
     }
+    // 首个正式版与正在使用的预览版只差预发布后缀，后者必须能收到升级。
+    let initial = yaml.replace(NEXT, "2.0.0");
+    for (mode, arch, index) in [
+        (Mode::Nsis, "x64", 0),
+        (Mode::Portable, "x64", 1),
+        (Mode::Dmg, "arm64", 3),
+        (Mode::Dmg, "x64", 4),
+    ] {
+        let p = Platform {
+            mode,
+            arch,
+            current: "2.0.0-preview.3".into(),
+            ..platform()
+        };
+        let Discovery::Available(item) =
+            feed::manifest(initial.as_bytes(), Some("2.0.0"), &p).unwrap()
+        else {
+            panic!("预览版未发现首个正式版");
+        };
+        assert_eq!(
+            item.file.as_ref().unwrap().name,
+            names[index].replace(NEXT, "2.0.0")
+        );
+        assert!(!install::automatic(&p, &item, Trust::SignedUser));
+    }
+    assert!(matches!(
+        feed::manifest(initial.as_bytes(), Some("2.0.0"), &platform()),
+        Ok(Discovery::Current)
+    ));
     for hidden in [
         yaml.replace("draft: false", "draft: true"),
         yaml.replace("prerelease: false", "prerelease: true"),

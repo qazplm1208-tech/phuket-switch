@@ -1,10 +1,10 @@
-name: 原生版构建与预发布
+name: Rust 原生版构建与发布
 
 # 分支只验收，推送版本标签时只发布同一提交已验收的产物。
 'on':
   push:
     branches: ['refactor/rust-native']
-    tags: ['v2.*-preview.*']
+    tags: ['v2.*']
   workflow_dispatch:
     inputs:
       arm_native:
@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   package:
-    if: github.ref_type == 'branch' && !startsWith(github.event.head_commit.message, '续发原生预览 v2.')
+    if: github.ref_type == 'branch' && !startsWith(github.event.head_commit.message, '续发原生版本 v2.')
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.machine }}
     timeout-minutes: 80
@@ -109,7 +109,7 @@ jobs:
           for mode in desktop headless; do
             flags=(--all-targets)
             if [[ "$mode" == headless ]]; then flags+=(--no-default-features); fi
-            if ! cargo test "${args[@]}" "${flags[@]}" -- --include-ignored 2>&1 | tee "qa-$mode.log"; then
+            if ! cargo test "${args[@]}" "${flags[@]}" -- --include-ignored --test-threads=2 2>&1 | tee "qa-$mode.log"; then
               python -X utf8 -c 'import pathlib,sys; t=pathlib.Path(sys.argv[1]).read_text(errors="replace"); print("::error title=隔离回归失败::"+(t.split("failures:")[-2] if "failures:" in t else t)[-2200:].replace("%","%25").replace("\n","%0A").replace("\r","%0D"))' "qa-$mode.log"
               exit 1
             fi
@@ -181,6 +181,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          python3 -B native/tests/release.py
           python3 -B native/packaging/artifacts.py merge --windows native-input/native-win-x64 --arm64 native-input/native-mac-arm64 --x64 native-input/native-mac-x64 --output native-verified
           (cd native-verified && sha256sum Phuket.Switch.Native.* native-latest.yml > SHA256SUMS.txt)
           python3 -B native/packaging/preview.py check native-verified
@@ -192,13 +193,13 @@ jobs:
           compression-level: 0
 
   release:
-    name: 仅发布同一提交的原生预览版
+    name: 仅发布与已验收提交相同的 Rust 原生包
     if: >-
       github.event_name == 'push' &&
       (github.ref_type == 'tag' ||
-       (github.ref == 'refs/heads/refactor/rust-native' && startsWith(github.event.head_commit.message, '续发原生预览 v2.')))
+       (github.ref == 'refs/heads/refactor/rust-native' && startsWith(github.event.head_commit.message, '续发原生版本 v2.')))
     env:
-      PREVIEW_RESUME: ${{ github.ref_type == 'branch' && '1' || '0' }}
+      NATIVE_RESUME: ${{ github.ref_type == 'branch' && '1' || '0' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -220,7 +221,7 @@ jobs:
           path: native-verified
           github-token: ${{ github.token }}
           run-id: ${{ steps.source.outputs.run }}
-      - name: 复核内容，上传草稿并核对每份附件后公开预发布
+      - name: 复核草稿附件，按标签发布正式版或预览版
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B native/packaging/preview.py publish native-verified
