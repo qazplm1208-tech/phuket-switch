@@ -474,3 +474,40 @@ fn failed_atomic_replace_leaves_settings_and_image_intact() {
     apply_prefs(&data, &GlassPrefs::default(), None, true).unwrap();
     assert_eq!(load_prefs(&data).unwrap(), GlassPrefs::default());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn apple_temp_aliases_share_the_save_guard_but_child_links_stay_forbidden() {
+    use std::os::unix::fs::symlink;
+    for (alias, target) in [("/var", "/private/var"), ("/tmp", "/private/tmp")] {
+        if fs::read_link(alias).is_ok() {
+            assert_eq!(
+                files::local_path(&Path::new(alias).join("example")).as_ref(),
+                Path::new(target).join("example")
+            );
+        }
+    }
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let raw = root.path();
+    let actual = raw.canonicalize().unwrap();
+    let dir = raw.join("data");
+    fs::create_dir(&dir).unwrap();
+    let desired = GlassPrefs {
+        enabled: true,
+        ..GlassPrefs::default()
+    };
+    apply_prefs(&dir, &desired, None, false).unwrap();
+    assert_eq!(load_prefs(&actual.join("data")).unwrap(), desired);
+    let guard = files::begin_save(&actual.join("data")).unwrap();
+    assert_eq!(
+        apply_prefs(&dir, &desired, None, false).unwrap_err(),
+        "正在保存外观，请稍后再试。"
+    );
+    drop(guard);
+    let linked = raw.join("link");
+    symlink(&dir, &linked).unwrap();
+    assert!(load_state(&linked).is_err());
+    assert!(apply_prefs(&linked, &desired, None, false).is_err());
+    assert!(load_state(&raw.join("data/../data")).is_err());
+    assert!(load_state(Path::new("//tmp/invalid")).is_err());
+}

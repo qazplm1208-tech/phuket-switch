@@ -78,6 +78,25 @@ fn local_volume(path: &Path) -> bool {
     }
 }
 
+// macOS 的临时数据常位于 /var/folders 或 /tmp；仅接受系统的两个固定别名。
+// 不对用户路径整体 canonicalize，以免普通链接或网络挂载绕过后面的逐级检查。
+pub(super) fn local_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(target_os = "macos")]
+    if !path.as_os_str().as_encoded_bytes().starts_with(b"//") {
+        for (alias, target) in [("/var", "private/var"), ("/tmp", "private/tmp")] {
+            if let Ok(rest) = path.strip_prefix(alias)
+                && let Ok(link) = fs::read_link(alias)
+            {
+                let real = Path::new("/").join(target);
+                if link == Path::new(target) || link == real {
+                    return std::borrow::Cow::Owned(real.join(rest));
+                }
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
 fn inspect(path: &Path) -> Result<Option<Metadata>, String> {
     if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(UNSAFE.into());
@@ -148,6 +167,8 @@ fn inspect(path: &Path) -> Result<Option<Metadata>, String> {
 }
 
 fn open(path: &Path) -> Result<Option<(File, u64)>, String> {
+    let local = local_path(path);
+    let path = local.as_ref();
     let Some(meta) = inspect(path)? else {
         return Ok(None);
     };
@@ -291,6 +312,7 @@ static SAVING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 pub(super) struct SaveJob(PathBuf);
 
 pub(super) fn begin_save(data: &Path) -> Result<SaveJob, String> {
+    let data = local_path(data);
     // 先排除网络位置和链接，再统一同一目录的不同写法。首次保存时外观子目录可能还不存在。
     inspect(&data.join(FOLDER))?;
     let key = data.canonicalize().map_err(|_| SAVE_FAILED)?;
@@ -307,7 +329,7 @@ impl Drop for SaveJob {
 }
 
 pub(super) fn commit(data: &Path, prefs: &GlassPrefs, image: Option<&[u8]>) -> Result<(), String> {
-    let dir = data.join(FOLDER);
+    let dir = local_path(data).join(FOLDER);
     if inspect(&dir)?.is_none() {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(false);
