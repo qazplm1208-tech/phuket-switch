@@ -10,7 +10,7 @@ pub(super) const FALLBACK: [&str; 4] = [
     "gpt-6.1-terra",
 ];
 
-pub(super) fn ultra(p: &Value) -> bool {
+pub(crate) fn ultra(p: &Value) -> bool {
     static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)ultra[-_\s]?fast").unwrap());
     matches!(
         p["phuketGroupId"].as_u64().or(p["id"].as_u64()),
@@ -18,7 +18,7 @@ pub(super) fn ultra(p: &Value) -> bool {
     ) || NAME.is_match(s(p, "name"))
         || NAME.is_match(s(p, "phuketGroupName"))
 }
-pub(super) fn only_astra(p: &Value) -> bool {
+pub(crate) fn only_astra(p: &Value) -> bool {
     static NAME: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(?:^|[\s_-])only[-_\s]?astra(?:$|[\s_-])|仅\s*astra").unwrap()
     });
@@ -27,7 +27,7 @@ pub(super) fn only_astra(p: &Value) -> bool {
         || NAME.is_match(s(p, "name"))
         || NAME.is_match(s(p, "phuketGroupName"))
 }
-pub(super) fn astra(model: &str) -> bool {
+pub(crate) fn astra(model: &str) -> bool {
     static MODEL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)(?:^|[-_/:])astra(?:[-_]|$)").unwrap());
     MODEL.is_match(virtual_model(model.trim()).0)
@@ -149,7 +149,7 @@ pub(super) fn names(p: &Value) -> Vec<String> {
         .map(str::to_owned)
         .collect()
 }
-fn variant(m: &str) -> bool {
+pub(crate) fn variant(m: &str) -> bool {
     static ELIGIBLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^gpt-[0-9]").unwrap());
     static DENIED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)gpt-image-|codex-auto-review|chat-latest|gpt-reserve|-fast$|--ultrafast$|^gpt-(?:5\.6|6)$").unwrap()

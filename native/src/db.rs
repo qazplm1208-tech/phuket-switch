@@ -71,7 +71,7 @@ pub fn fast_defaults() -> Value {
 fn defaults() -> Value {
     json!({
         "networkRouting":{"mode":"inherit","allowDirect":false,"allowProxy":false,"proxyId":null},
-        "modelRoutes":[], "fastMode":fast_defaults(),
+        "modelRoutes":[], "connectionAggregates":{}, "fastMode":fast_defaults(),
         "settings":{"theme":"system","language":"zh-CN","backupBeforeSwitch":true,"autoCheckUpdates":true,"autoSilentUpdate":true,"seenTutorialVersion":"","defaultGptFastConfig":fast_defaults()},
         "directBypass":{"enabled":false,"mode":"physical-nic","interfaceName":"","dnsServers":[]},
         "directDownload":{"enabled":false,"mode":"physical-nic","interfaceName":"","dnsServers":[],"connections":4,"retries":5,"maxRate":"","resume":true,"enableTorrent":true,
@@ -659,6 +659,30 @@ impl Db {
         if one(&tx, id)?["isCurrent"] == true {
             return Err(Error::conflict("请先切换到其他供应商，再删除当前配置。"));
         }
+        // 检查所有客户端而非只查供应商所属分组，避免跨协议成员在使用中被删除。
+        let mut groups = state(&tx, "connectionAggregates")?;
+        let takeover = state(&tx, "proxyTakeover")?;
+        if let Some(clients) = groups.as_object_mut() {
+            let mut changed = false;
+            for (client, value) in clients {
+                let Some(ids) = value.as_array_mut() else {
+                    continue;
+                };
+                if !ids.iter().any(|entry| entry == id) {
+                    continue;
+                }
+                if takeover[canonical(client)] == true {
+                    return Err(Error::conflict(
+                        "该供应商仍在聚合模式中使用，请先在「供应商 → 聚合」移除它或切换连接模式。",
+                    ));
+                }
+                ids.retain(|entry| entry != id);
+                changed = true;
+            }
+            if changed {
+                write(&tx, "connectionAggregates", &groups)?;
+            }
+        }
         tx.execute("DELETE FROM providers WHERE id=?", [id])?;
         for (key, field) in [
             ("nativeCacheProfiles", "providerId"),
@@ -1191,6 +1215,44 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn aggregate_members_survive_reopen_and_cannot_be_deleted_while_in_use() {
+        let temp =
+            tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+        let db = Db::open(temp.path()).unwrap();
+        assert_eq!(db.get("connectionAggregates").unwrap(), json!({}));
+        let provider = db
+            .create_provider(&json!({
+                "appType":"claude", "protocol":"anthropic-messages", "name":"测试成员",
+                "baseUrl":"http://127.0.0.1:9","apiKey":"fixture","model":"claude-test"
+            }))
+            .unwrap();
+        let id = provider["id"].as_str().unwrap();
+        let members = json!({"codex":[id],"claude":[id]});
+        db.set_many(&[
+            ("proxyTakeover", &json!({"codex":true})),
+            ("connectionAggregates", &members),
+        ])
+        .unwrap();
+        drop(db);
+        let db = Db::open(temp.path()).unwrap();
+        assert_eq!(db.get("connectionAggregates").unwrap(), members);
+        assert_eq!(db.delete_provider(id).unwrap_err().status, 409);
+        assert_eq!(db.get("connectionAggregates").unwrap(), members);
+        assert!(db.provider(id).is_ok());
+        db.set("proxyTakeover", &json!({})).unwrap();
+        db.delete_provider(id).unwrap();
+        assert!(
+            db.get("connectionAggregates")
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|v| v.as_array().unwrap().is_empty())
+        );
+        assert!(db.provider(id).is_err());
+    }
+
     #[test]
     fn log_writes_restore_full_after_success_and_failure() {
         let temp =

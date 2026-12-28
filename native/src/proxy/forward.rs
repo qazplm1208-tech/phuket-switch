@@ -88,12 +88,22 @@ pub(super) async fn http(service: &Service, req: Request) -> Result<Response> {
         })?
     };
     let large = bytes.len() > 512 * 1024;
-    let input = if read {
+    let mut input = if read {
         json!({})
     } else {
         parse(bytes.clone()).await?
     };
+    let linked = !input["previous_response_id"].is_null();
+    let previous = linked
+        .then(|| core.proxy.0.http_bindings.lock().previous(&mut input))
+        .flatten();
     let mut plan = Plan::new(core, cfg, parts.method, &parts.uri, parts.headers, &input)?;
+    if linked && (previous.is_some() || plan.aggregated) {
+        history::check_binding(previous.as_ref(), &plan)?;
+        if !plan.responses() || plan.provider(0)["protocol"] != OPENAI {
+            return Err(resend());
+        }
+    }
     if plan.len() <= 1 {
         bytes = Bytes::new();
     }
@@ -199,6 +209,9 @@ async fn run(
 ) -> Result<Delivery> {
     if let Some(e) = plan.missing.take() {
         return Err(e);
+    }
+    if let Some(catalog) = plan.local_catalog.take() {
+        return json_response(catalog, HeaderMap::new());
     }
     if plan.len() == 0 {
         if plan.discovery() {

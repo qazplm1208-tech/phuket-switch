@@ -431,6 +431,7 @@ pub(super) struct Trace {
     pub log: Value,
     pub metrics: Metrics,
     pub monitor: cache::Monitor,
+    binding: Option<history::Binding>,
     owner: Option<i64>,
     enabled: bool,
     finished: bool,
@@ -502,6 +503,11 @@ impl Trace {
             metrics: Metrics::default(),
             start,
             monitor,
+            binding: if ws {
+                None
+            } else {
+                history::Binding::from_plan(plan)
+            },
             owner,
             enabled,
             finished: false,
@@ -656,6 +662,11 @@ impl Trace {
         }
         if let Some(t) = &m.tier {
             self.log["actualServiceTier"] = json!(t);
+        }
+        if code < 300
+            && let (Some(id), Some(binding)) = (&m.response_id, &self.binding)
+        {
+            self.core.proxy.0.http_bindings.lock().remember(id, binding);
         }
         self.monitor.finish(&self.core, &mut self.log, m);
         if !self.enabled {

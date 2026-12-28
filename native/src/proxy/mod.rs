@@ -6,7 +6,7 @@ mod metrics;
 mod profile;
 mod retry;
 mod routing;
-mod speed;
+pub(crate) mod speed;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -36,10 +36,10 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 const MAX_BODY: usize = 128 * 1024 * 1024;
-const OPENAI: &str = "openai-responses";
-const CLAUDE: &str = "anthropic-messages";
-const GOOGLE: &str = "gemini-native";
-const DSH: &str = "deepseek-harness";
+pub(crate) const OPENAI: &str = "openai-responses";
+pub(crate) const CLAUDE: &str = "anthropic-messages";
+pub(crate) const GOOGLE: &str = "gemini-native";
+pub(crate) const DSH: &str = "deepseek-harness";
 
 fn s<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
@@ -85,6 +85,8 @@ struct Inner {
     backup_cooldown: TimedKeys,
     ws_cooldown: TimedKeys,
     cache: cache::Store,
+    http_bindings: Mutex<history::Bindings>,
+    catalogs: crate::aggregation::CatalogCache,
 }
 struct Listener {
     started: String,
@@ -225,17 +227,30 @@ pub(crate) async fn lifecycle(core: &Core) -> tokio::sync::MutexGuard<'_, ()> {
     core.proxy.0.lifecycle.lock().await
 }
 pub async fn start(core: &Core) -> Result<Value> {
+    with_listener(core, true, |state| Ok(state.clone())).await
+}
+
+// 将绑定、配置提交和失败回退串在同一把锁下；不能关闭原本就在使用的监听。
+pub(crate) async fn with_listener<T>(
+    core: &Core,
+    ensure: bool,
+    action: impl FnOnce(&Value) -> Result<T>,
+) -> Result<T> {
     let _gate = core.proxy.0.lifecycle.lock().await;
     let current = status(core)?;
-    if current["running"] == true {
-        return Ok(current);
+    if !ensure || current["running"] == true {
+        return action(&current);
     }
     let cfg = &current["settings"];
     let tcp = bind(core, cfg).await.inspect_err(|e| {
         *core.proxy.0.last_error.lock() = Some(e.message.clone());
     })?;
     listen(core, tcp, port(cfg)?);
-    status(core)
+    let result = status(core).and_then(|state| action(&state));
+    if result.is_err() {
+        close(core).await;
+    }
+    result
 }
 pub async fn stop(core: &Core) -> Result<Value> {
     let _gate = core.proxy.0.lifecycle.lock().await;
@@ -448,7 +463,9 @@ fn error_response(error: Error, google: bool, anthropic: bool) -> Response {
 }
 async fn dispatch(State(service): State<Service>, req: Request) -> Response {
     let path = req.uri().path();
-    let anthropic = path.starts_with("/claude-desktop/") || path.contains("/v1/messages");
+    let anthropic = path.starts_with("/claude-desktop/")
+        || path.starts_with("/claude/")
+        || path.contains("/v1/messages");
     let google = path.contains("/v1beta/");
     let mut response = tokio::select! {
         _=service.stop.cancelled()=>error_response(cancelled(),google,anthropic),
@@ -467,7 +484,10 @@ async fn route(service: &Service, req: Request) -> Result<Response> {
     let path = req.uri().path().trim_end_matches('/');
     let method = req.method();
     let route = path.strip_prefix("/deepseek-harness").unwrap_or(path);
-    let desktop = path.starts_with("/claude-desktop/");
+    let claude = path
+        .strip_prefix("/claude-desktop")
+        .or_else(|| path.strip_prefix("/claude"))
+        .filter(|suffix| suffix.starts_with('/'));
     let read = method == Method::GET || method == Method::HEAD;
     if req.headers().contains_key(header::UPGRADE) {
         if route != "/v1/responses" {
@@ -491,12 +511,8 @@ async fn route(service: &Service, req: Request) -> Result<Response> {
         core.proxy.0.counter.fetch_add(1, Ordering::Relaxed);
         return crate::media::forward(core, req).await;
     }
-    let route = if desktop {
-        &path["/claude-desktop".len()..]
-    } else {
-        route
-    };
-    let google = !desktop
+    let route = claude.unwrap_or(route);
+    let google = claude.is_none()
         && route
             .strip_prefix("/gemini")
             .or_else(|| route.strip_prefix("/antigravity"))
@@ -513,7 +529,8 @@ async fn route(service: &Service, req: Request) -> Result<Response> {
         || (read && route == "/v1/models")
         || (method == Method::POST
             && (matches!(route, "/v1/messages" | "/v1/messages/count_tokens")
-                || (!desktop && matches!(route, "/v1/responses" | "/v1/chat/completions"))))
+                || (claude.is_none() && matches!(route, "/v1/responses" | "/v1/chat/completions"))
+                || path == "/v1/responses/compact"))
     {
         return forward::http(service, req).await;
     }

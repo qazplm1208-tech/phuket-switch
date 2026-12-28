@@ -497,6 +497,85 @@ async fn files_crud_bytes_and_headers() {
 }
 
 #[tokio::test]
+async fn aggregate_files_target_is_explicit_and_cannot_fail_over_to_another_account() {
+    let (_tmp, core) = isolated();
+    let main = server(|_, _, _| Json(json!({"id":"main"})).into_response()).await;
+    let second = server(|hit, _, _| {
+        if hit.method == Method::DELETE {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        Json(json!({"id":"other"})).into_response()
+    })
+    .await;
+    let p = activate(&core, provider(&main.base));
+    let mut extra = provider(&second.base);
+    extra["name"] = json!("另一个分组");
+    extra["apiKey"] = json!("other-account-fixture");
+    let other = core.db.create_provider(&extra).unwrap();
+    let ids = [
+        p["id"].as_str().unwrap().to_owned(),
+        other["id"].as_str().unwrap().to_owned(),
+    ];
+    core.db
+        .set_many(&[
+            ("connectionAggregates", &json!({"codex":ids})),
+            ("proxyTakeover", &json!({"codex":true})),
+        ])
+        .unwrap();
+    let all = core.db.snapshot().unwrap();
+    let catalog = crate::aggregation::active(&core, "codex", &all, &p)
+        .unwrap()
+        .unwrap();
+    let alias = catalog
+        .models
+        .iter()
+        .find(|v| v["providerId"] == other["id"])
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    assert!(crate::aggregation::is_alias(alias));
+    let mut upload = request(
+        "POST",
+        "/v1/files",
+        "multipart/form-data; boundary=mock",
+        "--mock--",
+    );
+    upload
+        .headers_mut()
+        .insert("x-phuket-model", alias.parse().unwrap());
+    let res = forward(&core, upload).await.unwrap();
+    assert_eq!(json_of(res).await["id"], "other");
+    let logs = core.db.logs(None, 1).unwrap();
+    assert_eq!(logs["items"][0]["providerId"], other["id"]);
+    assert_eq!(logs["items"][0]["effectiveModel"], p["model"]);
+    assert_eq!(logs["items"][0]["inference"], false);
+    assert!(!logs.to_string().contains("other-account-fixture"));
+    let path = format!("/v1/files/file_1?model={alias}");
+    let delete = response(&core, request("DELETE", &path, "", Body::empty())).await;
+    assert_eq!(delete.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(main.hits.lock().is_empty());
+    let mut ambiguous = request("GET", &path, "", Body::empty());
+    ambiguous
+        .headers_mut()
+        .insert("x-phuket-model", "gpt-6.3-astra".parse().unwrap());
+    assert!(forward(&core, ambiguous).await.is_err());
+    core.db.set("connectionAggregates", &json!({})).unwrap();
+    assert!(
+        forward(&core, request("GET", &path, "", Body::empty()))
+            .await
+            .is_err()
+    );
+    assert!(main.hits.lock().is_empty());
+    let hits = second.hits.lock();
+    assert_eq!(hits.len(), 2);
+    for hit in hits.iter() {
+        assert_eq!(hit.headers["authorization"], "Bearer other-account-fixture");
+        assert!(!hit.headers.contains_key("x-phuket-model"));
+        assert!(!hit.path.contains(alias));
+    }
+}
+
+#[tokio::test]
 async fn files_routes_failover_and_rewind_disk_body() {
     let (_tmp, core) = isolated();
     let mock = server(|hit, _, _| {

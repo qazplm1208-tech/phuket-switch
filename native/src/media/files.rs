@@ -279,10 +279,17 @@ pub(super) async fn send(
     let (head, body) = req.into_parts();
     let route = route(&head.method, head.uri.path())?;
     let mut query_model = None;
+    let mut ambiguous = false;
     let search = {
         let mut search = url::form_urlencoded::Serializer::new(String::new());
         for (k, v) in url::form_urlencoded::parse(head.uri.query().unwrap_or_default().as_bytes()) {
             if k == "model" {
+                if query_model
+                    .as_deref()
+                    .is_some_and(|first| first != v.trim())
+                {
+                    ambiguous = true;
+                }
                 query_model.get_or_insert_with(|| v.trim().to_owned());
             } else if !sensitive_name(&k) {
                 search.append_pair(&k, &v);
@@ -290,15 +297,29 @@ pub(super) async fn send(
         }
         search.finish()
     };
-    let hint = head
-        .headers
-        .get("x-phuket-model")
-        .and_then(|h| h.to_str().ok())
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .or(query_model.as_deref())
-        .unwrap_or_default();
+    let mut headers = head.headers.get_all("x-phuket-model").iter();
+    let header_model = headers
+        .next()
+        .map(|h| h.to_str().map(str::trim))
+        .transpose()
+        .map_err(|_| Error::bad("文件请求的模型名称无效。"))?
+        .filter(|h| !h.is_empty());
+    let hint = header_model.or(query_model.as_deref()).unwrap_or_default();
     let all = core.db.snapshot()?;
+    // 别名只在本地解析。上传前就核对归属，避免无效线路先接收大文件或切到其他账号。
+    let pinned = crate::aggregation::file_target(core, &all, route.dsh, hint)?;
+    if headers.next().is_some()
+        || ambiguous
+        || ((pinned.is_some()
+            || query_model
+                .as_deref()
+                .is_some_and(crate::aggregation::is_alias))
+            && header_model
+                .zip(query_model.as_deref())
+                .is_some_and(|(a, b)| a != b))
+    {
+        return Err(Error::bad("文件请求包含冲突的模型名称，请只指定一个模型。"));
+    }
     let secrets: Vec<_> = all.iter().map(|p| string(p, "apiKey")).collect();
     let model = if hint.is_empty() {
         format!("files:{}", route.action)
@@ -313,7 +334,23 @@ pub(super) async fn send(
         "codex"
     });
     audit.data["model"] = json!(model);
-    audit.data["effectiveModel"] = json!(model);
+    let list = if let Some((provider, upstream)) = pinned {
+        audit.data["effectiveModel"] = if upstream.is_empty() {
+            json!(model)
+        } else {
+            json!(model_label(&upstream, &secrets))
+        };
+        vec![provider]
+    } else {
+        audit.data["effectiveModel"] = json!(model);
+        providers(
+            &all,
+            &core.db.get("fastMode")?,
+            settings["failoverEnabled"] != false,
+            route.dsh,
+            hint,
+        )
+    };
     let content_type = content_type(&head.headers);
     let upload = if head.method == Method::POST {
         if !is_multipart(content_type) {
@@ -326,13 +363,6 @@ pub(super) async fn send(
     } else {
         None
     };
-    let list = providers(
-        &all,
-        &core.db.get("fastMode")?,
-        settings["failoverEnabled"] != false,
-        route.dsh,
-        hint,
-    );
     if list.is_empty() {
         return Err(Error::new(
             503,
