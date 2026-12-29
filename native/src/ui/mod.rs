@@ -430,6 +430,9 @@ impl Studio {
         }
     }
     fn go_tab(&mut self, page: Page, tab: usize) {
+        if self.page == Page::Proxy && self.tab == 5 {
+            self.proxy.leave_usage_logs(&self.ctx);
+        }
         if page == Page::Usage && tab == 1 && (self.page != page || self.tab != tab) {
             usage::recheck_accounts(self, true);
         }
@@ -1033,6 +1036,9 @@ impl eframe::App for Studio {
             }
         }
         groups::privacy_tick(self);
+        if self.hidden || self.quit {
+            usage::clear_context(self);
+        }
         if let Some(stop) = self.launch.quit_after {
             ctx.request_repaint_after(
                 Duration::from_secs(stop).saturating_sub(self.started.elapsed()),

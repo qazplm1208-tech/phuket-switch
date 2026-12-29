@@ -12,7 +12,36 @@ pub(super) struct View {
     models: usize,
     requests: usize,
     collapse_requests: bool,
-    selected: Option<usize>,
+    selected: Option<Selection>,
+}
+
+// 筛选键只用于精确比较。标题取自现有脱敏显示名，不能用键兜底。
+pub(in crate::ui) struct LogScope {
+    filters: Filters,
+    pub(in crate::ui) caption: String,
+}
+
+impl LogScope {
+    pub(in crate::ui) fn includes(&self, row: &Value) -> bool {
+        self.filters.includes(row)
+    }
+}
+
+struct Selection {
+    index: usize,
+    key: Id,
+}
+
+fn request_key(row: &Value) -> Id {
+    Id::new((
+        s(row, "id"),
+        s(row, "createdAt"),
+        s(row, "appType"),
+        s(row, "providerId"),
+        data::conversation(row),
+        data::model(row),
+        s(row, "upstreamTransport"),
+    ))
 }
 
 fn client(key: &str) -> &str {
@@ -39,6 +68,53 @@ fn ms(time: Option<f64>) -> String {
 }
 
 impl View {
+    fn log_scope(&self) -> LogScope {
+        let filters = &self.filters;
+        let options = &self.cache.options;
+        let mut parts = Vec::new();
+        match filters.conversation.as_str() {
+            "" => {}
+            data::UNASSIGNED => parts.push("未归属（含匿名）".into()),
+            tag => {
+                let name = labels::session(tag);
+                parts.push(if name.starts_with("会话") {
+                    name
+                } else {
+                    format!("会话 {name}")
+                });
+            }
+        }
+        for (name, key, labels) in [
+            ("模型", &filters.model, &options.models),
+            ("供应商", &filters.provider, &options.providers),
+        ] {
+            if !key.is_empty() {
+                let label = labels
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map_or("原选项已失效", |(_, label)| label.as_str());
+                parts.push(format!("{name} {label}"));
+            }
+        }
+        match filters.wire.as_str() {
+            "http" => parts.push("HTTP".into()),
+            "websocket" => parts.push("WebSocket".into()),
+            _ => {}
+        }
+        LogScope {
+            filters: filters.clone(),
+            caption: if parts.is_empty() {
+                "仅模型请求".into()
+            } else {
+                parts.join(" · ")
+            },
+        }
+    }
+
+    pub(super) fn close_detail(&mut self) {
+        self.selected = None;
+    }
+
     fn first_page(&mut self) {
         self.sessions = 0;
         self.models = 0;
@@ -403,6 +479,29 @@ impl View {
         }
     }
 
+    // 仅换快照时重找已打开的请求。无稳定编号、消失或重号都不沿用旧行号。
+    fn refresh_detail(&mut self, history: &[Value]) {
+        let previous = self.selected.take();
+        self.first_page();
+        let Some(mut selected) = previous else { return };
+        let mut matches = self
+            .cache
+            .report
+            .indices
+            .iter()
+            .enumerate()
+            .filter(|&(_, &idx)| {
+                !s(&history[idx], "id").is_empty() && request_key(&history[idx]) == selected.key
+            });
+        if let Some((pos, &idx)) = matches.next()
+            && matches.next().is_none()
+        {
+            self.requests = pos / ROWS_PER_PAGE;
+            selected.index = idx;
+            self.selected = Some(selected);
+        }
+    }
+
     fn details(&mut self, ui: &mut Ui, history: &[Value]) {
         let mut expanded = !self.collapse_requests;
         let indices = &self.cache.report.indices;
@@ -416,9 +515,7 @@ impl View {
         }
         let shown = data::page_range(&mut self.requests, indices.len(), ROWS_PER_PAGE);
         let visible = &indices[shown];
-        if self.selected.is_some_and(|i| !visible.contains(&i)) {
-            self.selected = None;
-        }
+        let mut opened = false;
         let p = palette(ui);
         card(ui, |ui| {
             ScrollArea::horizontal().id_salt("用量.请求明细").auto_shrink([false,true]).show(ui,|ui|{
@@ -432,8 +529,10 @@ impl View {
                         let tag=data::conversation(row);
                         let mut when=time_label(s(row,"createdAt"));
                         when.push_str(&format!("\n{}",labels::session(tag)));
-                        if ui.link(when).on_hover_text("查看或收起转发详情").clicked() {
-                            self.selected=if self.selected==Some(idx){None}else{Some(idx)};
+                        let key = request_key(row);
+                        if ui.push_id((key, idx), |ui| ui.link(when)).inner.on_hover_text("查看转发详情").clicked() {
+                            self.selected = Some(Selection { index: idx, key });
+                            opened = true;
                         }
                         ui.label(client(s(row,"appType")));
                         let name=self.cache.options.sources.model(data::model(row));
@@ -470,24 +569,53 @@ impl View {
                     }
                 });
             });
-            if let Some(idx) = self.selected {
-                ui.separator();
-                ui.push_id(("用量.请求展开", idx), |ui| {
-                    if s(&history[idx], "effectiveModel").is_empty() {
-                        hint(
-                            ui,
-                            &format!(
-                                "请求模型：{}",
-                                self.cache.options.sources.model(data::model(&history[idx]))
-                            ),
-                        );
-                    }
-                    ui.label(format!("配对命中率：{}", data::cache_label(&history[idx])));
-                    proxy::log_item(ui, &history[idx], &self.cache.options.sources, false);
-                });
-            }
             pages(ui, &mut self.requests, indices.len(), ROWS_PER_PAGE);
         });
+        let Some(selection) = &self.selected else {
+            return;
+        };
+        let Some(row) = history
+            .get(selection.index)
+            .filter(|row| visible.contains(&selection.index) && request_key(row) == selection.key)
+        else {
+            self.close_detail();
+            return;
+        };
+        let screen = ui.ctx().content_rect();
+        let mut close = false;
+        let modal = egui::Modal::new(selection.key.with("用量.请求详情")).show(ui.ctx(), |ui| {
+            ui.set_width((screen.width() - 64.).clamp(220., 580.));
+            // 折叠状态的上帧高度不是滚动上限，展开后按视口重新给出可用空间。
+            ui.set_max_height((screen.height() - 72.).max(148.));
+            ui.horizontal(|ui| {
+                section(ui, "本次请求");
+                right(ui, |ui| close = button(ui, "关闭").clicked());
+            });
+            let mut area = ScrollArea::vertical()
+                .scroll_source(egui::scroll_area::ScrollSource {
+                    drag: ui.input(|i| i.any_touches()),
+                    ..Default::default()
+                })
+                .auto_shrink([false, true])
+                .max_height((screen.height() - 132.).max(96.));
+            if opened {
+                area = area.vertical_scroll_offset(0.);
+            }
+            area.show(ui, |ui| {
+                let sources = &self.cache.options.sources;
+                if s(row, "effectiveModel").is_empty() {
+                    hint(
+                        ui,
+                        &format!("请求模型：{}", sources.model(data::model(row))),
+                    );
+                }
+                ui.label(format!("配对命中率：{}", data::cache_label(row)));
+                proxy::log_item(ui, row, sources, false);
+            });
+        });
+        if close || modal.should_close() {
+            self.close_detail();
+        }
     }
 }
 
@@ -693,7 +821,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
     if !history.is_empty() {
         view.cache.observe(&log, billing.as_ref());
         if view.cache.summarize(&log, &view.filters) {
-            view.first_page();
+            view.refresh_detail(history);
         }
     }
     let status = if history.is_empty() || view.filters == Filters::default() {
@@ -717,14 +845,16 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
                 app.invalidate("billing");
             }
             if button(ui, "查看请求日志").clicked() {
-                app.proxy.all_logs();
+                let scope = app.usage.local.log_scope();
                 app.go_tab(Page::Proxy, 5);
+                app.proxy.usage_logs(&app.ctx, scope);
             }
         });
     });
     app.feedback(ui, "logs");
     proxy::log_save_status(ui, &log);
     if history.is_empty() {
+        app.usage.local.close_detail();
         app.usage.local.cache = Default::default();
         if !app.busy("logs") && app.error("logs").is_none() {
             empty(

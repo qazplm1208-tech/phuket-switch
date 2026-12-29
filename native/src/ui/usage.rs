@@ -6,6 +6,7 @@ mod local;
 mod online;
 mod threads;
 use data::{Period, amount, money, numeric as n};
+pub(super) use local::LogScope;
 // 统一供本地统计、转发详情和请求日志使用，不改变后台日志或计费接口。
 pub(super) use data::{
     Outcome, cache_pair, conversation, counter, file_request, model_request, outcome, pair_label,
@@ -109,38 +110,47 @@ fn chart_column(ui: &Ui, bar: Rect, highlight: bool, latest: bool) {
         color,
     );
 }
+pub(super) fn clear_context(app: &mut Studio) {
+    app.usage.local = local::View::default();
+    app.proxy.expire_usage_logs(&app.ctx);
+}
+
+// 用量与它打开的日志共用同一个账号边界，不能等返回用量时才检查。
+pub(super) fn check_owner(app: &mut Studio) {
+    let auth = app.data("auth");
+    let owner = (auth["authenticated"] == true).then(|| {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let account = &auth["account"];
+        let mut h = DefaultHasher::new();
+        (
+            account["id"].as_i64(),
+            s(account, "id"),
+            s(account, "username"),
+            s(account, "email"),
+        )
+            .hash(&mut h);
+        h.finish()
+    });
+    if app.usage.owner != owner {
+        if app.usage.owner.is_some() {
+            for key in ["usage", online::NAMES, "billing"] {
+                app.invalidate(key);
+            }
+        }
+        app.usage.owner = owner;
+        clear_context(app);
+        app.usage.online = Default::default();
+        app.usage.model_page = 0;
+    }
+}
+
 pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
     let frame = ui.ctx().cumulative_frame_nr();
     if frame > app.usage.last_frame.saturating_add(1) {
         app.usage.reveal = false;
     }
     app.usage.last_frame = frame;
-    let auth = app.data("auth");
-    if !auth.is_null() {
-        let owner = (auth["authenticated"] == true).then(|| {
-            use std::hash::{DefaultHasher, Hash, Hasher};
-            let account = &auth["account"];
-            let mut h = DefaultHasher::new();
-            (
-                account["id"].as_i64(),
-                s(account, "username"),
-                s(account, "email"),
-            )
-                .hash(&mut h);
-            h.finish()
-        });
-        if app.usage.owner != owner {
-            if app.usage.owner.is_some() {
-                for key in ["usage", online::NAMES, "billing"] {
-                    app.invalidate(key);
-                }
-            }
-            app.usage.owner = owner;
-            app.usage.local = local::View::default();
-            app.usage.online = Default::default();
-            app.usage.model_page = 0;
-        }
-    }
+    check_owner(app);
     if app.tab > 2 {
         app.tab = 0;
     }
@@ -202,6 +212,7 @@ fn user_label(text: &str, show: bool) -> String {
     }
 }
 pub(super) fn clear_threads(app: &mut Studio) {
+    app.usage.local.close_detail();
     threads::clear(app);
 }
 

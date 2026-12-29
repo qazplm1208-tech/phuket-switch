@@ -38,6 +38,25 @@ pub(in crate::ui) struct Sources {
     snapshot: Weak<Value>,
     codes: HashMap<String, String>,
     visible: [RefCell<HashSet<String>>; 2],
+    log_terms: Vec<LogTerms>,
+}
+
+pub(in crate::ui) struct LogTerms {
+    alias: String,
+    pub(in crate::ui) text: String,
+}
+
+impl LogTerms {
+    pub(in crate::ui) fn exact_session(&self, query: &str) -> bool {
+        let q = query.strip_prefix("会话 ").unwrap_or(query).trim_start();
+        !q.is_empty()
+            && (self.alias == q
+                || self.alias.strip_prefix("会话-") == Some(q)
+                || self.alias.len() == 12
+                    && self.alias.is_ascii()
+                    && q.len() == 8
+                    && self.alias.ends_with(q))
+    }
 }
 
 impl Sources {
@@ -102,6 +121,43 @@ impl Sources {
             *self = Self::collect(arr(&log["items"]));
             self.snapshot = current;
         }
+    }
+
+    // 仅在本快照首次搜索时生成。别名与可搜文字取自展示层，不以隐藏字段作反查索引。
+    pub(in crate::ui) fn log_terms(&mut self, log: &Arc<Value>) -> &[LogTerms] {
+        self.observe(log);
+        if self.log_terms.is_empty() {
+            let mut aliases = HashMap::new();
+            self.log_terms = arr(&log["items"])
+                .iter()
+                .map(|row| {
+                    let tag = conversation(row);
+                    let alias = if tag.is_empty() && !model_request(row) {
+                        String::new()
+                    } else {
+                        aliases
+                            .entry(tag)
+                            .or_insert_with(|| session(tag).to_ascii_lowercase())
+                            .clone()
+                    };
+                    let status =
+                        counter(&row["statusCode"]).map_or_else(String::new, |v| v.to_string());
+                    let text = [
+                        self.model(s(row, "model")),
+                        self.model(s(row, "effectiveModel")),
+                        self.name(row),
+                        &self.log_source(row),
+                        app_name(s(row, "appType")),
+                        &status,
+                        &alias,
+                    ]
+                    .join("\n")
+                    .to_lowercase();
+                    LogTerms { alias, text }
+                })
+                .collect();
+        }
+        &self.log_terms
     }
 
     pub(super) fn provider(&self, row: &Value, limit: usize) -> String {

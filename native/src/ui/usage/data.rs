@@ -320,7 +320,7 @@ pub(super) struct Filters {
     pub wire: String,
 }
 impl Filters {
-    fn includes(&self, row: &Value) -> bool {
+    pub(super) fn includes(&self, row: &Value) -> bool {
         model_request(row)
             && (self.conversation.is_empty()
                 || if self.conversation == UNASSIGNED {

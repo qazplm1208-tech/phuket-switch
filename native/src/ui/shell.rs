@@ -51,7 +51,7 @@ impl Destination {
             app.extensions.tab = index;
         }
         if self.page == Page::Proxy && self.tab == 5 {
-            app.proxy.all_logs();
+            app.proxy.all_logs(&app.ctx);
         }
         app.go_tab(self.page, self.tab);
         if let Some(focus) = self.focus {
@@ -1038,8 +1038,11 @@ impl Studio {
                     drag: ctx.input(|i| i.any_touches()),
                     ..Default::default()
                 });
-                let reveal =
-                    self.page == Page::Providers && std::mem::take(&mut self.connection.reveal);
+                let reveal = match self.page {
+                    Page::Providers => std::mem::take(&mut self.connection.reveal),
+                    Page::Proxy if self.tab == 5 => std::mem::take(&mut self.proxy.reveal_logs),
+                    _ => false,
+                };
                 let area = if reveal {
                     main.vertical_scroll_offset(0.)
                 } else {

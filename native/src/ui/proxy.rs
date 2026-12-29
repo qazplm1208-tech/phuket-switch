@@ -1,5 +1,11 @@
 use super::*;
 
+enum LogLink {
+    Scoped(usage::LogScope),
+    Released,
+    Expired,
+}
+
 pub(super) struct State {
     pub auto_logs: bool,
     draft: Option<Value>,
@@ -8,6 +14,9 @@ pub(super) struct State {
     search: String,
     log_filter: usize,
     log_page: usize,
+    log_editor: Option<Id>,
+    log_link: Option<LogLink>,
+    pub(super) reveal_logs: bool,
     log_sources: usage::labels::Sources,
     map_from: String,
     map_to: String,
@@ -26,6 +35,9 @@ impl Default for State {
             search: String::new(),
             log_filter: 0,
             log_page: 0,
+            log_editor: None,
+            log_link: None,
+            reveal_logs: false,
             log_sources: Default::default(),
             map_from: String::new(),
             map_to: String::new(),
@@ -37,10 +49,32 @@ impl Default for State {
     }
 }
 impl State {
-    pub(super) fn all_logs(&mut self) {
+    pub(super) fn all_logs(&mut self, ctx: &egui::Context) {
+        // 范围切换后，撤销也不能把上一范围的查找文字带回来。
+        if let Some(id) = self.log_editor.take() {
+            ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
+        }
         self.log_filter = 0;
         self.log_page = 0;
-        self.search.clear();
+        self.search = String::new();
+        self.log_link = None;
+        self.reveal_logs = true;
+    }
+    pub(super) fn usage_logs(&mut self, ctx: &egui::Context, scope: usage::LogScope) {
+        self.all_logs(ctx);
+        self.log_link = Some(LogLink::Scoped(scope));
+    }
+    pub(super) fn leave_usage_logs(&mut self, ctx: &egui::Context) {
+        if self.log_link.is_some() {
+            self.all_logs(ctx);
+        }
+    }
+    pub(super) fn expire_usage_logs(&mut self, ctx: &egui::Context) {
+        if self.log_link.is_some() {
+            self.all_logs(ctx);
+            self.log_sources = Default::default();
+            self.log_link = Some(LogLink::Expired);
+        }
     }
     pub(super) fn reset_speed(&mut self) {
         self.fast = None;
@@ -158,6 +192,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         &["代理与接管", "极速模式", "跨协议路由", "请求日志"],
     ) {
         app.proxy.clear_sensitive();
+        app.proxy.leave_usage_logs(&app.ctx);
         app.tab = [0, 1, 2, 5][tab];
         if app.tab == 5 && !app.launch.demo {
             app.invalidate("logs")
@@ -884,6 +919,11 @@ pub(super) fn log_item(
             hint(ui, &format!("首字 {}", elapsed(&row["firstTokenMs"])));
         }
     });
+    let retry = usage::counter(&row["retryAfterMs"])
+        .map(|_| format!("上游建议等待 {}", elapsed(&row["retryAfterMs"])));
+    if !ok && let Some(wait) = &retry {
+        hint(ui, wait);
+    }
     if let Some(e) = row["error"].as_str().filter(|t| !t.is_empty()) {
         ui.colored_label(p.bad, short(&crate::redact(e), 195));
     }
@@ -912,11 +952,8 @@ pub(super) fn log_item(
         if !tag.is_empty() {
             hint(ui, &format!("会话  {}", usage::labels::session(tag)))
         }
-        if row["retryAfterMs"].is_number() {
-            hint(
-                ui,
-                &format!("上游建议等待 {}", elapsed(&row["retryAfterMs"])),
-            );
+        if ok && let Some(wait) = &retry {
+            hint(ui, wait);
         }
         if let Some(reason) = row["retryBlocked"].as_str() {
             ui.label(if reason == "result" {
@@ -962,9 +999,9 @@ pub(super) fn log_item(
         }
     });
 }
-fn log_matches(v: &Value, filter: usize, q: &str) -> bool {
+fn log_status_matches(v: &Value, filter: usize) -> bool {
     use usage::Outcome;
-    let active = match filter {
+    match filter {
         1 => usage::outcome(v) == Outcome::Completed,
         2 => matches!(
             usage::outcome(v),
@@ -974,20 +1011,41 @@ fn log_matches(v: &Value, filter: usize, q: &str) -> bool {
         4 => usage::cache_pair(v).is_some_and(|(read, _)| read > 0),
         5 => usage::file_request(v),
         _ => true,
-    };
-    active
-        && (q.is_empty()
-            || [
-                "model",
-                "effectiveModel",
-                "phuketGroupName",
-                "providerName",
-                "appType",
-                "statusCode",
-                "conversationTag",
-            ]
-            .iter()
-            .any(|k| display(&v[*k]).to_lowercase().contains(q)))
+    }
+}
+
+impl State {
+    fn matching_logs<'a>(&mut self, data: &'a Arc<Value>) -> (usize, Vec<&'a Value>) {
+        let query = self.search.trim().to_lowercase();
+        let terms = (!query.is_empty()).then(|| self.log_sources.log_terms(data));
+        let mut total = 0;
+        let mut rows = Vec::new();
+        let mut by_session = false;
+        for (index, row) in arr(&data["items"]).iter().enumerate() {
+            match &self.log_link {
+                Some(LogLink::Scoped(scope)) if !scope.includes(row) => continue,
+                Some(LogLink::Expired) => break,
+                _ => {}
+            }
+            total += 1;
+            if let Some(terms) = terms {
+                let term = &terms[index];
+                // 可见会话或短码精确命中优先于同字样的模型。重名保留全部，状态筛选不能回退到模糊结果。
+                if term.exact_session(&query) {
+                    if !by_session {
+                        rows.clear();
+                        by_session = true;
+                    }
+                } else if by_session || !term.text.contains(&query) {
+                    continue;
+                }
+            }
+            if log_status_matches(row, self.log_filter) {
+                rows.push(row);
+            }
+        }
+        (total, rows)
+    }
 }
 
 pub(super) fn log_save_status(ui: &mut Ui, data: &Value) {
@@ -1010,7 +1068,53 @@ pub(super) fn log_save_status(ui: &mut Ui, data: &Value) {
         );
     }
 }
+// 范围与日志页的附加筛选分层；只有明确查看全部才解除范围。
+fn log_scope_bar(app: &mut Studio, ui: &mut Ui, totals: Option<(usize, usize)>) -> bool {
+    let count = match totals {
+        Some((n, kept)) if n != kept => format!(" {n} 条 / 最近 {kept} 条"),
+        Some((n, _)) => format!(" {n} 条"),
+        None => String::new(),
+    };
+    let (caption, release) = match &app.proxy.log_link {
+        Some(LogLink::Scoped(scope)) => (format!("用量范围{count} · {}", scope.caption), true),
+        Some(LogLink::Released) => (format!("全部日志{count} · 已解除用量范围"), false),
+        Some(LogLink::Expired) => ("用量范围已失效，请返回重新选择。".into(), true),
+        None => return false,
+    };
+    let label = || egui::Label::new(RichText::new(&caption).size(13.)).truncate();
+    let compact = ui.available_width() < 440.;
+    if compact {
+        ui.add(label());
+    }
+    let mut back = false;
+    let mut all = false;
+    ui.horizontal(|ui| {
+        right(ui, |ui| {
+            back = button(ui, "返回用量").clicked();
+            all = release && button(ui, "查看全部日志").clicked();
+            if !compact {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(label()));
+            }
+        });
+    });
+    if back {
+        app.go_tab(Page::Usage, 2);
+    } else if all {
+        app.proxy.all_logs(&app.ctx);
+        app.proxy.log_link = Some(LogLink::Released);
+        app.ctx.request_repaint();
+    }
+    back || all
+}
+
 fn logs(app: &mut Studio, ui: &mut Ui) {
+    if app.proxy.log_link.is_some() {
+        usage::check_owner(app);
+        if matches!(app.proxy.log_link, Some(LogLink::Expired)) {
+            log_scope_bar(app, ui, None);
+            return;
+        }
+    }
     app.load_with(
         "logs",
         "/api/proxy/logs",
@@ -1021,7 +1125,10 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
     app.proxy.log_sources.observe(&data);
     log_save_status(ui, &data);
     ui.horizontal_wrapped(|ui| {
-        if filter(ui, &mut app.proxy.search, "搜索模型、分组或状态码").changed() {
+        let search = filter(ui, &mut app.proxy.search, "搜索模型、分组或状态码")
+            .on_hover_text("也可输入详情中显示的会话别名或 8 位尾码。");
+        app.proxy.log_editor = Some(search.id);
+        if search.changed() {
             app.proxy.log_page = 0;
         }
         toggle(ui, &mut app.proxy.auto_logs, "自动刷新");
@@ -1062,12 +1169,12 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
             }
         }
     });
-    let q = app.proxy.search.trim().to_lowercase();
-    let rows = items
-        .iter()
-        .filter(|v| log_matches(v, app.proxy.log_filter, &q))
-        .collect::<Vec<_>>();
-    if !data.is_null() {
+    let (total, rows) = app.proxy.matching_logs(&data);
+    if app.proxy.log_link.is_some() {
+        if log_scope_bar(app, ui, (!data.is_null()).then_some((total, items.len()))) {
+            return;
+        }
+    } else if !data.is_null() {
         hint(
             ui,
             &format!(
@@ -1087,7 +1194,15 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
         empty(
             ui,
             "没有符合条件的请求",
-            "仅记录经过本地代理的请求。客户端未接管时，网站请求不会出现在此处。",
+            if matches!(app.proxy.log_link, Some(LogLink::Scoped(_))) {
+                if total == 0 {
+                    "当前用量范围内没有模型请求。可返回用量调整条件，或查看全部日志。"
+                } else {
+                    "当前用量范围内没有匹配项。请清除搜索或选择「全部」，文件仅在全部日志中显示。"
+                }
+            } else {
+                "仅记录经过本地代理的请求。客户端未接管时，网站请求不会出现在此处。"
+            },
         );
         return;
     }
@@ -1130,7 +1245,7 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
             }
             ui.push_id(s(row, "id"), |ui| {
                 log_item(ui, row, &app.proxy.log_sources, true);
-                if log_matches(row, 2, "")
+                if log_status_matches(row, 2)
                     && ui
                         .link("反馈请求问题")
                         .on_hover_text("只选择反馈类型，不带入该条请求或错误原文。")

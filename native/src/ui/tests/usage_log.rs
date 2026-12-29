@@ -1,7 +1,7 @@
 //! 使用离线合成日志驱动真实控件，不读取账户或调用外部服务。
 use super::*;
 
-fn sample(id: &str) -> Value {
+pub(super) fn sample(id: &str) -> Value {
     json!({
         "id":id,"createdAt":"2026-12-29T11:45:00.000Z","model":"qa-orchid","appType":"codex",
         "providerId":"原始供应商编号甲","providerName":"同名服务","conversationTag":"ca11aabb0011",
@@ -77,7 +77,7 @@ async fn log_badges_and_real_cache_filter_require_the_same_valid_successful_pair
             .extend(patch.as_object().unwrap().clone());
         assert_eq!(proxy::status(&row).0, outcome);
         assert_eq!(usage::pair_label(usage::cache_pair(&row)), rate);
-        w.state.proxy.all_logs();
+        w.state.proxy.all_logs(&w.state.ctx);
         let data = json!({"items":[row],"total":1});
         w.state.put("logs", data.clone());
         let shown = texts(&w.idle());
@@ -139,8 +139,7 @@ async fn forwarding_details_hide_unpaired_counters_anonymous_tags_and_file_recei
     w.state.core.close().await;
 }
 
-#[tokio::test]
-async fn local_time_suffix_same_name_and_zero_point_stay_selectable_in_small_window() {
+pub(super) async fn small_window() -> Window {
     let mut w = Window::open();
     w.size = vec2(920., 620.);
     w.density = Some(1.5);
@@ -155,6 +154,12 @@ async fn local_time_suffix_same_name_and_zero_point_stay_selectable_in_small_win
         .await
         .expect("磨砂预览加载失败");
     }
+    w
+}
+
+#[tokio::test]
+async fn local_time_suffix_same_name_and_zero_point_stay_selectable_in_small_window() {
+    let mut w = small_window().await;
     let a = sample("a");
     let mut b = sample("b");
     b["conversationTag"] = json!("ca11aabb0022");
@@ -300,32 +305,14 @@ async fn weighted_summary_details_and_forwarding_share_the_paired_denominator() 
     println!("实测：成功输入 1,900，配对读取 900 / 配对输入 1,500；加权 60%，最新有效 90%。");
     let when = time_label(s(&a, "createdAt"));
     w.press_text(&format!("{when}\nca11aabb0011"));
-    // 详情仍沿用当前表后展开方式，继续滚到该段再核对数字。
-    w.run(vec![
-        Event::PointerMoved(pos2(708., 600.)),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: vec2(0., -660.),
-            modifiers: Modifiers::NONE,
-        },
-    ]);
-    for _ in 0..20 {
-        w.idle();
+    // 点完不再滚动，配对值和展开按钮都必须落在当前视区。
+    let frame = w.idle();
+    for key in ["配对命中率：90%", "用量与转发详情"] {
+        let rect = label(&frame, key);
+        assert!(Rect::from_min_size(Pos2::ZERO, w.size).contains_rect(rect));
     }
-    assert!(contains(&mut w, "配对命中率：90%"));
     w.press_text("用量与转发详情");
     for _ in 0..10 {
-        w.idle();
-    }
-    w.run(vec![
-        Event::PointerMoved(pos2(708., 600.)),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: vec2(0., -660.),
-            modifiers: Modifiers::NONE,
-        },
-    ]);
-    for _ in 0..20 {
         w.idle();
     }
     assert!(contains(&mut w, "输入 1000　缓存读取 900"));
