@@ -18,19 +18,44 @@ pub(super) struct History {
     selected: usize,
     current: Option<Id>,
     failure: Option<&'static str>,
+    confirm_clear: bool,
 }
 
 impl History {
     fn observe(&mut self, plan: &Plan) {
         let id = Id::new(plan);
-        if self.current.replace(id) != Some(id)
-            && let Some(i) = self.receipts.iter().position(|r| r.plan == *plan)
-        {
-            self.selected = i;
+        if self.current.replace(id) != Some(id) {
+            self.confirm_clear = false;
+            if let Some(i) = self.receipts.iter().position(|r| r.plan == *plan) {
+                self.selected = i;
+            }
         }
     }
 
+    // 提交前的提示与收到有效收据后的替换共用同一规则，不按选中位置或显示名判断。
+    fn replacement(&self, plan: &Plan) -> Option<usize> {
+        let [latest, previous] = self.receipts.as_slice() else {
+            return None;
+        };
+        Some(if latest.plan == *plan && previous.plan != *plan {
+            0 // 同计划复测，保留另一份不同的基准。
+        } else {
+            1 // 新计划、重测上一份、连续同计划：保留最新一份。
+        })
+    }
+
+    fn save(&mut self, receipt: Receipt) {
+        if let Some(index) = self.replacement(&receipt.plan) {
+            self.receipts.remove(index);
+        }
+        self.receipts.insert(0, receipt);
+        self.selected = 0;
+        self.failure = None;
+        self.confirm_clear = false;
+    }
+
     fn clear_results(&mut self) {
+        self.confirm_clear = false;
         self.receipts.clear();
         self.selected = 0;
         self.failure = None;
@@ -72,14 +97,30 @@ pub(super) fn controls(
         } else {
             ""
         };
-        let description = format!(
+        let mut description = format!(
             "「{}」 · {model}{}\n{} 轮，每轮先标准、再 Fast，基础 {count} 次，每次最多输出 {} 个词元。{fallback}测试可能计费。",
             short(&plan.provider, 48),
             plan.model,
             plan.runs,
             plan.limit
         );
-        app.lab.speed.draft = Some(plan);
+        let history = &mut app.lab.speed;
+        history.confirm_clear = false;
+        if let Some(index) = history.replacement(&plan) {
+            let prior = &history.receipts[index];
+            let position = if index == 0 { "最新" } else { "上一份" };
+            let old = &prior.plan;
+            let default = if old.default_model {
+                "默认模型 · "
+            } else {
+                ""
+            };
+            description.push_str(&format!(
+                "\n\n收到新结果后，将替换「{position}」：{} · {default}{}\n{} 轮 · 上限 {} 词元 · {} · {}",
+                short(&old.provider,48),old.model,old.runs,old.limit,old.strategy,prior.finished
+            ));
+        }
+        history.draft = Some(plan);
         app.confirm(
             "开始速度对比",
             &description,
@@ -192,12 +233,7 @@ pub(in crate::ui) fn receive(app: &mut Studio, reply: Reply) {
     let history = &mut app.lab.speed;
     // 普通缓存和成功提示都不接触整份回包，尤其是 previewText 和失败原文。
     match reply.done.ok().and_then(|body| Receipt::read(plan, &body)) {
-        Some(receipt) => {
-            history.receipts.truncate(1);
-            history.receipts.insert(0, receipt);
-            history.selected = 0;
-            history.failure = None;
-        }
+        Some(receipt) => history.save(receipt),
         None => {
             history.failure = Some("本次没有可核对的收据，实际次数未记录。请先检查供应商配置。")
         }
@@ -215,6 +251,19 @@ pub(in crate::ui) fn guard(app: &mut Studio) {
         .modal
         .as_ref()
         .is_some_and(|dialog| dialog.query.key == KEY);
+    if !visible
+        || app.modal.is_some()
+        || app.search.is_some()
+        || app.exit_confirm
+        || app.tutorial
+        || app.feedback_box.visible
+        || app.appearance.is_open()
+        || app
+            .ctx
+            .input(|i| !i.focused || i.key_pressed(egui::Key::Escape))
+    {
+        app.lab.speed.confirm_clear = false;
+    }
     if !visible {
         if confirming {
             app.modal = None;
@@ -236,4 +285,54 @@ pub(in crate::ui) fn guard(app: &mut Studio) {
 pub(super) fn results(app: &mut Studio, ui: &mut Ui, height: f32) {
     let busy = app.busy(KEY);
     panel::show(&mut app.lab.speed, ui, height, busy);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_uses_the_entire_measured_plan_not_a_display_label() {
+        let cfg = crate::db::fast_defaults();
+        let provider =
+            json!({"id":"source-a","name":"同名","model":"gpt-sample","phuketGroupId":11});
+        let other = json!({"id":"source-b","name":"同名","model":"gpt-sample","phuketGroupId":11});
+        let new = |p: &Value, model: &str, runs, limit, prompt: &str, policy: &Value| {
+            Plan::new(p, policy, model, runs, limit, prompt)
+        };
+        let mut h = History::default();
+        let receipt = |p: &Value| {
+            let plan = new(p, "gpt-sample", 1, 384, "短题", &cfg);
+            let res = json!({"providerId":p["id"],"samples":[
+                {"mode":"standard","run":1,"attempts":1,"statusCode":200,"ok":true},
+                {"mode":"fast","run":1,"attempts":1,"statusCode":200,"ok":true}
+            ]});
+            Receipt::read(plan, &res).unwrap()
+        };
+        h.save(receipt(&other));
+        h.save(receipt(&provider));
+        let latest = new(&provider, "gpt-sample", 1, 384, "短题", &cfg);
+        assert_eq!(h.replacement(&latest), Some(0));
+        let mut strategy = cfg.clone();
+        strategy["strategy"] = json!("hybrid");
+        let mut mapped = cfg.clone();
+        mapped["fastModelMap"]["gpt-sample"] = json!("gpt-sample-fast");
+        for different in [
+            new(&other, "gpt-sample", 1, 384, "短题", &cfg),
+            new(&provider, "", 1, 384, "短题", &cfg),
+            new(&provider, "gpt-sample", 2, 384, "短题", &cfg),
+            new(&provider, "gpt-sample", 1, 385, "短题", &cfg),
+            new(&provider, "gpt-sample", 1, 384, "另一个短题", &cfg),
+            new(&provider, "gpt-sample", 1, 384, "短题", &strategy),
+            new(&provider, "gpt-sample", 1, 384, "短题", &mapped),
+        ] {
+            assert_eq!(h.replacement(&different), Some(1));
+        }
+        let mut custom = provider.clone();
+        custom["codexFastConfig"] = strategy;
+        assert!(
+            new(&custom, "gpt-sample", 1, 384, "短题", &cfg)
+                == new(&custom, "gpt-sample", 1, 384, "短题", &mapped)
+        );
+    }
 }

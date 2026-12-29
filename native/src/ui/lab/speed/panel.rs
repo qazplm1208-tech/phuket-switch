@@ -35,11 +35,17 @@ fn observation(pair: &[Sample; 2]) -> String {
     }
     if b.fallback.is_some() {
         issues.push("耗时含回退");
+    } else if a.attempts.is_none() || b.attempts.is_none() {
+        issues.push("实际次数未记录");
+    } else if a.attempts != Some(1) || b.attempts != Some(1) {
+        issues.push("包含额外尝试");
     }
     if a.output.is_none() || b.output.is_none() {
         issues.push("输出量未知");
     } else if a.output != b.output {
         issues.push("输出量不同");
+    } else if a.output == Some(0) {
+        issues.push("没有有效输出");
     }
     if a.pair().is_none() || b.pair().is_none() {
         issues.push("缓存证据不足");
@@ -65,7 +71,12 @@ fn observation(pair: &[Sample; 2]) -> String {
         } else {
             format!("{ratio:.2}")
         };
-        return format!("本轮耗时比（标准 / Fast）{display}× · 仅为同轮读数");
+        let delta = match x.cmp(&y) {
+            std::cmp::Ordering::Greater => format!("Fast 少用 {} ms", x - y),
+            std::cmp::Ordering::Less => format!("Fast 多用 {} ms", y - x),
+            std::cmp::Ordering::Equal => "耗时相同".into(),
+        };
+        return format!("本轮耗时比（标准 / Fast）{display}× · {delta}");
     }
     "总耗时不足以计算比值。".into()
 }
@@ -134,7 +145,7 @@ fn rounds(ui: &mut Ui, r: &mut Receipt) {
     let p = palette(ui);
     table_row(ui, &WEIGHTS, |ui, i| {
         if i == 0 {
-            hint(ui, "成功轮次");
+            hint(ui, "请求成功");
         } else {
             let success = r.successes(i - 1);
             let n = r.rounds.len();
@@ -290,6 +301,51 @@ fn summary(ui: &mut Ui, r: &mut Receipt) {
     rounds(ui, r);
 }
 
+fn clear_action(history: &mut History, ui: &mut Ui) {
+    let p = palette(ui);
+    let action = |ui: &mut Ui, title: &str| {
+        ui.add(
+            Button::new(RichText::new(title).size(12.5).color(p.muted))
+                .min_size(vec2(76., 24.))
+                .frame(false),
+        )
+    };
+    let count = history.receipts.len();
+    if count == 0 {
+        if action(ui, "关闭提示").clicked() {
+            history.failure = None;
+        }
+        return;
+    }
+    if !history.confirm_clear {
+        let label = if count == 2 {
+            "清空两份"
+        } else {
+            "清空结果"
+        };
+        if action(ui, label)
+            .on_hover_text("仅清除此窗口内的测速结果，不改变测试参数。")
+            .clicked()
+        {
+            history.confirm_clear = true;
+        }
+        return;
+    }
+    // 右对齐布局先放取消，第二次点同一位置只会取消，不会把连点当成清空确认。
+    let cancel = action(ui, "取消");
+    let label = if count == 2 {
+        "确认清空两份"
+    } else {
+        "确认清空这份"
+    };
+    let confirm = ui.add(Button::new(RichText::new(label).size(12.5).color(p.bad)));
+    if cancel.clicked() || confirm.clicked_elsewhere() {
+        history.confirm_clear = false;
+    } else if confirm.clicked() {
+        history.clear_results();
+    }
+}
+
 pub(super) fn show(history: &mut History, ui: &mut Ui, height: f32, busy: bool) {
     card(ui, |ui| {
         let p = palette(ui);
@@ -308,18 +364,7 @@ pub(super) fn show(history: &mut History, ui: &mut Ui, height: f32, busy: bool) 
                 }
             }
             if !busy && (!history.receipts.is_empty() || history.failure.is_some()) {
-                right(ui, |ui| {
-                    if ui
-                        .add(
-                            Button::new(RichText::new("清空结果").size(12.5).color(p.muted))
-                                .frame(false),
-                        )
-                        .on_hover_text("清空这个窗口的测速结果，不改变测试参数。")
-                        .clicked()
-                    {
-                        history.clear_results();
-                    }
-                });
+                right(ui, |ui| clear_action(history, ui));
             }
         });
         if busy {
@@ -346,7 +391,8 @@ pub(super) fn show(history: &mut History, ui: &mut Ui, height: f32, busy: bool) 
                 ui.add_space(6.);
                 ui.strong("尚未开始测试");
                 hint(ui, "每轮先标准、再 Fast，确认后才会发出请求。");
-                hint(ui, "窗口内可切换最近两份结果，不保存提示词和回答。");
+                hint(ui, "窗口内最多保留两份，复测优先保留另一组条件。");
+                hint(ui, "结果不保存提示词和回答。");
             });
         }
     });

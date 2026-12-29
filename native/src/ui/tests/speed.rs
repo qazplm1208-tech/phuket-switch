@@ -151,9 +151,17 @@ async fn compare_requires_confirmation_and_keeps_two_measured_models_not_the_edi
     t.w.press_text("第 3 轮");
     assert!(t.visible().contains("本轮未同时成功"));
     t.w.press_text("上一份");
-    assert!(t.visible().contains("612 ms"), "只保留最近两份");
-    t.w.press_text("清空结果");
-    assert!(t.visible().contains("尚未开始测试"));
+    assert!(
+        t.visible().contains("612 ms"),
+        "第三种计划应保留 B 并替换较早的一轮 A"
+    );
+    t.w.press_text("清空两份");
+    assert!(t.visible().contains("612 ms") && t.visible().contains("确认清空两份"));
+    t.w.press_text("取消");
+    assert!(t.visible().contains("612 ms") && t.visible().contains("最新"));
+    t.w.press_text("清空两份");
+    t.w.press_text("确认清空两份");
+    assert!(t.visible().contains("尚未开始测试") && !t.visible().contains("上一份"));
     t.idle_calls();
     t.w.state.core.close().await;
 }
@@ -328,5 +336,213 @@ async fn queue_keeps_only_metrics_and_paired_rounds_are_not_two_independent_medi
     let text = t.visible();
     assert!(text.contains("参数已改") && text.contains("Only Astra") && text.contains("Pro 500"));
     t.idle_calls();
+    t.w.state.core.close().await;
+}
+
+fn stamped(job: &Query, second: u8, ms: u64) -> Value {
+    let mut result = sample(job);
+    result["finishedAt"] = json!(format!("2026-12-29T13:27:{second:02}Z"));
+    result["samples"][1]["latencyMs"] = json!(ms);
+    result
+}
+
+fn displayed_time(t: &mut Check, second: u8) -> bool {
+    let time = time_label(&format!("2026-12-29T13:27:{second:02}Z"));
+    texts(&t.w.idle()).iter().any(|(s, _)| s.contains(&time))
+}
+
+#[tokio::test]
+async fn repeating_b_preserves_a_even_on_failure_and_retesting_a_keeps_b() {
+    let mut t = Check::new().await;
+    t.w.press_text("1");
+    t.w.press_text("3");
+    let a = t.confirm();
+    let mut data = stamped(&a, 1, 1000);
+    for (i, n) in [4000, 1000, 3500, 3200, 1600, 2500].iter().enumerate() {
+        data["samples"][i]["latencyMs"] = json!(n);
+    }
+    t.deliver(&a, Ok(data));
+    assert!(t.visible().contains("Fast 少用 3000 ms"));
+    t.w.press_text("第 1 轮");
+    t.w.press_text("第 3 轮");
+    let text = t.visible();
+    assert!(
+        text.contains("请求成功") && text.contains("0.64×") && text.contains("Fast 多用 900 ms")
+    );
+    t.w.press_text("gpt-6.3-astra");
+    t.w.press_text("gpt-6.2-astra");
+    let b = t.confirm();
+    t.deliver(&b, Ok(stamped(&b, 2, 1700)));
+    t.w.press_text("上一份");
+    assert!(displayed_time(&mut t, 1));
+    t.w.press_text(START);
+    let desc = &t.w.state.modal.as_ref().unwrap().body;
+    let replacement = desc.split_once("收到新结果后，将替换").unwrap().1;
+    assert!(replacement.contains("最新") && replacement.contains("gpt-6.2-astra"));
+    assert!(
+        replacement.contains(&time_label("2026-12-29T13:27:02Z"))
+            && !replacement.contains("gpt-6.3-astra")
+    );
+    assert!(!desc.contains("demo1") && !desc.contains("优化 HTTP") && !desc.contains("合成回复"));
+    t.w.press_text("取消");
+    t.idle_calls();
+    assert!(displayed_time(&mut t, 1));
+    let failed = t.confirm();
+    assert!(
+        t.visible().contains("2500 ms")
+            && t.visible().contains("上一份")
+            && !t.visible().contains("清空两份")
+    );
+    t.deliver(&failed, Err(crate::Error::bad("整单失败")));
+    assert!(displayed_time(&mut t, 1));
+    t.w.press_text("最新");
+    assert!(displayed_time(&mut t, 2));
+    let retry = t.confirm();
+    let mut bad = stamped(&retry, 3, 83);
+    for row in bad["samples"].as_array_mut().unwrap() {
+        row["ok"] = json!(false);
+        row["statusCode"] = json!(429);
+    }
+    t.deliver(&retry, Ok(bad));
+    assert!(t.visible().contains("429 限流") && displayed_time(&mut t, 3));
+    let again = t.confirm();
+    t.deliver(&again, Ok(stamped(&again, 4, 1400)));
+    assert!(displayed_time(&mut t, 4));
+    t.w.press_text("gpt-6.2-astra");
+    t.w.press_text("gpt-6.3-astra");
+    let first = t.visible();
+    assert!(
+        first.contains("第 3 轮")
+            && first.contains("1600 ms")
+            && first.contains("2500 ms")
+            && first.contains("0.64×")
+    );
+    assert!(displayed_time(&mut t, 1));
+    t.w.press_text(START);
+    let desc = &t.w.state.modal.as_ref().unwrap().body;
+    assert!(desc.contains("替换「上一份」") && desc.contains(&time_label("2026-12-29T13:27:01Z")));
+    t.w.press_text("取消");
+    let again = t.confirm();
+    t.deliver(&again, Ok(stamped(&again, 5, 800)));
+    assert!(displayed_time(&mut t, 5));
+    t.w.press_text("上一份");
+    assert!(displayed_time(&mut t, 4) && t.visible().contains("1400 ms"));
+    t.idle_calls();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn one_plan_keeps_latest_two_readings_and_invalid_replies_keep_both() {
+    let mut t = Check::new().await;
+    for i in 1..=3 {
+        t.w.press_text(START);
+        let msg = &t.w.state.modal.as_ref().unwrap().body;
+        assert_eq!(msg.contains("收到新结果后，将替换"), i == 3);
+        if i == 3 {
+            assert!(msg.contains(&time_label("2026-12-29T13:27:01Z")) && msg.contains("上一份"));
+        }
+        t.w.press_text("确认");
+        let job = t.calls.try_recv().unwrap();
+        t.deliver(&job, Ok(stamped(&job, i, 1100 + i as u64)));
+    }
+    assert!(displayed_time(&mut t, 3) && t.visible().contains("1103 ms"));
+    let failed = t.confirm();
+    let mut bad = stamped(&failed, 4, 1400);
+    bad["samples"][1]["run"] = json!(2);
+    t.deliver(&failed, Ok(bad));
+    assert!(displayed_time(&mut t, 3) && t.visible().contains("没有可核对"));
+    t.w.press_text("上一份");
+    assert!(displayed_time(&mut t, 2) && t.visible().contains("1102 ms"));
+    t.w.press_text("清空两份");
+    t.w.key(Key::Escape, Modifiers::NONE);
+    assert!(
+        t.visible().contains("清空两份")
+            && !t.visible().contains("确认清空")
+            && displayed_time(&mut t, 2)
+    );
+    t.w.press_text("清空两份");
+    t.w.press_text("最新");
+    assert!(!t.visible().contains("确认清空") && displayed_time(&mut t, 3));
+    t.w.press_text("清空两份");
+    t.w.press_text("确认清空两份");
+    t.w.state.go_tab(Page::Lab, 0);
+    t.w.idle();
+    t.w.state.go_tab(Page::Lab, 1);
+    let empty = t.visible();
+    assert!(
+        empty.contains("尚未开始测试") && !empty.contains("1102 ms") && !empty.contains("上一份")
+    );
+    t.idle_calls();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn single_clear_requires_an_intentional_second_action_and_expires_on_leave() {
+    let mut t = Check::new().await;
+    let job = t.confirm();
+    t.deliver(&job, Ok(sample(&job)));
+    let point = label(&t.w.idle(), "清空结果").center();
+    t.w.click(point.x, point.y);
+    assert!(t.visible().contains("确认清空这份") && t.visible().contains("1200 ms"));
+    t.w.click(point.x, point.y);
+    assert!(!t.visible().contains("确认清空") && t.visible().contains("1200 ms"));
+    t.w.press_text("清空结果");
+    t.w.state.go_tab(Page::Lab, 2);
+    t.w.idle();
+    t.w.state.go_tab(Page::Lab, 1);
+    assert!(!t.visible().contains("确认清空") && t.visible().contains("1200 ms"));
+    t.w.press_text("清空结果");
+    t.w.press_text("确认清空这份");
+    assert!(t.visible().contains("尚未开始测试"));
+    let job = t.confirm();
+    t.deliver(&job, Ok(sample(&job)));
+    t.w.press_text("清空结果");
+    t.w.state.hidden = true;
+    t.w.idle();
+    t.w.state.hidden = false;
+    assert!(t.visible().contains("尚未开始测试") && !t.visible().contains("确认清空"));
+    t.idle_calls();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn difference_requires_a_successful_comparable_positive_pair() {
+    let mut t = Check::new().await;
+    for test in [
+        "相同",
+        "零耗时",
+        "缺耗时",
+        "回退",
+        "未上报",
+        "按标准返回",
+        "不同输出",
+        "不同缓存",
+        "缺型号",
+    ] {
+        let job = t.confirm();
+        let mut v = stamped(&job, 1, 2400);
+        let r = &mut v["samples"][1];
+        match test {
+            "相同" => {}
+            "零耗时" => r["latencyMs"] = json!(0),
+            "缺耗时" => r["latencyMs"] = Value::Null,
+            "回退" => {
+                r["fallbackStatus"] = json!(503);
+                r["attempts"] = json!(2);
+                v["attempts"] = json!(3);
+            }
+            "未上报" => r["actualServiceTier"] = Value::Null,
+            "按标准返回" => r["actualServiceTier"] = json!("default"),
+            "不同输出" => r["outputTokens"] = json!(40),
+            "不同缓存" => r["cachedTokens"] = json!(75),
+            _ => r["reportedModel"] = Value::Null,
+        }
+        t.deliver(&job, Ok(v));
+        let text = t.visible();
+        assert!(text.contains("请求成功") && text.contains("上游档位"));
+        assert_eq!(text.contains("耗时相同"), test == "相同");
+        assert_eq!(text.contains("耗时比"), test == "相同");
+        assert!(!text.contains("多用") && !text.contains("少用"));
+    }
     t.w.state.core.close().await;
 }
