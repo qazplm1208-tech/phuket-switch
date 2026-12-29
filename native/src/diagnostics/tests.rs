@@ -523,7 +523,8 @@ fn status_observer_tolerates_large_snapshots_but_not_empty_done_markers() {
         decoder.push(chunk, &mut stats, 1);
     }
     assert!(stats.terminal);
-    assert!(stats.text.is_empty());
+    assert_eq!(stats.text, "x".repeat(128));
+    assert_eq!(stats.first, Some(1));
     assert!(stats.input().is_none());
     assert!(stats.output.is_none());
 }

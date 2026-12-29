@@ -261,18 +261,15 @@ impl Measurement {
                 }
             }
             decoder.finish(&mut self.stats, elapsed(start));
-            if !check && self.stats.failure.is_none() && !self.stats.terminal {
+            if self.stats.failure.is_none() && !self.stats.terminal {
                 self.stats.failure = Some(error("TRUNCATED", "上游响应未完整结束。"));
             }
         } else {
-            let data =
-                payload(response, if check { 1024 * 1024 } else { 16 * 1024 * 1024 }).await?;
-            if data.is_object() {
-                self.stats.observe(&data, "", elapsed(start));
-            } else {
-                self.stats.failure =
-                    Some(error("INVALID_RESPONSE", "上游没有返回有效的 JSON 响应。"));
+            let mut parser = self.stats.json();
+            while let Some(chunk) = response.chunk().await? {
+                parser.push(&chunk);
             }
+            self.stats.snapshot(parser.finish(), elapsed(start));
         }
         if check && self.stats.failure.is_none() && self.stats.text.trim().is_empty() {
             self.stats.failure = Some(error("INVALID_RESPONSE", "未收到有效的模型回复。"));

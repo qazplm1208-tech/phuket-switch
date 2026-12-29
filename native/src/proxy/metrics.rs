@@ -10,9 +10,9 @@ mod usage_tests;
 
 #[path = "metrics_json.rs"]
 mod metrics_json;
-pub(super) use metrics_json::JsonProbe;
+pub(crate) use metrics_json::JsonProbe;
 
-pub(super) enum Frame {
+pub(crate) enum Frame {
     Data(Value),
     Done,
     Invalid,
@@ -29,7 +29,7 @@ enum Field {
     Ignore,
 }
 
-pub(super) struct Sse {
+pub(crate) struct Sse {
     prefix: Vec<u8>,
     field: Field,
     name: Vec<u8>,
@@ -49,6 +49,9 @@ impl Sse {
             at_start: true,
             prev_cr: false,
         }
+    }
+    pub(crate) fn preview(&mut self, limit: usize) {
+        self.data.preview(limit);
     }
     fn add(&mut self, mut piece: &[u8]) {
         // 行首最多读到 event:，后续数据直接喂给 JSON 解码器，不缓存整条 data 行。
@@ -97,11 +100,25 @@ impl Sse {
         if self.has_data
             && let Some(mut frame) = self.data.finish()
         {
-            if let Frame::Data(v) | Frame::Large(v) = &mut frame
-                && !self.name.is_empty()
-                && s(v, "type").is_empty()
-            {
-                v["type"] = json!(String::from_utf8_lossy(&self.name).trim());
+            if !self.name.is_empty() {
+                let name = String::from_utf8_lossy(&self.name);
+                let name = name.trim();
+                let failed = self.data.measuring()
+                    && matches!(
+                        name,
+                        "error"
+                            | "response.failed"
+                            | "response.cancelled"
+                            | "response.canceled"
+                            | "response.incomplete"
+                    );
+                match &mut frame {
+                    Frame::Data(v) | Frame::Large(v) if failed || s(v, "type").is_empty() => {
+                        v["type"] = json!(name);
+                    }
+                    Frame::Done if failed => frame = Frame::Invalid,
+                    _ => {}
+                }
             }
             frames.push(frame);
         }

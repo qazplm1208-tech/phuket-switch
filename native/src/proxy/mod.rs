@@ -2,7 +2,7 @@
 mod cache;
 mod forward;
 mod history;
-mod metrics;
+pub(crate) mod metrics;
 mod profile;
 mod response_model;
 mod retry;

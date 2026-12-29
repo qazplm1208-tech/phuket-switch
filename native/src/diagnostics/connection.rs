@@ -778,7 +778,10 @@ mod tests {
         core.db.set("phuketSession", &session()).unwrap();
         let transport = Memory::new([
             online_ok(),
-            stream("event: response.output_text.delta\ndata: {\"delta\":\"OK\"}\n\n"),
+            stream(concat!(
+                "event: response.output_text.delta\ndata: {\"delta\":\"OK\"}\n\n",
+                "event: response.completed\ndata: {\"response\":{\"status\":\"completed\"}}\n\n"
+            )),
         ]);
         let result = request()
             .run(&core, &ctx(), &transport, &Value::Null)

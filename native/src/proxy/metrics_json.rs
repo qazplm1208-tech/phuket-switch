@@ -2,10 +2,13 @@
 //! 投影不交给重试、协议转换或客户端；必须等完整根对象闭合且无尾随垃圾才采信。
 use super::{Frame, Value, json, retry};
 
-pub(in crate::proxy) struct JsonProbe {
+const TOKEN_LIMIT: usize = 1024;
+
+pub(crate) struct JsonProbe {
     limit: usize,
     small: Vec<u8>,
     large: Option<Projection>,
+    preview: Option<usize>,
 }
 
 impl JsonProbe {
@@ -14,16 +17,32 @@ impl JsonProbe {
             limit,
             small: Vec::new(),
             large: None,
+            preview: None,
         }
     }
 
+    pub(crate) fn preview(&mut self, limit: usize) {
+        // 显示已满时仍需识别真实非空增量，保持首字和末字时序。
+        self.preview = Some(limit.max(2));
+    }
+    pub(super) fn measuring(&self) -> bool {
+        self.preview.is_some()
+    }
     pub fn push(&mut self, bytes: &[u8]) {
         if let Some(parser) = &mut self.large {
             parser.push(bytes);
         } else if self.small.len().saturating_add(bytes.len()) <= self.limit {
             self.small.extend_from_slice(bytes);
         } else {
-            let mut parser = Projection::default();
+            let mut parser = Projection {
+                preview: self.preview.map(|left| {
+                    Box::new(Preview {
+                        left,
+                        text: String::new(),
+                    })
+                }),
+                ..Projection::default()
+            };
             parser.push(&self.small);
             self.small = Vec::new();
             parser.push(bytes);
@@ -36,10 +55,15 @@ impl JsonProbe {
             return Some(parser.finish().map_or(Frame::Invalid, Frame::Large));
         }
         let data = self.small.trim_ascii();
+        let json = if self.measuring() {
+            self.small.as_slice()
+        } else {
+            data
+        };
         let result = match data {
             b"" => None,
             b"[DONE]" => Some(Frame::Done),
-            _ => Some(match serde_json::from_slice::<Value>(data) {
+            _ => Some(match serde_json::from_slice::<Value>(json) {
                 Ok(v) if v.is_object() => Frame::Data(v),
                 _ => Frame::Invalid,
             }),
@@ -176,8 +200,50 @@ struct Level {
     value: Value,
 }
 
+// 只有检测端需要答案预览。整个大帧共享一个 UTF-16 预算；跳过的内容仍完整校验。
+struct Preview {
+    left: usize,
+    text: String,
+}
+
+impl Preview {
+    fn append(&mut self, text: &str) {
+        if self.left == 0 {
+            return;
+        }
+        let mut end = 0;
+        for ch in text.chars() {
+            if ch.len_utf16() > self.left {
+                self.left = 0;
+                break;
+            }
+            self.left -= ch.len_utf16();
+            end += ch.len_utf8();
+        }
+        self.text.push_str(&text[..end]);
+    }
+
+    // 投影仍只保留一个数组样本。按原顺序合并可见片段，不能把最后一项冒充全文。
+    fn join(scope: &str, first: &mut Value, next: &Value) -> bool {
+        let path = match scope {
+            "content" | "parts" => "/text",
+            "output" => "/content/0/text",
+            "candidates" => "/content/parts/0/text",
+            _ => return false,
+        };
+        let Some(Value::String(text)) = first.pointer_mut(path) else {
+            return false;
+        };
+        if let Some(part) = next.pointer(path).and_then(Value::as_str) {
+            text.push_str(part);
+        }
+        !text.is_empty()
+    }
+}
+
 #[derive(Default)]
 struct Projection {
+    preview: Option<Box<Preview>>,
     stack: Vec<Level>,
     root: Value,
     need: Need,
@@ -258,6 +324,12 @@ impl Projection {
             return;
         }
         if let Value::Array(items) = &mut parent.value {
+            if self.preview.is_some()
+                && let Some(first) = items.first_mut()
+                && Preview::join(&parent.scope, first, &value)
+            {
+                return;
+            }
             if items.is_empty() {
                 items.push(value);
             } else if (parent.scope == "output"
@@ -279,12 +351,66 @@ impl Projection {
         }
     }
 
+    fn visible(&self) -> bool {
+        self.preview.is_some()
+            && !matches!(self.need, Need::Key | Need::FirstKey)
+            && self.stack.last().is_some_and(|p| {
+                matches!(
+                    (p.scope.as_str(), p.key.as_str()),
+                    ("$" | "response" | "message", "output_text")
+                        | ("$", "delta")
+                        | ("content" | "parts", "text")
+                        | ("delta", "text" | "content" | "thinking" | "partial_json")
+                )
+            })
+    }
+
+    // 在完整字符和完整转义的边界分段解码，避免为巨大字符串留存整份原文。
+    // 若片尾恰好为高代理项，只允许等待相邻的一个低代理项，不能吞掉非法转义。
+    fn segment(&mut self, next: u8) -> bool {
+        let visible = self.visible();
+        if self.token.contains(&b'\\') {
+            self.token.push(b'"');
+            let part = serde_json::from_slice::<String>(&self.token);
+            self.token.pop();
+            let Ok(part) = part else {
+                return next == b'\\' && self.token.len() < TOKEN_LIMIT + 6;
+            };
+            if visible {
+                self.preview.as_mut().unwrap().append(&part);
+            }
+        } else if visible {
+            let Ok(part) = std::str::from_utf8(&self.token[1..]) else {
+                return false;
+            };
+            self.preview.as_mut().unwrap().append(part);
+        }
+        self.token.truncate(1);
+        self.oversized = true;
+        true
+    }
+
     fn end_string(&mut self) {
         self.lex = Lex::Idle;
         let key = matches!(self.need, Need::Key | Need::FirstKey);
-        let text = if self.oversized {
+        let part = if !self.oversized || self.preview.is_some() {
+            self.token.push(b'"');
+            let Ok(s) = serde_json::from_slice::<String>(&self.token) else {
+                self.need = Need::Invalid;
+                return;
+            };
+            s
+        } else {
+            String::new()
+        };
+        let text = if self.visible() {
+            let preview = self.preview.as_mut().unwrap();
+            preview.append(&part);
+            std::mem::take(&mut preview.text)
+        } else if self.oversized {
             // 大文本只保留非空证据，不能把截短的类型、用量、标识或档位当成真值。
             match self.stack.last().map(|p| p.key.as_str()) {
+                Some("error") if self.preview.is_some() && !key => "…".to_owned(),
                 Some(
                     "type" | "text" | "output_text" | "content" | "delta" | "thinking"
                     | "partial_json" | "refusal" | "audio" | "transcript" | "data"
@@ -293,16 +419,22 @@ impl Projection {
                 _ => String::new(),
             }
         } else {
-            self.token.push(b'"');
-            let Ok(s) = serde_json::from_slice::<String>(&self.token) else {
-                self.need = Need::Invalid;
-                return;
-            };
-            s
+            part
         };
         if key {
             let parent = self.stack.last_mut().unwrap();
-            parent.key = if keep(&parent.scope, &text) {
+            let diagnosis = self.preview.is_some()
+                && matches!(
+                    (parent.scope.as_str(), text.as_str()),
+                    ("choices", "finish_reason")
+                        | ("candidates", "finishReason")
+                        | (
+                            "$" | "response" | "message",
+                            "stop_reason" | "ok" | "success"
+                        )
+                        | ("delta", "stop_reason")
+                );
+            parent.key = if diagnosis || keep(&parent.scope, &text) {
                 text
             } else {
                 String::new()
@@ -345,6 +477,15 @@ impl Projection {
                         }
                         continue;
                     }
+                    if self.token.len() >= TOKEN_LIMIT
+                        && self.preview.is_some()
+                        && self.lex == Lex::String
+                        && (b & 0xc0) != 0x80
+                        && !self.segment(b)
+                    {
+                        self.need = Need::Invalid;
+                        return;
+                    }
                     self.lex = match self.lex {
                         Lex::String if b == b'\\' => Lex::Escape,
                         Lex::String if b >= 0x20 => Lex::String,
@@ -362,7 +503,7 @@ impl Projection {
                             return;
                         }
                     };
-                    if self.token.len() < 1024 {
+                    if self.token.len() < TOKEN_LIMIT || self.preview.is_some() {
                         self.token.push(b);
                     } else {
                         self.oversized = true;

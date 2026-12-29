@@ -1,5 +1,6 @@
 //! 实验室和连接检测的共用观测器。首字按实际文本到达计时，不把响应头、心跳或创建事件算作首字。
 use super::{MAX_ID, array, number, s};
+use crate::proxy::metrics::{Frame, JsonProbe, Sse};
 use serde_json::{Value, json};
 
 fn tokens(v: &Value) -> Option<u64> {
@@ -117,6 +118,7 @@ pub(super) struct Metrics {
     reasoning: u64,
     pub tier: Option<String>,
     pub terminal: bool,
+    needs_terminal: bool,
     pub failure: Option<Value>,
 }
 
@@ -179,21 +181,66 @@ impl Metrics {
         } else {
             &v["message"]
         };
-        let failed = matches!(kind, "response.failed" | "error" | "response.cancelled")
-            || event == "error"
-            || response["status"] == "failed"
-            || v["status"] == "failed"
-            || v["error"].is_object()
-            || response["error"].is_object();
-        if failed && self.failure.is_none() {
-            self.failure = Some(upstream_error(v, None));
-        }
-        self.terminal |= failed
+        let statuses = [&v["status"], &response["status"]];
+        let chat_end = s(&v["choices"][0], "finish_reason");
+        let gemini_end = s(&v["candidates"][0], "finishReason");
+        let explicit = kind == "response.completed"
+            || matches!(kind, "" | "response") && statuses.iter().any(|s| *s == "completed");
+        self.needs_terminal |= statuses.iter().any(|status| {
+            matches!(
+                status.as_str(),
+                Some("in_progress" | "queued" | "pending" | "requires_action")
+            )
+        }) || kind.starts_with("response.")
             || matches!(
                 kind,
-                "response.completed" | "message_stop" | "response.incomplete"
+                "message_start" | "message_delta" | "content_block_delta"
+            );
+        let rejected = matches!(
+            kind,
+            "response.failed" | "error" | "response.cancelled" | "response.canceled"
+        ) || event == "error"
+            || statuses.iter().any(|status| {
+                matches!(
+                    status.as_str(),
+                    Some("failed" | "error" | "cancelled" | "canceled")
+                )
+            })
+            || [v, response].iter().any(|data| {
+                let err = &data["error"];
+                err.is_object()
+                    || err == true
+                    || err.as_str().is_some_and(|s| !s.is_empty())
+                    || data["ok"] == false
+                    || data["success"] == false
+                    || tokens(&data["status_code"]).is_some_and(|n| (400..600).contains(&n))
+                    || tokens(&data["status"]).is_some_and(|n| (400..600).contains(&n))
+            });
+        let incomplete = kind == "response.incomplete"
+            || statuses.iter().any(|status| {
+                *status == "incomplete" || explicit && !status.is_null() && *status != "completed"
+            })
+            || matches!(chat_end, "length" | "content_filter")
+            || matches!(
+                gemini_end,
+                "MAX_TOKENS" | "SAFETY" | "RECITATION" | "BLOCKLIST"
             )
-            || matches!(s(v, "status"), "completed" | "incomplete");
+            || s(v, "stop_reason") == "max_tokens"
+            || s(&v["delta"], "stop_reason") == "max_tokens";
+        let failed = rejected || incomplete;
+        if failed && self.failure.is_none() {
+            self.failure = Some(if rejected {
+                upstream_error(v, None)
+            } else {
+                error("TRUNCATED", "上游响应未完整结束。")
+            });
+        }
+        self.terminal |= failed
+            || explicit
+            || kind == "message_stop"
+            || !self.needs_terminal
+                && (matches!(chat_end, "stop" | "function_call" | "tool_calls")
+                    || gemini_end == "STOP");
         if let Some(u) = [
             &v["usageMetadata"],
             &response["usageMetadata"],
@@ -271,92 +318,81 @@ impl Metrics {
     }
 }
 
-// 观测器只保留一帧数据。超大快照跳过正文解析，但仍可从 event 行确认终态。
+// 小帧如常解析；越过阈值后只保留合法字段和当前检测所需的预览。
 const MAX_EVENT: usize = 256 * 1024;
 
-#[derive(Default)]
-pub(super) struct Stream {
-    line: Vec<u8>,
-    data: Vec<u8>,
-    event: String,
-    size: usize,
-    skip_lf: bool,
-    first_line: bool,
+impl Metrics {
+    fn invalid(&mut self) {
+        self.terminal = false;
+        self.failure = Some(error("INVALID_RESPONSE", "上游没有返回有效的 JSON 响应。"));
+    }
+
+    pub(super) fn json(&self) -> JsonProbe {
+        let mut parser = JsonProbe::new(MAX_EVENT);
+        parser.preview(self.limit);
+        parser
+    }
+
+    pub(super) fn snapshot(&mut self, frame: Option<Frame>, ms: u64) {
+        let Some(Frame::Data(v) | Frame::Large(v)) = frame else {
+            self.invalid();
+            return;
+        };
+        self.observe(&v, "", ms);
+        // 忽略 stream 的供应商可直接返回无状态的完整答复，但进行中快照和增量不算完成。
+        let pending = [&v["status"], &v["response"]["status"]]
+            .iter()
+            .any(|status| !status.is_null() && *status != "completed")
+            || v["choices"][0]["delta"].is_object() && !self.terminal;
+        if self.failure.is_none()
+            && (pending || !self.terminal && (self.needs_terminal || self.first.is_none()))
+        {
+            self.invalid();
+        }
+    }
+}
+
+pub(super) struct Stream(Sse);
+
+impl Default for Stream {
+    fn default() -> Self {
+        Self(Sse::new(MAX_EVENT))
+    }
 }
 
 impl Stream {
-    pub fn push(&mut self, bytes: &[u8], stats: &mut Metrics, ms: u64) {
-        for &byte in bytes {
-            if std::mem::take(&mut self.skip_lf) && byte == b'\n' {
-                continue;
+    fn observe(frames: Vec<Frame>, stats: &mut Metrics, ms: u64) {
+        for frame in frames {
+            if stats.failure.is_some() {
+                break;
             }
-            if byte == b'\r' || byte == b'\n' {
-                self.skip_lf = byte == b'\r';
-                self.end_line(stats, ms);
-                if stats.failure.is_some() {
-                    return;
+            match frame {
+                Frame::Data(v) | Frame::Large(v) => stats.observe(&v, "", ms),
+                Frame::Invalid => stats.invalid(),
+                // 兼容 Chat Completions；Responses 和 Messages 不能靠传输结束替代业务终态。
+                Frame::Done if !stats.needs_terminal && stats.first.is_some() => {
+                    stats.terminal = true
                 }
-            } else {
-                self.size = self.size.saturating_add(1);
-                if self.size <= MAX_EVENT || self.line.is_empty() {
-                    self.line.push(byte)
-                }
+                Frame::Done => {}
             }
         }
     }
 
-    fn end_line(&mut self, stats: &mut Metrics, ms: u64) {
-        let mut line = self.line.as_slice();
-        if !std::mem::replace(&mut self.first_line, true) {
-            line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
-        }
-        if line.is_empty() {
-            if self.size > MAX_EVENT {
-                if !self.event.is_empty() {
-                    stats.observe(&Value::Null, &self.event, ms);
-                } else {
-                    // 某些网关只给 data，且 type 是第一项。
-                    let prefix = String::from_utf8_lossy(&self.data[..self.data.len().min(256)]);
-                    let rest = prefix
-                        .trim_start()
-                        .strip_prefix('{')
-                        .map(str::trim_start)
-                        .and_then(|v| v.strip_prefix("\"type\""))
-                        .map(str::trim_start)
-                        .and_then(|v| v.strip_prefix(':'))
-                        .map(str::trim_start)
-                        .and_then(|v| v.strip_prefix('"'))
-                        .and_then(|v| v.split_once('"'));
-                    if let Some((kind, _)) = rest {
-                        stats.observe(&Value::Null, kind, ms)
-                    }
-                }
-            } else if self.data.trim_ascii() == b"[DONE]" {
-                stats.terminal |= stats.first.is_some();
-            } else if let Ok(v) = serde_json::from_slice::<Value>(&self.data)
-                && v.is_object()
-            {
-                stats.observe(&v, &self.event, ms);
+    pub fn push(&mut self, bytes: &[u8], stats: &mut Metrics, ms: u64) {
+        for part in bytes.chunks(16 * 1024) {
+            if stats.failure.is_some() {
+                break;
             }
-            self.data.clear();
-            self.event.clear();
-            self.size = 0;
-        } else if let Some(raw) = line.strip_prefix(b"data:") {
-            if !self.data.is_empty() {
-                self.data.push(b'\n');
-            }
-            self.data
-                .extend_from_slice(raw.strip_prefix(b" ").unwrap_or(raw));
-        } else if let Some(raw) = line.strip_prefix(b"event:") {
-            self.event = String::from_utf8_lossy(raw).trim().to_owned();
+            self.0.preview(stats.limit.saturating_sub(stats.length));
+            Self::observe(self.0.push(part), stats, ms);
         }
-        self.line.clear();
     }
 
     pub fn finish(&mut self, stats: &mut Metrics, ms: u64) {
-        if !self.line.is_empty() {
-            self.end_line(stats, ms);
-        }
-        self.end_line(stats, ms);
+        Self::observe(self.0.finish(), stats, ms);
     }
 }
+
+#[cfg(test)]
+#[path = "frame_tests.rs"]
+mod frame_tests;
