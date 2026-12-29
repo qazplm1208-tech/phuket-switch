@@ -3,7 +3,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, sync::Weak};
 
-fn code(id: &str) -> String {
+pub(in crate::ui) fn code(id: &str) -> String {
     hex::encode(&Sha256::digest(id)[..4])
 }
 
@@ -39,6 +39,7 @@ pub(in crate::ui) struct Sources {
     codes: HashMap<String, String>,
     visible: [RefCell<HashSet<String>>; 2],
     log_terms: Vec<LogTerms>,
+    health: bool,
 }
 
 pub(in crate::ui) struct LogTerms {
@@ -86,6 +87,19 @@ impl LogTerms {
     }
 }
 
+// 旧配置有把内部编号填入显示名的记录，定位前后都不能把编号当标题。
+pub(in crate::ui) fn contains_group_id(row: &Value, name: &str) -> bool {
+    row["phuketGroupId"]
+        .as_u64()
+        .filter(|&id| id > 0)
+        .is_some_and(|id| {
+            let raw = id.to_string();
+            name == raw
+                || name.contains(&format!("#{raw}"))
+                || raw.len() >= 8 && name.contains(&raw)
+        })
+}
+
 impl Sources {
     // 只缓存本快照中通过隐私检查的短标签，不留错误正文或被拒绝的值。
     fn visible(&self, raw: &str, model: bool) -> bool {
@@ -119,7 +133,11 @@ impl Sources {
         let id = s(row, "providerId");
         if raw.is_empty() {
             "未命名供应商"
-        } else if raw == id || id.len() >= 8 && raw.contains(id) || !self.visible(raw, false) {
+        } else if raw == id
+            || id.len() >= 8 && raw.contains(id)
+            || self.health && contains_group_id(row, raw)
+            || !self.visible(raw, false)
+        {
             "供应商已隐藏"
         } else {
             raw
@@ -153,6 +171,14 @@ impl Sources {
         if !self.snapshot.ptr_eq(&current) {
             *self = Self::collect(arr(&log["items"]));
             self.snapshot = current;
+        }
+    }
+
+    // 健康范围另需防止把误填在名称中的分组编号带入日志。普通日志保留原有显示和查询。
+    pub(in crate::ui) fn set_health(&mut self, health: bool) {
+        if self.health != health {
+            self.health = health;
+            self.log_terms.clear();
         }
     }
 
@@ -213,6 +239,7 @@ impl Sources {
             short(self.name(row), 30)
         } else if group != id
             && !(id.len() >= 8 && group.contains(id))
+            && !(self.health && contains_group_id(row, group))
             && self.visible(group, false)
         {
             short(group, 30)

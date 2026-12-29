@@ -1,8 +1,5 @@
 use super::*;
-use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    sync::Weak,
-};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 const MONITORS: &str = "/api/monitors";
 const REFRESH: Duration = Duration::from_secs(60);
@@ -19,9 +16,7 @@ pub(super) struct Monitor {
     loaded: HashSet<i64>,
     cloud_due: Option<Instant>,
     local_due: Option<Instant>,
-    log_snapshot: Weak<Value>,
-    health: Value,
-    health_page: usize,
+    health: health::Board,
     probes: Probes,
 }
 
@@ -33,7 +28,12 @@ fn countdown(ui: &Ui, next: &mut Option<Instant>) -> u64 {
         .ceil() as u64
 }
 
-fn page_range(ui: &mut Ui, page: &mut usize, count: usize, size: usize) -> std::ops::Range<usize> {
+pub(super) fn page_range(
+    ui: &mut Ui,
+    page: &mut usize,
+    count: usize,
+    size: usize,
+) -> std::ops::Range<usize> {
     let pages = count.div_ceil(size).max(1);
     *page = (*page).min(pages - 1);
     if pages > 1 {
@@ -145,9 +145,11 @@ fn timeline(ui: &mut Ui, item: &Value) {
 
 impl Monitor {
     pub(super) fn clear_local_health(&mut self) {
-        self.health = Value::Null;
-        self.log_snapshot = Weak::new();
-        self.health_page = 0;
+        self.health = Default::default();
+    }
+
+    pub(super) fn return_to_health(&mut self, scope: health::Scope) {
+        self.health.target = Some(scope);
     }
 
     pub(super) fn reset_cloud(&mut self, owner: Option<i64>) {
@@ -164,6 +166,9 @@ impl Monitor {
         }
         ui.add_space(12.0);
         self.group_health(app, ui);
+        if app.page != Page::Monitor {
+            return;
+        }
         ui.add_space(12.0);
         self.probes.show(app, ui);
     }
@@ -441,110 +446,38 @@ impl Monitor {
         let mut refresh = left == 0;
         log_snapshot::load(app);
         let logs = app.data("logs");
-        if !logs.is_null() && !self.log_snapshot.ptr_eq(&Arc::downgrade(&logs)) {
-            self.health = crate::diagnostics::health(arr(&logs["items"]));
-            self.log_snapshot = Arc::downgrade(&logs);
-        }
-        let groups = arr(&self.health);
-        let p = palette(ui);
-        ui.horizontal(|ui| {
-            section(ui, "本机分组健康度");
-            if !logs.is_null() {
-                chip(ui, &groups.len().to_string(), p.muted);
-            }
-            right(ui, |ui| {
-                if ui
-                    .add_enabled_ui(!app.busy("logs"), |ui| {
-                        icon_button(ui, Icon::Refresh, "刷新本机分组健康度")
-                    })
-                    .inner
-                    .clicked()
-                {
-                    refresh = true;
+        self.health.update(&logs);
+        quiet_group(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                section(ui, "本机分组健康度");
+                if !logs.is_null() {
+                    self.health.counts(ui);
                 }
+                hint(ui, "本机历史，不代表网站当前可用");
+                right(ui, |ui| {
+                    refresh |= ui
+                        .add_enabled_ui(!app.busy("logs"), |ui| {
+                            icon_button(ui, Icon::Refresh, "刷新本机分组健康度")
+                        })
+                        .inner
+                        .clicked();
+                });
             });
+            log_snapshot::status(app, ui);
+            proxy::log_save_status(ui, &logs);
         });
         if refresh && !app.busy("logs") {
             self.local_due = Some(Instant::now() + REFRESH);
             log_snapshot::refresh(app);
         }
-        log_snapshot::status(app, ui);
-        proxy::log_save_status(ui, &logs);
-        if logs.is_null() {
-            return;
+        if !logs.is_null()
+            && let Some(scope) = self.health.show(ui, &logs)
+            && Arc::ptr_eq(&logs, &app.data("logs"))
+        {
+            usage::check_owner(app);
+            app.go_tab(Page::Proxy, 5);
+            app.proxy.health_logs(&app.ctx, scope);
         }
-        if groups.is_empty() {
-            empty(
-                ui,
-                "尚无本地代理记录",
-                "开启本地代理的请求日志后，已完成的请求会按最终上游归组。",
-            );
-        } else {
-            let range = page_range(ui, &mut self.health_page, groups.len(), 10);
-            card(ui, |ui| {
-                let weights = [2.25, 1.45, 1.55, 1.6, 1.45, 0.7];
-                table_header(
-                    ui,
-                    &weights,
-                    &[
-                        "分组 / 供应商",
-                        "成功率",
-                        "首字中位数",
-                        "断流率",
-                        "缓存读取率",
-                        "取消",
-                    ],
-                );
-                for g in &groups[range] {
-                    ui.separator();
-                    table_row(ui, &weights, |ui, i| match i {
-                        0 => {
-                            ui.add(Label::new(RichText::new(s(g, "name")).strong()).truncate())
-                                .on_hover_text(s(g, "name"));
-                            if g["grouped"] == false {
-                                hint(ui, "按供应商统计");
-                            }
-                        }
-                        1 => {
-                            let color = match g["successPct"].as_f64() {
-                                Some(v) if v >= 100.0 => p.good,
-                                Some(_) => p.warn,
-                                None => p.muted,
-                            };
-                            chip(ui, &percent(&g["successPct"]), color);
-                            hint(
-                                ui,
-                                &format!(
-                                    "{} / {} 次",
-                                    display(&g["completed"]),
-                                    display(&g["count"])
-                                ),
-                            );
-                        }
-                        2 => {
-                            cell(ui, &ms(&g["firstToken"]));
-                            hint(ui, &format!("{} 次上报", display(&g["firstTokenCount"])));
-                        }
-                        3 => {
-                            cell(ui, &percent(&g["interruptionPct"]));
-                            hint(
-                                ui,
-                                &format!(
-                                    "{} / {} 次流式",
-                                    display(&g["interrupted"]),
-                                    display(&g["streams"])
-                                ),
-                            );
-                        }
-                        4 => cell(ui, &percent(&g["cachePct"])),
-                        _ => cell(ui, &display(&g["cancelled"])),
-                    });
-                }
-            });
-        }
-        quiet_group(ui, |ui| {
-            ui.label(RichText::new("按最终上游汇总最近 1,000 条本机记录。成功率不计取消和未发送；断流率仅计可识别的流。首字和缓存只统计成功且已上报的数据，缓存按输入词元加权。").size(12.).color(p.muted));
-        });
     }
 }
 

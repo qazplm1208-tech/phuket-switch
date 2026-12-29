@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 mod channels;
 mod check;
+pub(super) mod health;
 mod runner;
 pub(super) mod speed;
 
@@ -24,6 +25,10 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn return_to_health(&mut self, scope: health::Scope) {
+        self.monitor.return_to_health(scope);
+    }
+
     pub(super) fn clear_local_health(&mut self) {
         self.monitor.clear_local_health();
     }

@@ -13,13 +13,44 @@ struct LogView {
     relocate: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Usage,
+    Health,
+}
+
+enum LogScope {
+    Usage(usage::LogScope),
+    Health(lab::health::Scope),
+}
+
+impl LogScope {
+    fn includes(&self, row: &Value) -> bool {
+        match self {
+            Self::Usage(v) => v.includes(row),
+            Self::Health(v) => v.includes(row),
+        }
+    }
+}
+
 enum LogLink {
     Scoped {
-        scope: Box<usage::LogScope>,
+        scope: Box<LogScope>,
         ordinary: LogView,
     },
-    Released,
-    Expired,
+    Released(Origin),
+    Expired(Origin),
+}
+impl LogLink {
+    fn origin(&self) -> Origin {
+        match self {
+            Self::Scoped { scope, .. } => match &**scope {
+                LogScope::Usage(_) => Origin::Usage,
+                LogScope::Health(_) => Origin::Health,
+            },
+            Self::Released(source) | Self::Expired(source) => *source,
+        }
+    }
 }
 
 impl LogView {
@@ -146,6 +177,12 @@ impl State {
     }
 
     pub(super) fn usage_logs(&mut self, ctx: &egui::Context, scope: usage::LogScope) {
+        self.link_logs(ctx, LogScope::Usage(scope));
+    }
+    pub(super) fn health_logs(&mut self, ctx: &egui::Context, scope: lab::health::Scope) {
+        self.link_logs(ctx, LogScope::Health(scope));
+    }
+    fn link_logs(&mut self, ctx: &egui::Context, scope: LogScope) {
         self.leave_usage_logs(ctx);
         self.reset_editor(ctx);
         let ordinary = std::mem::take(&mut self.view);
@@ -170,12 +207,10 @@ impl State {
     }
 
     pub(super) fn expire_usage_logs(&mut self, ctx: &egui::Context) {
-        let linked = self.log_link.is_some();
+        let origin = self.log_link.as_ref().map(LogLink::origin);
         self.all_logs(ctx);
         self.log_sources = Default::default();
-        if linked {
-            self.log_link = Some(LogLink::Expired);
-        }
+        self.log_link = origin.map(LogLink::Expired);
     }
     pub(super) fn reset_speed(&mut self) {
         self.fast = None;
@@ -1314,7 +1349,7 @@ impl State {
         for (index, row) in arr(&data["items"]).iter().enumerate() {
             match &self.log_link {
                 Some(LogLink::Scoped { scope, .. }) if !scope.includes(row) => continue,
-                Some(LogLink::Expired) => break,
+                Some(LogLink::Expired(_)) => break,
                 _ => {}
             }
             total += 1;
@@ -1368,43 +1403,79 @@ fn log_scope_bar(app: &mut Studio, ui: &mut Ui, totals: Option<(usize, usize)>) 
         Some((n, _)) => format!(" {n} 条"),
         None => String::new(),
     };
-    let (title, scope, release) = match &app.proxy.log_link {
-        Some(LogLink::Scoped { scope, .. }) => (format!("用量范围{count}"), Some(scope), true),
-        Some(LogLink::Released) => (
-            format!("全部日志{count} · 已解除用量范围，原查找已重置"),
-            None,
+    let Some(link) = &app.proxy.log_link else {
+        return false;
+    };
+    let origin = link.origin();
+    let health = origin == Origin::Health;
+    let from = if health {
+        "健康范围"
+    } else {
+        "用量范围"
+    };
+    let (title, labels, wire, release, channel) = match link {
+        LogLink::Scoped { scope, .. } => match &**scope {
+            LogScope::Usage(s) => (
+                format!("{from}{count}"),
+                s.labels.as_slice(),
+                s.wire,
+                true,
+                None,
+            ),
+            LogScope::Health(s) => (
+                format!("{from}{count}"),
+                std::slice::from_ref(&s.caption),
+                "",
+                true,
+                Some(s),
+            ),
+        },
+        LogLink::Released(_) => (
+            format!("全部日志{count} · 已解除{from}，原查找已重置"),
+            &[][..],
+            "",
             false,
+            None,
         ),
-        Some(LogLink::Expired) => ("用量范围已失效，请返回重新选择。".into(), None, true),
-        None => return false,
+        LogLink::Expired(_) => (
+            format!("{from}已失效，请返回重新选择。"),
+            &[][..],
+            "",
+            true,
+            None,
+        ),
     };
     let mut back = false;
     let mut all = false;
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(title).font(heading(13.)));
-        if let Some(scope) = scope {
-            if !scope.wire.is_empty() {
-                chip(ui, scope.wire, palette(ui).accent);
-            } else if scope.labels.is_empty() {
-                hint(ui, "仅模型请求");
-            }
+        if !wire.is_empty() {
+            chip(ui, wire, palette(ui).accent);
+        } else if labels.is_empty() && matches!(link, LogLink::Scoped { .. }) {
+            hint(ui, "仅模型请求");
         }
         right(ui, |ui| {
-            back = soft_action(ui, "返回用量").clicked();
+            back = soft_action(
+                ui,
+                if health {
+                    "返回通道监控"
+                } else {
+                    "返回用量"
+                },
+            )
+            .clicked();
             all = release
                 && button(ui, "查看全部日志")
                     .on_hover_text("解除范围并从第 1 页显示全部记录。也会重置原来的普通日志查找。")
                     .clicked();
         });
     });
-    if let Some(scope) = scope
-        && !scope.labels.is_empty()
-    {
+    if !labels.is_empty() {
         let width = ui.available_width();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 18.;
             ui.spacing_mut().interact_size.y = 20.;
-            for part in &scope.labels {
+            for part in labels {
                 let label = connection::Source::plain(part).layout(
                     ui,
                     width.min(465.),
@@ -1413,13 +1484,27 @@ fn log_scope_bar(app: &mut Studio, ui: &mut Ui, totals: Option<(usize, usize)>) 
                 );
                 ui.add(Label::new(label).extend()).on_hover_text(part);
             }
+            if channel.is_some_and(lab::health::Scope::grouped) {
+                ui.label(
+                    RichText::new("标题按分组，行内短码为供应商")
+                        .size(12.)
+                        .color(palette(ui).muted),
+                );
+            }
         });
     }
     if back {
-        app.go_tab(Page::Usage, 2);
+        if health {
+            if let Some(selected) = channel {
+                app.lab.return_to_health(selected.clone());
+            }
+            app.go_tab(Page::Monitor, 0);
+        } else {
+            app.go_tab(Page::Usage, 2);
+        }
     } else if all {
         app.proxy.all_logs(&app.ctx);
-        app.proxy.log_link = Some(LogLink::Released);
+        app.proxy.log_link = Some(LogLink::Released(origin));
         app.ctx.request_repaint();
     }
     back || all
@@ -1499,7 +1584,7 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
         log_snapshot::status(app, ui);
         return;
     }
-    if matches!(app.proxy.log_link, Some(LogLink::Expired)) {
+    if matches!(app.proxy.log_link, Some(LogLink::Expired(_))) {
         quiet_group(ui, |ui| log_scope_bar(app, ui, None));
         return;
     }
@@ -1507,6 +1592,7 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
     let data = app.data("logs");
     let items = arr(&data["items"]);
     app.proxy.log_sources.observe(&data);
+    app.proxy.log_sources.set_health(matches!(&app.proxy.log_link,Some(LogLink::Scoped{scope,..}) if matches!(&**scope,LogScope::Health(_))));
     log_save_status(ui, &data);
     let selection = quiet_group(ui, |ui| {
         ui.scope(|ui| {
@@ -1581,12 +1667,21 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
         return;
     }
     if rows.is_empty() {
+        let health = app
+            .proxy
+            .log_link
+            .as_ref()
+            .is_some_and(|link| link.origin() == Origin::Health);
         if total == 0 {
             if app.proxy.scoped_logs() {
                 empty(
                     ui,
                     "没有符合条件的请求",
-                    "当前用量范围没有模型请求。请返回用量调整条件，或查看全部日志。",
+                    if health {
+                        "该来源在最近记录中已没有符合健康口径的请求。可返回通道监控，或查看全部日志。"
+                    } else {
+                        "当前用量范围没有模型请求。请返回用量调整条件，或查看全部日志。"
+                    },
                 );
             } else {
                 empty(ui, "暂无请求日志", "仅显示经过本地代理并已记录的请求。");
@@ -1604,7 +1699,13 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
                         }
                     });
                 });
-                let note = if app.proxy.scoped_logs() {
+                let note = if health {
+                    if app.proxy.view.filter == 5 {
+                        "健康范围只包含已发出的模型请求，文件操作请在全部日志中查看。"
+                    } else {
+                        "重置搜索和状态，不改变健康范围。"
+                    }
+                } else if app.proxy.scoped_logs() {
                     if app.proxy.view.filter == 5 {
                         "用量范围只包含模型请求，文件操作请在全部日志中查看。"
                     } else {
