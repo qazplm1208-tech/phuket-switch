@@ -2,6 +2,7 @@
 mod bound_dns;
 mod bridge;
 mod hops;
+mod idle;
 #[cfg(target_os = "macos")]
 mod native_mac;
 #[cfg(windows)]
@@ -57,7 +58,7 @@ struct Inner {
 struct Cached {
     id: u64,
     key: [u8; 32],
-    client: Client,
+    clients: idle::Clients,
 }
 #[derive(Default)]
 struct PathSlot {
@@ -170,12 +171,12 @@ impl State {
             [self.paths[0].view.as_ref(), self.paths[1].view.as_ref()],
         )
     }
-    fn cached(&mut self, key: [u8; 32]) -> Option<Client> {
+    fn cached(&mut self, key: [u8; 32]) -> Option<idle::Clients> {
         let i = self.pool.iter().position(|item| item.key == key)?;
         let cached = self.pool.remove(i)?;
-        let client = cached.client.clone();
+        let clients = cached.clients.clone();
         self.pool.push_back(cached);
-        Some(client)
+        Some(clients)
     }
 }
 impl Inner {
@@ -197,7 +198,7 @@ impl Inner {
         Cached {
             id,
             key,
-            client: pool.client,
+            clients: pool.clients,
         }
     }
     fn snapshot(&self, core: &Core) -> Result<Value> {
@@ -232,9 +233,18 @@ fn unavailable() -> Error {
 }
 
 struct Dispatch {
-    client: Client,
+    clients: Option<idle::Clients>,
     bypass: bool,
     route: Option<bridge::Adapter>,
+}
+impl Dispatch {
+    async fn checkout(&self, core: &Core) -> Option<idle::Lease> {
+        match &self.clients {
+            Some(clients) => clients.checkout().await,
+            // 默认客户端可能继承系统或调用方的特定策略，不能用直连构造器替代。
+            None => Some(idle::Lease::fixed(core.client.clone())),
+        }
+    }
 }
 fn dispatch(core: &Core, url: &Url) -> Result<Dispatch> {
     if stopped(core) {
@@ -322,7 +332,7 @@ fn dispatch(core: &Core, url: &Url) -> Result<Dispatch> {
         }
         None => {
             return Ok(Dispatch {
-                client: core.client.clone(),
+                clients: None,
                 bypass: false,
                 route: None,
             });
@@ -335,7 +345,7 @@ fn dispatch(core: &Core, url: &Url) -> Result<Dispatch> {
         path.ready
             .as_ref()
             .filter(|p| p.key == key)
-            .map(|p| p.client.clone())
+            .map(|p| p.clients.clone())
     } else {
         None
     };
@@ -344,23 +354,23 @@ fn dispatch(core: &Core, url: &Url) -> Result<Dispatch> {
         && lane == Lane::Direct
         && !policy.exit.excluded
         && policy.config.mode == Mode::Inherit;
-    let client = if let Some(c) = preferred {
+    let clients = if let Some(c) = preferred {
         bypass |= lane == Lane::Direct;
-        c
+        Some(c)
     } else if fallback {
-        core.client.clone()
+        None
     } else if let Some(c) = state.cached(key) {
-        c
+        Some(c)
     } else {
         let pool =
             Pool::build(core, url, &route, &Endpoint::Default, false).ok_or_else(unavailable)?;
         let cached = inner.cache(core, pool, key, lane, observe);
-        let client = cached.client.clone();
+        let clients = cached.clients.clone();
         if state.pool.len() >= 32 {
             state.pool.pop_front();
         }
         state.pool.push_back(cached);
-        client
+        Some(clients)
     };
     drop(state);
     if let Some(job) = refresh {
@@ -372,7 +382,7 @@ fn dispatch(core: &Core, url: &Url) -> Result<Dispatch> {
         None
     };
     Ok(Dispatch {
-        client,
+        clients,
         bypass,
         route,
     })
@@ -408,16 +418,21 @@ pub async fn client(core: &Core, url: &str) -> Client {
     let Ok(url) = Url::parse(url) else {
         return core.client.clone();
     };
+    forwarding_client(core, &url).await.client
+}
+
+pub(crate) async fn forwarding_client(core: &Core, url: &Url) -> idle::Lease {
     if !matches!(url.scheme(), "http" | "https") {
-        return core.client.clone();
+        return idle::Lease::fixed(core.client.clone());
     }
-    if !url.username().is_empty() || url.password().is_some() {
-        return transport::denied();
+    if url.username().is_empty()
+        && url.password().is_none()
+        && let Ok(dispatch) = prepare(core, url).await
+        && let Some(lease) = dispatch.checkout(core).await
+    {
+        return lease;
     }
-    prepare(core, &url)
-        .await
-        .map(|d| d.client)
-        .unwrap_or_else(|_| transport::denied())
+    idle::Lease::fixed(transport::denied())
 }
 enum Job {
     Check,
@@ -805,6 +820,9 @@ async fn probe(core: &Core, url: Url) -> Result<Value> {
         let Ok(dispatch) = prepare(core, &url).await else {
             return Err("指定出口不可用，未尝试其他出口。");
         };
+        let Some(lease) = dispatch.checkout(core).await else {
+            return Err("指定出口不可用，未尝试其他出口。");
+        };
         result["bypassUsed"] = json!(dispatch.bypass);
         if dispatch.bypass {
             result["mode"] = json!(if dispatch.route.is_some() {
@@ -814,7 +832,7 @@ async fn probe(core: &Core, url: Url) -> Result<Value> {
             });
             result["route"] = json!(dispatch.route);
         }
-        let res = dispatch.client.get(url).send().await.map_err(|e| {
+        let res = lease.client.get(url).send().await.map_err(|e| {
             if e.is_timeout() {
                 "连接检测超时。"
             } else {

@@ -211,8 +211,13 @@ async fn mock_connection(stream: TcpStream, c: &Calls) -> std::io::Result<()> {
         } else if first.contains("/redirect") {
             code = 302;
         }
+        let idle = if first.contains("/v1/short-idle") {
+            "Keep-Alive: timeout=0\r\n"
+        } else {
+            ""
+        };
         let response = format!(
-            "HTTP/1.1 {code} OK\r\nContent-Type: {mime}\r\nLocation: /never\r\nContent-Length: {}\r\n\r\n{body}",
+            "HTTP/1.1 {code} OK\r\n{idle}Content-Type: {mime}\r\nLocation: /never\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         s.write_all(response.as_bytes()).await?;
@@ -1296,3 +1301,6 @@ async fn metric_refresh_waits_before_post_and_reuses_only_the_validated_exit() {
         .await;
     close(&core).await;
 }
+
+#[path = "idle_tests.rs"]
+mod idle_tests;

@@ -322,10 +322,9 @@ pub(super) struct Post<'a> {
 impl Post<'_> {
     pub async fn open(&mut self, a: &mut Attempt, trace: &mut Trace) -> Result<Open> {
         let plan = self.plan;
-        let mut req = trace
-            .core
-            .http(a.url.as_str())
-            .await
+        let lease = crate::network::forwarding_client(&trace.core, &a.url).await;
+        let mut req = lease
+            .client
             .request(plan.method.clone(), a.url.clone())
             .headers(a.headers.clone());
         let mut injected = false;
@@ -369,6 +368,7 @@ impl Post<'_> {
                 });
             }
         };
+        lease.observe(&response);
         let mut wire = Wire::new(response, self.deadline, plan);
         if (300..400).contains(&wire.status) {
             trace.block();

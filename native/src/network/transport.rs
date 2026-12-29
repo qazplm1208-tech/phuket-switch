@@ -3,6 +3,7 @@ use super::{
     Core, Inner,
     bridge::Bridge,
     dns::Endpoint,
+    idle,
     policy::{Lane, host, origin},
     relay,
 };
@@ -65,7 +66,7 @@ pub(super) fn builder() -> ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .tcp_nodelay(true)
-        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_idle_timeout(idle::DEFAULT)
         // 与桌面共享客户端保持一致，容纳一轮八个并发请求；空闲连接仍受 90 秒上限约束。
         .pool_max_idle_per_host(8)
         .connect_timeout(Duration::from_secs(12))
@@ -317,7 +318,7 @@ pub(super) fn denied() -> Client {
 }
 #[derive(Clone)]
 pub(super) struct Pool {
-    pub client: Client,
+    pub clients: idle::Clients,
     monitor: Monitor,
 }
 impl Pool {
@@ -336,13 +337,14 @@ impl Pool {
         probe: bool,
     ) -> Option<Self> {
         let mut monitor = Monitor::default();
-        let mut client = builder();
+        let mut resolved = None;
+        let mut via = None;
         #[cfg(test)]
         if host(url) == "service.native.invalid" {
-            client = client.resolve(
-                host(url),
+            resolved = Some((
+                host(url).to_owned(),
                 SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), 0),
-            );
+            ));
         }
         let https = url.scheme() == "https";
         if let Route::Physical(bridge) = route {
@@ -361,7 +363,7 @@ impl Pool {
         if adapt {
             let (proxy, lease) = relay::start(core, url, route, endpoint, monitor.clock.clone())?;
             monitor._lease = Some(lease);
-            client = client.proxy(proxy);
+            via = Some(proxy);
         } else {
             match (route, endpoint) {
                 (Route::Direct, Endpoint::Ip(ip)) => {
@@ -375,19 +377,31 @@ impl Pool {
                     } else {
                         return None;
                     };
-                    client = client.resolve(host(url), SocketAddr::new(address, 0))
+                    resolved = Some((host(url).to_owned(), SocketAddr::new(address, 0)))
                 }
                 (Route::Direct, Endpoint::Default) => {}
                 (Route::Proxy(proxy), Endpoint::Default) => {
-                    client = client.proxy(reqwest::Proxy::all(proxy.clone()).ok()?)
+                    via = Some(reqwest::Proxy::all(proxy.clone()).ok()?)
                 }
                 _ => return None,
             }
         }
-        Some(Self {
-            client: client.connector_layer(monitor.clone()).build().ok()?,
-            monitor,
-        })
+        // 换代只调整空闲时间，不重新解析预选地址，也不新选出口或重建转发器。
+        let observed = monitor.clone();
+        let clients = idle::Clients::new(
+            move |ttl| {
+                let mut client = builder().pool_idle_timeout(ttl);
+                if let Some((name, addr)) = &resolved {
+                    client = client.resolve(name, *addr);
+                }
+                if let Some(proxy) = &via {
+                    client = client.proxy(proxy.clone());
+                }
+                client.connector_layer(observed.clone()).build().ok()
+            },
+            probe,
+        )?;
+        Some(Self { clients, monitor })
     }
     // 单个探测池在入选业务池前只做串行的两次无凭据请求。
     pub async fn measure(
@@ -408,10 +422,13 @@ impl Pool {
             return clock.finish(false, true);
         }
         let task = async {
+            let Some(lease) = self.clients.checkout().await else {
+                return (false, false);
+            };
             let req = if api {
-                self.client.get(url)
+                lease.client.get(url)
             } else {
-                self.client.head(url)
+                lease.client.head(url)
             };
             let response = match req.header("accept-encoding", "identity").send().await {
                 Ok(r) => r,
@@ -419,6 +436,7 @@ impl Pool {
             };
             let status = response.status();
             clock.headers(status.as_u16());
+            lease.observe(&response);
             let mime = response
                 .headers()
                 .get("content-type")
