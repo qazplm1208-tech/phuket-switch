@@ -19,7 +19,7 @@ pub(in crate::ui) fn quality(text: &str, term: &str) -> Option<u8> {
 }
 
 // 字段白名单之外，拒绝错填在名称里的地址、密钥、账号和路径；不让隐藏值成为搜索侧信道。
-fn safe(text: &str, model: bool) -> bool {
+pub(in crate::ui) fn safe(text: &str, model: bool) -> bool {
     static PRIVATE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"(?i-u)://|[\\@?=&]|(?:^|\s)(?:[a-z]:|[~.]/)|\.\.|",
@@ -101,8 +101,9 @@ impl Matches {
         self.revisions = revisions;
         self.term = term.to_owned();
         if term.is_empty() {
+            let changed = !self.rows.is_empty();
             self.rows = Arc::default();
-            return true;
+            return changed;
         }
 
         // 建一次短码索引，避免批量搜索对每个供应商都重扫整份目录。
@@ -120,8 +121,16 @@ impl Matches {
                 }
             }
         }
-        self.rows = collect(arr(&data), term, &tags).into();
-        true
+        let next = collect(arr(&data), term, &tags);
+        // 周期轮询即使重建了 JSON，也不该让同一屏结果丢失鼠标按下状态或吞掉回车。
+        let changed = self.rows.len() != next.len()
+            || self
+                .rows
+                .iter()
+                .zip(&next)
+                .any(|(a, b)| !a.same(b) || a.tag != b.tag || a.quality != b.quality);
+        self.rows = next.into();
+        changed
     }
 }
 

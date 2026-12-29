@@ -2,6 +2,8 @@ use super::*;
 use crate::cloud;
 use std::collections::HashMap;
 
+pub(in crate::ui) mod find;
+
 const CATEGORIES: [(&str, &str); 8] = [
     ("all", "全部可用"),
     ("claude", "Claude"),
@@ -19,6 +21,39 @@ pub(super) struct Catalog {
     query: String,
     page: usize,
     model_pages: HashMap<i64, usize>,
+    pub(super) cached_only: bool,
+    pinned: Option<find::Hit>,
+    reveal: bool,
+}
+
+impl Catalog {
+    fn reset_filter(&mut self) {
+        self.pinned = None;
+        self.category = "all".into();
+        self.query.clear();
+        self.page = 1;
+    }
+
+    pub(super) fn leave_lookup(&mut self) {
+        if self.pinned.is_some() {
+            self.reset_filter();
+        }
+        self.cached_only = false;
+        self.reveal = false;
+    }
+}
+
+// 快捷入口只定位已读取的内容。刷新和普通方式进入广场仍沿用原始加载流程。
+pub(in crate::ui) fn open_cached(app: &mut Studio, hit: Option<&find::Hit>) {
+    app.go_tab(Page::Groups, 0);
+    let catalog = &mut app.groups.catalog;
+    catalog.reset_filter();
+    catalog.cached_only = true;
+    catalog.reveal = true;
+    if let Some(hit) = hit {
+        catalog.query = format!("#{}", hit.id);
+        catalog.pinned = Some(hit.clone());
+    }
 }
 
 pub(super) struct Binding {
@@ -477,12 +512,23 @@ fn group_card(app: &mut Studio, ui: &mut Ui, g: &Value, auth: &Value) {
                         p.muted,
                     );
                 }
-                ui.label(
-                    RichText::new(short(name, 36))
-                        .font(heading(15.))
-                        .color(p.text),
-                )
-                .on_hover_text(name);
+                if let Some(hit) = &app.groups.catalog.pinned {
+                    let line = connection::Source::plain(&hit.name).matched_layout(
+                        ui,
+                        (ui.available_width() - 168.).max(80.),
+                        heading(15.),
+                        p.text,
+                        hit.term(),
+                    );
+                    ui.label(line).on_hover_text(&hit.name);
+                } else {
+                    ui.label(
+                        RichText::new(short(name, 36))
+                            .font(heading(15.))
+                            .color(p.text),
+                    )
+                    .on_hover_text(name);
+                }
                 hint(ui, &format!("#{id}"));
                 if let Some(rate) = sale.or_else(|| number(&g["rate_multiplier"])) {
                     if sale.is_some()
@@ -501,6 +547,26 @@ fn group_card(app: &mut Studio, ui: &mut Ui, g: &Value, auth: &Value) {
                     );
                 }
             });
+            if let Some(hit) = &app.groups.catalog.pinned {
+                let exit = ui
+                    .horizontal(|ui| {
+                        chip(ui, "已定位", p.accent);
+                        let line = connection::Source::plain(&hit.detail).matched_layout(
+                            ui,
+                            (ui.available_width() - 100.).max(50.),
+                            FontId::proportional(12.5),
+                            p.text,
+                            hit.term(),
+                        );
+                        ui.label(line).on_hover_text(&hit.detail);
+                        right(ui, |ui| button(ui, "退出定位").clicked())
+                    })
+                    .inner;
+                if exit {
+                    app.groups.catalog.reset_filter();
+                    app.groups.catalog.reveal = true;
+                }
+            }
             ui.horizontal_wrapped(|ui| {
                 let adapter = match s(g, "adapterCategory") {
                     "image_prompt" => "原生生图",
@@ -535,10 +601,14 @@ fn group_card(app: &mut Studio, ui: &mut Ui, g: &Value, auth: &Value) {
             }
             if image {
                 hint(ui, "生图和编辑通过独立密钥调用，不用于对话。");
-            } else if !s(g, "description").trim().is_empty() {
+            } else if app.groups.catalog.pinned.is_none() && !s(g, "description").trim().is_empty()
+            {
                 hint(ui, &short(s(g, "description"), 112));
             }
-            if blocked && !s(&g["operating_access"], "reason").is_empty() {
+            if blocked
+                && app.groups.catalog.pinned.is_none()
+                && !s(&g["operating_access"], "reason").is_empty()
+            {
                 hint(ui, s(&g["operating_access"], "reason"));
             }
             let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(
@@ -636,6 +706,34 @@ fn group_card(app: &mut Studio, ui: &mut Ui, g: &Value, auth: &Value) {
 pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
     let data = app.data("groups");
     let all = arr(&data["groups"]);
+    if std::mem::take(&mut app.groups.catalog.reveal) {
+        ui.scroll_to_rect_animation(
+            Rect::from_min_size(ui.cursor().min, Vec2::splat(1.)),
+            Some(Align::Min),
+            egui::style::ScrollAnimation::none(),
+        );
+    }
+    if app.groups.catalog.cached_only
+        && let Some(note) = find::unavailable(app, &data, auth)
+    {
+        card(ui, |ui| {
+            section(ui, note);
+            hint(ui, "快速切换只查本机已读取的目录。需要时可手动加载。");
+            if !app.busy("groups") && button(ui, "加载分组目录").clicked() {
+                app.groups.catalog.leave_lookup();
+                app.invalidate("groups");
+            }
+        });
+        return;
+    }
+    if app.groups.catalog.pinned.is_some()
+        && app.search.is_none()
+        && ui.memory(|m| m.top_modal_layer().is_none())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        app.groups.catalog.reset_filter();
+        app.groups.catalog.reveal = true;
+    }
     let offline = !all.is_empty()
         && all
             .iter()
@@ -669,7 +767,14 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
                 }
                 if filter(ui, &mut app.groups.catalog.query, "查找分组、编号或模型").changed()
                 {
+                    app.groups.catalog.pinned = None;
                     app.groups.catalog.page = 1;
+                }
+                if app.groups.catalog.pinned.is_none()
+                    && !app.groups.catalog.query.is_empty()
+                    && button(ui, "清空筛选").clicked()
+                {
+                    app.groups.catalog.reset_filter();
                 }
                 if !logged && button(ui, "登录 PhuketAI").clicked() {
                     app.groups.login.return_tab = Some(0);
@@ -703,6 +808,9 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
+                        if app.groups.catalog.pinned.is_some() {
+                            app.groups.catalog.reset_filter();
+                        }
                         app.groups.catalog.category = id.to_owned();
                         app.groups.catalog.page = 1;
                     }
@@ -717,20 +825,23 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
     let search = app.groups.catalog.query.trim().to_lowercase();
     let shown = all
         .iter()
-        .filter(|g| allowed(g) || g["adapterCategory"] == "image_prompt")
-        .filter(|g| in_category(g, &app.groups.catalog.category))
-        .filter(|g| {
-            search.is_empty()
-                || s(g, "name").to_lowercase().contains(&search)
-                || s(g, "platform").to_lowercase().contains(&search)
-                || g["id"]
-                    .as_i64()
-                    .is_some_and(|id| search.parse::<i64>() == Ok(id))
-                || arr(&g["models"])
-                    .iter()
-                    .any(|m| s(m, "name").to_lowercase().contains(&search))
-        })
+        .filter(|g| find::listed(g) && in_category(g, &app.groups.catalog.category))
+        .filter(|g| find::matches(g, &search))
         .collect::<Vec<_>>();
+    if let Some(hit) = &app.groups.catalog.pinned
+        && (shown.len() != 1 || !hit.still_matches(shown[0], auth))
+    {
+        // 同编号也可能已经换组、切换登录状态或移除了命中模型。不得把操作交给替代项。
+        card(ui, |ui| {
+            section(ui, "原分组或模型已变化");
+            hint(ui, "请退出定位后重新查找。");
+            if button(ui, "退出定位").clicked() {
+                app.groups.catalog.reset_filter();
+                app.groups.catalog.reveal = true;
+            }
+        });
+        return;
+    }
     if offline {
         quiet_group(ui, |ui| {
             hint(ui, "离线目录仅供参考，倍率与权限以账户实时数据为准。")
@@ -758,7 +869,9 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
     // 用两列所需的真实卡宽计算断点，最小窗口仍可在同一行比较两家。
     let width = ui.available_width();
     let gap = ui.spacing().item_spacing.x;
-    let columns = if width >= 3. * 378. + 2. * gap {
+    let columns = if app.groups.catalog.pinned.is_some() {
+        1
+    } else if width >= 3. * 378. + 2. * gap {
         3
     } else if width >= 2. * 320. + gap {
         2

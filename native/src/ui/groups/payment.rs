@@ -72,6 +72,10 @@ impl Default for Payment {
 }
 
 impl Payment {
+    pub(super) fn protects_draft(&self) -> bool {
+        !self.code.is_empty() || self.active.is_some()
+    }
+
     pub(super) fn clear_sensitive(&mut self) {
         self.code = String::new();
         self.active = None;

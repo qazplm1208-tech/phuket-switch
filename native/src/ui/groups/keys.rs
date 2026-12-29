@@ -18,6 +18,10 @@ pub(super) struct Keys {
 }
 
 impl Keys {
+    pub(super) fn protects_draft(&self) -> bool {
+        self.editor.is_some() || self.issued.is_some()
+    }
+
     pub(super) fn discard_issued(&mut self) {
         self.issued = None;
         self.editor = None;

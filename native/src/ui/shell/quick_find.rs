@@ -1,4 +1,4 @@
-//! 快速切换只打开页面、客户端或供应商卡片，永远不调用应用、启用和改模型动作。
+//! 快速切换只打开页面、客户端或目录卡片，不执行添加、启用、建密钥或更改模型。
 use super::*;
 use connection::Source;
 use egui::{Key, Modifiers};
@@ -10,6 +10,7 @@ enum Target {
     Page(usize),
     Client(&'static str),
     Provider(usize),
+    Group(usize),
 }
 
 #[derive(Default)]
@@ -17,6 +18,7 @@ pub(in crate::ui) struct QuickFind {
     text: String,
     term: String,
     results: Matches,
+    groups: groups::catalog::find::Matches,
     targets: Vec<Target>,
     cursor: Option<usize>,
     offset: f32,
@@ -33,7 +35,10 @@ impl QuickFind {
         let term = self.text.trim().to_lowercase();
         let edited = self.revision == 0 || term != self.term;
         let previous = self.results.rows.clone();
-        if !self.results.update(app, &term) && !edited {
+        let previous_groups = self.groups.rows.clone();
+        let sources_changed = self.results.update(app, &term);
+        let groups_changed = self.groups.update(app, &term);
+        if !edited && !sources_changed && !groups_changed {
             return false;
         }
         let selected = self.cursor.and_then(|i| self.targets.get(i).copied());
@@ -53,10 +58,12 @@ impl QuickFind {
                 }
             }
         }
-        for (i, &(_, name, id, _)) in PAGES.iter().enumerate() {
+        for (i, &(page, name, id, _)) in PAGES.iter().enumerate() {
+            let aliases = (page == Page::Groups).then_some("分组广场");
             if let Some(rank) = quality(name, term)
                 .into_iter()
                 .chain(quality(id, term))
+                .chain(aliases.and_then(|name| quality(name, term)))
                 .min()
             {
                 ranked.push((rank, Target::Page(i)));
@@ -71,10 +78,28 @@ impl QuickFind {
                 ranked.push((rank, Target::Client(client)));
             }
         }
+        // 直接输入编号先到分组。同等匹配的名称、模型优先保留已有供应商与指令的顺序。
+        for (i, group) in self
+            .groups
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.number)
+        {
+            ranked.push((group.rank, Target::Group(i)));
+        }
         for (i, hit) in self.results.rows.iter().enumerate() {
             ranked.push((hit.quality, Target::Provider(i)));
         }
-        // 稳定排序：同一匹配等级依次为快捷指令、页面、客户端、来源。
+        for (i, group) in self
+            .groups
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| !g.number)
+        {
+            ranked.push((group.rank, Target::Group(i)));
+        }
         ranked.sort_by_key(|&(rank, _)| rank);
         self.targets = ranked.into_iter().map(|(_, target)| target).collect();
         self.cursor = if edited {
@@ -84,6 +109,9 @@ impl QuickFind {
                 self.targets.iter().position(|&now| match (prior, now) {
                     (Target::Provider(old), Target::Provider(new)) => {
                         previous[old].same(&self.results.rows[new])
+                    }
+                    (Target::Group(old), Target::Group(new)) => {
+                        previous_groups[old] == self.groups.rows[new]
                     }
                     _ => prior == now,
                 })
@@ -110,7 +138,11 @@ impl QuickFind {
                 if page == Page::Providers {
                     app.connection.reveal = true;
                 }
-                app.goto(page);
+                if page == Page::Groups {
+                    groups::catalog::open_cached(app, None);
+                } else {
+                    app.goto(page);
+                }
             }
             Target::Client(client) => {
                 app.client = client.into();
@@ -123,6 +155,9 @@ impl QuickFind {
                 app.client = hit.client.into();
                 app.goto(Page::Providers);
                 app.providers.locate(hit.clone(), self.text.trim());
+            }
+            Target::Group(i) => {
+                groups::catalog::open_cached(app, Some(&self.groups.rows[i]));
             }
         }
     }
@@ -138,7 +173,15 @@ impl QuickFind {
             }
             Target::Page(i) => {
                 let (page, name, _, icon) = PAGES[i];
-                (icon, Source::plain(name), "页面", page.section())
+                if page == Page::Groups {
+                    if self.term.is_empty() {
+                        (icon, Source::plain(name), "页面", "分组广场")
+                    } else {
+                        (icon, Source::plain("分组广场"), "页面", name)
+                    }
+                } else {
+                    (icon, Source::plain(name), "页面", page.section())
+                }
             }
             Target::Client(client) => (
                 Icon::Stack,
@@ -146,6 +189,16 @@ impl QuickFind {
                 "客户端",
                 "查看供应商",
             ),
+            Target::Group(i) => {
+                let hit = &self.groups.rows[i];
+                source = format!("分组 #{}", hit.id);
+                (
+                    Icon::Folder,
+                    Source::plain(&hit.name),
+                    source.as_str(),
+                    hit.detail.as_str(),
+                )
+            }
             Target::Provider(i) => {
                 let hit = &self.results.rows[i];
                 source = format!("供应商 · {}", app_name(hit.client));
@@ -302,8 +355,19 @@ impl QuickFind {
             if count == 0 {
                 ui.add_space(22.);
                 ui.vertical_centered(|ui| {
-                    section(ui, "没有找到匹配项");
-                    hint(ui, "试试供应商名称、分组或其他模型，也可以清空搜索。");
+                    if let Some(note) = self.groups.unavailable {
+                        section(ui, "已读取的内容中没有匹配项");
+                        hint(ui, note);
+                        if button(ui, "前往分组广场").clicked() {
+                            chosen = Some(Target::Page(Page::Groups as usize));
+                        }
+                    } else if !app.launch.demo && app.data("auth")["authenticated"] != true {
+                        section(ui, "已读取的内容中没有匹配项");
+                        hint(ui, "当前未登录，仅搜索本机配置和已读取的公开分组。");
+                    } else {
+                        section(ui, "没有找到匹配项");
+                        hint(ui, "试试分组编号、名称或模型，也可以清空搜索。");
+                    }
                 });
             } else {
                 for i in range {
@@ -349,6 +413,16 @@ impl QuickFind {
                         .size(12.)
                         .color(p.secondary()),
                 );
+                if !self.term.is_empty() && ui.available_width() > 148. {
+                    let status = if self.groups.unavailable.is_some() {
+                        "分组目录未就绪"
+                    } else if app.data("auth")["authenticated"] != true && !app.launch.demo {
+                        "未登录 · 仅查已载目录"
+                    } else {
+                        "仅查已载目录"
+                    };
+                    ui.label(RichText::new(status).size(11.8).color(p.secondary()));
+                }
             });
         });
         if enter && !updated && !cleared {
@@ -361,16 +435,21 @@ impl QuickFind {
 const ROW: f32 = 48.;
 
 impl Studio {
+    fn editing_before_search(&self) -> bool {
+        self.providers.editing()
+            || self.page == Page::Groups && self.groups.protects_draft(self.tab)
+    }
+
     pub(in crate::ui) fn open_search(&mut self, ctx: &egui::Context) {
         // 编辑器也有自己的「放弃并前往」确认。任何快捷入口都不能绕过它，
         // 也不把紧跟快捷键的查找文字输入到原先正在编辑的字段。
-        if self.providers.editing() {
+        if self.editing_before_search() {
             ctx.memory_mut(|m| {
                 if let Some(id) = m.focused() {
                     m.surrender_focus(id);
                 }
             });
-            self.notice("供应商配置仍在编辑中，请先保存或关闭表单。");
+            self.notice("当前表单仍在编辑或确认中，请先完成或关闭。");
             return;
         }
         if self.search.is_some() || ctx.memory(|m| m.top_modal_layer().is_none()) {
@@ -389,7 +468,7 @@ impl Studio {
         let Some(mut search) = self.search.take() else {
             return;
         };
-        if self.providers.editing() {
+        if self.editing_before_search() {
             ctx.memory_mut(|m| m.surrender_focus(field_id()));
             return;
         }

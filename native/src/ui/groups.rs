@@ -42,6 +42,14 @@ pub(super) struct State {
 }
 
 impl State {
+    // 这些都是页内表单而非 egui 弹层。不能让快捷跳页隐式清空填写内容。
+    pub(super) fn protects_draft(&self, tab: usize) -> bool {
+        self.binding.is_some()
+            || tab == 1 && self.keys.protects_draft()
+            || tab == 2 && self.login.open
+            || tab == 3 && self.payment.protects_draft()
+    }
+
     /// 切页时清理尚未提交的敏感字段，已提交的操作由异步结果处理。
     pub(super) fn clear_sensitive(&mut self) {
         self.previous_tab = usize::MAX;
@@ -58,6 +66,9 @@ impl State {
 pub(super) fn privacy_tick(app: &mut Studio) {
     let hidden = app.hidden || app.quit;
     let visible = !hidden && app.page == Page::Groups;
+    if !visible || app.tab != 0 {
+        app.groups.catalog.leave_lookup();
+    }
     if hidden {
         app.groups.clear_sensitive();
         if app.page == Page::Groups {
@@ -304,6 +315,7 @@ fn tab_bar(app: &mut Studio, ui: &mut Ui, auth: &Value) -> bool {
     let names = ["分组广场", "我的密钥", "账户与用量", "余额充值"];
     let actions = |app: &mut Studio, ui: &mut Ui| {
         if icon_button(ui, Icon::Refresh, "刷新账户与分组").clicked() {
+            app.groups.catalog.leave_lookup();
             clear(
                 app,
                 &[
@@ -342,6 +354,22 @@ fn tab_bar(app: &mut Studio, ui: &mut Ui, auth: &Value) -> bool {
     clicked
 }
 
+fn owner(auth: &Value) -> Option<u64> {
+    if auth["authenticated"] != true {
+        return None;
+    }
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let account = &auth["account"];
+    // 只保留换号检测标记，不在页面状态里复制账号邮箱。
+    let mut hasher = DefaultHasher::new();
+    let id = account["id"].as_i64().unwrap_or_default();
+    id.hash(&mut hasher);
+    if id <= 0 {
+        (s(account, "email"), s(account, "username")).hash(&mut hasher);
+    }
+    Some(hasher.finish())
+}
+
 pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
     privacy_tick(app);
     app.load("auth", AUTH);
@@ -368,29 +396,20 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         app.groups.previous_tab = app.tab;
     }
     let logged = auth["authenticated"] == true;
-    let owner = if logged {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let account = &auth["account"];
-        // 只保留换号检测标记，不在页面状态里复制账号邮箱。
-        let mut hasher = DefaultHasher::new();
-        let id = account["id"].as_i64().unwrap_or_default();
-        id.hash(&mut hasher);
-        if id <= 0 {
-            (s(account, "email"), s(account, "username")).hash(&mut hasher);
-        }
-        Some(hasher.finish())
-    } else {
-        None
-    };
+    let owner = owner(&auth);
+    let cached = app.tab == 0 && app.groups.catalog.cached_only;
     if app.groups.identity != owner {
         if app.groups.identity.is_some() {
             reset_session(app);
+            app.groups.catalog.cached_only = cached;
             return;
         }
         app.groups.identity = owner;
     }
     if logged {
-        app.load("account", ACCOUNT);
+        if !cached {
+            app.load("account", ACCOUNT);
+        }
         // 失效的旧登录可能由后台刷新清除。只在首次出现失败时复核本地状态，避免反复轮询。
         let failed = [
             "account",
@@ -412,7 +431,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         ]
         .iter()
         .any(|key| app.error(key).is_some());
-        if failed && !app.groups.rechecked_auth {
+        if !cached && failed && !app.groups.rechecked_auth {
             app.reload("auth", AUTH);
         }
         app.groups.rechecked_auth = failed;
@@ -430,7 +449,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         app.go_tab(Page::Providers, 0);
         return;
     }
-    if app.tab == 0 || (app.tab == 1 && logged) {
+    if !cached && (app.tab == 0 || (app.tab == 1 && logged)) {
         app.load("groups", GROUPS);
     }
     if !logged && matches!(app.tab, 1 | 3) {

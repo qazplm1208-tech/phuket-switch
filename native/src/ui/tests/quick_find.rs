@@ -156,11 +156,13 @@ async fn focus_clear_cancel_and_filter_two_providers_without_touching_routes() {
     assert!(w.state.search.is_none());
     find_text(&mut w, "可用模型 · gpt-6-astra");
     search(&mut w, "gpt-6.3-astra");
-    find_text(&mut w, "1 / 2");
+    // 两个已配置来源加一个独立的广场分组；第二行仍然是可用模型来源。
+    find_text(&mut w, "1 / 3");
+    find_text(&mut w, "分组 #155");
     w.key(Key::ArrowDown, Modifiers::NONE);
-    find_text(&mut w, "2 / 2");
+    find_text(&mut w, "2 / 3");
     w.key(Key::ArrowUp, Modifiers::NONE);
-    find_text(&mut w, "1 / 2");
+    find_text(&mut w, "1 / 3");
     w.key(Key::ArrowDown, Modifiers::NONE);
     w.key(Key::Enter, Modifiers::NONE);
     assert!(w.state.search.is_none());
@@ -441,12 +443,18 @@ async fn exact_model_group_numbers_and_client_take_priority_without_replaying_an
     w.state.put("providers", data.clone());
     for term in ["#155", "155", "仅 Astra"] {
         search(&mut w, term);
-        find_text(&mut w, "1 / 1");
+        if term == "仅 Astra" {
+            find_text(&mut w, "1 / 1");
+        } else {
+            find_text(&mut w, "1 / 2");
+            find_text(&mut w, "分组 #155");
+        }
         find_text(&mut w, "分组 · 仅 Astra #155");
         w.key(Key::Escape, Modifiers::NONE);
     }
     search(&mut w, "gpt-6.3-astra");
-    find_text(&mut w, "1 / 3");
+    find_text(&mut w, "1 / 4");
+    find_text(&mut w, "分组 #155");
     let primary = find_text(&mut w, "默认模型 · gpt-6.3-astra");
     let alt = find_text(&mut w, "可用模型 · gpt-6.3-astra   ·");
     let later = find_text(&mut w, "可用模型 · gpt-6.3-astra-plus");

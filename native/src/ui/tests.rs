@@ -6,6 +6,7 @@ use egui::{Event, Key, Modifiers, PointerButton};
 mod appearance;
 mod classic;
 mod connection_mode;
+mod group_find;
 mod quick_find;
 mod thread_focus;
 mod thread_status;
