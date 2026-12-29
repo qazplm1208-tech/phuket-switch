@@ -321,6 +321,11 @@ async fn large_json_and_sse_are_delivered_once_and_logged() {
     let value = json!({"id":"resp_big","output":[{"content":[{"text":data}]}],"status":"completed","usage":sample()});
     let error = json!({"response":{"error":{"message":data,"status":429},"usage":sample()},"type":"response.failed"});
     let mut last = String::new();
+    // 超过真实投影阈值的坏代理项不能让后面的收据生效，交付给客户端的字节保持原样。
+    let bad = format!(
+        r#"{{"status":"completed","output_text":"{data}\uD800\u00A9","usage":{}}}"#,
+        sample()
+    );
     let mut cut = value.to_string();
     cut.pop();
     let cases = [
@@ -364,6 +369,16 @@ async fn large_json_and_sse_are_delivered_once_and_logged() {
             "truncated",
         ),
         (false, cut, 200, 502, "truncated"),
+        (
+            true,
+            format!(
+                "data: {{\"type\":\"response.completed\",\"response\":{bad}}}\n\ndata: [DONE]\n\n"
+            ),
+            200,
+            502,
+            "truncated",
+        ),
+        (false, bad, 200, 502, "truncated"),
     ];
     for (index, (sse, body, wire_code, code, outcome)) in cases.into_iter().enumerate() {
         *next.lock() = Some((
@@ -506,4 +521,99 @@ fn revised_denominator_keeps_only_independent_or_pending_components() {
         ]),
         (Some(2048), Some(1536), Some(256))
     );
+}
+
+#[test]
+fn projected_strings_validate_surrogate_pairs_on_both_paths() {
+    for prefix in [0, 15, 16, 17, 1017, 1018, 1022, 1023, 1024, 1025, 4093] {
+        for (part, valid) in [
+            (r"\uD7FF\uD83e\uDd86\uE000", true),
+            (r#"\\uD800\n\"\\\/\t"#, true),
+            (r"\uD800\uDC00\uDBFF\uDFFF", true),
+            (r"\uD800", false),
+            (r"\uDF31", false),
+            (r"\uD800|\uDC00", false),
+            (r"\uD800\u00A9", false),
+            (r"\uD800\uD800\uDC00", false),
+            (r"\uD800\\uDC00", false),
+            (r"\uDBFF\uDFFZ", false),
+            (r"\uD80x\uDC00", false),
+        ] {
+            let raw = format!(
+                r#"{{"output_text":"{}{part}乙🙂","usage":{}}}"#,
+                "x".repeat(prefix),
+                sample()
+            );
+            let reference = serde_json::from_str::<Value>(&raw).ok();
+            assert_eq!(reference.is_some(), valid);
+            for width in [1, 7, 16, 37, 1024, raw.len()] {
+                for preview in [false, true] {
+                    let mut parser = JsonProbe::new(32);
+                    if preview {
+                        parser.preview(8192);
+                    }
+                    for chunk in raw.as_bytes().chunks(width) {
+                        parser.push(chunk);
+                    }
+                    match (parser.finish(), reference.as_ref()) {
+                        (Some(Frame::Large(v)), Some(exact)) => {
+                            assert_eq!(v["usage"], exact["usage"]);
+                            if preview {
+                                assert!(v == *exact);
+                            }
+                        }
+                        (Some(Frame::Invalid), None) => {}
+                        _ => panic!("代理项校验偏差：前缀 {prefix}，分块 {width}，预览 {preview}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bulk_string_scan_cannot_hide_invalid_bytes_after_preview_fills() {
+    for pos in 0..32 {
+        // 用不同对齐覆盖每个控制字符，也覆盖引号、反斜线和无效 UTF-8。
+        for bad in [pos as u8, b'"', b'\\', 0xff] {
+            let mut raw = br#"{"output_text":""#.to_vec();
+            raw.extend(std::iter::repeat_n(b'x', 2048 + pos));
+            raw.push(bad);
+            raw.extend_from_slice(br#"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","status":"completed","usage":{"input_tokens":4096}}"#);
+            for width in [37, 4093] {
+                for preview in [false, true] {
+                    let mut parser = JsonProbe::new(16);
+                    if preview {
+                        parser.preview(2);
+                    }
+                    for chunk in raw.chunks(width) {
+                        parser.push(chunk);
+                    }
+                    assert!(matches!(parser.finish(), Some(Frame::Invalid)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn plain_segments_preserve_short_frames_and_bounded_utf16_prefixes() {
+    let small = json!({"output_text":"短帧","usage":sample()});
+    let mut q = JsonProbe::new(transport::MAX_DIAGNOSTIC);
+    q.push(small.to_string().as_bytes());
+    assert!(matches!(q.finish(),Some(Frame::Data(v)) if v==small));
+    let text = "甲🙂".repeat(60000);
+    let raw = json!({"output_text":text,"usage":sample(),"status":"completed"}).to_string();
+    for size in [15, 16, 17, 37, 1023, 1024, 1025, 4093, raw.len()] {
+        let mut q = JsonProbe::new(transport::MAX_DIAGNOSTIC);
+        q.preview(1025);
+        for part in raw.as_bytes().chunks(size) {
+            q.push(part);
+        }
+        let Some(Frame::Large(v)) = q.finish() else {
+            panic!("未得到长帧投影")
+        };
+        assert_eq!(v["output_text"], "甲🙂".repeat(341) + "甲");
+        assert_eq!(v["usage"], sample());
+    }
 }

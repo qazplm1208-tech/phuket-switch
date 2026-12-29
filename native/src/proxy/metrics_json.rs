@@ -3,6 +3,7 @@
 use super::{Frame, Value, json, retry};
 
 const TOKEN_LIMIT: usize = 1024;
+const PLAIN_BLOCK: usize = 16;
 
 pub(crate) struct JsonProbe {
     limit: usize,
@@ -183,14 +184,47 @@ enum Need {
     Invalid,
 }
 
-#[derive(Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 enum Lex {
     #[default]
     Idle,
     String,
     Escape,
     Unicode(u8),
+    AfterD,
+    HighTail(u8),
+    PairSlash,
+    PairU,
+    LowD,
+    LowSecond,
     Atom,
+}
+
+impl Lex {
+    // Unicode 转义先辨别前两位：D8..DB 为高代理项，后面必须紧接 DC..DF。
+    // 普通投影已丢弃长字符串时也走同一检查，不能依赖最后一次字符串解码。
+    #[inline]
+    fn advance(self, b: u8) -> Option<Self> {
+        use Lex::*;
+        Some(match (self, b) {
+            (String, b'\\') => Escape,
+            (String, 0x20..) => String,
+            (Escape, b'u') => Unicode(4),
+            (Escape, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => String,
+            (Unicode(4), b'd' | b'D') => AfterD,
+            (AfterD, b'0'..=b'7') => Unicode(2),
+            (AfterD, b'8'..=b'9' | b'a'..=b'b' | b'A'..=b'B') => HighTail(2),
+            (HighTail(2), _) if b.is_ascii_hexdigit() => HighTail(1),
+            (HighTail(1), _) if b.is_ascii_hexdigit() => PairSlash,
+            (PairSlash, b'\\') => PairU,
+            (PairU, b'u') => LowD,
+            (LowD, b'd' | b'D') => LowSecond,
+            (LowSecond, b'c'..=b'f' | b'C'..=b'F') => Unicode(2),
+            (Unicode(1), _) if b.is_ascii_hexdigit() => String,
+            (Unicode(n @ 2..=4), _) if b.is_ascii_hexdigit() => Unicode(n - 1),
+            _ => return None,
+        })
+    }
 }
 
 struct Level {
@@ -366,24 +400,24 @@ impl Projection {
     }
 
     // 在完整字符和完整转义的边界分段解码，避免为巨大字符串留存整份原文。
-    // 若片尾恰好为高代理项，只允许等待相邻的一个低代理项，不能吞掉非法转义。
-    fn segment(&mut self, next: u8) -> bool {
-        let visible = self.visible();
-        if self.token.contains(&b'\\') {
-            self.token.push(b'"');
-            let part = serde_json::from_slice::<String>(&self.token);
-            self.token.pop();
-            let Ok(part) = part else {
-                return next == b'\\' && self.token.len() < TOKEN_LIMIT + 6;
-            };
-            if visible {
-                self.preview.as_mut().unwrap().append(&part);
+    // 代理对和所有转义已在词法阶段检查。预览填满后不再重复构造解码字符串。
+    fn segment(&mut self) -> bool {
+        if self.visible()
+            && let Some(preview) = &mut self.preview
+            && preview.left > 0
+        {
+            if self.token.contains(&b'\\') {
+                self.token.push(b'"');
+                let Ok(part) = serde_json::from_slice::<String>(&self.token) else {
+                    return false;
+                };
+                preview.append(&part);
+            } else {
+                let Ok(part) = std::str::from_utf8(&self.token[1..]) else {
+                    return false;
+                };
+                preview.append(part);
             }
-        } else if visible {
-            let Ok(part) = std::str::from_utf8(&self.token[1..]) else {
-                return false;
-            };
-            self.preview.as_mut().unwrap().append(part);
         }
         self.token.truncate(1);
         self.oversized = true;
@@ -446,12 +480,40 @@ impl Projection {
         }
     }
 
-    fn push(&mut self, bytes: &[u8]) {
+    // 整块都在普通字符串中才批量复制；引号、反斜线和控制字符交回逐字节检查。
+    // 有预览时不得越过分段边界。UTF-8 仍按完整原始输入（含跨块余字节）校验。
+    fn plain_run<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
+        let room = TOKEN_LIMIT.saturating_sub(self.token.len());
+        let part = if self.preview.is_some() {
+            &bytes[..room.min(bytes.len())]
+        } else {
+            bytes
+        };
+        let mut n = 0;
+        for block in part.as_chunks::<PLAIN_BLOCK>().0 {
+            let mut special = false;
+            for &b in block {
+                special |= (b < 0x20) | (b == b'"') | (b == b'\\');
+            }
+            if special {
+                break;
+            }
+            n += PLAIN_BLOCK;
+        }
+        if n != 0 {
+            self.token.extend_from_slice(&bytes[..n.min(room)]);
+            self.oversized |= n > room;
+        }
+        &bytes[n..]
+    }
+
+    fn push(&mut self, mut bytes: &[u8]) {
         if self.need == Need::Invalid || !self.valid_utf8(bytes) {
             self.need = Need::Invalid;
             return;
         }
-        for &b in bytes {
+        while let Some((&b, rest)) = bytes.split_first() {
+            bytes = rest;
             match self.lex {
                 Lex::Idle => (),
                 Lex::Atom => {
@@ -471,43 +533,39 @@ impl Projection {
                     self.accept(v);
                 }
                 _ => {
-                    if self.lex == Lex::String && b == b'"' {
-                        self.end_string();
-                        if self.need == Need::Invalid {
-                            return;
-                        }
-                        continue;
-                    }
-                    if self.token.len() >= TOKEN_LIMIT
-                        && self.preview.is_some()
-                        && self.lex == Lex::String
-                        && (b & 0xc0) != 0x80
-                        && !self.segment(b)
-                    {
-                        self.need = Need::Invalid;
-                        return;
-                    }
-                    self.lex = match self.lex {
-                        Lex::String if b == b'\\' => Lex::Escape,
-                        Lex::String if b >= 0x20 => Lex::String,
-                        Lex::Escape if b == b'u' => Lex::Unicode(4),
-                        Lex::Escape if b"\"\\/bfnrt".contains(&b) => Lex::String,
-                        Lex::Unicode(n) if b.is_ascii_hexdigit() => {
-                            if n == 1 {
-                                Lex::String
-                            } else {
-                                Lex::Unicode(n - 1)
+                    if self.lex == Lex::String {
+                        if b == b'"' {
+                            self.end_string();
+                            if self.need == Need::Invalid {
+                                return;
                             }
+                            continue;
                         }
-                        _ => {
+                        if self.preview.is_some()
+                            && self.token.len() >= TOKEN_LIMIT
+                            && (b & 0xc0) != 0x80
+                            && !self.segment()
+                        {
                             self.need = Need::Invalid;
                             return;
                         }
+                    }
+                    let Some(next) = self.lex.advance(b) else {
+                        self.need = Need::Invalid;
+                        return;
                     };
+                    self.lex = next;
                     if self.token.len() < TOKEN_LIMIT || self.preview.is_some() {
                         self.token.push(b);
                     } else {
                         self.oversized = true;
+                    }
+                    // 每个块只试探一次，密集转义不会反复扫描同一段。
+                    if bytes.len().is_multiple_of(PLAIN_BLOCK)
+                        && bytes.len() >= PLAIN_BLOCK
+                        && self.lex == Lex::String
+                    {
+                        bytes = self.plain_run(bytes);
                     }
                     continue;
                 }
