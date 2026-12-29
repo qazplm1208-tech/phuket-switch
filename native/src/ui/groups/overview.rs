@@ -195,6 +195,7 @@ fn chart(ui: &mut Ui, timeline: &web::Timeline<'_>) {
         Sense::hover(),
     );
     if !ui.is_rect_visible(bounds) {
+        timeline.footer(ui, None);
         return;
     }
     let cost_known = points.iter().any(|v| reading(v, "actual_cost").is_some());
@@ -293,17 +294,17 @@ fn chart(ui: &mut Ui, timeline: &web::Timeline<'_>) {
     timeline.footer(ui, hovered);
 }
 
-fn trend(ui: &mut Ui, points: &[Value], end: chrono::NaiveDate) {
+fn trend(ui: &mut Ui, data: &Arc<Value>, end: chrono::NaiveDate) {
     if end == chrono::Local::now().date_naive() {
         section(ui, "近 7 天趋势");
     } else {
         section(ui, &format!("7 天趋势 · 截至 {end}"));
     }
-    if points.is_empty() {
+    if arr(&data["dashboard"]["trend"]).is_empty() {
         empty(ui, "暂无趋势数据", "网站未返回每日明细。");
         return;
     }
-    let timeline = web::Timeline::new(points, 7, Some(end));
+    let timeline = web::Timeline::dashboard(data, 7, end);
     card(ui, |ui| chart(ui, &timeline));
 }
 
@@ -371,7 +372,6 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, account: &Value) {
     if dashboard.is_null() {
         return;
     }
-    let points = arr(&dashboard["trend"]);
     let models = arr(&dashboard["models"]);
     let width = ui.available_width();
     if width >= 690. {
@@ -380,7 +380,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, account: &Value) {
             ui.spacing_mut().item_spacing.x = 16.;
             ui.allocate_ui_with_layout(vec2(left, 0.), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(left);
-                trend(ui, points, end);
+                trend(ui, &data, end);
             });
             let right = (width - left - 16.).max(150.);
             ui.allocate_ui_with_layout(vec2(right, 0.), Layout::top_down(Align::Min), |ui| {
@@ -389,7 +389,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, account: &Value) {
             });
         });
     } else {
-        trend(ui, points, end);
+        trend(ui, &data, end);
         model_list(ui, models);
     }
 }

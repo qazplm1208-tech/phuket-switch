@@ -327,6 +327,11 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
         }
     });
     overview::show(app, ui, account);
+    // 小窗滚到底时压缩明细入口和左侧账户信息之间的行距，保留两处完整的点击高度。
+    let spacing = ui.spacing().item_spacing.y;
+    if ui.ctx().content_rect().height() < 660. {
+        ui.spacing_mut().item_spacing.y = spacing.min(1.);
+    }
     ui.horizontal(|ui| {
         right(ui, |ui| {
             if button(ui, "查看完整用量与调用明细 →").clicked() {
@@ -337,6 +342,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
     egui::CollapsingHeader::new("账户信息")
         .id_salt("分组.账户信息")
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = spacing;
             ui.horizontal_wrapped(|ui| {
                 hint(
                     ui,
@@ -365,6 +371,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
                 );
             });
         });
+    ui.spacing_mut().item_spacing.y = spacing;
     ui.horizontal(|ui| {
         right(ui, |ui| {
             if danger(ui, "退出登录").clicked() {

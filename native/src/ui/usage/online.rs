@@ -75,12 +75,12 @@ fn summary(ui: &mut Ui, account: &Value, dashboard: &Value, costs: &data::Accoun
 
 fn trend(
     ui: &mut Ui,
-    points: &[Value],
+    data: &Arc<Value>,
     period: Period,
     end: chrono::NaiveDate,
     costs: &data::AccountCosts,
 ) {
-    if points.is_empty() {
+    if arr(&data["dashboard"]["trend"]).is_empty() {
         empty(
             ui,
             "暂无趋势数据",
@@ -89,7 +89,7 @@ fn trend(
         return;
     }
     let p = palette(ui);
-    let timeline = web::Timeline::new(points, period.days(), Some(end));
+    let timeline = web::Timeline::dashboard(data, period.days(), end);
     let points = &timeline.rows;
     card(ui, |ui| {
         let charges = points
@@ -357,13 +357,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
     if dashboard.is_null() {
         return;
     }
-    trend(
-        ui,
-        arr(&dashboard["trend"]),
-        period,
-        end,
-        &app.usage.online.costs,
-    );
+    trend(ui, &data, period, end, &app.usage.online.costs);
     models(
         ui,
         dashboard,

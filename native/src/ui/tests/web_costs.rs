@@ -412,3 +412,66 @@ async fn cross_year_readout_wraps_without_clipping_the_time_charge_or_count() {
     }
     w.state.core.close().await;
 }
+
+#[tokio::test]
+async fn long_trend_readout_does_not_move_or_steal_the_details_click() {
+    let mut w = super::usage_log::small_window().await;
+    let mut data = sample();
+    let mut rows: Vec<_> = (0..7)
+        .rev()
+        .map(|d| json!({"date":days_ago(d).to_string(),"actual_cost":0.3,"requests":1}))
+        .collect();
+    rows[0]["actual_cost"] = json!(12345678.123456);
+    rows[0]["requests"] = json!(12345678);
+    rows.insert(2, rows[1].clone());
+    data["dashboard"]["trend"] = json!(rows);
+    data["dashboard"]["models"] = json!([]);
+    seed(&mut w, &data);
+    let epoch = w.state.data_epoch;
+    w.state.go_tab(Page::Groups, 2);
+    w.idle();
+    let p = pos2(430., 480.);
+    w.run(vec![
+        Event::PointerMoved(p),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -205.),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..24 {
+        w.idle();
+    }
+    let hover = |w: &mut Window, point| {
+        w.run(vec![Event::PointerMoved(point)]);
+        w.idle()
+    };
+    let outside = hover(&mut w, pos2(150., 510.));
+    let target = "查看完整用量与调用明细 →";
+    let original = label(&outside, target);
+    let first = label(&outside, "#1").center() - vec2(0., 54.);
+    let third = label(&outside, "#3").center() - vec2(0., 54.);
+    let f = hover(&mut w, first);
+    assert!(
+        texts(&f)
+            .iter()
+            .any(|(s, _)| s.contains("12345678.123456 点") && s.contains("12,345,678 次"))
+    );
+    let held = label(&f, target);
+    assert_eq!(held, original);
+    let f = hover(&mut w, third);
+    assert!(
+        texts(&f)
+            .iter()
+            .any(|(s, _)| s.starts_with("#3  ") && s.contains("0.30 点"))
+    );
+    assert_eq!(label(&f, target), held);
+    let click = held.center() + vec2(0., 8.);
+    hover(&mut w, first);
+    assert_eq!(label(&hover(&mut w, click), target), held);
+    w.click(click.x, click.y);
+    assert!(w.state.page == Page::Usage && w.state.tab == 0);
+    assert_eq!(w.state.data_epoch, epoch);
+    assert_eq!(*w.state.data("usage"), data);
+    w.state.core.close().await;
+}

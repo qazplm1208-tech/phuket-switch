@@ -1,7 +1,11 @@
 //! 网站用量的只读口径。兼容旧内核的十进制文本，不处理标识、支付或本机对账。
 use super::{data, number};
 use serde_json::Value;
-use std::{cmp::Reverse, fmt, sync::LazyLock};
+use std::{
+    cmp::Reverse,
+    fmt,
+    sync::{Arc, LazyLock, Weak},
+};
 
 const MAX: u64 = 9_007_199_254_740_991;
 const SCALE: f64 = 100_000_000.;
@@ -173,8 +177,19 @@ pub(in crate::ui) struct Timeline<'a> {
     pub first: Option<chrono::NaiveDate>,
     pub gaps: usize,
     detail: String,
+    duplicate: Option<String>,
+    coverage: Option<usize>,
+    snapshot: Option<&'a Arc<Value>>,
     outside: usize,
     query: Option<(chrono::NaiveDate, chrono::NaiveDate)>,
+}
+
+// 每张图只缓存一份尺寸。弱引用用于识别同一批回包，既不持有旧数据，也不保存读数原文。
+#[derive(Clone)]
+struct FooterSize {
+    snapshot: Weak<Value>,
+    layout: egui::Id,
+    height: f32,
 }
 
 fn day(row: &Value) -> Option<chrono::NaiveDate> {
@@ -191,6 +206,12 @@ fn day(row: &Value) -> Option<chrono::NaiveDate> {
 }
 
 impl<'a> Timeline<'a> {
+    pub fn dashboard(data: &'a Arc<Value>, days: u64, end: chrono::NaiveDate) -> Self {
+        let mut timeline = Self::new(super::arr(&data["dashboard"]["trend"]), days, Some(end));
+        timeline.snapshot = Some(data);
+        timeline
+    }
+
     pub fn new(rows: &'a [Value], days: u64, end: Option<chrono::NaiveDate>) -> Self {
         let range = end.and_then(|to| {
             Some((
@@ -222,7 +243,8 @@ impl<'a> Timeline<'a> {
         if let (Some((start, end)), Some((lo, hi))) = (range, bounds) {
             use chrono::Datelike;
             let show = |date: chrono::NaiveDate| {
-                if date.year() == end.year() {
+                if date.year() == end.year() && start.year() == end.year() && lo.year() == hi.year()
+                {
                     date.format("%m-%d").to_string()
                 } else {
                     date.to_string()
@@ -237,7 +259,7 @@ impl<'a> Timeline<'a> {
                     show(lo),
                     show(hi)
                 );
-            } else if !mixed && (lo > start || hi < end) {
+            } else if !mixed && !duplicate && (lo > start || hi < end) {
                 detail = format!(
                     "查询 {}～{} · 实际返回 {} 天",
                     show(start),
@@ -246,18 +268,21 @@ impl<'a> Timeline<'a> {
                 );
             }
         }
-        if duplicate {
-            if !detail.is_empty() {
-                detail.push_str(" · ");
-            }
+        // 只数查询内能确认的不同日期：同日多笔不合并，小时或未知粒度不标日数。
+        let coverage =
+            (!mixed && !dates.is_empty() && (duplicate || outside > 0)).then_some(dates.len());
+        let repeated = duplicate.then(|| {
             let label = if mixed { "显示" } else { "范围内" };
-            detail.push_str(&format!("{label} {} 条 · 同日多条未合并", kept.len()));
-        }
+            format!("{label} {} 条 · 同日多条未合并", kept.len())
+        });
         let mut result = Self {
             rows: kept,
             first: None,
             gaps: 0,
             detail,
+            duplicate: repeated,
+            coverage,
+            snapshot: None,
             outside,
             query: range,
         };
@@ -332,6 +357,33 @@ impl<'a> Timeline<'a> {
         (format!("{ordinal}{when}"), format!("{charge}　{requests}"))
     }
 
+    // 宽度、字体度量、显示缩放或日期范围变化需要重测，鼠标在不同点之间移动则无需重测。
+    fn cached_height(&self, ui: &egui::Ui, layout: egui::Id, measure: impl FnOnce() -> f32) -> f32 {
+        let Some(data) = self.snapshot else {
+            return measure();
+        };
+        let key = ui.id().with("用量趋势.读数栏高度");
+        let snapshot = Arc::downgrade(data);
+        if let Some(last) = ui.data(|d| d.get_temp::<FooterSize>(key))
+            && last.layout == layout
+            && last.snapshot.ptr_eq(&snapshot)
+        {
+            return last.height;
+        }
+        let height = measure();
+        ui.data_mut(|d| {
+            d.insert_temp(
+                key,
+                FooterSize {
+                    snapshot,
+                    layout,
+                    height,
+                },
+            )
+        });
+        height
+    }
+
     // 用图内读数栏代替指针下方的浮层。给查询范围与当前读数分别排版，宽度不够时整段换行。
     pub fn footer(&self, ui: &mut egui::Ui, hovered: Option<usize>) {
         use chrono::Datelike;
@@ -353,65 +405,117 @@ impl<'a> Timeline<'a> {
         };
         let range = format!("{label}：{span}");
         let ink = egui::FontId::proportional(12.5);
-        ui.scope(|ui| {
-            ui.spacing_mut().interact_size.y = 17.;
-            ui.spacing_mut().item_spacing.y = 2.;
-            let mut second_line = None;
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(range).font(ink.clone()).color(p.muted));
-                let Some(i) = hovered else { return };
-                let (when, values) = self.reading(i);
-                let layout = |s| ui.painter().layout_no_wrap(s, ink.clone(), p.text);
-                let line = layout(format!("{when}　{values}"));
-                let room = ui.available_width();
-                let inline = if line.size().x <= room {
-                    line
-                } else {
-                    let stamp = layout(when);
-                    if stamp.size().x > room {
-                        second_line = Some(line.text().to_owned());
-                        return;
-                    }
-                    second_line = Some(values);
-                    stamp
-                };
-                super::right(ui, |ui| ui.add(egui::Label::new(inline).selectable(false)));
-            });
-            if let Some(text) = second_line {
-                ui.horizontal(|ui| {
-                    super::right(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(text).font(ink).color(p.text))
-                                .wrap()
-                                .selectable(false),
-                        )
-                    })
-                });
+        let range = ui.painter().layout(range, ink.clone(), p.muted, width);
+        let row_height = 17_f32.max(ui.fonts_mut(|f| f.row_height(&ink)));
+        let first_height = row_height.max(range.size().y);
+        let room = width - range.size().x - ui.spacing().item_spacing.x;
+        let gap = 2.;
+        // 测量和绘制使用相同的换行规则。只测实际存在的点，不按字符数量猜测。
+        let lines = |ui: &egui::Ui, i| {
+            let (when, values) = self.reading(i);
+            let layout = |s| ui.painter().layout_no_wrap(s, ink.clone(), p.text);
+            let line = layout(format!("{when}　{values}"));
+            if line.size().x <= room {
+                return (Some(line), None);
             }
+            let stamp = layout(when);
+            let (inline, text) = if stamp.size().x <= room {
+                (Some(stamp), values)
+            } else {
+                (None, line.text().to_owned())
+            };
+            (
+                inline,
+                Some(ui.painter().layout(text, ink.clone(), p.text, width)),
+            )
+        };
+        let signature = egui::Id::new((
+            self.query,
+            width.to_bits(),
+            room.to_bits(),
+            first_height.to_bits(),
+            ui.ctx().pixels_per_point().to_bits(),
+        ));
+        let height = self.cached_height(ui, signature, || {
+            #[cfg(test)]
+            tests::SCANS.set(tests::SCANS.get() + 1);
+            (0..self.rows.len())
+                .map(|i| {
+                    let (first, next) = lines(ui, i);
+                    first.map_or(first_height, |r| r.size().y.max(first_height))
+                        + next.map_or(0., |r| gap + r.size().y.max(row_height))
+                })
+                .fold(first_height, f32::max)
         });
+        // 一次分配整栏；悬停只改矩形内的字，不改变滚动范围和后续按钮位置。
+        let (area, response) =
+            ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+        if !ui.is_rect_visible(area) {
+            return;
+        }
+        let first_y = area.top() + first_height * 0.5;
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, range.text()));
+        ui.painter().galley(
+            egui::pos2(area.left(), first_y - range.size().y * 0.5),
+            range,
+            p.muted,
+        );
+        if let Some(i) = hovered {
+            let (inline, below) = lines(ui, i);
+            let draw = |line: Arc<egui::Galley>, y| {
+                let pos = egui::pos2(area.right() - line.size().x, y - line.size().y * 0.5);
+                ui.painter().galley(pos, line, p.text);
+            };
+            if let Some(line) = inline {
+                draw(line, first_y);
+            }
+            if let Some(line) = below {
+                let y = area.top() + first_height + gap + row_height.max(line.size().y) * 0.5;
+                draw(line, y);
+            }
+        }
     }
 
     // 提示固定在图上方，悬停首项时仍能核对查询边界；占用的是原图表的高度。
     pub fn show_range(&self, ui: &mut egui::Ui) -> f32 {
-        if self.detail.is_empty() {
+        if self.detail.is_empty() && self.duplicate.is_none() {
             return 0.;
         }
         let top = ui.cursor().top();
         let p = super::palette(ui);
+        let width = ui.available_width();
+        let line = |text: String, ink| {
+            ui.painter()
+                .layout_no_wrap(text, egui::FontId::proportional(12.), ink)
+        };
+        let range = (!self.detail.is_empty()).then(|| line(self.detail.clone(), p.secondary()));
+        let notices = [
+            self.duplicate
+                .as_ref()
+                .map(|s| line(s.clone(), p.secondary())),
+            self.coverage
+                .map(|n| line(format!("实际覆盖 {n} 天"), p.secondary())),
+            (self.outside > 0).then(|| line(format!("范围外 {} 条未绘制", self.outside), p.warn)),
+        ];
         ui.scope(|ui| {
             ui.spacing_mut().interact_size.y = 16.;
+            ui.spacing_mut().item_spacing.y = 3.;
+            let needed = notices
+                .iter()
+                .flatten()
+                .map(|t| t.size().x + ui.spacing().item_spacing.x)
+                .sum::<f32>();
+            // 尽量同排；放不下时优先将区间单独成行，覆盖天数、重日和越界说明各自保持整段。
+            let mut range = range;
+            if range.as_ref().is_some_and(|t| t.size().x + needed > width)
+                && let Some(text) = range.take()
+            {
+                ui.add(egui::Label::new(text).selectable(false));
+            }
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new(&self.detail)
-                        .size(12.)
-                        .color(p.secondary()),
-                );
-                if self.outside > 0 {
-                    ui.label(
-                        egui::RichText::new(format!("范围外 {} 条未绘制", self.outside))
-                            .size(12.)
-                            .color(p.warn),
-                    );
+                for text in range.into_iter().chain(notices.into_iter().flatten()) {
+                    ui.add(egui::Label::new(text).extend().selectable(false));
                 }
             });
         });
@@ -497,6 +601,104 @@ pub(in crate::ui) fn cache_share(stats: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    thread_local! {
+        pub(super) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn footer_measures_the_longest_row_once_and_drops_old_snapshots() {
+        SCANS.set(0);
+        let ctx = egui::Context::default();
+        crate::ui::theme::load_fonts(&ctx);
+        let end = chrono::NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        let small = json!({"date":"2026-12-25","requests":1,"actual_cost":0.3});
+        let long = json!({"date":"2026-12-25","time":"09:15:30","requests":9007199254740991_u64,"actual_cost":"12345678.12345678"});
+        let batch = Arc::new(json!({"dashboard":{"trend":[small,long]}}));
+        let draw = |data: &Arc<Value>, width: f32, hover: Option<usize>, day| {
+            let mut height = 0.;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 180.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            assert!((ui.available_width() - width).abs() < 1.);
+                            let top = ui.cursor().top();
+                            Timeline::dashboard(data, 7, day).footer(ui, hover);
+                            height = ui.cursor().top() - top;
+                        });
+                },
+            );
+            height
+        };
+        let tall = draw(&batch, 380., None, end);
+        for i in 0..60 {
+            assert_eq!(
+                draw(&batch, 380., [None, Some(0), Some(1)][i % 3], end),
+                tall
+            );
+        }
+        assert_eq!(SCANS.get(), 1, "同一批不能逐帧重排全部读数");
+        let compact = draw(&batch, 950., Some(1), end);
+        assert!(
+            tall > compact + 10.,
+            "窄栏 {tall}，宽栏 {compact}，全批测量次数 {}",
+            SCANS.get()
+        );
+        assert_eq!(SCANS.get(), 2);
+        assert_eq!(draw(&batch, 380., Some(1), end), tall);
+        let old = Arc::downgrade(&batch);
+        drop(batch);
+        assert!(old.upgrade().is_none(), "高度缓存不能持有原用量");
+        let replacement = Arc::new(json!({"dashboard":{"trend":[small,small]}}));
+        assert_eq!(draw(&replacement, 380., None, end), compact);
+        assert_eq!(SCANS.get(), 4);
+        let _ = draw(&replacement, 380., None, end.succ_opt().unwrap());
+        assert_eq!(SCANS.get(), 5);
+        println!(
+            "同快照、同列宽 61 帧：整批测量 1 次；两行 {tall:.1}，一行 {compact:.1}。变宽、变窄、换批、换日期后共 5 次。"
+        );
+    }
+
+    #[test]
+    fn coverage_counts_distinct_in_range_dates_only_when_every_row_is_daily() {
+        let end = chrono::NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let rows = [
+            json!({"date":"2026-12-26"}),
+            json!({"date":"2026-12-28"}),
+            json!({"date":"2026-12-28"}),
+            json!({"date":"2027-01-01"}),
+        ];
+        let series = Timeline::new(&rows, 7, Some(end));
+        assert_eq!(
+            (series.rows.len(), series.coverage, series.outside),
+            (3, Some(2), 1)
+        );
+        assert!(
+            series.detail.contains("2026-12-27～2027-01-02")
+                && series.detail.contains("2026-12-26～2027-01-01")
+        );
+        for extra in [
+            json!({"date":"2027-01-02","hour":3}),
+            json!({"date":"2026-12-28T23:30:00Z"}),
+            Value::Null,
+        ] {
+            let mut mix = rows.to_vec();
+            mix.push(extra);
+            let series = Timeline::new(&mix, 7, Some(end));
+            assert_eq!(
+                (series.rows.len(), series.coverage, series.outside),
+                (4, None, 1)
+            );
+            assert!(series.duplicate.is_some());
+        }
+    }
     use serde_json::json;
 
     #[test]
@@ -580,7 +782,13 @@ mod tests {
         repeated.insert(3, json!({"date":"2026-12-29","actual_cost":0.30}));
         let band = Timeline::new(&repeated, 7, Some(end));
         assert_eq!(band.rows, repeated[1..5].iter().collect::<Vec<_>>());
-        assert!(band.first.is_none() && band.detail.contains("同日多条未合并"));
+        assert!(
+            band.first.is_none()
+                && band
+                    .duplicate
+                    .as_deref()
+                    .is_some_and(|label| label.contains("同日多条未合并"))
+        );
         for extra in [
             json!({"date":"2026-12-27T23:59:59Z"}),
             json!({"date":"2026-12-27","hour":2}),
