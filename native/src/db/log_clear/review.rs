@@ -110,6 +110,11 @@ impl Db {
                 "damaged",
                 "隔离数据未通过校验，不能恢复。若原位置仍有文件，请先移开并保管，再确认是否仅放弃库内隔离记录。",
             )
+        } else if hold.consumed() {
+            (
+                "consumed",
+                "上次暂存已处理，不会再次导入。可清理核对一致的原件及残留标记，不删除已入库日志或后来文件。",
+            )
         } else if hold.batch.is_none() {
             (
                 "cleared",

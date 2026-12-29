@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 #[cfg(test)]
+mod ordinary_tests;
+#[cfg(test)]
 mod retry_tests;
 mod review;
 
@@ -80,6 +82,11 @@ fn read_slot(c: &Connection) -> Result<Option<Hold>> {
 }
 
 impl Hold {
+    // 已消费与旧版已清空都是终态。凭据只绑定本代文件，不留第二份日志正文。
+    fn consumed(&self) -> bool {
+        self.batch.is_none() && self.seal == consumed_stamp(&self.source)
+    }
+
     fn valid(&self) -> bool {
         self.batch.as_ref().is_none_or(|data| {
             !data.is_empty()
@@ -245,10 +252,13 @@ fn rebind(c: &Connection, hold: Option<&Hold>, stamp: [u8; 32]) -> Result<()> {
         return Err(review());
     }
     // 非原位撤销会换文件身份。已清空时只重绑身份，保留原标记，不从文件重新生成批次。
-    let checksum = hold
-        .batch
-        .as_deref()
-        .map_or(hold.seal, |data| seal(&stamp, hold.witnessed, data));
+    let checksum = if hold.consumed() {
+        consumed_stamp(&stamp)
+    } else {
+        hold.batch
+            .as_deref()
+            .map_or(hold.seal, |data| seal(&stamp, hold.witnessed, data))
+    };
     if tx.execute(
         "UPDATE native_log_clear_v1 SET source=?,seal=? WHERE slot=1",
         params![stamp, checksum],
@@ -368,6 +378,53 @@ fn import(tx: &Transaction<'_>, plan: &Plan<'_>) -> Result<()> {
     Ok(())
 }
 
+fn consumed_stamp(source: &[u8; 32]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"native-log-consumed-v1")
+        .chain_update(source)
+        .finalize()
+        .into()
+}
+
+fn consume(tx: &Transaction<'_>, source: [u8; 32]) -> Result<Hold> {
+    let seal = consumed_stamp(&source);
+    tx.execute_batch(TABLE)?;
+    tx.execute_batch(FENCE)?;
+    tx.execute(
+        "INSERT INTO native_log_clear_v1 VALUES(1,?,0,NULL,?)",
+        params![source, seal],
+    )?;
+    let row = read(tx)?.ok_or_else(review)?;
+    if row.source != source || !row.consumed() {
+        return Err(review());
+    }
+    Ok(row)
+}
+
+pub(super) fn recover_file(c: &Connection, core: &Core, file: &PendingSnapshot) -> Result<()> {
+    let bad = || Error::bad("上次退出时暂存的日志格式无效，未覆盖原记录。");
+    let data = file.bytes.strip_prefix(LOG_HEADER).ok_or_else(bad)?;
+    let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+    // 启动读取后可能等过写锁。另一实例已清空或替换暂存时，不把旧副本重新写回。
+    if read(&tx)?.is_some() || files::pending_snapshot(core)?.is_none_or(|v| v.stamp != file.stamp)
+    {
+        return Err(review());
+    }
+    if state(&tx, "proxySettings")?["logRequests"] != false && data.iter().any(|x| *x != b'\n') {
+        let batch = project(data)?.ok_or_else(bad)?;
+        import(&tx, &plan(&tx, &batch)?)?;
+    }
+    // 按编号去重，若提交后意外退出，下次读取也不会重复计算用量。
+    // 身份凭据与导入同一事务提交。旧版清空或自然轮转后，主表可能已没有这些编号。
+    let hold = consume(&tx, file.stamp)?;
+    #[cfg(test)]
+    super::clear_tests::cut("普通导入待提交");
+    tx.commit()?;
+    #[cfg(test)]
+    super::clear_tests::cut("普通导入已提交");
+    recover(c, core, &hold)
+}
+
 pub(super) fn recover(c: &Connection, core: &Core, hold: &Hold) -> Result<()> {
     let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
     if read(&tx)?.as_ref() != Some(hold) {
@@ -384,7 +441,7 @@ pub(super) fn recover(c: &Connection, core: &Core, hold: &Hold) -> Result<()> {
         if state(&tx, "proxySettings")?["logRequests"] != false {
             import(&tx, &plan(&tx, batch)?)?;
         }
-    } else if file.is_some() {
+    } else if file.is_some() && !hold.consumed() {
         // 旧版确认过清空，但原路径还有文件，不能用普通启动导入绕过这条证据。
         return Err(review());
     }

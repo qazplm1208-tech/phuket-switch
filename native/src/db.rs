@@ -939,12 +939,7 @@ impl Db {
         })
     }
 
-    fn insert_logs(
-        conn: &mut Connection,
-        rows: &[Arc<LogRow>],
-        background: bool,
-        resume: Option<(&crate::Core, &[u8])>,
-    ) -> Result<bool> {
+    fn insert_logs(conn: &mut Connection, rows: &[Arc<LogRow>], background: bool) -> Result<bool> {
         // 日志事务遇到外部写锁立即让出主连接。禁止在持有共享锁时等待五秒，
         // 也不能改变用户配置与凭据写入时使用的 FULL 同步级别。
         if background {
@@ -970,20 +965,7 @@ impl Db {
                 Err(e) => return Err(e.into()),
             };
             {
-                // 启动读取后可能等过写锁。另一实例已清空或替换暂存时，不把旧副本重新写回。
-                if let Some((core, expected)) = resume
-                    && (log_clear::read(&tx)?.is_some()
-                        || crate::configs::files::pending_logs(core)?.as_deref() != Some(expected))
-                {
-                    return Err(Error::conflict(
-                        "暂存日志已变化，未导入旧副本。请核对数据目录。",
-                    ));
-                }
-                let sql = if resume.is_some() {
-                    "INSERT INTO proxy_logs(id,metadata) VALUES(?,?) ON CONFLICT(id) DO NOTHING"
-                } else {
-                    "INSERT INTO proxy_logs(id,metadata) VALUES(?,?)"
-                };
+                let sql = "INSERT INTO proxy_logs(id,metadata) VALUES(?,?)";
                 let mut insert = tx.prepare_cached(sql)?;
                 for row in rows {
                     insert.execute(params![row.id, row.body])?;
@@ -1006,7 +988,7 @@ impl Db {
             return Ok(());
         }
         let row = Arc::new(Self::log_record(entry, owner)?);
-        Self::insert_logs(&mut self.0.lock().conn, &[row], false, None)?;
+        Self::insert_logs(&mut self.0.lock().conn, &[row], false)?;
         Ok(())
     }
 
@@ -1064,7 +1046,7 @@ impl Db {
             };
             let written = match self.log_requests(&mut db) {
                 Ok(false) => Ok(true),
-                Ok(true) => Self::insert_logs(&mut db.conn, &batch, true, None),
+                Ok(true) => Self::insert_logs(&mut db.conn, &batch, true),
                 Err(e) => Err(e),
             };
             let mut q = self.1.buffer.lock();
@@ -1134,7 +1116,7 @@ impl Db {
 
     pub(crate) fn recover_logs(&self, core: &crate::Core) -> Result<()> {
         use crate::configs::files;
-        let mut db = self.0.lock();
+        let db = self.0.lock();
         // 标记删除后进程退出，原文件可能已经消失；先看本库是否仍有未完成的清空。
         if let Some(hold) = log_clear::read(&db.conn)? {
             if !self.1.buffer.lock().pending.is_empty() {
@@ -1150,36 +1132,7 @@ impl Db {
         let Some(snapshot) = files::pending_snapshot(core)? else {
             return Ok(());
         };
-        let data = &snapshot.bytes;
-        let bad = || Error::bad("上次退出时暂存的日志格式无效，未覆盖原记录。");
-        let raw = data.strip_prefix(LOG_HEADER).ok_or_else(bad)?;
-        if !self.1.buffer.lock().disabled {
-            let mut batch = Vec::new();
-            for line in raw.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-                if batch.len() >= LOG_CAPACITY {
-                    return Err(bad());
-                }
-                let row: Value = serde_json::from_slice(line).map_err(|_| bad())?;
-                if !row["id"]
-                    .as_str()
-                    .is_some_and(|id| !id.is_empty() && id.len() <= 256)
-                    || !row["createdAt"].is_string()
-                {
-                    return Err(bad());
-                }
-                batch.push(Arc::new(Self::log_record(
-                    &row,
-                    row["_billingOwner"].as_i64(),
-                )?));
-            }
-            if !batch.is_empty() {
-                Self::insert_logs(&mut db.conn, &batch, false, Some((core, data)))?;
-            }
-        }
-        // 按编号去重，若提交后意外退出，下次读取也不会重复计算用量。
-        #[cfg(test)]
-        clear_tests::cut("普通导入已提交");
-        files::clear_pending_snapshot(core, Some(&snapshot), || Ok::<(), Error>(()), |_| Ok(()))?;
+        log_clear::recover_file(&db.conn, core, &snapshot)?;
         self.1.buffer.lock().recovery_failed = false;
         Ok(())
     }

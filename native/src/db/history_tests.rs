@@ -160,17 +160,14 @@ async fn rollback_must_not_replace_a_new_file_at_the_same_name() {
 #[tokio::test]
 async fn stale_recovery_cannot_reinsert_cleared_rows_or_remove_a_new_file() {
     let (_dir, core, file, bytes) = fixture();
-    let pending = Arc::new(Db::log_record(&json!({"id":"待恢复"}), Some(7)).unwrap());
+    fs::write(&file, &bytes).unwrap();
+    let pending = files::pending_snapshot(&core).unwrap().unwrap();
+    fs::remove_file(&file).unwrap();
     for new in [None, Some(b"other".as_slice())] {
         if let Some(data) = new {
             fs::write(&file, data).unwrap();
         }
-        let attempt = Db::insert_logs(
-            &mut core.db.0.lock().conn,
-            std::slice::from_ref(&pending),
-            false,
-            Some((&core, &bytes)),
-        );
+        let attempt = log_clear::recover_file(&core.db.0.lock().conn, &core, &pending);
         assert!(attempt.is_err());
         assert_eq!(fs::read(&file).ok().as_deref(), new);
         assert_eq!(core.db.logs(None, 20).unwrap()["total"], 4);

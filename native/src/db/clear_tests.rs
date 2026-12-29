@@ -627,10 +627,10 @@ fn delayed_normal_resume_cannot_consume_a_prepared_clear() {
     let c = Core::isolated(dir.path()).unwrap();
     let file = seed(&c);
     let data = fs::read(&file).unwrap();
-    let row = Arc::new(Db::log_record(&entry("暂存", 2), Some(2)).unwrap());
+    let original = files::pending_snapshot(&c).unwrap().unwrap();
     staged(&c, true);
     let before = rows(&c);
-    let result = Db::insert_logs(&mut c.db.0.lock().conn, &[row], false, Some((&c, &data)));
+    let result = log_clear::recover_file(&c.db.0.lock().conn, &c, &original);
     assert!(result.is_err());
     assert_eq!(rows(&c), before);
     assert_eq!(fs::read(&file).unwrap(), data);
