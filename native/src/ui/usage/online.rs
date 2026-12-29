@@ -1,3 +1,4 @@
+use super::web::{count_text as count, price};
 use super::*;
 
 pub(super) const NAMES: &str = "用量.密钥名称";
@@ -5,23 +6,31 @@ const MODEL_PAGE: usize = 20;
 
 fn summary(ui: &mut Ui, account: &Value, dashboard: &Value, costs: &data::AccountCosts) {
     let stats = &dashboard["stats"];
-    let share = match (
-        n(&stats["total_input_tokens"]),
-        n(&stats["total_cache_read_tokens"]),
-    ) {
-        (Some(input), Some(cached)) if input >= 0. && cached >= 0. && input + cached > 0. => {
-            format!("占输入 {:.1}%", 100. * cached / (input + cached))
+    let share = web::cache_share(stats);
+    let today = costs.today_note.clone().unwrap_or_else(|| {
+        if costs.today.is_some() {
+            "网站实扣".into()
+        } else {
+            "实扣未上报".into()
         }
-        _ => "输入明细未上报".to_owned(),
+    });
+    let lifetime = costs.total_note.clone().unwrap_or_else(|| {
+        if costs.total.is_some() {
+            format!("累计充值 {}", money(&account["total_recharged"]))
+        } else {
+            "实扣未上报".into()
+        }
+    });
+    // 累计一栏需说明缺项或部分来源时，把原有充值信息放回余额旁。
+    let balance_note = if costs.total_note.is_some() || costs.total.is_none() {
+        format!("累计充值 {} 点", money(&account["total_recharged"]))
+    } else {
+        "点数".to_owned()
     };
     let metrics = [
-        ("账户余额", money(&account["balance"]), "点数".to_owned()),
-        ("今日消耗", amount(costs.today), "实际扣费".to_owned()),
-        (
-            "累计消耗",
-            amount(costs.total),
-            format!("累计充值 {}", money(&account["total_recharged"])),
-        ),
+        ("账户余额", money(&account["balance"]), balance_note),
+        ("今日消耗", amount(costs.today), today),
+        ("累计消耗", amount(costs.total), lifetime),
         (
             "今日调用",
             count(&stats["today_requests"]),
@@ -44,14 +53,14 @@ fn summary(ui: &mut Ui, account: &Value, dashboard: &Value, costs: &data::Accoun
     for row in metrics.chunks(columns) {
         metric_row(ui, row);
     }
-    let notice = if costs.fallback {
-        "部分费用汇总不可用，已按密钥费用中有数据的项目汇总。未上报的请求数和词元数显示为“—”。"
-    } else if stats.is_null() {
-        "网站未返回汇总数据，缺失费用、请求数和词元数不按零计算。"
-    } else {
-        return;
-    };
-    quiet_group(ui, |ui| hint(ui, notice));
+    if stats.is_null() && !costs.fallback {
+        quiet_group(ui, |ui| {
+            hint(
+                ui,
+                "网站未返回汇总数据，缺失费用、请求数和词元数不按零计算。",
+            )
+        });
+    }
 }
 
 fn trend(
@@ -60,23 +69,54 @@ fn trend(
     period: Period,
     start: chrono::NaiveDate,
     end: chrono::NaiveDate,
-    total: Option<data::Money>,
+    costs: &data::AccountCosts,
 ) {
     if points.is_empty() {
-        empty(ui, "暂无趋势数据", "此时间段没有网站明细。");
+        empty(
+            ui,
+            "暂无趋势数据",
+            "网站未返回此时段趋势，调用明细单独列出。",
+        );
         return;
     }
     let p = palette(ui);
     card(ui, |ui| {
-        ui.horizontal(|ui| {
-            section(ui, &format!("{}消耗趋势", period.title()));
-            right(ui, |ui| hint(ui, &format!("累计实扣 {} 点", amount(total))));
-        });
-        let max = points
+        let charges = points
             .iter()
-            .filter_map(|x| n(&x["actual_cost"]))
+            .map(|row| price(&row["actual_cost"]))
+            .collect::<Vec<_>>();
+        ui.horizontal_wrapped(|ui| {
+            section(ui, &format!("{}消耗趋势", period.title()));
+            if charges.iter().flatten().any(|v| v.points() == 0.) {
+                hint(ui, "0 实扣为零");
+            }
+            if charges.iter().any(Option::is_none) {
+                hint(ui, "— 未上报");
+            }
+            if let Some(total) = costs.total {
+                let name = if costs.total_note.is_some() {
+                    "密钥累计（部分）"
+                } else {
+                    "账户累计实扣"
+                };
+                right(ui, |ui| {
+                    hint(ui, &format!("{name} {}", web::credits(Some(total))))
+                });
+            } else {
+                right(ui, |ui| hint(ui, "累计实扣未上报"));
+            }
+        });
+        let max = charges
+            .iter()
+            .flatten()
+            .map(|c| c.points())
             .fold(0.0_f64, f64::max);
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 128.), Sense::hover());
+        let height = if ui.ctx().content_rect().height() < 660. {
+            74.
+        } else {
+            128.
+        };
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         let span = r.width() / points.len() as f32;
         for y in 0..=3 {
             ui.painter().hline(
@@ -86,18 +126,9 @@ fn trend(
             );
         }
         for (i, entry) in points.iter().enumerate() {
-            let amount = n(&entry["actual_cost"]).unwrap_or_default();
-            let h = if max > 0. {
-                r.height() * (amount / max).clamp(0., 1.) as f32
-            } else {
-                0.
-            };
+            let value = charges[i];
             let x = r.left() + span * (i as f32 + 0.5);
             let w = (span * 0.52).clamp(2., 28.);
-            let bar = Rect::from_min_max(
-                pos2(x - w / 2., r.bottom() - h),
-                pos2(x + w / 2., r.bottom()),
-            );
             let label = ["date", "time", "day", "hour"]
                 .into_iter()
                 .map(|k| s(entry, k))
@@ -105,12 +136,29 @@ fn trend(
                 .unwrap_or("本时段");
             let target = Rect::from_min_size(pos2(x - span / 2., r.top()), vec2(span, r.height()));
             let response = ui.interact(target, ui.id().with(("网站消耗", i)), Sense::hover());
-            if h > 0. {
-                chart_column(ui, bar, response.hovered(), false);
+            match value.map(web::Cost::points) {
+                Some(v) if v > 0. => {
+                    let h = (r.height() * (v / max) as f32).max(2.);
+                    let bar = Rect::from_min_max(
+                        pos2(x - w / 2., r.bottom() - h),
+                        pos2(x + w / 2., r.bottom()),
+                    );
+                    chart_column(ui, bar, response.hovered(), false);
+                }
+                marker => {
+                    let text = if marker.is_some() { "0" } else { "—" };
+                    ui.painter().text(
+                        pos2(x, r.bottom() - 3.),
+                        Align2::CENTER_BOTTOM,
+                        text,
+                        FontId::proportional(11.5),
+                        p.muted,
+                    );
+                }
             }
+            let charge = value.map_or_else(|| "实扣未上报".into(), |c| format!("{c} 点"));
             response.on_hover_text(format!(
-                "{label}　{} 点　{} 次",
-                money(&entry["actual_cost"]),
+                "{label}　{charge}　{} 次",
                 count(&entry["requests"])
             ));
         }
@@ -164,7 +212,7 @@ fn models(ui: &mut Ui, dashboard: &Value, order: &[usize], page: &mut usize) {
                             ] {
                                 ui.label(count(&row[field]));
                             }
-                            ui.strong(money(&row["actual_cost"]));
+                            ui.strong(amount(price(&row["actual_cost"])));
                             ui.end_row();
                         }
                     });
@@ -213,7 +261,7 @@ fn recent(ui: &mut Ui, logs: &[Value], cache: &data::OnlineCache) {
                             ui.label(count(&log["input_tokens"]));
                             ui.label(count(&log["output_tokens"]));
                             ui.label(proxy::elapsed(&log["duration_ms"]));
-                            ui.strong(money(&log["actual_cost"]));
+                            ui.strong(amount(price(&log["actual_cost"])));
                             ui.end_row();
                         }
                     });
@@ -291,7 +339,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         period,
         start,
         end,
-        app.usage.online.costs.total,
+        &app.usage.online.costs,
     );
     models(
         ui,

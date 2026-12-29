@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::usage::web;
 
 pub(super) fn load(app: &mut Studio) {
     let today = chrono::Local::now().date_naive();
@@ -10,21 +11,20 @@ pub(super) fn load(app: &mut Studio) {
     );
 }
 
-fn daily(dashboard: &Value) -> Option<f64> {
-    number(&dashboard["stats"]["today_actual_cost"]).or_else(|| {
-        arr(&dashboard["keyUsageFallback"])
-            .iter()
-            .filter_map(|key| number(&key["today_actual_cost"]))
-            .reduce(|a, b| a + b)
-    })
+fn daily(dashboard: &Value) -> web::AccountCosts {
+    web::AccountCosts::from_dashboard(dashboard)
 }
 
 fn strip(ui: &mut Ui, account: &Value, dashboard: &Value) {
+    let costs = daily(dashboard);
     let cells = [
         ("可用余额", credits(&account["balance"])),
         ("累计充值", credits(&account["total_recharged"])),
-        ("今日消耗", credits(&json!(daily(dashboard)))),
-        ("今日请求", display(&dashboard["stats"]["today_requests"])),
+        ("今日消耗", web::credits(costs.today)),
+        (
+            "今日请求",
+            web::count_text(&dashboard["stats"]["today_requests"]),
+        ),
     ];
     let p = palette(ui);
     card(ui, |ui| {
@@ -51,13 +51,34 @@ fn strip(ui: &mut Ui, account: &Value, dashboard: &Value) {
                                 .size(if value.chars().count() > 12 { 14. } else { 17. })
                                 .color(p.text),
                         );
+                        if i == 2
+                            && let Some(note) = &costs.today_note
+                        {
+                            ui.label(RichText::new(note).size(11.5).color(p.muted));
+                        }
                     });
                 });
             }
         });
+        let stats = &dashboard["stats"];
+        if stats.get("total_cache_read_tokens").is_some() {
+            hint(
+                ui,
+                &format!(
+                    "缓存读取 {} · {}",
+                    web::count_text(&stats["total_cache_read_tokens"]),
+                    web::cache_share(stats)
+                ),
+            );
+        }
     });
-    if dashboard["stats"].is_null() && daily(dashboard).is_some() {
-        hint(ui, "汇总暂不可用，今日消耗来自密钥费用汇总。");
+}
+
+fn reading(row: &Value, field: &str) -> Option<f64> {
+    match field {
+        "actual_cost" => web::price(&row[field]).map(web::Cost::points),
+        "requests" => web::count(&row[field]).map(|n| n as f64),
+        _ => None,
     }
 }
 
@@ -83,12 +104,13 @@ fn series(
         } else {
             0.
         };
-        pos2(x, rect.bottom() - share as f32 * rect.height())
+        let height = share as f32 * rect.height();
+        pos2(x, rect.bottom() - if n > 0. { height.max(2.) } else { 0. })
     };
     let painter = ui.painter();
     let mut before: Option<Pos2> = None;
     for (i, point) in points.iter().enumerate() {
-        let Some(value) = number(&point[field]) else {
+        let Some(value) = reading(point, field) else {
             before = None;
             continue;
         };
@@ -147,8 +169,9 @@ fn chart(ui: &mut Ui, points: &[&Value]) {
     if !ui.is_rect_visible(bounds) {
         return;
     }
+    let cost_known = points.iter().any(|v| reading(v, "actual_cost").is_some());
     let plot = Rect::from_min_max(
-        bounds.left_top() + vec2(42., 9.),
+        bounds.left_top() + vec2(54., 9.),
         bounds.right_bottom() - vec2(17., 24.),
     );
     if plot.width() <= 0. {
@@ -158,7 +181,7 @@ fn chart(ui: &mut Ui, points: &[&Value]) {
     let max = |field: &str| {
         points
             .iter()
-            .filter_map(|v| number(&v[field]))
+            .filter_map(|v| reading(v, field))
             .fold(0.0_f64, f64::max)
     };
     let cost = max("actual_cost");
@@ -180,9 +203,11 @@ fn chart(ui: &mut Ui, points: &[&Value]) {
             2.,
             4.,
         ));
-        if level == 0 || cost > 0. {
+        if cost_known && (level == 0 || cost > 0.) {
             let value = cost * level as f64 / 4.;
-            let tick = if value >= 1000. {
+            let tick = if value > 0. && value < 0.0001 {
+                format!("{value:.1e}")
+            } else if value >= 1000. {
                 format!("{}千", decimal(value / 1000., 1))
             } else {
                 decimal(value, if cost < 1.0 { 4 } else { 2 })
@@ -238,8 +263,8 @@ fn chart(ui: &mut Ui, points: &[&Value]) {
         response.on_hover_text(format!(
             "{}\n消耗：{}\n请求：{} 次",
             s(v, "date"),
-            credits(&v["actual_cost"]),
-            display(&v["requests"])
+            web::credits(web::price(&v["actual_cost"])),
+            web::count_text(&v["requests"])
         ));
     }
 }
@@ -262,21 +287,21 @@ fn model_list(ui: &mut Ui, models: &[Value]) {
         empty(ui, "暂无模型明细", "到账单产生后可查看各模型消耗。");
         return;
     }
-    let mut sorted = models.iter().collect::<Vec<_>>();
-    let cost = |row: &Value| number(&row["actual_cost"]).unwrap_or_default();
-    sorted.sort_by(|a, b| cost(b).total_cmp(&cost(a)));
-    let highest = cost(sorted[0]);
+    let sorted = web::model_order(models);
+    let highest = reading(&models[sorted[0]], "actual_cost").unwrap_or_default();
     card(ui, |ui| {
         let p = palette(ui);
         ScrollArea::vertical()
             .auto_shrink([false, true])
+            .min_scrolled_height(186.)
             .max_height(186.)
             .id_salt("分组.模型消耗")
             .show_rows(ui, 42., sorted.len(), |ui, range| {
                 for i in range {
-                    let item = sorted[i];
+                    let item = &models[sorted[i]];
                     let label = s(item, "model");
-                    let consumed = credits(&item["actual_cost"]);
+                    let cost = web::price(&item["actual_cost"]);
+                    let consumed = web::credits(cost);
                     let width = ui.available_width();
                     let max = ((width - consumed.chars().count() as f32 * 9. - 18.) / 8.).max(8.)
                         as usize;
@@ -286,15 +311,25 @@ fn model_list(ui: &mut Ui, models: &[Value]) {
                             ui.label(RichText::new(consumed).strong().size(12.5));
                         });
                     });
+                    let Some(cost) = cost else {
+                        // 虚拟滚动要求等高。缺项保留行高，不能画成费用为零的进度条。
+                        ui.allocate_space(vec2(width, 6.));
+                        continue;
+                    };
                     let share = if highest > 0. {
-                        (cost(item) / highest).clamp(0., 1.)
+                        (cost.points() / highest).clamp(0., 1.)
                     } else {
                         0.
                     };
                     ui.add(
                         egui::ProgressBar::new(share as f32)
                             .desired_height(6.)
-                            .fill(p.accent),
+                            // 原生进度条即使为零也会画一个圆点。零值只保留空轨道。
+                            .fill(if share == 0. {
+                                Color32::TRANSPARENT
+                            } else {
+                                p.accent
+                            }),
                     );
                 }
             });
@@ -338,6 +373,7 @@ mod tests {
     use super::*;
     #[test]
     fn daily_spending_prefers_stats_and_never_invents_usage() {
+        let daily = |v: &Value| super::daily(v).today.map(web::Cost::points);
         assert_eq!(daily(&json!({})), None);
         let mut dashboard =
             json!({"keyUsageFallback":[{"today_actual_cost":1.25},{"today_actual_cost":2.0}]});

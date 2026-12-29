@@ -24,7 +24,7 @@ pub(super) fn numeric(value: &Value) -> Option<f64> {
 
 /// 与网站实扣口径一致：逐笔转换成亿分之一点，再进行整数加总。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Money(i128);
+pub(super) struct Money(pub(super) i128);
 
 impl Money {
     fn parse(v: &Value) -> Option<Self> {
@@ -59,7 +59,7 @@ impl fmt::Display for Money {
     }
 }
 
-pub(super) fn amount(v: Option<Money>) -> String {
+pub(super) fn amount(v: Option<impl fmt::Display>) -> String {
     v.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
 }
 pub(super) fn money(v: &Value) -> String {
@@ -90,34 +90,7 @@ impl Period {
     }
 }
 
-#[derive(Default)]
-pub(super) struct AccountCosts {
-    pub today: Option<Money>,
-    pub total: Option<Money>,
-    pub fallback: bool,
-}
-
-impl AccountCosts {
-    pub fn from_dashboard(dashboard: &Value) -> Self {
-        let stats = &dashboard["stats"];
-        let mut fallback = false;
-        let mut charge = |k: &str| {
-            Money::cost(&stats[k]).or_else(|| {
-                let sum = rows(&dashboard["keyUsageFallback"])
-                    .iter()
-                    .filter_map(|key| Money::cost(&key[k]))
-                    .reduce(Money::plus);
-                fallback |= sum.is_some();
-                sum
-            })
-        };
-        Self {
-            today: charge("today_actual_cost"),
-            total: charge("total_actual_cost"),
-            fallback,
-        }
-    }
-}
+pub(super) use super::web::AccountCosts;
 
 fn number_id(v: &Value) -> Option<u64> {
     v.as_u64()
@@ -153,9 +126,7 @@ impl OnlineCache {
             let dashboard = &usage["dashboard"];
             self.costs = AccountCosts::from_dashboard(dashboard);
             let list = rows(&dashboard["models"]);
-            self.model_order = (0..list.len()).collect();
-            self.model_order
-                .sort_by_cached_key(|&i| Reverse(Money::cost(&list[i]["actual_cost"])));
+            self.model_order = super::web::model_order(list);
         }
         if changed(&mut self.keys, Some(keys)) {
             self.names.clear();

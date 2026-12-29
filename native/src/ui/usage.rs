@@ -5,6 +5,7 @@ pub(super) mod labels;
 mod local;
 mod online;
 mod threads;
+pub(super) mod web;
 use data::{Period, amount, money, numeric as n};
 pub(super) use local::LogScope;
 // 统一供本地统计、转发详情和请求日志使用，不改变后台日志或计费接口。
@@ -38,10 +39,6 @@ pub(super) fn number(n: impl Into<u128>) -> String {
         t.push(c);
         t
     })
-}
-fn count(v: &Value) -> String {
-    n(v).map(|v| number(v.max(0.) as u64))
-        .unwrap_or_else(|| "—".into())
 }
 fn stamp(v: &Value) -> String {
     v.as_i64()

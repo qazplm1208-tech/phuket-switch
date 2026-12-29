@@ -20,6 +20,7 @@ mod tray_lifecycle;
 mod usage_link;
 mod usage_log;
 mod usage_state;
+mod web_costs;
 
 struct Window {
     state: Studio,

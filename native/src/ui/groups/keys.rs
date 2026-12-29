@@ -423,8 +423,10 @@ fn key_card(
         .iter()
         .find(|row| row["api_key_id"] == id);
     let cost = |name: &str| {
-        let n = number(&item[name]).or_else(|| backup.and_then(|row| number(&row[name])));
-        credits(&json!(n))
+        use crate::ui::usage::web;
+        web::credits(
+            web::price(&item[name]).or_else(|| backup.and_then(|row| web::price(&row[name]))),
+        )
     };
     let name = s(item, "name");
     if compact {
