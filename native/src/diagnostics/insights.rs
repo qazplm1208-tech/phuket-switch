@@ -1,4 +1,4 @@
-use super::{array, s};
+use super::{array, billing, s};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -320,10 +320,14 @@ fn sum(items: &[&Value]) -> Value {
         if items.is_empty() {
             return None;
         }
-        let sum = items.iter().try_fold(0.0, |acc, item| {
-            Some(acc + (item[field].as_f64()? * 1e8).round())
+        // 对齐页面的逐笔定点加总。单笔可保留原值；多笔合计若无法精确回读则不报近似值。
+        let sum = items.iter().try_fold(0_u128, |acc, item| {
+            Some(acc + u128::from(billing::units(item[field].as_f64()?)?))
         })?;
-        Some(sum / 1e8)
+        billing::points(sum).or_else(|| match items {
+            [item] => item[field].as_f64(),
+            _ => None,
+        })
     };
     let mut seen = HashSet::new();
     let tiers = items
@@ -332,12 +336,11 @@ fn sum(items: &[&Value]) -> Value {
         .filter(|v| seen.insert(*v))
         .collect::<Vec<_>>()
         .join(" / ");
-    let cache = items
-        .iter()
-        .all(|v| v["cacheReadCost"].is_number() && v["cacheWriteCost"].is_number());
-    json!({"matched":items.len(), "actual":amount("actualCost"),
-        "read":if cache {amount("cacheReadCost")} else {None},
-        "write":if cache {amount("cacheWriteCost")} else {None},
+    let actual = amount("actualCost");
+    let cache = actual.and_then(|_| amount("cacheReadCost").zip(amount("cacheWriteCost")));
+    json!({"matched":items.len(), "actual":actual,
+        "read":cache.map(|(read, _)|read),
+        "write":cache.map(|(_, write)|write),
         "tiers":if tiers.is_empty() {"—"} else {&tiers}})
 }
 
@@ -349,17 +352,21 @@ pub fn conversation_costs(rows: &[Value], billing: &Value) -> Value {
             .filter_map(Value::as_str)
             .collect::<HashSet<_>>()
     };
-    let (eligible, ambiguous) = (ids("eligible"), ids("ambiguous"));
-    let charges: HashMap<_, _> = array(&billing["items"])
-        .iter()
-        .map(|v| (s(v, "logId"), v))
-        .collect();
+    let (mut eligible, mut ambiguous) = (ids("eligible"), ids("ambiguous"));
+    let mut charges = HashMap::new();
+    for item in array(&billing["items"]) {
+        let id = s(item, "logId");
+        if charges.insert(id, item).is_some() {
+            ambiguous.insert(id);
+        }
+    }
     let mut slots = HashMap::new();
     let mut groups = Vec::<(&str, &Value, usize, Vec<&Value>)>::new();
     let (mut pending, mut uncertain, mut matched) = (0usize, 0usize, Vec::new());
     for row in rows {
         let id = s(row, "id");
-        if !eligible.contains(id) {
+        // 与行级对账相同：非模型、未发送的行不能占号；重复展示同一日志只算一笔。
+        if id.is_empty() || !billing::possible_request(row) || !eligible.remove(id) {
             continue;
         }
         let tag = s(row, "conversationTag");
@@ -369,7 +376,9 @@ pub fn conversation_costs(rows: &[Value], billing: &Value) -> Value {
         });
         let group = &mut groups[slot];
         group.2 += 1;
-        if let Some(&item) = charges.get(id) {
+        if !ambiguous.contains(id)
+            && let Some(&item) = charges.get(id)
+        {
             matched.push(item);
             group.3.push(item);
         } else {

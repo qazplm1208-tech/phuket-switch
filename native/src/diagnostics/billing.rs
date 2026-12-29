@@ -1,5 +1,9 @@
 //! 只将当前账号的本地请求和官网账单做双向唯一匹配。绝不按最接近的时间猜费用。
-use super::{MAX_ID, number, official, s, timestamp};
+use super::{
+    MAX_ID,
+    insights::{Kind, Outcome, Reading, counter},
+    number, official, s, timestamp,
+};
 use crate::{Core, Error, Result, cloud, now};
 use chrono::{DateTime, TimeDelta, Utc};
 use parking_lot::Mutex;
@@ -19,20 +23,96 @@ const POST_DELAY: i64 = 5_000;
 const PAGES: usize = 10;
 const PAGE_SIZE: usize = 100;
 
-fn nonnegative(value: &Value) -> Option<f64> {
-    static DECIMAL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$").expect("账单数字格式")
-    });
+const SCALE: f64 = 100_000_000.0;
+const MAX_DECIMAL_BYTES: usize = 512;
+static DECIMAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$").expect("账单数字格式")
+});
+
+// 分页总数不是对账证据。仍按原有口径决定是否翻页，不能因单据校验收紧而多查一页。
+fn page_total(value: &Value) -> Option<u64> {
     if value.as_str().is_some_and(|v| !DECIMAL.is_match(v)) {
         return None;
     }
-    number(value).filter(|&v| v >= 0.0)
+    number(value)
+        .filter(|n| n.fract() == 0.0 && (0.0..=MAX_ID as f64).contains(n))
+        .map(|v| v as u64)
+}
+
+fn decimal(text: &str) -> bool {
+    text.len() <= MAX_DECIMAL_BYTES && DECIMAL.is_match(text)
+}
+
+fn nonnegative(value: &Value) -> Option<f64> {
+    if value.as_str().is_some_and(|s| !decimal(s)) {
+        return None;
+    }
+    let n = number(value).filter(|&n| n >= 0.0)?;
+    if n == 0.0
+        && let Some(text) = value.as_str()
+    {
+        let base = text.split(['e', 'E']).next()?;
+        if base.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+            return None;
+        }
+    }
+    Some(n)
+}
+
+// 从十进制原文移动小数点，不展开指数。计数必须整除；金额只按逐笔展示单位取整。
+fn decimal_units(text: &str, cost: bool) -> Option<u64> {
+    if !decimal(text) {
+        return None;
+    }
+    let (base, exp) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let (whole, fraction) = base.split_once('.').unwrap_or((base, ""));
+    let point = whole.len() as i64 + i64::from(exp.parse::<i32>().ok()?) + if cost { 8 } else { 0 };
+    let mut units = 0_u64;
+    for (i, digit) in whole.bytes().chain(fraction.bytes()).enumerate() {
+        if (i as i64) < point {
+            units = units * 10 + u64::from(digit - b'0');
+            if units > MAX_ID as u64 {
+                return None;
+            }
+        } else if cost {
+            units += u64::from(i as i64 == point && digit >= b'5');
+            break;
+        } else if digit != b'0' {
+            return None;
+        }
+    }
+    let padding = point - (whole.len() + fraction.len()) as i64;
+    if padding > 0 && units != 0 {
+        units = units.checked_mul(10_u64.checked_pow(padding as u32)?)?;
+    }
+    (units <= MAX_ID as u64).then_some(units)
 }
 
 fn count(value: &Value) -> Option<u64> {
-    nonnegative(value)
-        .filter(|v| v.fract() == 0.0 && *v <= MAX_ID as f64)
-        .map(|v| v as u64)
+    match value.as_str() {
+        Some(text) => decimal_units(text, false),
+        None => counter(value),
+    }
+}
+
+// 不足半个单位的正实扣不能显示为免费；真实零仍然可核对。
+pub(super) fn units(n: f64) -> Option<u64> {
+    let scaled = (n * SCALE).round();
+    (n == 0.0 || (1.0..=MAX_ID as f64).contains(&scaled)).then_some(scaled as u64)
+}
+
+// 只有重新读回同一个定点数时才输出换算值，避免大额二次舍入多一单位。
+pub(super) fn points(units: u128) -> Option<f64> {
+    let value = units as f64 / SCALE;
+    ((value * SCALE).round() as u128 == units).then_some(value)
+}
+
+pub(super) fn possible_request(row: &Value) -> bool {
+    let entry = Reading::new(row);
+    // 取消、断流、失败也可能有唯一实扣。未发送、非模型、明确无效的次数不能抢占单据。
+    entry.kind == Kind::Model
+        && entry.outcome != Outcome::Unsent
+        && (row["attempts"].is_null() || count(&row["attempts"]).is_some_and(|n| n > 0))
 }
 
 fn first<'a>(values: &[&'a Value]) -> &'a Value {
@@ -43,8 +123,62 @@ fn first<'a>(values: &[&'a Value]) -> &'a Value {
         .unwrap_or(&Value::Null)
 }
 
+fn cache_parts(row: &Value, paid: u64) -> Option<(f64, f64)> {
+    let cost = |v: &Value, tokens: &Value| {
+        if v.is_null() && count(tokens) == Some(0) {
+            Some(0.0)
+        } else {
+            nonnegative(v)
+        }
+    };
+    let read = cost(&row["cache_read_cost"], &row["cache_read_tokens"])?;
+    let write = cost(
+        first(&[&row["cache_creation_cost"], &row["cache_write_cost"]]),
+        first(&[&row["cache_creation_tokens"], &row["cache_write_tokens"]]),
+    )?;
+    if read == 0.0 && write == 0.0 {
+        return Some((0.0, 0.0));
+    }
+    let total = nonnegative(&row["input_cost"])? + nonnegative(&row["output_cost"])? + read + write;
+    let mut verified = None;
+    // 兼容倍率前与倍率后明细：总价必须在同一展示单位内相等，分别取整后也不能超过实扣。
+    for factor in nonnegative(&row["rate_multiplier"])
+        .into_iter()
+        .chain([1.0])
+    {
+        if units(total * factor) != Some(paid) {
+            continue;
+        }
+        let scale = |v: f64| {
+            let amount = v * factor;
+            if v > 0.0 && factor > 0.0 && amount == 0.0 {
+                return None;
+            }
+            let n = units(amount)?;
+            // 原值已验证能显示为 n；换算后反而错位时沿用该原值。
+            Some((n, points(u128::from(n)).unwrap_or(amount)))
+        };
+        let (read_units, read_cost) = scale(read)?;
+        let (write_units, write_cost) = scale(write)?;
+        let parts = (read_cost, write_cost);
+        if read_units + write_units > paid || verified.is_some_and(|prev| prev != parts) {
+            return None;
+        }
+        verified = Some(parts);
+    }
+    verified
+}
+
 fn charge(row: &Value) -> Option<Value> {
-    let actual = nonnegative(&row["actual_cost"])?;
+    let raw = &row["actual_cost"];
+    let actual = nonnegative(raw)?;
+    let paid = units(actual)?;
+    // 账单若给了原文，额外核对转为现有数字接口后，页面会不会读成另一笔金额。
+    if let Some(text) = raw.as_str()
+        && decimal_units(text, true)? != paid
+    {
+        return None;
+    }
     let mut result = json!({"actualCost":actual});
     if matches!(
         s(row, "service_tier"),
@@ -52,33 +186,10 @@ fn charge(row: &Value) -> Option<Value> {
     ) {
         result["billedTier"] = row["service_tier"].clone();
     }
-    let cache_cost = |cost: &Value, tokens: &Value| {
-        nonnegative(cost).or_else(|| (count(tokens) == Some(0)).then_some(0.0))
-    };
-    let read = cache_cost(&row["cache_read_cost"], &row["cache_read_tokens"]);
-    let write = cache_cost(
-        first(&[&row["cache_creation_cost"], &row["cache_write_cost"]]),
-        first(&[&row["cache_creation_tokens"], &row["cache_write_tokens"]]),
-    );
-    if let (Some(read), Some(write)) = (read, write) {
-        if read == 0.0 && write == 0.0 {
-            result["cacheReadCost"] = json!(0);
-            result["cacheWriteCost"] = json!(0);
-        } else if let (Some(input), Some(output)) = (
-            nonnegative(&row["input_cost"]),
-            nonnegative(&row["output_cost"]),
-        ) {
-            let total = input + output + read + write;
-            // 账单明细有倍率前、倍率后两种版本；只有能核对到实扣时才展示缓存分项。
-            if let Some(factor) = nonnegative(&row["rate_multiplier"])
-                .into_iter()
-                .chain([1.0])
-                .find(|m| (total * m - actual).abs() <= 5e-8)
-            {
-                result["cacheReadCost"] = json!((read * factor * 1e8).round() / 1e8);
-                result["cacheWriteCost"] = json!((write * factor * 1e8).round() / 1e8);
-            }
-        }
+    if let Some((read, write)) = cache_parts(row, paid) {
+        let cost = |value: f64| if value == 0.0 { json!(0) } else { json!(value) };
+        result["cacheReadCost"] = cost(read);
+        result["cacheWriteCost"] = cost(write);
     }
     Some(result)
 }
@@ -163,13 +274,18 @@ struct Index<'a> {
 impl<'a> Index<'a> {
     fn new(rows: &'a [Value], legacy: &HashMap<&str, u64>) -> Self {
         let mut index = Self::default();
+        let mut log_ids = HashSet::new();
         for row in rows {
-            if row["inference"] == false || row["attempts"] == 0 {
+            if !possible_request(row) {
                 continue;
             }
             // 新版只认日志快照。没有快照的旧记录仅允许仍指向官网的原供应商。
             let group = if row["phuketGroupId"].is_null() && row["attempts"].is_null() {
-                legacy.get(s(row, "providerId")).copied()
+                let provider = s(row, "providerId");
+                if provider.trim().is_empty() {
+                    continue;
+                }
+                legacy.get(provider).copied()
             } else {
                 count(&row["phuketGroupId"])
             };
@@ -188,8 +304,8 @@ impl<'a> Index<'a> {
                 .filter(|v| !v.is_empty())
                 .unwrap_or(s(row, "model"));
             let cached = count(&row["cachedTokens"]);
-            if model.is_empty()
-                || id.is_empty()
+            if matches!(model.trim(), "" | "—")
+                || id.trim().is_empty()
                 || (!row["cachedTokens"].is_null() && cached.is_none_or(|n| n > input))
             {
                 continue;
@@ -198,7 +314,12 @@ impl<'a> Index<'a> {
             let end = start + latency as i64;
             index.start = Some(index.start.map_or(start, |v| v.min(start)));
             index.end = Some(index.end.map_or(end, |v| v.max(end)));
-            index.eligible.push(id);
+            // 账单回包按日志编号定位。两个有效候选共用编号时，不按出现顺序指定归属。
+            if log_ids.insert(id) {
+                index.eligible.push(id);
+            } else {
+                index.mark_ambiguous(id);
+            }
             index
                 .candidates
                 .entry((group, model, input, output))
@@ -397,7 +518,7 @@ where
             index.observe(row);
         }
         // 后续页缺少总数或总数回落时，仍检查本轮已知的最大总数。
-        expected = expected.max(data.as_ref().and_then(|v| count(&v["total"])));
+        expected = expected.max(data.as_ref().and_then(|v| page_total(&v["total"])));
         if expected.map_or(rows.len() < PAGE_SIZE, |n| index.received as u64 >= n) {
             partial = expected.is_none() && index.overlap;
             break;
@@ -442,6 +563,10 @@ pub(super) async fn load(core: &Core) -> Result<Value> {
 }
 
 #[cfg(test)]
+#[path = "billing_evidence_tests.rs"]
+mod evidence_tests;
+
+#[cfg(test)]
 mod tests {
     use super::super::{
         conversation_costs,
@@ -449,14 +574,14 @@ mod tests {
     };
     use super::*;
 
-    fn bill() -> Value {
+    pub(super) fn bill() -> Value {
         json!({"id":1201,"model":"gpt-test","group_id":37,"created_at":"2026-12-19T02:01:05.500Z",
             "service_tier":"priority","input_tokens":75,"cache_creation_tokens":25,"cache_read_tokens":900,"output_tokens":11,
             "input_cost":0.0005,"cache_creation_cost":0.0001,"cache_read_cost":0.0012,"output_cost":0.0002,
             "rate_multiplier":0.5,"actual_cost":0.001,"api_key":{"key":"不能返回的字段"}})
     }
 
-    fn reconcile(rows: &[Value], ledger: &[Value]) -> Value {
+    pub(super) fn reconcile(rows: &[Value], ledger: &[Value]) -> Value {
         let mut index = Index::new(rows, &HashMap::new());
         for receipt in ledger {
             index.observe(receipt);
