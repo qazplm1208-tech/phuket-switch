@@ -20,7 +20,7 @@ fn a_terminal_conflict_cannot_be_counted_as_a_model_success() {
     let cases = [
         (json!({"statusCode":502}), "502 失败"),
         (json!({"error":"合成错误"}), "200 失败"),
-        (json!({"statusCode":200.1}), "— 失败"),
+        (json!({"statusCode":200.1}), "— 结果未知"),
         (json!({"outcome":"waiting"}), "200 失败"),
         (json!({"attempts":"1"}), "200 失败"),
         (json!({"attempts":-1}), "200 失败"),
@@ -71,6 +71,112 @@ fn a_terminal_conflict_cannot_be_counted_as_a_model_success() {
             );
         }
     }
+}
+
+#[test]
+fn missing_final_status_is_visible_but_not_a_failure_or_a_reading() {
+    let mut rows = vec![
+        sample(json!({"fileAction":"list"})),
+        sample(json!({"attempts":0})),
+    ];
+    for code in [
+        Value::Null,
+        json!(0),
+        json!(103),
+        json!(199),
+        json!(-1),
+        json!(600),
+        json!(200.1),
+        json!("200"),
+    ] {
+        rows.push(sample(
+            json!({"statusCode":code,"streaming":true,"cachedTokens":100,"inputTokens":200}),
+        ));
+    }
+    let all = health(&rows);
+    let g = &all[0];
+    assert_eq!(g["unknown"], 8);
+    assert_eq!(g["sampleIndex"], 2);
+    for k in [
+        "count",
+        "completed",
+        "cancelled",
+        "firstTokenCount",
+        "streams",
+        "interrupted",
+        "cachePairs",
+        "cacheReadTokens",
+        "cacheInputTokens",
+    ] {
+        assert_eq!(g[k], 0, "未知记录不应计入 {k}");
+    }
+    for k in ["successPct", "firstToken", "interruptionPct", "cachePct"] {
+        assert!(g[k].is_null(), "没有可信分母时 {k} 应留空");
+    }
+    let full = report::render(&rows, &Value::Null, &Value::Null);
+    assert!(full.contains("成功 0，异常或未完成 0") && full.contains("结果未知 8"));
+    assert_eq!(
+        full.lines()
+            .filter(|l| l.starts_with("| 2026-") && l.contains("结果未知"))
+            .count(),
+        8
+    );
+}
+
+#[test]
+fn explicit_terminal_evidence_beats_missing_status_and_real_zeroes_are_preserved() {
+    let changes = [
+        json!({"statusCode":null,"outcome":null,"error":""}),
+        json!({"statusCode":200,"latencyMs":0,"firstTokenMs":0,"cachedTokens":0}),
+        json!({"statusCode":504}),
+        json!({"statusCode":null,"outcome":"failed"}),
+        json!({"statusCode":0,"error":"合成原因"}),
+        json!({"statusCode":103,"outcome":"cancelled"}),
+        json!({"statusCode":null,"streamInterrupted":true}),
+        json!({"statusCode":null,"outcome":"incomplete"}),
+        json!({"statusCode":null,"attempts":0}),
+    ];
+    let rows = changes.map(sample);
+    let groups = health(&rows);
+    let g = &groups[0];
+    assert_eq!(g["unknown"], 1);
+    assert_eq!(g["count"], 6);
+    assert_eq!(g["completed"], 1);
+    assert_eq!(g["cancelled"], 1);
+    assert_eq!(g["streams"], 6);
+    assert_eq!(g["interrupted"], 1);
+    assert_eq!(g["firstToken"], 0);
+    assert_eq!(g["firstTokenCount"], 1);
+    assert_eq!(g["cachePairs"], 1);
+    assert_eq!(g["cachePct"], 0.0);
+    let full = report::render(&rows, &Value::Null, &Value::Null);
+    let selection =
+        report::selection(&json!({"scope":"filtered","items":rows,"matched":rows.len()})).unwrap();
+    let filtered = selection["report"].as_str().unwrap();
+    let cells = |s: &str| {
+        s.lines()
+            .filter(|l| l.starts_with("| 2026-"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert!(cells(&full) == cells(filtered));
+    let body = cells(filtered);
+    for (line, label) in body.iter().zip([
+        "结果未知",
+        "完成",
+        "失败",
+        "失败",
+        "失败",
+        "已取消",
+        "流中断",
+        "未完成",
+        "未发送",
+    ]) {
+        assert!(line.split('|').nth(6).unwrap().contains(label));
+    }
+    assert_eq!(body.len(), rows.len());
+    assert!(body[1].contains("0 / 0"));
+    assert!(!full.contains("合成原因"));
 }
 
 #[test]

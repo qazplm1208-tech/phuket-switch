@@ -47,6 +47,7 @@ pub(super) enum Outcome {
     Cancelled,
     Interrupted,
     Incomplete,
+    Unknown,
     Completed,
     Failed,
 }
@@ -79,6 +80,13 @@ impl<'a> Reading<'a> {
             Outcome::Interrupted
         } else if state == "incomplete" {
             Outcome::Incomplete
+        } else if !matches!(status, Some(200..=599))
+            && state != "failed"
+            && (row["error"].is_null()
+                || row["error"].as_str().is_some_and(|s| s.trim().is_empty()))
+        {
+            // 缺失、非法或仅有 1xx 时，单独的完成声明和用量都不能证明终态。
+            Outcome::Unknown
         } else if matches!(status, Some(200..=299))
             && (row["error"].is_null() || row["error"] == "")
             && (interrupted.is_null() || interrupted == false)
@@ -160,6 +168,7 @@ struct Group {
     count: usize,
     completed: usize,
     cancelled: usize,
+    unknown: usize,
     streams: usize,
     interrupted: usize,
     tokens: Vec<u64>,
@@ -181,6 +190,11 @@ impl Group {
     fn add(&mut self, entry: Reading<'_>) {
         if entry.outcome == Outcome::Cancelled {
             self.cancelled += 1;
+            return;
+        }
+        // 保留通道和原快照下标，但未知项不进入成功率、断流率或缓存率。
+        if entry.outcome == Outcome::Unknown {
+            self.unknown += 1;
             return;
         }
         self.count += 1;
@@ -223,7 +237,7 @@ impl Group {
         let first = median(self.tokens).map(|v| v.round() as u64);
         json!({
             "key":self.key,"name":self.name,"grouped":self.grouped,"sampleIndex":self.sample_index,
-            "count":self.count,"completed":self.completed,
+            "count":self.count,"completed":self.completed,"unknown":self.unknown,
             "successPct":ratio(self.completed,self.count),"firstToken":first,"firstTokenCount":count,
             "streams":self.streams,"interrupted":self.interrupted,"interruptionPct":ratio(self.interrupted,self.streams),
             "cachePct":cache,"cancelled":self.cancelled,"cachePairs":self.pairs,

@@ -427,6 +427,7 @@ fn outcome(entry: Reading<'_>) -> String {
         Outcome::Cancelled => "已取消",
         Outcome::Interrupted => "流中断",
         Outcome::Incomplete => "未完成",
+        Outcome::Unknown => return "— 结果未知".into(),
         Outcome::Completed => "完成",
         Outcome::Failed => "失败",
     };
@@ -522,6 +523,7 @@ pub(super) fn render(rows: &[Value], network: &Value, proxy: &Value) -> String {
     let rows = &rows[..rows.len().min(REPORT_LIMIT)];
     let entries: Vec<_> = rows.iter().map(Reading::new).collect();
     let (mut completed, mut cancelled, mut unsent, mut legacy, mut other) = (0, 0, 0, 0, 0);
+    let mut unknown = 0;
     let mut failed = Vec::new();
     for entry in &entries {
         if entry.kind != Kind::Model {
@@ -529,6 +531,7 @@ pub(super) fn render(rows: &[Value], network: &Value, proxy: &Value) -> String {
             continue;
         }
         match entry.outcome {
+            Outcome::Unknown => unknown += 1,
             Outcome::Completed => completed += 1,
             Outcome::Cancelled => cancelled += 1,
             Outcome::Unsent => {
@@ -540,11 +543,14 @@ pub(super) fn render(rows: &[Value], network: &Value, proxy: &Value) -> String {
             _ => failed.push(entry),
         }
     }
-    let extra = if legacy > 0 {
+    let mut extra = if legacy > 0 {
         format!("（其中旧版未发送 {legacy}）")
     } else {
         String::new()
     };
+    if unknown > 0 {
+        extra.push_str(&format!("，结果未知 {unknown}"));
+    }
     let status = if proxy.is_object() {
         let indicator = if proxy["running"] == true {
             "运行中"
