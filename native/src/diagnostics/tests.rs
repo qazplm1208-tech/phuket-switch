@@ -527,3 +527,115 @@ fn status_observer_tolerates_large_snapshots_but_not_empty_done_markers() {
     assert!(stats.input().is_none());
     assert!(stats.output.is_none());
 }
+
+#[test]
+fn cache_rates_use_reported_components_and_only_valid_denominators() {
+    let measure = |usage: Value| {
+        let mut stats = metrics::Metrics::default();
+        stats.observe(&json!({"usage":usage}), "", 1);
+        (stats.input(), stats.cache_pct())
+    };
+    for data in [
+        json!({"prompt_tokens":2048,"prompt_cache_hit_tokens":1536}),
+        json!({"prompt_tokens":"2048","prompt_tokens_details":{"cached_tokens":"1536"}}),
+        json!({"input_tokens":2048,"output_tokens":8,"total_tokens":2056,"cache_read_input_tokens":1536}),
+        json!({"input_tokens":2048,"input_tokens_details":{"cached_tokens":1536},
+               "cache_read_input_tokens":1536,"cache_creation_input_tokens":256}),
+        json!({"input_tokens":256,"cache_read_input_tokens":1536,"cache_creation_input_tokens":256}),
+    ] {
+        assert_eq!(measure(data), (Some(2048), Some(75.0)));
+    }
+    for read in [
+        json!(null),
+        json!(-1),
+        json!(0.25),
+        json!(2049),
+        json!(9_007_199_254_740_992u64),
+    ] {
+        assert_eq!(
+            measure(json!({"input_tokens":2048,"input_tokens_details":{"cached_tokens":read}})),
+            (Some(2048), None)
+        );
+    }
+    assert_eq!(
+        measure(json!({"prompt_tokens":2048,"prompt_cache_hit_tokens":0})),
+        (Some(2048), Some(0.0))
+    );
+    assert_eq!(
+        measure(json!({"input_tokens":0,"input_tokens_details":{"cached_tokens":0}})),
+        (Some(0), None)
+    );
+    assert_eq!(
+        measure(json!({"input_tokens":0,"cache_read_input_tokens":2048})),
+        (Some(2048), Some(100.0))
+    );
+    assert_eq!(
+        measure(json!({"cache_read_input_tokens":2048})),
+        (None, None)
+    );
+    assert_eq!(measure(json!({"input_tokens":2048})), (Some(2048), None));
+}
+
+#[test]
+fn incremental_usage_matches_cumulative_receipts_in_any_chunking() {
+    let mut wire = String::new();
+    for frame in [
+        json!({"type":"response.in_progress","response":{"usage":{"total_tokens":2056}}}),
+        json!({"type":"response.in_progress","response":{"usage":{"cache_read_input_tokens":1536}}}),
+        json!({"type":"response.output_text.delta","delta":"首字"}),
+        json!({"type":"response.in_progress","response":{"usage":{"input_tokens":2048,"output_tokens":4}}}),
+        json!({"type":"response.completed","response":{"usage":{"input_tokens":2048,"output_tokens":8}}}),
+    ] {
+        wire.push_str(&format!("data: {frame}\r\n\r\n"));
+    }
+    for n in [1, 7, 63, wire.len()] {
+        let mut stats = metrics::Metrics::new(16);
+        let mut stream = metrics::Stream::default();
+        for part in wire.as_bytes().chunks(n) {
+            stream.push(part, &mut stats, 13);
+        }
+        stream.finish(&mut stats, 15);
+        assert_eq!(
+            (stats.input(), stats.output, stats.cache_pct()),
+            (Some(2048), Some(8), Some(75.0))
+        );
+        assert!(stats.terminal && stats.failure.is_none());
+        assert_eq!(stats.first, Some(13));
+        assert_eq!(stats.text, "首字");
+    }
+}
+
+#[test]
+fn gemini_and_messages_merge_output_without_adding_cumulative_snapshots() {
+    for reversed in [false, true] {
+        let mut events = [
+            json!({"usageMetadata":{"promptTokenCount":2048,"cachedContentTokenCount":1536,"candidatesTokenCount":5}}),
+            json!({"usageMetadata":{"thoughtsTokenCount":3,"totalTokenCount":2056}}),
+        ];
+        if reversed {
+            events.reverse();
+        }
+        let mut stats = metrics::Metrics::default();
+        for event in &events {
+            stats.observe(event, "", 1);
+        }
+        stats.observe(&events[1], "", 2);
+        assert_eq!(
+            (stats.input(), stats.output, stats.cache_pct()),
+            (Some(2048), Some(8), Some(75.0))
+        );
+    }
+    let mut stats = metrics::Metrics::default();
+    stats.observe(&json!({"type":"message_start","message":{"usage":{"input_tokens":256,"cache_read_input_tokens":1536,"cache_creation_input_tokens":256}}}),"",1);
+    for n in [1, 3, 8, 8] {
+        stats.observe(
+            &json!({"type":"message_delta","usage":{"output_tokens":n}}),
+            "",
+            3,
+        );
+    }
+    assert_eq!(
+        (stats.input(), stats.output, stats.cache_pct()),
+        (Some(2048), Some(8), Some(75.0))
+    );
+}

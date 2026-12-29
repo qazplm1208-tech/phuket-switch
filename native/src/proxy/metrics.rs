@@ -254,7 +254,7 @@ impl Metrics {
         self.retry_at = ms.map(|ms| Instant::now() + Duration::from_millis(ms));
     }
     fn usage(&mut self, u: &Value) {
-        self.counts.update(u);
+        self.counts.observe(u);
         self.input = self.counts.input();
         self.cached = self.counts.cached();
         self.written = self.counts.written;
@@ -719,12 +719,7 @@ impl Trace {
         self.log["cachedTokens"] = json!(m.cached);
         self.log["outputTokens"] = json!(m.tokens);
         self.log["totalTokens"] = json!(m.total);
-        self.log["cacheHitRatePct"] = json!(
-            m.cached
-                .zip(m.input)
-                .filter(|&(cached, input)| input > 0 && cached <= input)
-                .map(|(cached, input)| (1000. * cached as f64 / input as f64).round() / 10.)
-        );
+        self.log["cacheHitRatePct"] = json!(m.counts.cache_pct());
         let owner = if self.log["phuketGroupId"].is_number() {
             self.owner
         } else {

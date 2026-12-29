@@ -39,6 +39,8 @@ pub(crate) struct Usage {
     total_pending: bool,
     detailed: bool,
     confirmed: bool,
+    read_paired: bool,
+    write_paired: bool,
     pub(crate) written: Option<u64>,
 }
 
@@ -53,13 +55,49 @@ fn count(value: &Value) -> Option<u64> {
 
 impl Usage {
     pub(crate) fn update(&mut self, u: &Value) {
+        self.merge(u, false);
+    }
+
+    /// 代理和本机检测共用旁路收据，不改变协议转换时使用的原始分项。
+    pub(crate) fn observe(&mut self, u: &Value) {
+        self.merge(u, true);
+    }
+
+    // 修订输入时，原来同帧配对的明细不能移到新分母上。保留独立的 Messages
+    // 读写分项和先于分母到达的独立读数；0/0 占位不能证明后续非空输入未命中。
+    fn revise_observation(&mut self) {
+        let inclusive = self.detailed || self.confirmed;
+        if self.read_paired {
+            self.included_read = None;
+            if inclusive || self.raw == Some(0) && self.read == Some(0) {
+                self.read = None;
+            }
+        }
+        if inclusive && self.write_paired {
+            self.creation = None;
+            self.written = None;
+        }
+        self.detailed = false;
+        self.read_paired = false;
+        self.write_paired = false;
+    }
+
+    fn merge(&mut self, u: &Value, observing: bool) {
         if !u.is_object() {
             return;
         }
-        let raw = count(&u["promptTokenCount"])
-            .or_else(|| count(&u["input_tokens"]))
-            .or_else(|| count(&u["prompt_tokens"]))
-            .or(self.raw);
+        let inputs = [
+            &u["promptTokenCount"],
+            &u["input_tokens"],
+            &u["prompt_tokens"],
+        ];
+        let reported_input = inputs.into_iter().find_map(count);
+        let raw = if observing && reported_input.is_none() && inputs.iter().any(|v| !v.is_null()) {
+            // 显式非法分母不是省略字段，不可沿用上一帧的分母计算命中率。
+            None
+        } else {
+            reported_input.or(self.raw)
+        };
         let base = count(&u["candidatesTokenCount"])
             .or_else(|| count(&u["output_tokens"]))
             .or_else(|| count(&u["completion_tokens"]))
@@ -74,21 +112,39 @@ impl Usage {
         let revised = changed_input
             || (self.base_output.is_some() && self.base_output != base)
             || (self.thoughts.is_some() && self.thoughts != thoughts);
-        self.raw = raw;
         self.base_output = base;
         self.thoughts = thoughts;
         self.reported_total = total.or(self.reported_total);
-        self.included_read = count(&u["cachedContentTokenCount"])
-            .or_else(|| count(&u["input_tokens_details"]["cached_tokens"]))
-            .or_else(|| count(&u["prompt_tokens_details"]["cached_tokens"]))
-            .or_else(|| count(&u["prompt_cache_hit_tokens"]))
-            .or(self.included_read);
-        self.read = count(&u["cache_read_input_tokens"]).or(self.read);
+        let details = [
+            &u["cachedContentTokenCount"],
+            &u["input_tokens_details"]["cached_tokens"],
+            &u["prompt_tokens_details"]["cached_tokens"],
+            &u["prompt_cache_hit_tokens"],
+        ];
+        let included = details.into_iter().find_map(count);
+        let separate = count(&u["cache_read_input_tokens"]);
         let creation = count(&u["cache_creation_input_tokens"]);
+        let written = count(&u["input_tokens_details"]["cache_write_tokens"]).or(creation);
+        if observing {
+            if changed_input {
+                self.revise_observation();
+            }
+            // 省略不覆盖已上报分项；显式零、非法读数和改报另一种别名都替换旧证据。
+            if !u["cache_read_input_tokens"].is_null() || details.iter().any(|v| !v.is_null()) {
+                self.included_read = None;
+                self.read = None;
+                self.read_paired =
+                    reported_input.is_some() && (included.is_some() || separate.is_some());
+            }
+            if written.is_some() {
+                self.write_paired = reported_input.is_some();
+            }
+        }
+        self.raw = raw;
+        self.included_read = included.or(self.included_read);
+        self.read = separate.or(self.read);
         self.creation = creation.or(self.creation);
-        self.written = count(&u["input_tokens_details"]["cache_write_tokens"])
-            .or(creation)
-            .or(self.written);
+        self.written = written.or(self.written);
 
         // 上游总量可以先到或后到，本地相加的总量不参与判定。分量更新后不沿用过期总量。
         let exact = matches!(
@@ -132,6 +188,12 @@ impl Usage {
         self.included_read
             .or(self.read)
             .filter(|&n| self.input().is_none_or(|v| n <= v))
+    }
+
+    pub(crate) fn cache_pct(&self) -> Option<f64> {
+        let input = self.input().filter(|&n| n > 0)?;
+        let read = self.cached()?;
+        Some((1000.0 * read as f64 / input as f64).round() / 10.0)
     }
 
     pub(crate) fn output(&self) -> Option<u64> {

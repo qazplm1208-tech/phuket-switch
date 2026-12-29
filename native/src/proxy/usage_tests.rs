@@ -415,3 +415,95 @@ async fn large_json_and_sse_are_delivered_once_and_logged() {
     core.shutdown.cancel();
     server.abort();
 }
+
+#[test]
+fn cache_observation_does_not_pair_prior_placeholders_with_new_input() {
+    let waiting =
+        json!({"input_tokens":0,"output_tokens":0,"input_tokens_details":{"cached_tokens":0}});
+    let final_input = json!({"input_tokens":80000,"output_tokens":8});
+    for (frames, expected) in [
+        (vec![waiting.clone(), final_input.clone()], None),
+        (
+            vec![
+                json!({"input_tokens":0,"cache_read_input_tokens":0}),
+                final_input.clone(),
+            ],
+            None,
+        ),
+        (vec![sample(), final_input.clone()], None),
+        (
+            vec![
+                waiting.clone(),
+                json!({"input_tokens":80000,"prompt_cache_hit_tokens":0}),
+            ],
+            Some(0),
+        ),
+        (
+            vec![
+                json!({"input_tokens_details":{"cached_tokens":64000}}),
+                final_input.clone(),
+            ],
+            Some(64000),
+        ),
+        (
+            vec![
+                waiting,
+                json!({"input_tokens_details":{"cached_tokens":64000}}),
+                final_input,
+            ],
+            Some(64000),
+        ),
+        (vec![sample(), json!({"output_tokens":13})], Some(1536)),
+        (
+            vec![sample(), json!({"cache_read_input_tokens":0})],
+            Some(0),
+        ),
+        (
+            vec![
+                sample(),
+                json!({"input_tokens_details":{"cached_tokens":-1}}),
+            ],
+            None,
+        ),
+    ] {
+        let mut m = Metrics::default();
+        for usage in frames {
+            m.observe(&json!({"usage":usage}), 1);
+        }
+        assert_eq!(m.cached, expected);
+        assert_eq!(m.counts.cache_pct().is_some(), expected.is_some());
+    }
+}
+
+#[test]
+fn revised_denominator_keeps_only_independent_or_pending_components() {
+    let fold = |events: Vec<Value>| {
+        let mut m = Metrics::default();
+        for usage in events {
+            m.observe(&json!({"usage":usage}), 1);
+        }
+        (m.input, m.cached, m.written)
+    };
+    let revision = json!({"input_tokens":4096});
+    for first in [
+        json!({"input_tokens":2048,"output_tokens":8,"total_tokens":2056,"cache_read_input_tokens":1536,"cache_creation_input_tokens":256}),
+        json!({"input_tokens":2048,"output_tokens":8,"total_tokens":2056,"cache_creation_input_tokens":256}),
+    ] {
+        assert_eq!(
+            fold(vec![first, revision.clone()]),
+            (Some(4096), None, None)
+        );
+    }
+    let independent = json!({"input_tokens":256,"cache_read_input_tokens":1536,"cache_creation_input_tokens":256});
+    assert_eq!(
+        fold(vec![independent.clone(), revision]),
+        (Some(5888), Some(1536), Some(256))
+    );
+    assert_eq!(
+        fold(vec![
+            json!({"input_tokens":0,"input_tokens_details":{"cached_tokens":0}}),
+            independent,
+        ]),
+        (Some(2048), Some(1536), Some(256))
+    );
+}

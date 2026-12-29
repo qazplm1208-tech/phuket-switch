@@ -112,10 +112,7 @@ pub(super) struct Metrics {
     pub first: Option<u64>,
     first_text: Option<u64>,
     last_text: Option<u64>,
-    raw_input: Option<u64>,
-    cache_read: u64,
-    cache_write: u64,
-    cached: Option<u64>,
+    counts: crate::protocol::Usage,
     pub output: Option<u64>,
     reasoning: u64,
     pub tier: Option<String>,
@@ -132,17 +129,11 @@ impl Metrics {
     }
 
     pub fn input(&self) -> Option<u64> {
-        self.raw_input
-            .map(|n| n + self.cache_read + self.cache_write)
+        self.counts.input()
     }
 
     pub fn cache_pct(&self) -> Option<f64> {
-        let (n, read) = (self.input()?, self.cached?);
-        Some(if n > 0 {
-            (1000.0 * read.min(n) as f64 / n as f64).round() / 10.0
-        } else {
-            0.0
-        })
+        self.counts.cache_pct()
     }
 
     pub fn decode_rate(&self) -> Option<f64> {
@@ -172,26 +163,10 @@ impl Metrics {
     }
 
     fn usage(&mut self, u: &Value) {
-        let read = tokens(&u["cache_read_input_tokens"]);
-        self.raw_input = tokens(&u["promptTokenCount"])
-            .or_else(|| tokens(&u["input_tokens"]))
-            .or_else(|| tokens(&u["prompt_tokens"]))
-            .or(self.raw_input);
-        self.cache_read = read.unwrap_or(self.cache_read);
-        self.cache_write = tokens(&u["cache_creation_input_tokens"]).unwrap_or(self.cache_write);
-        self.cached = read
-            .or_else(|| tokens(&u["cachedContentTokenCount"]))
-            .or_else(|| tokens(&u["input_tokens_details"]["cached_tokens"]))
-            .or_else(|| tokens(&u["prompt_tokens_details"]["cached_tokens"]))
-            .or(self.cached);
+        self.counts.observe(u);
+        self.output = self.counts.output();
         self.reasoning =
             tokens(&u["output_tokens_details"]["reasoning_tokens"]).unwrap_or(self.reasoning);
-        if let Some(n) = tokens(&u["candidatesTokenCount"])
-            .or_else(|| tokens(&u["output_tokens"]))
-            .or_else(|| tokens(&u["completion_tokens"]))
-        {
-            self.output = Some(n + tokens(&u["thoughtsTokenCount"]).unwrap_or_default());
-        }
     }
 
     pub fn observe(&mut self, v: &Value, event: &str, ms: u64) {
@@ -228,7 +203,7 @@ impl Metrics {
         .into_iter()
         .find(|u| u.is_object())
             && (!failed
-                || (self.raw_input.is_none() && self.output.is_none())
+                || (self.input().is_none() && self.output.is_none())
                 || u.as_object()
                     .is_some_and(|m| m.values().any(|v| tokens(v).is_some_and(|n| n > 0))))
         {
