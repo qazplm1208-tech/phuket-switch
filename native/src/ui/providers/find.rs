@@ -1,14 +1,24 @@
 //! 快速切换与供应商页共用匹配器。只检索已有视图，不请求目录、试用模型或切换线路。
 use super::*;
 use connection::Source;
+use groups::catalog::find::number as group_number;
 use std::sync::{LazyLock, Weak};
+
+#[cfg(test)]
+thread_local! {
+    // 只在隔离测试中计数，不记录查询内容或模型名称。
+    pub(in crate::ui) static MODEL_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 // 数字越小越靠前。先比较命中强度，再比较名称、默认模型、可用模型与分组。
 pub(in crate::ui) fn quality(text: &str, term: &str) -> Option<u8> {
-    if text.is_empty() || (text.is_ascii() && !term.is_ascii()) {
+    if text.is_empty() || (text.is_ascii() && (term.len() > text.len() || !term.is_ascii())) {
         return None;
     }
-    let lower = text.to_lowercase();
+    folded_quality(&text.to_lowercase(), term)
+}
+
+fn folded_quality(lower: &str, term: &str) -> Option<u8> {
     if lower == term {
         Some(0)
     } else if lower.starts_with(term) {
@@ -205,6 +215,80 @@ fn displayable(text: &str, id: &str, model: bool) -> bool {
     text != id && !(id.len() >= 8 && text.contains(id)) && safe(text, model)
 }
 
+// 纯数字（含全角）按完整组号解释，不能意外命中别家短码的一部分。
+// 全数字短码仍可用卡片上的完整方括号形式精确查找。
+fn short_code(tag: &str, word: &str) -> Option<u8> {
+    if tag.is_empty() || word.len() > tag.len() + 2 {
+        return None;
+    }
+    if let Some(code) = word.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return tag.eq_ignore_ascii_case(code).then_some(0);
+    }
+    if word
+        .trim_start_matches(['#', '＃'])
+        .chars()
+        .all(|c| c.is_numeric())
+    {
+        return None;
+    }
+    if word.starts_with(['#', '＃']) {
+        return tag.eq_ignore_ascii_case(word).then_some(0);
+    }
+    quality(tag, word)
+}
+
+// 先按名称、目录短码和绑定分组消去已满足的词。剩余词必须由同一个模型全部满足。
+// 只保留当前供应商的待匹配词，复用缓冲区，不构造模型组合或对每个词重扫目录。
+fn remaining<'a>(
+    words: &[&'a str],
+    name: &str,
+    tag: &str,
+    group: &str,
+    group_id: Option<i64>,
+    pending: &mut Vec<&'a str>,
+) -> Option<(u8, u8)> {
+    pending.clear();
+    let group = group.to_lowercase();
+    let mut rank = 0;
+    let mut kind = 0;
+    for &word in words {
+        if let Some(id) = group_number(word) {
+            if group_id == Some(id) {
+                kind = 3;
+                continue;
+            }
+            if word.starts_with(['#', '＃']) {
+                return None;
+            }
+        }
+        let best = [(name, 0), (&group, 3)]
+            .into_iter()
+            .filter_map(|(s, field)| folded_quality(s, word).map(|q| (q, field)))
+            .chain(short_code(tag, word).map(|q| (q, 0)))
+            .min();
+        if let Some((q, field)) = best {
+            rank = rank.max(q);
+            kind = kind.max(field);
+        } else {
+            pending.push(word);
+        }
+    }
+    Some((rank, kind))
+}
+
+fn model_quality(model: &str, words: &[&str]) -> Option<u8> {
+    if model.is_empty() || words.is_empty() {
+        return None;
+    }
+    if let [one] = words {
+        return quality(model, one);
+    }
+    let lower = model.to_lowercase();
+    words.iter().try_fold(0, |rank, word| {
+        folded_quality(&lower, word).map(|q| rank.max(q))
+    })
+}
+
 fn collect(rows: &[Value], term: &str, tags: &HashMap<(&str, &str, &str), &str>) -> Vec<Hit> {
     let mut ids = HashSet::new();
     let mut repeated = HashSet::new();
@@ -230,15 +314,35 @@ fn collect(rows: &[Value], term: &str, tags: &HashMap<(&str, &str, &str), &str>)
         entries.push((index, row, id, name, key));
     }
 
-    let number = term
-        .strip_prefix('#')
-        .unwrap_or(term)
-        .parse::<u64>()
-        .ok()
-        .filter(|&n| n > 0);
+    // 单词沿用原路径。超长粘贴仍按完整短语查找，不截去尾词后替用户选中别的来源。
+    const MAX_WORDS: usize = 16;
+    let mut words = Vec::new();
+    let phrase;
+    let term = if term.contains(char::is_whitespace) {
+        words.extend(term.split_whitespace().take(MAX_WORDS + 1));
+        if (2..=MAX_WORDS).contains(&words.len()) {
+            phrase = words.join(" ");
+            phrase.as_str()
+        } else {
+            words.clear();
+            term
+        }
+    } else {
+        term
+    };
+    let number = group_number(term);
+    let explicit = term
+        .split_whitespace()
+        .filter(|w| w.starts_with(['#', '＃']))
+        .find_map(group_number);
+    let mut pending = Vec::with_capacity(words.len());
     let mut hits = Vec::new();
     for (index, row, id, name, key) in entries {
         if repeated.contains(id) {
+            continue;
+        }
+        let group_id = row["phuketGroupId"].as_i64().filter(|&n| n > 0);
+        if explicit.is_some() && explicit != group_id {
             continue;
         }
         let client = key.0;
@@ -263,26 +367,52 @@ fn collect(rows: &[Value], term: &str, tags: &HashMap<(&str, &str, &str), &str>)
         } else {
             ""
         };
-        let group_id = row["phuketGroupId"].as_u64().filter(|&n| n > 0);
-        let mut best = [(name, 0), (&tag, 0), (model, 1), (group, 3)]
+        let mut best = [(name, 0), (model, 1), (group, 3)]
             .into_iter()
             .filter_map(|(text, kind)| quality(text, term).map(|q| (q, kind, text)))
+            .chain(short_code(&tag, term).map(|q| (q, 0, "")))
             .chain((number.is_some() && number == group_id).then_some((0, 3, group)))
             .min_by_key(|&(q, kind, _)| (q, kind));
+        let mut combined = None;
+        if best.is_none() && !words.is_empty() {
+            let Some((rank, kind)) = remaining(&words, &key.1, &tag, group, group_id, &mut pending)
+            else {
+                continue;
+            };
+            combined = if pending.is_empty() {
+                Some((rank, kind, ""))
+            } else {
+                model_quality(model, &pending).map(|q| (q, 1, model))
+            };
+        }
         for item in arr(&row["availableModels"]) {
             if best.is_some_and(|(q, kind, _)| q == 0 && kind <= 2) {
                 break;
             }
-            if let Some(extra) = item.as_str().map(str::trim)
-                && extra != model
+            #[cfg(test)]
+            MODEL_VISITS.set(MODEL_VISITS.get() + 1);
+            let Some(extra) = item.as_str().map(str::trim).filter(|s| *s != model) else {
+                continue;
+            };
+            // 每个可用模型最多访问一次；完整短语命中始终覆盖之前的拆词候选。
+            if (words.is_empty() || extra.contains(' '))
                 && let Some(q) = quality(extra, term)
                 && best.is_none_or(|(rank, kind, _)| (q, 2) < (rank, kind))
                 && displayable(extra, id, true)
             {
                 best = Some((q, 2, extra));
+            } else if best.is_none()
+                && !words.is_empty()
+                && combined.is_none_or(|(q, _, _)| q != 0)
+                && let Some(q) = model_quality(extra, &pending)
+                && combined.is_none_or(|(rank, _, _)| q < rank)
+                && displayable(extra, id, true)
+            {
+                combined = Some((q, 2, extra));
             }
         }
-        let Some((quality, kind, text)) = best else {
+        let split = best.is_none();
+        let Some((quality, kind, text)) = best.or(combined) else {
             continue;
         };
         let group = match group_id {
@@ -302,11 +432,12 @@ fn collect(rows: &[Value], term: &str, tags: &HashMap<(&str, &str, &str), &str>)
             detail.push_str(&format!("   ·   分组 · {group}"));
         }
         hits.push((
-            (quality, kind, row["isCurrent"] != true),
+            (split, quality, kind, row["isCurrent"] != true),
             Hit {
                 index,
                 client,
-                quality,
+                // 快捷框会再次按等级稳定排序，组合不能挤掉整句、指令或精确编号。
+                quality: if split { 2 } else { quality },
                 id: id.to_owned(),
                 name: name.to_owned(),
                 tag,

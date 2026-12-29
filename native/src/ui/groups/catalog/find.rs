@@ -16,7 +16,7 @@ struct Field<'a> {
     number: bool,
 }
 
-fn number(term: &str) -> Option<i64> {
+pub(in crate::ui) fn number(term: &str) -> Option<i64> {
     // 中文输入法可能一次送入全角井号和数字。只接受完整、正数的编号。
     term.strip_prefix(['#', '＃'])
         .unwrap_or(term)

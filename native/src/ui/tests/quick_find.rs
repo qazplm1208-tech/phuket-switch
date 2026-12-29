@@ -765,3 +765,297 @@ async fn disappearing_target_defers_return_until_the_active_editor_has_closed() 
     unchanged(&w, &next);
     w.state.core.close().await;
 }
+
+#[tokio::test]
+async fn provider_scan_cost_is_bounded_and_unchanged_snapshots_do_not_rescan() {
+    use providers::find::{MODEL_VISITS, Matches};
+    let mut w = Window::open();
+    let mut data = batch(600, 24);
+    for (i, row) in data.as_array_mut().unwrap().iter_mut().enumerate() {
+        row["phuketGroupId"] = json!(8100 + i % 4);
+    }
+    w.state.put("providers", data);
+    for (term, expected, max_visits) in [
+        ("样本来源", 600, 14400),
+        ("variant-23", 600, 14400),
+        ("default-0034", 1, 14400),
+        ("样本来源 区域-2 variant-23", 150, 14400),
+        ("样本来源 #8102 variant-23", 150, 3600),
+        ("样本来源 #9999 variant-23", 0, 0),
+        ("variant-12 variant-23", 0, 14400),
+        ("variant 23 0002", 1, 14400),
+    ] {
+        let mut timings = Vec::new();
+        let mut matches = Matches::default();
+        for _ in 0..5 {
+            matches = Matches::default();
+            MODEL_VISITS.set(0);
+            let start = Instant::now();
+            matches.update(&w.state, term);
+            timings.push(start.elapsed().as_micros());
+            assert!(
+                MODEL_VISITS.get() <= max_visits,
+                "同一词不应重扫模型或遍历明确不匹配的组：{term}"
+            );
+            assert_eq!(matches.rows.len(), expected, "命中数量错误：{term}");
+        }
+        timings.sort_unstable();
+        let visited = MODEL_VISITS.get();
+        for _ in 0..51 {
+            assert!(!matches.update(&w.state, term));
+        }
+        assert_eq!(MODEL_VISITS.get(), visited, "未变的快照不应重扫");
+        println!(
+            "查词 {term:?}：命中 {}，模型访问 {visited}，五次中位数 {} μs，后续 51 帧访问 0",
+            matches.rows.len(),
+            timings[2]
+        );
+    }
+    w.state.core.close().await;
+}
+
+// 复现终评同名、同默认模型的两条来源。北岸故意使用与南岸组号同前缀的短码。
+fn coastal_fixture(w: &mut Window) -> Value {
+    let mut data = (*w.state.data("providers")).clone();
+    let mut groups = (*w.state.data("groups")).clone();
+    let mut catalog = Vec::new();
+    for (id, group, name, extra, code) in [
+        ("review-01", 8101, "北岸", "sample-north", "8102abcd"),
+        ("review-02", 8102, "南岸", "sample-south", "456688ee"),
+    ] {
+        data.as_array_mut().unwrap().push(json!({
+            "id":id,"appType":"codex","name":"海风","model":"sample-shared",
+            "protocol":"openai-responses","availableModels":["sample-shared",extra,extra],
+            "phuketGroupId":group,"phuketGroupName":name
+        }));
+        catalog.push(json!({"id":id,"appType":"codex","name":"海风","sourceTag":code}));
+        groups["groups"].as_array_mut().unwrap().push(crate::cloud::example_group(json!({
+            "id":group,"name":name,"status":"active","platform":"openai","models":[{"name":"sample-shared"}]
+        })));
+    }
+    w.state.put("providers", data.clone());
+    w.state.put("groups", groups);
+    w.state.put(
+        "连接模式.codex",
+        json!({
+            "mode":"direct", "version":"test", "running":false, "official":false, "appType":"codex",
+            "providers":catalog
+        }),
+    );
+    data
+}
+
+#[tokio::test]
+async fn provider_combinations_open_the_right_card_with_model_and_group() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    w.density = Some(1.5);
+    let data = coastal_fixture(&mut w);
+    w.idle();
+    let start = w.state.data_epoch;
+    let south = ("南岸 #8102", "海风 [456688ee]");
+    let north = ("北岸 #8101", "海风 [8102abcd]");
+    let astra = ("仅 Astra #155", "Only Astra");
+    let main = "默认模型 · sample-shared";
+    let alt = "可用模型 · sample-south";
+    for (term, count, label, (binding, source)) in [
+        ("海风 南岸", 1, main, south),
+        ("海风 sample-shared", 2, main, south),
+        ("海风 sample-south", 1, alt, south),
+        ("  SAMPLE-SOUTH   海风  ", 1, alt, south),
+        ("南岸 sample-shared", 1, main, south),
+        (
+            "Only Astra gpt-6.3-astra",
+            1,
+            "默认模型 · gpt-6.3-astra",
+            astra,
+        ),
+        (
+            "gpt-6.2-astra 仅 Astra",
+            1,
+            "可用模型 · gpt-6.2-astra",
+            astra,
+        ),
+        ("海风 #8102", 1, main, south),
+        ("8102 海风 SAMPLE", 1, main, south),
+        ("海风　＃８１０２　sample-south", 1, alt, south),
+        ("[456688ee] sample-south", 1, alt, south),
+        (
+            "sample-north #8101 海风",
+            1,
+            "可用模型 · sample-north",
+            north,
+        ),
+        ("南岸 sample south", 1, alt, south),
+        ("#8102", 1, main, south),
+        ("8102", 1, main, south),
+        ("＃８１０２", 1, main, south),
+    ] {
+        search(&mut w, term);
+        let frame = texts(&w.idle());
+        let labels = &frame[frame.iter().position(|(s, _)| s == "清空").unwrap()..];
+        assert_eq!(
+            labels
+                .iter()
+                .filter(|(text, _)| text == "供应商 · Codex")
+                .count(),
+            count,
+            "全局查找：{term}"
+        );
+        if matches!(term, "8102" | "#8102" | "＃８１０２") {
+            let group = find_text(&mut w, "分组 #8102");
+            let provider = find_text(&mut w, "供应商 · Codex");
+            assert!(group.bottom() < provider.top(), "编号仍须优先展示独立分组");
+            assert!(!labels.iter().any(|(s, _)| s.contains("8102abcd")));
+        }
+        let matched = |text: &str| text.contains(label) && text.contains(binding);
+        let at = labels
+            .iter()
+            .rev()
+            .find(|(s, _)| matched(s))
+            .unwrap_or_else(|| panic!("结果缺少命中模型或分组：{term}"))
+            .1
+            .center();
+        if term == "海风 sample-shared" {
+            w.key(Key::ArrowDown, Modifiers::NONE);
+            w.key(Key::Enter, Modifiers::NONE);
+        } else if term == "海风 sample-south" || term == "海风 南岸" {
+            w.key(Key::Enter, Modifiers::NONE);
+        } else {
+            w.click(at.x, at.y);
+        }
+        assert_eq!(w.state.page, Page::Providers);
+        assert!(w.state.search.is_none());
+        let target = find_text(&mut w, "退出定位");
+        let frame = texts(&w.idle());
+        let line = frame
+            .iter()
+            .find(|(s, _)| matched(s))
+            .unwrap_or_else(|| panic!("实际卡片缺少命中原因：{term}"));
+        assert!(
+            line.1.bottom() <= target.top()
+                && line.1.center().y + 60. > target.center().y
+                && line.1.left() <= target.center().x
+                && line.1.right() >= target.center().x,
+            "退出按钮不在预期卡片：{term}"
+        );
+        assert!(
+            frame.iter().any(|(s, r)| s == source
+                && (r.left() - line.1.left()).abs() < 3.
+                && r.bottom() <= line.1.top()
+                && r.bottom() + 32. > line.1.top()),
+            "卡片来源不符：{term}"
+        );
+        w.key(Key::Escape, Modifiers::NONE);
+        click_text(&mut w, "筛选名称、模型或分组");
+        w.run(vec![Event::Text(term.into())]);
+        let local = texts(&w.idle());
+        assert_eq!(
+            local
+                .iter()
+                .filter(|(s, _)| s.contains("默认模型 · ") || s.contains("可用模型 · "))
+                .count(),
+            count,
+            "页内查找：{term}"
+        );
+        assert!(local.iter().any(|(s, _)| matched(s)) && local.iter().any(|(s, _)| s == source));
+        println!("两个入口：{term:?} → {count} 家；实际卡片：{source}，{label}，{binding}");
+        click_text(&mut w, "清空筛选");
+    }
+    assert_eq!(w.state.data_epoch, start);
+    unchanged(&w, &data);
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn combined_terms_never_join_sources_models_or_hidden_values() {
+    let mut w = Window::open();
+    let mut data = coastal_fixture(&mut w);
+    data.as_array_mut().unwrap().push(json!({
+        "id":"record-id-hidden","name":"自定义别名","appType":"codex","model":"alpha-main",
+        "availableModels":["extra-light","extra-heavy","sk-fake-hidden","https://host.invalid/secret",
+                           "C:\\Users\\local-hidden","someone@example.invalid","record-id-hidden"],
+        "phuketGroupId":8301,"phuketGroupName":"account-id@example.invalid",
+        "apiKey":"invented-key","maskedKey":"masked-only","notes":"notes-only",
+        "baseUrl":"https://test-only.invalid","account":{"email":"contact@example.invalid"}
+    }));
+    w.state.put("providers", data.clone());
+    let mut result = providers::find::Matches::default();
+    for term in [
+        "海风 sample-north sample-south",
+        "海风 sample-shared sample-south",
+        "海风 北岸 sample-south",
+        "南岸 sample-north",
+        "海风 #8101 #8102",
+        "海风 #8102 sample-north",
+        "海风 +8102",
+        "海风 -8102",
+        "海风 #+8102",
+        "海风 ＃－８１０２",
+        "海风 810",
+        "海风 #810",
+        "海风 0",
+        "海风 ＃０",
+        "海风 #9223372036854775808",
+        "海风 [8102abcd] sample-south",
+        "自定义别名 light heavy",
+        "自定义别名 main heavy",
+        "自定义别名 sample-south",
+        "自定义别名 fake-hidden",
+        "自定义别名 local-hidden",
+        "自定义别名 host.invalid",
+        "自定义别名 someone",
+        "自定义别名 record-id-hidden",
+        "自定义别名 account-id",
+        "自定义别名 invented-key",
+        "自定义别名 masked-only",
+        "自定义别名 notes-only",
+        "自定义别名 test-only",
+        "自定义别名 contact",
+    ] {
+        result.update(&w.state, term);
+        assert!(result.rows.is_empty(), "组合不应命中：{term}");
+    }
+    result.update(&w.state, &format!("{}缺失尾词", "海风 ".repeat(200)));
+    assert!(result.rows.is_empty(), "不能截掉无法匹配的尾词");
+    search(&mut w, "自定义别名 extra-heavy");
+    find_text(&mut w, "1 / 1");
+    w.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(w.state.page, Page::Providers);
+    let label = find_text(&mut w, "可用模型 · extra-heavy");
+    let target = find_text(&mut w, "退出定位");
+    assert!(label.bottom() < target.top());
+    assert!(
+        texts(&w.idle())
+            .iter()
+            .any(|(s, _)| s.contains("可用模型 · extra-heavy") && s.contains("分组 · #8301"))
+    );
+    assert!(
+        !texts(&w.idle())
+            .iter()
+            .any(|(s, _)| s.contains("account-id") || s.contains("record-id-hidden"))
+    );
+    unchanged(&w, &data);
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn whole_phrases_beat_combined_hits_even_when_the_phrase_is_an_available_model() {
+    let mut w = Window::open();
+    let mut data = coastal_fixture(&mut w);
+    data.as_array_mut().unwrap().extend([
+        json!({"id":"phrase","appType":"codex","name":"海风 南岸 工作室","model":"fixture-plain"}),
+        json!({"id":"literal-model","appType":"codex","name":"同词模型","model":"南岸",
+            "availableModels":["海风","海风 南岸"],"phuketGroupName":"海风"}),
+    ]);
+    w.state.put("providers", data.clone());
+    let mut found = providers::find::Matches::default();
+    found.update(&w.state, "海风    南岸");
+    assert_eq!(found.rows.len(), 3);
+    assert_eq!(found.rows[0].title().full(), "同词模型");
+    assert!(found.rows[0].detail.starts_with("可用模型 · 海风 南岸"));
+    assert_eq!(found.rows[1].title().full(), "海风 南岸 工作室");
+    assert!(found.rows[2].detail.contains("南岸 #8102"));
+    unchanged(&w, &data);
+    w.state.core.close().await;
+}
