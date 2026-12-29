@@ -806,6 +806,9 @@ async fn key_resolution_never_mints_without_explicit_authorization() {
     assert_eq!(creation.body, json!({"name":"single","group_id":65}));
 }
 
+#[path = "usage_tests.rs"]
+mod usage_tests;
+
 #[tokio::test]
 async fn dashboard_degrades_per_panel_and_monitors_filter_nested_fields() {
     let f=Fixture::new(|c| match c.path() {
