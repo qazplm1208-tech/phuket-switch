@@ -1575,6 +1575,65 @@ async fn cache_affinity_complete_snapshots_only() {
 }
 
 #[tokio::test]
+async fn cache_affinity_lost_read_requires_two_valid_distinct_receipts() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    t.main(&mock.start().await);
+    let root = t.start(false).await;
+    let hit = json!({"input_tokens":8000,"input_tokens_details":{"cached_tokens":6000}});
+    let zero = json!({"input_tokens":8000,"input_tokens_details":{"cached_tokens":0}});
+    let empty = json!({"input_tokens":0,"input_tokens_details":{"cached_tokens":0}});
+    let no_input = json!({"input_tokens_details":{"cached_tokens":6000}});
+    let no_read = json!({"input_tokens":8000});
+    let rows = [
+        ("same", "a", &hit, false),
+        ("same", "b", &empty, false),
+        ("same", "c", &hit, false),
+        ("same", "d", &no_read, false),
+        ("same", "e", &zero, false),
+        ("same", "f", &no_input, false),
+        ("same", "g", &zero, false),
+        ("same", "h", &hit, false),
+        ("same", "h", &zero, false),
+        ("same", "i", &hit, false),
+        ("other", "j", &zero, false),
+        ("same", "k", &zero, true),
+        ("same", "l", &zero, false),
+    ];
+    for (i, (session, id, usage, expected)) in rows.into_iter().enumerate() {
+        let mut end = complete_event(id);
+        end["response"]["usage"] = usage.clone();
+        let wire = event(end) + "data: [DONE]\n\n";
+        mock.push(Reply::sse(wire.clone()));
+        let mut body = json!({"model":MODEL,"stream":true,"input":"测试"});
+        if id == "k" {
+            body["previous_response_id"] = json!("i");
+        }
+        let reply = t
+            .post(&root, body)
+            .header("session_id", session)
+            .send()
+            .await
+            .unwrap();
+        assert!(reply.bytes().await.unwrap().as_ref() == wire.as_bytes());
+        let logs = t.wait_logs(i + 1).await;
+        let trace = &logs[0]["nativeCache"];
+        let signals = list(&trace["signals"]);
+        assert_eq!(
+            signals.iter().filter(|v| *v == "lost_read").count(),
+            usize::from(expected),
+            "第 {i} 轮"
+        );
+        if expected {
+            assert_eq!(trace["continuity"], "linked");
+            assert_eq!(logs[0]["cacheHitRatePct"], 0.0);
+        }
+        assert_eq!(mock.seen.lock().len(), i + 1);
+    }
+    stop(&t.core).await.unwrap();
+}
+
+#[tokio::test]
 async fn cache_affinity_external_context_and_compaction() {
     let t = Sandbox::new();
     let mock = Mock::default();

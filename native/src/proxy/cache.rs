@@ -837,7 +837,15 @@ impl Monitor {
             {
                 signal(&mut trace, "metering");
             }
-            if prev.cached.unwrap_or_default() > 0 && frame.cached == Some(0) {
+            // 旁路只比较两份有效收据。0/0 占位、孤立读数和同一响应的重复上报都不证明丢失。
+            let previous_hit = matches!(
+                (prev.input, prev.cached),
+                (Some(input), Some(read)) if read > 0 && read <= input
+            );
+            let missed = frame.input.is_some_and(|n| n > 0) && frame.cached == Some(0);
+            let repeated =
+                frame.response_hash.is_some() && frame.response_hash == prev.response_hash;
+            if previous_hit && missed && !repeated {
                 signal(&mut trace, "lost_read");
             }
         }
