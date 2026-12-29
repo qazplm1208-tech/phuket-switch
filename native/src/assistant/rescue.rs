@@ -108,12 +108,10 @@ fn unavailable() -> Value {
         None,
     )
 }
-async fn diagnose(
-    core: &Core,
-    items: &mut Vec<Value>,
-    p: &mut Progress,
-    inspection: Option<&mut Value>,
-) -> Result<String> {
+// 网络检查开始前，只读取一次日志；判定、两份回执共用同一批记录与采样时刻。
+fn local_diagnosis(core: &Core, desktop: bool) -> Result<(Value, Vec<Value>, Value)> {
+    let mut items = Vec::new();
+    let mut inspection = Value::Null;
     let status = core.proxy_status()?;
     let apps = inspect::takeovers(&status);
     if status["running"] != true && !apps.is_empty() {
@@ -148,7 +146,7 @@ async fn diagnose(
     }
     let logs = match core.db.logs(None, crate::diagnostics::INSPECTION_LIMIT) {
         Ok(logs) => Some(logs),
-        Err(e) if inspection.is_none() => return Err(e),
+        Err(e) if !desktop => return Err(e),
         // 桌面日志不可读时，不能以空库或全量替代。仍完成其余检查。
         Err(_) => None,
     };
@@ -159,19 +157,36 @@ async fn diagnose(
         if let Some(item) = assessment.finding {
             items.push(item);
         }
-        if let Some(slot) = inspection {
-            *slot = crate::diagnostics::inspection_report(
+        if desktop {
+            inspection = crate::diagnostics::inspection_report(
                 rows,
                 &assessment.pending,
                 assessment.unknown,
                 sampled_at,
             );
-            if slot.is_null() {
+            if inspection.is_null() {
                 items.push(unavailable());
             }
         }
     } else {
         items.push(unavailable());
+    }
+    Ok((status, items, inspection))
+}
+
+async fn diagnose(
+    core: &Core,
+    items: &mut Vec<Value>,
+    p: &mut Progress,
+    inspection: Option<&mut Value>,
+) -> Result<String> {
+    let local = core.clone();
+    let desktop = inspection.is_some();
+    let (status, findings, receipt) =
+        tokio::task::spawn_blocking(move || local_diagnosis(&local, desktop)).await??;
+    items.extend(findings);
+    if let Some(slot) = inspection {
+        *slot = receipt;
     }
     let (rec, _) = network(core, p, "run_network_check").await;
     items.push(net_finding(core, &rec, true)?);

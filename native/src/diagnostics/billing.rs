@@ -477,10 +477,14 @@ where
     F: FnMut(Value) -> Fut,
     Fut: Future<Output = Result<Value>>,
 {
-    check_owner(core, account)?;
-    let logs = core.db.billing_logs(account)?;
+    // 账号已在请求入口固定。只把本地取样移到阻塞线程，绝不在后台续发网站请求。
+    let local = core.clone();
+    let (logs, providers) = tokio::task::spawn_blocking(move || -> Result<_> {
+        check_owner(&local, account)?;
+        Ok((local.db.billing_logs(account)?, local.db.snapshot()?))
+    })
+    .await??;
     let mut index = {
-        let providers = core.db.snapshot()?;
         let legacy = providers
             .iter()
             .filter(|p| Url::parse(s(p, "baseUrl")).is_ok_and(|url| official(&url)))
@@ -488,7 +492,9 @@ where
             .collect();
         Index::new(&logs, &legacy)
     };
+    drop(providers);
     let (Some(start), Some(end)) = (index.start, index.end) else {
+        check_owner(core, account)?;
         return Ok(index.finish(false));
     };
     let (from, to) = (date(start - SKEW)?, date(end + POST_DELAY)?);
@@ -788,6 +794,41 @@ mod tests {
         let mut index = Index::new(&rows, &HashMap::from([("供应商甲", 37)]));
         index.observe(&bill());
         assert_eq!(index.finish(false)["eligible"], json!(["old"]));
+    }
+
+    #[test]
+    fn owner_change_while_reading_logs_never_starts_a_website_query() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (_dir, core) = isolated();
+            core.db.add_log(&row("本地记录"), Some(38)).unwrap();
+            // 分别覆盖有匹配候选和空快照。只让取样完成，不再轮询等待结果的调用方。
+            for account in [38, 39] {
+                let session = json!({"account":{"id":account},"token":"合成"});
+                core.db.set("phuketSession", &session).unwrap();
+                let (go, gate) = std::sync::mpsc::channel();
+                let held =
+                    tokio::task::spawn_blocking(move || gate.recv_timeout(Duration::from_secs(3)));
+                let mut request = std::pin::pin!(fetch(
+                    &core,
+                    account,
+                    |_| -> std::future::Ready<Result<Value>> {
+                        panic!("切换账号后不应访问网站")
+                    }
+                ));
+                assert!(futures_util::poll!(request.as_mut()).is_pending());
+                go.send(()).unwrap();
+                held.await.unwrap().unwrap();
+                // 单个阻塞线程按序执行，排在取样之后的空任务返回即代表旧快照已经就绪。
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+                core.db.set("phuketSession", &Value::Null).unwrap();
+                assert_eq!(request.await.unwrap_err().code, "ACCOUNT_CHANGED");
+            }
+        });
     }
 
     #[tokio::test]

@@ -298,20 +298,29 @@ pub async fn handle(core: &Core, method: &str, path: &str, mut params: Value) ->
         return tokio::task::spawn_blocking(move || db.log_snapshot(prior.as_deref())).await?;
     }
     if path == "/api/desktop/report/selection" && method == "GET" {
-        return crate::diagnostics::report_selection(&params);
+        return tokio::task::spawn_blocking(move || crate::diagnostics::report_selection(&params))
+            .await?;
     }
     if path == "/api/desktop/report" && method == "GET" {
         only(&params, &[])?;
-        return Ok(Value::String(crate::diagnostics::report(core)?));
+        let core = core.clone();
+        return tokio::task::spawn_blocking(move || {
+            crate::diagnostics::report(&core).map(Value::String)
+        })
+        .await?;
     }
     if path == "/api/desktop/health" && method == "GET" {
-        let rows = core.db.logs(None, 1000)?;
-        return Ok(crate::diagnostics::health(
-            rows["items"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
-        ));
+        let db = core.db.clone();
+        return tokio::task::spawn_blocking(move || {
+            let rows = db.logs(None, 1000)?;
+            Ok(crate::diagnostics::health(
+                rows["items"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+            ))
+        })
+        .await?;
     }
     let (_, empty) =
         definition(method, path).ok_or_else(|| Error::missing("接口不存在或方法不匹配。"))?;
@@ -374,7 +383,12 @@ pub async fn handle(core: &Core, method: &str, path: &str, mut params: Value) ->
                             ))
                         })?,
                 };
-                core.db.logs(params["cursor"].as_str(), limit as usize)
+                // 与桌面快照一样，等待日志提交和解码整页都不占用转发线程。
+                let db = core.db.clone();
+                tokio::task::spawn_blocking(move || {
+                    db.logs(params["cursor"].as_str(), limit as usize)
+                })
+                .await?
             }
             ("DELETE", "/api/proxy/logs") => {
                 // 清空可能等待外部写锁，不占用处理代理响应的工作线程。
@@ -389,5 +403,77 @@ pub async fn handle(core: &Core, method: &str, path: &str, mut params: Value) ->
             _ => proxy::handle(core, method, path, params).await,
         },
         _ => Err(Error::missing("没有此管理操作。")),
+    }
+}
+
+#[cfg(test)]
+mod log_observation_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::runtime::Builder;
+
+    async fn observe_during_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::isolated(dir.path()).unwrap();
+        let first = json!({"id":"旧行","statusCode":200,"inference":true,"outcome":"completed","phuketGroupId":9});
+        core.db.add_log(&first, Some(7)).unwrap();
+        let lock = rusqlite::Connection::open(core.data.join("phuket-switch.db")).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // 临时库写锁挡住唯一的阻塞线程。网络线程必须能继续处理计时器和无关请求。
+        let db = core.db.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let writer = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            db.add_log(
+                &json!({"id":"新行","statusCode":502,"inference":true,"phuketGroupId":9}),
+                Some(7),
+            )
+        });
+        ready.await.unwrap();
+        let mut page = core.call("GET", "/api/proxy/logs", json!({"limit":1}));
+        let mut report = core.call("GET", "/api/desktop/report", json!({}));
+        let mut health = core.call("GET", "/api/desktop/health", json!({}));
+        let mut selected = core.call(
+            "GET",
+            "/api/desktop/report/selection",
+            json!({"scope":"single","matched":1,"items":[first]}),
+        );
+        for request in [&mut page, &mut report, &mut health, &mut selected] {
+            assert!(futures_util::poll!(request).is_pending());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            core.call("GET", "/api/health", json!({})).await.unwrap()["ok"],
+            true
+        );
+        assert!(!writer.is_finished());
+        lock.execute_batch("ROLLBACK").unwrap();
+        writer.await.unwrap().unwrap();
+        let page = page.await.unwrap();
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["items"][0]["id"], "新行");
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert!(!page.to_string().contains("_billingOwner"));
+        assert!(report.await.unwrap().as_str().unwrap().contains("共 2 条"));
+        let groups = health.await.unwrap();
+        assert_eq!(groups[0]["count"], 2);
+        assert_eq!(groups[0]["completed"], 1);
+        let receipt = selected.await.unwrap();
+        let text = receipt["report"].as_str().unwrap();
+        assert!(text.contains("200 完成") && !text.contains("502"));
+        core.close().await;
+    }
+
+    #[test]
+    fn observations_yield_on_current_and_multi_thread_runtimes() {
+        for mut runtime in [Builder::new_current_thread(), Builder::new_multi_thread()] {
+            let rt = runtime
+                .worker_threads(2)
+                .max_blocking_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async { tokio::spawn(observe_during_write()).await.unwrap() });
+        }
     }
 }

@@ -132,9 +132,13 @@ async fn workspace(core: &Core) -> Result<(Value, String)> {
 
 async fn errors(core: &Core, args: &Value) -> Result<(Value, String)> {
     let limit = args["limit"].as_u64().unwrap_or(25).clamp(5, 60) as usize;
-    let logs = core.db.logs(None, limit)?;
-    let status = core.proxy_status()?;
-    let live = live(core).await?;
+    let local = core.clone();
+    let (logs, status, live) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let logs = local.db.logs(None, limit)?;
+        let status = local.proxy_status()?;
+        Ok((logs, status, crate::configs::live(&local)?))
+    })
+    .await??;
     let warnings: Vec<_> = list(&live)
         .iter()
         .filter(|v| !list(&v["warnings"]).is_empty())
