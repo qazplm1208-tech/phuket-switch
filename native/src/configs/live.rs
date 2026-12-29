@@ -193,9 +193,9 @@ pub(super) fn paths<'a>(f: &'a Paths, app: &str) -> Vec<&'a Path> {
 fn expose(state: &mut Value, o: &Observed) {
     let public = |s: &str| {
         if !o.key.is_empty() && (s == o.key || o.key.len() >= 6 && s.contains(&o.key)) {
-            crate::redact(&s.replace(&o.key, "[REDACTED]"))
+            crate::error::redaction::configuration(&s.replace(&o.key, "[REDACTED]"))
         } else {
-            crate::redact(s)
+            crate::error::redaction::configuration(s)
         }
     };
     if !o.base.is_empty() && http_base(&o.base) {

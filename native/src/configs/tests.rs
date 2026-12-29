@@ -1826,3 +1826,35 @@ async fn deferred_synchronization_preserves_file_and_explains_which_model_will_c
     assert_ne!(observed(&c, "codex")["modelPending"], true);
     crate::proxy::stop(&c).await.unwrap();
 }
+
+#[test]
+fn b4a_live_and_managed_configuration_are_distinct_from_error_text() {
+    let (_dir, c) = fixture();
+    let f = Paths::new(&c);
+    let path = r"C:\Users\中文 用户\模型\路径";
+    let marker = crate::id().replace('-', "");
+    let settings = |model: &str| {
+        format!(
+            "model = '{model}'\nmodel_provider = 'local'\n[model_providers.local]\nbase_url = 'https://example.invalid/v1'\nexperimental_bearer_token = '{marker}'\n"
+        )
+    };
+    write(&f.codex, &settings(path));
+    let state = observed(&c, "codex");
+    assert_eq!(state["model"], path);
+    assert_eq!(state["baseUrl"], "https://example.invalid/v1");
+    assert!(!state.to_string().contains(&marker));
+    write(&f.codex, &settings(&format!("本机-{marker}")));
+    assert!(!observed(&c, "codex").to_string().contains(&marker));
+    let cleaner = Secrets::collect(&c, &marker).unwrap();
+    let url = "https://example.invalid/v1/file?format=json&download=1";
+    let token = crate::id().replace('-', "");
+    let source = format!("运行 \"{path}\" {url}\n{marker}\nX-API-Key: '{token}'");
+    let clean = cleaner.clean(&source);
+    assert!(clean.contains(path) && clean.contains(url));
+    assert!(!clean.contains(&marker) && !clean.contains(&token));
+    assert!(cleaner.clean(&clean) == clean);
+    assert!(!http_base(url));
+    let error = crate::Error::upstream(&source);
+    assert!(!error.message.contains(path) && !error.message.contains(url));
+    assert!(!crate::redact(path).contains("中文 用户"));
+}

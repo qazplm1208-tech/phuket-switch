@@ -869,7 +869,12 @@ async fn native_only_self_check_and_loopback_probe_without_reading_payload() {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
-    let url = format!("http://{}/file.bin", listener.local_addr().unwrap());
+    let target = if real {
+        "/file.bin?channel=stable&revision=7"
+    } else {
+        "/file.bin"
+    };
+    let url = format!("http://{}{target}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut data = Vec::new();
@@ -890,9 +895,16 @@ async fn native_only_self_check_and_loopback_probe_without_reading_payload() {
     let probe = post(&c, "/api/direct-download/test", json!({"url":url})).await;
     assert_eq!(probe["ok"], true, "{}", probe["error"]);
     assert_eq!(probe["probe"]["totalSize"], 456);
-    assert_eq!(probe["probe"]["finalUrl"], url);
+    assert_eq!(probe["probe"]["url"], url);
+    // 非凭据查询随真实请求转发；原生下载器公开的最终地址仍须剔除查询串。
+    assert_eq!(probe["probe"]["finalUrl"], url.split('?').next().unwrap());
     assert_eq!(probe["probe"]["route"]["systemRoute"], true);
-    assert!(server.await.unwrap().starts_with("HEAD /file.bin "));
+    assert!(
+        server
+            .await
+            .unwrap()
+            .starts_with(&format!("HEAD {target} "))
+    );
     let root = download::runtime(&c);
     assert!(!root.join("file.bin").exists());
     write(&root.join("direct_download.py"), "绝不可执行的旧版文件");
@@ -1244,4 +1256,90 @@ async fn preset_restore_tracks_both_clients_and_does_not_reenable_modified_text(
     assert!(!f.codex_prompt.exists());
     assert!(active("codex").is_empty());
     assert_eq!(active("claude"), vec![other["id"].clone()]);
+}
+
+#[tokio::test]
+async fn b4a_download_config_preserves_local_command_and_removes_only_credentials() {
+    let (dir, _) = fixture();
+    let mut c = Core::isolated(&dir.path().join("中文 用户 100%")).unwrap();
+    c.base_url = "http://127.0.0.1:1".into();
+    let binary = native::program(&c);
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    if std::env::var("PHUKET_TEST_NATIVE_DL").as_deref() == Ok("1") {
+        let exe = std::env::current_exe().unwrap();
+        fs::copy(
+            exe.parent().unwrap().parent().unwrap().join(native::NAME),
+            &binary,
+        )
+        .unwrap();
+    } else {
+        write(&binary, "仅供生成配置的隔离附件");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    let launcher = native::launcher(&c);
+    let command = native::command(native::shell_path(&launcher).unwrap(), cfg!(windows)).unwrap();
+    let link = "https://example.invalid/files?q=manual&revision=7";
+    let marker = crate::id().replace('-', "");
+    let req = json!({"targets":["codex"],"mode":"skip-proxy",
+        "customInstructions":format!("核对 {link}\nAuthorization: Bearer {marker}")});
+    let preview = post(&c, "/api/direct-download/preview-diff", req.clone()).await;
+    assert!(field(&preview, "previewMarkdown").contains(&command));
+    assert!(field(&preview, "previewMarkdown").contains(link));
+    assert!(!preview.to_string().contains(&marker));
+    let applied = post(&c, "/api/direct-download/apply", req).await;
+    let stored = read(&Paths::new(&c).codex_prompt);
+    assert!(stored.contains(&command) && stored.contains(link) && !stored.contains(&marker));
+    assert!(field(&applied["status"], "previewMarkdown").contains(&command));
+    assert!(read(&launcher) == native::content(&c).unwrap());
+    assert!(!crate::Error::bad(&command).message.contains("中文 用户"));
+}
+
+#[tokio::test]
+async fn b4a_mcp_preserves_command_arguments_and_safe_queries_without_revealing_credentials() {
+    let (_root, c) = fixture();
+    let path = r"C:\Users\中文 用户\bin\本机工具.exe";
+    let config = "/Users/中文 用户/本地配置.json";
+    let url = "http://127.0.0.1:1/mcp?lang=zh-CN&transport=stream";
+    let marker = crate::id().replace('-', "");
+    let mut req = json!({"name":"本地测试","target":"codex","transport":{"type":"stdio",
+        "command":path,"args":["--config",config,"--token",marker],"env":{"WORK":config}}});
+    let item = post(&c, "/api/extensions/mcp", req.clone()).await;
+    assert_eq!(item["transport"]["command"], path);
+    assert_eq!(item["transport"]["args"][1], config);
+    assert_eq!(item["transport"]["env"]["WORK"], config);
+    assert_eq!(item["transport"]["args"][3], "[REDACTED]");
+    assert!(!item.to_string().contains(&marker));
+    req["transport"] = item["transport"].clone();
+    post(&c, "/api/extensions/mcp", req).await;
+    assert!(read(&Paths::new(&c).codex).contains(&marker));
+    let mut net =
+        json!({"name":"本地网络","target":"claude","transport":{"type":"http","url":url}});
+    let item = post(&c, "/api/extensions/mcp", net.clone()).await;
+    assert_eq!(item["transport"]["url"], url);
+    for key in [
+        "api_key",
+        "access_token",
+        "%74oken",
+        "signature",
+        "X-Amz-Credential",
+    ] {
+        net["transport"]["url"] = json!(format!("{url}&{key}={marker}"));
+        let item = post(&c, "/api/extensions/mcp", net.clone()).await;
+        assert_eq!(item["transport"]["url"], "[REDACTED]");
+        assert!(
+            !get(&c, "/api/extensions/mcp")
+                .await
+                .to_string()
+                .contains(&marker)
+        );
+        assert!(
+            native_dl::test(&c, &json!({"url":net["transport"]["url"]}))
+                .await
+                .is_err()
+        );
+    }
 }

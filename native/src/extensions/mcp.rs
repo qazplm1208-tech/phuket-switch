@@ -56,7 +56,7 @@ fn sensitive(data: &str) -> bool {
         .iter()
         .any(|prefix| lower.starts_with(prefix))
         || configs::recognizable(data) != data
-        || crate::redact(data) != data
+        || crate::error::redaction::configuration(data) != data
 }
 
 fn secret_map(map: &Value) -> Value {

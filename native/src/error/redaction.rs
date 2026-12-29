@@ -6,6 +6,9 @@ use std::{borrow::Cow, sync::LazyLock};
 const HIDDEN: &str = "[已隐藏]";
 const FIELDS: &str = r"(?i:(?:proxy[-_])?authorization|(?:(?:x|openai|anthropic|gemini)[-_])?(?:api[-_]?key|auth[-_]?token)|(?:access|refresh|session|id)[-_]?token|token|password|passwd|(?:set[-_])?cookie|(?:client[-_])?secret|credential|(?:x-amz-)?signature)";
 
+static FIELD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("^{FIELDS}$")).expect("凭据字段脱敏规则"));
+
 static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
     // 同时接受头部、键值、JSON 和转义后的引号。方案分支在普通单值之前。
     Regex::new(&[
@@ -28,7 +31,9 @@ static PATH: LazyLock<Regex> = LazyLock::new(|| {
     // 不把模型命名空间、API 路由或斜线分隔的读写价格当成文件系统路径。
     Regex::new(concat!(
         r#"(?i)(?:["'“‘](?:[a-z]:[\\/]|\\\\|~/|/(?:home|users|root|tmp|private|var|mnt|volumes|storage)/)[^"'”’\r\n]+["'”’]|"#,
-        r#"(?P<lead>^|[^a-z0-9_./-])(?:[a-z]:[\\/]+|\\\\+[\w.-]+[\\/]+|~/|/(?:home|users|root|tmp|private|var|mnt|volumes|storage)/)"#,
+        // 未加引号的用户目录也可能含空格，先吃完整个用户名段，避免只遮住前半。
+        r#"(?P<lead>^|[^a-z0-9_./-])(?:(?:[a-z]:[\\/]+users|/(?:home|users))[\\/]+[^\\/"'“”‘’<>,;；，。、}\r\n]+[\\/]+|"#,
+        r#"[a-z]:[\\/]+|\\\\+[\w.-]+[\\/]+|~/|/(?:home|users|root|tmp|private|var|mnt|volumes|storage)/)"#,
         r#"(?:program files(?: \(x86\))?[\\/]+)?[^\s"'“”‘’<>,;；，。、}]+)"#
     )).expect("路径脱敏规则")
 });
@@ -95,6 +100,50 @@ fn legacy_tail(text: &mut String) {
     }
 }
 
+/// 仅用于本机可执行配置。合法路径和普通查询参数是配置内容，不能套用异常展示规则。
+/// 对外的错误、日志、助手和诊断仍使用严格脱敏。
+pub(crate) fn configuration(input: &str) -> String {
+    let mut text = input.to_owned();
+    legacy_tail(&mut text);
+    if text.contains(['?', '@', '#']) && (text.contains("://") || text.contains(r":\/")) {
+        let clean = ADDRESS.replace_all(&text, |cap: &regex::Captures<'_>| {
+            let address = &cap[0];
+            let sensitive = address.contains(['@', '#'])
+                || address.split_once('?').is_some_and(|(_, query)| {
+                    url::form_urlencoded::parse(query.as_bytes()).any(|(key, value)| {
+                        FIELD.is_match(&key)
+                            || key.to_ascii_lowercase().split(['-', '_']).any(|part| {
+                                matches!(
+                                    part,
+                                    "key"
+                                        | "sig"
+                                        | "auth"
+                                        | "code"
+                                        | "token"
+                                        | "password"
+                                        | "secret"
+                                        | "signature"
+                                        | "credential"
+                                        | "session"
+                                )
+                            })
+                            || CREDENTIAL.is_match(&value)
+                    })
+                });
+            if sensitive {
+                HIDDEN.to_owned()
+            } else {
+                address.to_owned()
+            }
+        });
+        if let Cow::Owned(clean) = clean {
+            text = clean;
+        }
+    }
+    replace(&mut text, &CREDENTIAL);
+    text
+}
+
 /// 日常标签保留普通网址；错误中的完整 URL（含路径）不回显。
 pub(super) fn scrub(text: &mut String, error: bool) {
     legacy_tail(text);
@@ -127,8 +176,6 @@ pub(crate) fn message(text: &mut String) {
 
 /// JSON 要按字段处理；直接替换序列化后的键值会破坏引号和错误结构。
 pub(crate) fn value(value: &mut Value, keys: &[&str]) -> bool {
-    static FIELD: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(&format!("^{FIELDS}$")).expect("错误字段脱敏规则"));
     match value {
         Value::String(s) => {
             let mut clean = s.clone();

@@ -1356,3 +1356,17 @@ async fn route_review_shows_selected_group_and_blocks_switch_before_approval() {
             .contains("当前分组")
     );
 }
+
+#[test]
+fn b4a_local_configuration_is_not_assistant_output() {
+    let marker = crate::id().replace('-', "");
+    let secrets = privacy::Secrets::default();
+    let inputs = json!({
+        "command":format!(r"C:\Users\中文 用户 {marker}\工具.exe"),
+        "args":[format!("/Users/中文 用户 {marker}/配置.json")],
+        "url":format!("https://example.invalid/mcp?download={marker}"),
+        "note":format!("Authorization: Bearer {marker}")
+    });
+    assert!(!secrets.clean(inputs.clone()).to_string().contains(&marker));
+    assert!(!secrets.preview(&inputs).contains(&marker));
+}

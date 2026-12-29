@@ -164,6 +164,6 @@ impl Secrets {
                 result = result.replace(key, "[REDACTED]");
             }
         }
-        crate::redact(&recognizable(&result))
+        crate::error::redaction::configuration(&recognizable(&result))
     }
 }
