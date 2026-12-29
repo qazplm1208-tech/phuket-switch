@@ -308,3 +308,44 @@ async fn pending_file_recovery_only_keeps_valid_stage_and_integer_status() {
     assert!(restored.db.billing_logs(4).unwrap().is_empty());
     restored.close().await;
 }
+
+#[tokio::test]
+async fn responses_gateway_without_a_receipt_never_resubmits_http_or_ws_fallback() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    t.main(&mock.start().await);
+    let root = t.start(true).await;
+    let mut ws = ws_client(&root, ROUTE).await;
+    let request = json!({"model":MODEL,"input":"仅合成","store":false});
+    for (i, body) in ["", "Bad Gateway", "Bad Gateway"].into_iter().enumerate() {
+        mock.push(Reply::raw(502, "text/plain", body));
+        if i == 2 {
+            let frames = ws_turn(&mut ws, request.clone()).await;
+            assert_eq!(frames.last().unwrap()["status"], 502);
+        } else {
+            let res = t.post(&root, request.clone()).send().await.unwrap();
+            assert_eq!(res.status(), 502);
+            assert_eq!(res.text().await.unwrap(), body);
+        }
+        assert_eq!(mock.seen.lock().len(), i + 1);
+        let rows = t.wait_logs(i + 1).await;
+        fields(&rows[0], Some(502), Some("upstream_status"));
+        assert_eq!(rows[0]["attempts"], 1);
+        assert_eq!(rows[0]["retryBlocked"], "uncertain");
+    }
+    // 有结构化拒绝且无消费证据时仍遵从已有的有限重试。
+    mock.push(Reply::json(
+        502,
+        json!({"error":{"code":"bad_gateway","message":"明确拒绝"}}),
+    ));
+    mock.push(Reply::success("resp_verified"));
+    let res = t.post(&root, request).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    res.bytes().await.unwrap();
+    let rows = t.wait_logs(4).await;
+    fields(&rows[0], Some(200), None);
+    assert_eq!(rows[0]["attempts"], 2);
+    assert_eq!(mock.seen.lock().len(), 5);
+    drop(ws);
+    t.core.close().await;
+}

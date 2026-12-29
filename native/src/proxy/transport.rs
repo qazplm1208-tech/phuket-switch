@@ -250,6 +250,10 @@ impl Wire {
         if !plan.read_only() && !self.ok() {
             let until = self.peek_deadline();
             evidence = self.peek(false, until).await;
+            // 502 空体或非结构化网关文字不能证明推理未送达；保留真实响应，不自动再次提交。
+            if self.status == 502 && plan.responses() && evidence.event.is_null() {
+                evidence.block.get_or_insert("uncertain");
+            }
             // 按实际入口判定，不依赖用户是否开启请求日志。
             let protect = (400..=599).contains(&self.status)
                 && plan.route != "/v1/messages/count_tokens"
