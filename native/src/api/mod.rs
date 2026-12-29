@@ -224,6 +224,54 @@ pub fn not_applied() -> Value {
     json!({"applied":false,"backupId":null,"changedPaths":[]})
 }
 pub async fn handle(core: &Core, method: &str, path: &str, mut params: Value) -> Result<Value> {
+    // 只接桌面日志页，不注册 HTTP 或助手工具。先校验原始对象，不把空值当作空对象。
+    if path == "/api/desktop/logs/recovery" {
+        if method == "GET" {
+            only(&params, &[])?;
+            let core = core.clone();
+            return tokio::task::spawn_blocking(move || core.db.pending_log_review(&core)).await?;
+        }
+        if method != "POST" {
+            return Err(Error::missing("接口不存在或方法不匹配。"));
+        }
+        only(&params, &["action", "revision", "confirm"])?;
+        if params["confirm"] != true {
+            return Err(Error::new(
+                403,
+                "CONFIRM_REQUIRED",
+                "请在桌面日志页明确确认本次操作。",
+            ));
+        }
+        let action = field(&params, "action");
+        let revision = field(&params, "revision");
+        if !matches!(action, "restore" | "discard")
+            || revision.len() != 64
+            || !revision
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(Error::bad("日志核查操作或确认标记格式无效。"));
+        }
+        // 与日志开关、备份恢复和显式清空一致：先稳定代理设置，再进入数据库事务。
+        let _gate = proxy::lifecycle(core).await;
+        let core = core.clone();
+        return tokio::task::spawn_blocking(move || {
+            let mut result = core.db.resolve_pending_logs(
+                &core,
+                field(&params, "action"),
+                field(&params, "revision"),
+            )?;
+            if result
+                .as_object_mut()
+                .and_then(|v| v.remove("visibleChanged"))
+                == Some(Value::Bool(true))
+            {
+                proxy::clear_cache_monitor(&core);
+            }
+            Ok(result)
+        })
+        .await?;
+    }
     // 只接受显式空对象，不接受任意修复命令或外部传入的日志。
     if method == "POST" && path == "/api/desktop/assistant/diagnose" {
         only(&params, &[])?;
@@ -392,6 +440,7 @@ pub async fn handle(core: &Core, method: &str, path: &str, mut params: Value) ->
             }
             ("DELETE", "/api/proxy/logs") => {
                 // 清空可能等待外部写锁，不占用处理代理响应的工作线程。
+                let _gate = proxy::lifecycle(core).await;
                 let core = core.clone();
                 tokio::task::spawn_blocking(move || {
                     core.db.clear_history(&core)?;

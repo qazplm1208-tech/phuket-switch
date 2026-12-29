@@ -594,6 +594,9 @@ fn clear_pending_checked<E: Into<Error>>(
         let path = core.data.join("native-pending-logs.jsonl");
         let restore = || -> Result<()> {
             check_path(core, &path)?;
+            if path.try_exists()? {
+                return Err(changed());
+            }
             let mut tmp = tempfile::Builder::new()
                 .prefix(".phuket-tmp-")
                 .tempfile_in(&core.data)?;

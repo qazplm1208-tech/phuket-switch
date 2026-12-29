@@ -3,6 +3,8 @@ use super::*;
 use crate::{Core, configs::files};
 use std::{cell::RefCell, fs, io::Write, path::PathBuf, process::Command};
 
+mod review;
+
 type Hook = Box<dyn Fn(&str)>;
 thread_local! {
     static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
@@ -106,6 +108,19 @@ fn interrupted_clear_and_recovery() {
             }))
         });
         let c = Core::isolated(&dir).unwrap();
+        if point.starts_with("手动") {
+            fs::write(c.data.join(NAME), packet(&[entry("暂存", 2)])).unwrap();
+            staged(&c, false);
+            let status = c.db.pending_log_review(&c).unwrap();
+            let action = if point.starts_with("手动恢复") {
+                "restore"
+            } else {
+                "discard"
+            };
+            let _ =
+                c.db.resolve_pending_logs(&c, action, status["revision"].as_str().unwrap());
+            panic!("手动确认断点未命中");
+        }
         assert!(!point.starts_with("恢复"), "恢复断点未命中");
         seed(&c);
         if matches!(point.as_str(), "提交被拒" | "已撤销") {
@@ -134,6 +149,10 @@ fn interrupted_clear_and_recovery() {
         "恢复已提交",
         "恢复持原件已标记",
         "恢复持原件清空已提交",
+        "手动恢复待提交",
+        "手动恢复已提交",
+        "手动放弃待提交",
+        "手动放弃已提交",
     ] {
         let dir = temp();
         if point.starts_with("恢复持原件") {
@@ -146,6 +165,13 @@ fn interrupted_clear_and_recovery() {
         for _ in 0..2 {
             let c = Core::isolated(dir.path()).unwrap();
             let rows = c.db.logs(None, 10).unwrap();
+            if point.starts_with("手动") {
+                let pending = point.ends_with("待提交");
+                assert_eq!(rows["total"], usize::from(point == "手动恢复已提交"));
+                assert_eq!(rows["pendingRecoveryError"] == true, pending);
+                assert_eq!(hold(&c), pending);
+                continue;
+            }
             assert_eq!(rows["total"], 2 * count, "{point}");
             assert!(rows["pendingRecoveryError"].is_null(), "{point}");
             assert_eq!(c.db.billing_logs(1).unwrap().len(), count);
@@ -682,4 +708,34 @@ fn stale_hold_cannot_evict_a_row_that_took_the_last_slot() {
         assert!(hold(&c));
         assert!(c.db.logs(None, 10).unwrap()["pendingRecoveryError"] == true);
     }
+}
+
+#[test]
+fn normal_clear_does_not_create_objects_and_oversize_is_not_a_target() {
+    let dir = temp();
+    let c = Core::isolated(dir.path()).unwrap();
+    let version = || {
+        c.db.0
+            .lock()
+            .conn
+            .query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let initial = version();
+    c.db.add_log(&entry("原行", 1), Some(1)).unwrap();
+    c.db.clear_history(&c).unwrap();
+    assert_eq!(version(), initial);
+    let file = seed(&c);
+    let length = 64 * 1024 * 1024 + 1;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(length)
+        .unwrap();
+    assert!(c.db.clear_history(&c).is_err());
+    assert_eq!(fs::metadata(&file).unwrap().len(), length);
+    assert_eq!(rows(&c).len(), 1);
+    assert_eq!(version(), initial);
+    assert!(!hold(&c));
 }

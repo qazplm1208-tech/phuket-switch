@@ -8,6 +8,9 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+
+mod review;
 
 // 单一槽位，沿用暂存文件的最大字节数和日志条数。不把文件原文、其他设置写入库。
 // 旧内核不知道隔离表，但删掉最后一行一定会经过此触发器，即使之后重建完全相同的行。
@@ -42,7 +45,7 @@ fn seal(source: &[u8; 32], witnessed: bool, batch: &[u8]) -> [u8; 32] {
         .into()
 }
 
-pub(super) fn read(c: &Connection) -> Result<Option<Hold>> {
+fn read_slot(c: &Connection) -> Result<Option<Hold>> {
     // 不接管碰巧同名的对象。一般启动只查一次目录，不建表、不挂触发器。
     let mut schema = c.prepare_cached(
         "SELECT sql FROM sqlite_schema WHERE name IN ('native_log_clear_v1','native_log_clear_fence_v1')
@@ -59,8 +62,9 @@ pub(super) fn read(c: &Connection) -> Result<Option<Hold>> {
         return Err(review());
     }
     let record = c.query_row(
-        "SELECT source,witnessed,batch,seal FROM native_log_clear_v1 WHERE slot=1",
-        [],
+        "SELECT source,witnessed,batch,seal FROM native_log_clear_v1
+         WHERE slot=1 AND (batch IS NULL OR length(batch)<=?)",
+        [MAX_BYTES as i64],
         |r| {
             Ok(Hold {
                 source: r.get(0)?,
@@ -70,14 +74,25 @@ pub(super) fn read(c: &Connection) -> Result<Option<Hold>> {
             })
         },
     )?;
-    if let Some(data) = &record.batch
-        && (data.is_empty()
-            || data.len() > MAX_BYTES
-            || record.seal != seal(&record.source, record.witnessed, data))
-    {
+    Ok(Some(record))
+}
+
+impl Hold {
+    fn valid(&self) -> bool {
+        self.batch.as_ref().is_none_or(|data| {
+            !data.is_empty()
+                && data.len() <= MAX_BYTES
+                && self.seal == seal(&self.source, self.witnessed, data)
+        })
+    }
+}
+
+pub(super) fn read(c: &Connection) -> Result<Option<Hold>> {
+    let record = read_slot(c)?;
+    if record.as_ref().is_some_and(|h| !h.valid()) {
         return Err(review());
     }
-    Ok(Some(record))
+    Ok(record)
 }
 
 fn remove(tx: &Transaction<'_>) -> Result<()> {
@@ -280,31 +295,62 @@ fn contents(tx: &Transaction<'_>) -> Result<Vec<[u8; 32]>> {
     Ok(result)
 }
 
-// 和常规队列不同，隔离恢复宁可暂缓也不裁剪一条原记录。按完整元数据核对，包括不对外展示的归属。
-fn import(tx: &Transaction<'_>, batch: &[u8]) -> Result<()> {
+// 核查和导入共用一次只读判据。新旧记录按完整元数据比较，包括不对外展示的归属。
+#[derive(Default)]
+struct Plan<'a> {
+    count: usize,
+    conflict: bool,
+    full: bool,
+    missing: Vec<(String, &'a str)>,
+}
+
+fn plan<'a>(tx: &Transaction<'_>, batch: &'a [u8]) -> Result<Plan<'a>> {
     if project(batch)?.as_deref() != Some(batch) {
         return Err(review());
     }
-    let mut expected = contents(tx)?;
+    let mut result = Plan::default();
+    let mut seen = HashMap::new();
     let mut existing = tx.prepare("SELECT metadata FROM proxy_logs WHERE id=?")?;
-    let mut insert = tx.prepare("INSERT INTO proxy_logs(id,metadata) VALUES(?,?)")?;
     for line in batch.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
         let row: Value = serde_json::from_slice(line)?;
         let key = row["id"].as_str().ok_or_else(review)?;
         let body = std::str::from_utf8(line).map_err(|_| review())?;
+        if let Some(previous) = seen.insert(key.to_owned(), body) {
+            result.conflict |= previous != body;
+            continue;
+        }
         if let Some(current) = existing
             .query_row([key], |r| r.get::<_, String>(0))
             .optional()?
         {
-            if current != body && serde_json::from_str::<Value>(&current)? != row {
-                return Err(review());
-            }
-            continue;
+            result.conflict |= current != body
+                && serde_json::from_str::<Value>(&current).ok().as_ref() != Some(&row);
+        } else {
+            result.missing.push((key.to_owned(), body));
         }
-        if expected.len() == LOG_CAPACITY || insert.execute(params![key, body])? != 1 {
+    }
+    result.count = seen.len();
+    let n: i64 = tx.query_row("SELECT COUNT(*) FROM proxy_logs", [], |r| r.get(0))?;
+    result.full = n + result.missing.len() as i64 > LOG_CAPACITY as i64;
+    Ok(result)
+}
+
+// 和常规队列不同，隔离恢复宁可暂缓也不裁剪一条原记录。
+fn import(tx: &Transaction<'_>, plan: &Plan<'_>) -> Result<()> {
+    if plan.conflict || plan.full {
+        return Err(review());
+    }
+    let mut expected = contents(tx)?;
+    let mut insert = tx.prepare("INSERT INTO proxy_logs(id,metadata) VALUES(?,?)")?;
+    for (key, body) in &plan.missing {
+        if insert.execute(params![key, body])? != 1 {
             return Err(review());
         }
-        expected.push(signature(tx.last_insert_rowid(), key.as_bytes(), line));
+        expected.push(signature(
+            tx.last_insert_rowid(),
+            key.as_bytes(),
+            body.as_bytes(),
+        ));
         #[cfg(test)]
         super::clear_tests::cut("恢复已插入");
     }
@@ -328,7 +374,7 @@ pub(super) fn recover(c: &Connection, core: &Core, hold: &Hold) -> Result<()> {
             return Err(review());
         }
         if state(&tx, "proxySettings")?["logRequests"] != false {
-            import(&tx, batch)?;
+            import(&tx, &plan(&tx, batch)?)?;
         }
     } else if file.is_some() {
         // 旧版确认过清空，但原路径还有文件，不能用普通启动导入绕过这条证据。
