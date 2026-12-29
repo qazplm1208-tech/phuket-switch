@@ -174,6 +174,9 @@ impl State {
     }
     pub(super) fn clear_sensitive(&mut self) {
         self.log_sources = Default::default();
+        self.clear_binding();
+    }
+    pub(super) fn clear_binding(&mut self) {
         self.bind_secret = String::new();
         self.bind_key.clear();
         self.bind_group = None;
@@ -316,11 +319,11 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         &["代理与接管", "极速模式", "跨协议路由", "请求日志"],
     ) {
         log_report::cancel(app);
-        app.proxy.clear_sensitive();
+        app.proxy.clear_binding();
         app.proxy.leave_usage_logs(&app.ctx);
         app.tab = [0, 1, 2, 5][tab];
-        if app.tab == 5 && !app.launch.demo {
-            app.invalidate("logs")
+        if app.tab == 5 {
+            log_snapshot::defer(app);
         }
     }
     if let Some(Ok(_)) = app.take_result("保存代理") {
@@ -1445,7 +1448,7 @@ fn log_tools(app: &mut Studio, ui: &mut Ui, enabled: bool) -> bool {
                 );
             }
             if icon_button(ui, Icon::Refresh, "立即刷新").clicked() {
-                app.invalidate("logs");
+                log_snapshot::refresh(app);
             }
         });
     });
@@ -1488,11 +1491,7 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
         quiet_group(ui, |ui| log_scope_bar(app, ui, None));
         return;
     }
-    app.load_with(
-        "logs",
-        "/api/proxy/logs",
-        json!({"limit":crate::db::LOG_CAPACITY}),
-    );
+    log_snapshot::load(app);
     let data = app.data("logs");
     let items = arr(&data["items"]);
     app.proxy.log_sources.observe(&data);
@@ -1541,6 +1540,7 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
             } else if !rows.is_empty() {
                 app.proxy.view.page = 0;
             }
+            log_snapshot::status(app, ui);
             Some((preview, total, rows, anchor))
         })
         .inner
@@ -1554,11 +1554,8 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
             || !app.proxy.view.search.trim().is_empty();
         log_report::show(app, ui, items, &rows, filtered, preview);
     }
-    if app.error("logs").is_some() || (app.busy("logs") && data.is_null()) {
-        app.feedback(ui, "logs");
-        if items.is_empty() {
-            return;
-        }
+    if data.is_null() || (app.error("logs").is_some() && items.is_empty()) {
+        return;
     }
     if rows.is_empty() {
         if total == 0 {

@@ -168,7 +168,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
             recheck_accounts(app, false);
         }
         if app.tab == 2 && !app.launch.demo {
-            app.invalidate("logs");
+            log_snapshot::defer(app);
             app.invalidate("billing");
         }
     }

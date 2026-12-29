@@ -4,6 +4,7 @@ mod glass;
 mod glass_store;
 mod instance;
 mod log_report;
+mod log_snapshot;
 mod providers;
 mod proxy;
 mod settings;
@@ -183,6 +184,7 @@ struct Studio {
     core: Core,
     launch: Launch,
     cache: HashMap<String, Cache>,
+    log_snapshot: log_snapshot::State,
     rx: mpsc::Receiver<Reply>,
     tx: mpsc::Sender<Reply>,
     ctx: egui::Context,
@@ -280,6 +282,7 @@ impl Studio {
             corners: instance::WindowCorners::capture(window),
             wake,
             core,
+            log_snapshot: log_snapshot::State::new(launch.demo),
             launch,
             ctx,
             tx,
@@ -402,6 +405,10 @@ impl Studio {
         if matches!(key, "providers" | "overview" | "status") {
             connection::invalidate(self);
         }
+        if key == log_snapshot::KEY {
+            self.log_snapshot.invalidate();
+            self.lab.clear_local_health();
+        }
         self.cache.remove(key);
         self.ctx.request_repaint();
     }
@@ -465,7 +472,7 @@ impl Studio {
             }
             if self.page == Page::Proxy {
                 self.routes.close_review();
-                self.proxy.clear_sensitive();
+                self.proxy.clear_binding();
             }
             if !self.launch.demo && page == Page::Providers {
                 self.invalidate("overview");
@@ -477,8 +484,8 @@ impl Studio {
             if !self.launch.demo && page == Page::Proxy {
                 self.invalidate("status");
             }
-            if !self.launch.demo && matches!(page, Page::Usage | Page::Monitor | Page::Proxy) {
-                self.invalidate("logs");
+            if matches!(page, Page::Usage | Page::Monitor | Page::Proxy) {
+                log_snapshot::defer(self);
             }
         }
         self.search = None;
@@ -572,7 +579,11 @@ impl Studio {
     }
     fn send(&mut self, mut job: Query) {
         if job.method == "DELETE" && job.path == "/api/proxy/logs" {
-            log_report::cancel(self);
+            if self.launch.demo {
+                log_report::cancel(self);
+            } else {
+                self.invalidate(log_snapshot::KEY);
+            }
             usage::clear_context(self);
         }
         if self.busy(&job.key) {
@@ -606,9 +617,21 @@ impl Studio {
         }
         let cache = self.cache.entry(job.key.clone()).or_default();
         cache.generation = job.generation;
-        cache.failure = None;
+        // 旧记录正在重试时，失败提示一直保留到新一轮核对成功。
+        if job.key != log_snapshot::KEY {
+            cache.failure = None;
+        }
         cache.busy = true;
         cache.received = false;
+        #[cfg(test)]
+        if job.key == log_snapshot::KEY
+            && let Some(sink) = &self.log_snapshot.requests
+        {
+            if sink.send(job).is_err() {
+                cache.busy = false;
+            }
+            return;
+        }
         #[cfg(test)]
         if job.key == lab::speed::KEY
             && let Some(sink) = &self.lab.speed_requests
@@ -702,6 +725,10 @@ impl Studio {
         let replies = self.rx.try_iter().take(REPLY_BATCH).collect::<Vec<_>>();
         let count = replies.len();
         for result in replies {
+            if result.key == log_snapshot::KEY {
+                log_snapshot::receive(self, result);
+                continue;
+            }
             if result.key == lab::speed::KEY {
                 lab::speed::receive(self, result);
                 continue;
@@ -895,8 +922,14 @@ impl Studio {
         self.cache.values().any(|c| c.busy)
     }
     fn refresh(&mut self) {
+        log_snapshot::defer(self);
         self.cache.retain(|key, c| {
-            c.busy || key == "settings" || key == "auth" || key == "fast" || key == "status"
+            c.busy
+                || key == log_snapshot::KEY
+                || key == "settings"
+                || key == "auth"
+                || key == "fast"
+                || key == "status"
         });
         if self.launch.demo {
             self.demo();
@@ -1054,6 +1087,7 @@ impl eframe::App for Studio {
             self.quit = true;
         }
         if self.quit {
+            log_snapshot::guard(self);
             lab::speed::guard(self);
             log_report::cancel(self);
             usage::clear_context(self);
@@ -1071,6 +1105,7 @@ impl eframe::App for Studio {
             }
         }
         groups::privacy_tick(self);
+        log_snapshot::guard(self);
         proxy::observe_logs(self);
         log_report::guard(self);
         lab::speed::guard(self);
@@ -1156,12 +1191,7 @@ impl eframe::App for Studio {
                 self.last_poll = Instant::now();
                 self.reload("status", "/api/proxy/status");
                 if self.page == Page::Proxy && self.tab == 5 && self.proxy.auto_logs {
-                    self.request(
-                        "logs",
-                        "GET",
-                        "/api/proxy/logs",
-                        json!({"limit":crate::db::LOG_CAPACITY}),
-                    );
+                    log_snapshot::refresh(self);
                 }
                 if self.page == Page::Providers || self.page == Page::Usage {
                     self.reload("overview", "/api/overview");

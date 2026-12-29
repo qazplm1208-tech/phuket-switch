@@ -5,7 +5,6 @@ use std::{
 };
 
 const MONITORS: &str = "/api/monitors";
-const LOGS: &str = "/api/proxy/logs";
 const REFRESH: Duration = Duration::from_secs(60);
 const MAX_PARALLEL: usize = 3;
 
@@ -145,6 +144,12 @@ fn timeline(ui: &mut Ui, item: &Value) {
 }
 
 impl Monitor {
+    pub(super) fn clear_local_health(&mut self) {
+        self.health = Value::Null;
+        self.log_snapshot = Weak::new();
+        self.health_page = 0;
+    }
+
     pub(super) fn reset_cloud(&mut self, owner: Option<i64>) {
         self.owner = owner.unwrap_or_default();
         self.detail = None;
@@ -434,7 +439,7 @@ impl Monitor {
     fn group_health(&mut self, app: &mut Studio, ui: &mut Ui) {
         let left = countdown(ui, &mut self.local_due);
         let mut refresh = left == 0;
-        app.load_with("logs", LOGS, json!({"limit":crate::db::LOG_CAPACITY}));
+        log_snapshot::load(app);
         let logs = app.data("logs");
         if !logs.is_null() && !self.log_snapshot.ptr_eq(&Arc::downgrade(&logs)) {
             self.health = crate::diagnostics::health(arr(&logs["items"]));
@@ -444,7 +449,9 @@ impl Monitor {
         let p = palette(ui);
         ui.horizontal(|ui| {
             section(ui, "本机分组健康度");
-            chip(ui, &groups.len().to_string(), p.muted);
+            if !logs.is_null() {
+                chip(ui, &groups.len().to_string(), p.muted);
+            }
             right(ui, |ui| {
                 if ui
                     .add_enabled_ui(!app.busy("logs"), |ui| {
@@ -459,14 +466,10 @@ impl Monitor {
         });
         if refresh && !app.busy("logs") {
             self.local_due = Some(Instant::now() + REFRESH);
-            app.request(
-                "logs",
-                "GET",
-                LOGS,
-                json!({"limit":crate::db::LOG_CAPACITY}),
-            );
+            log_snapshot::refresh(app);
         }
-        app.feedback(ui, "logs");
+        log_snapshot::status(app, ui);
+        proxy::log_save_status(ui, &logs);
         if logs.is_null() {
             return;
         }

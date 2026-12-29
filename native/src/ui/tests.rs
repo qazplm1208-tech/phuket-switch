@@ -8,6 +8,7 @@ mod classic;
 mod connection_mode;
 mod group_find;
 mod log_report;
+mod log_snapshot;
 mod log_view;
 mod quick_find;
 mod speed;

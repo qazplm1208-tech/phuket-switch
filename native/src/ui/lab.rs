@@ -24,6 +24,10 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn clear_local_health(&mut self) {
+        self.monitor.clear_local_health();
+    }
+
     pub(super) fn clear_sensitive(&mut self) {
         self.connection.clear_sensitive();
     }

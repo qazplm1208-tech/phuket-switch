@@ -933,11 +933,7 @@ fn model_summary(ui: &mut Ui, report: &Report, page: &mut usize, sources: &label
 }
 
 pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
-    app.load_with(
-        "logs",
-        "/api/proxy/logs",
-        json!({"limit":crate::db::LOG_CAPACITY}),
-    );
+    log_snapshot::load(app);
     let log = app.data("logs");
     let history = arr(&log["items"]);
     // 报告与请求详情互相替换；取消报告回原详情，不把两个弹层叠起来。
@@ -981,7 +977,8 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
                     );
                 }
                 // 最近请求可能是失败或未上报用量的一次，不冒充最新有效配对。
-                if let Some(&idx) = report.indices.first()
+                if (app.launch.demo || app.usage.local.filters != Filters::default())
+                    && let Some(&idx) = report.indices.first()
                     && report.trend.last().is_some_and(|&i| i != idx)
                     && ui.available_size_before_wrap().x > 355.
                 {
@@ -993,7 +990,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
             }
             right(ui, |ui| {
                 if button(ui, "刷新记录").clicked() {
-                    app.invalidate("logs");
+                    log_snapshot::refresh(app);
                     app.invalidate("billing");
                 }
                 if button(ui, "查看请求日志").clicked() {
@@ -1002,14 +999,14 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
                     app.proxy.usage_logs(&app.ctx, scope);
                 }
             });
-        })
+        });
+        log_snapshot::status(app, ui);
     });
-    app.feedback(ui, "logs");
     proxy::log_save_status(ui, &log);
     if history.is_empty() {
         app.usage.local.close_detail();
         app.usage.local.cache = Default::default();
-        if !app.busy("logs") && app.error("logs").is_none() {
+        if !log.is_null() && !app.busy("logs") && app.error("logs").is_none() {
             empty(
                 ui,
                 "暂无本地代理记录",
