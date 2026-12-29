@@ -216,6 +216,7 @@ async fn ime_composition_is_not_navigation_and_the_catalog_uses_the_same_filter(
         key_press(Key::Enter),
     ]);
     w.run(vec![Event::Ime(egui::ImeEvent::Disabled)]);
+    w.release_key(Key::Enter, Modifiers::NONE);
     assert!(w.state.search.is_some());
     let first = locate(&mut w, "生图适配");
     let second = locate(&mut w, "分组 #32");
@@ -224,6 +225,8 @@ async fn ime_composition_is_not_navigation_and_the_catalog_uses_the_same_filter(
     assert!(w.state.search.is_some());
     locate(&mut w, "1 / 1");
     w.key(Key::Enter, Modifiers::NONE);
+    assert!(w.state.search.is_none());
+    assert_eq!(w.state.page, Page::Groups);
     locate(&mut w, "目录模型 · gpt-image-2");
     w.key(Key::Escape, Modifiers::NONE);
     click(&mut w, "查找分组、编号或模型");
@@ -369,6 +372,274 @@ async fn deep_list_same_names_cached_filters_and_category_do_not_hide_the_select
             .count(),
         1
     );
+    verify(&w, &before, start);
+    w.state.core.close().await;
+}
+
+fn sample_directory(w: &mut Window) {
+    let mut data = (*w.state.data("groups")).clone();
+    let directory = data["groups"].as_array_mut().unwrap();
+    for i in 1..=14 {
+        let mut row = demo(
+            8600 + i,
+            &format!("星砂分组 {i:02}"),
+            &format!("sample-star-{i:02}"),
+        );
+        row["models"][1]["name"] = json!("sample-night");
+        directory.push(row);
+    }
+    for (id, name, a, b) in [
+        (8741, "日光译制", "demo-sand-v2", "river-blue-forecast"),
+        (8742, "日光译制", "demo-sand-v2", "river-gold-creative"),
+        (8743, "海岛/东区", "lake-arch", "forest-drive"),
+        (
+            8744,
+            "长线 · 多语种文案审阅与跨地区协作测试 · 华东节点 · 周末备用 · 甲",
+            "experimental-south-long-model-name-for-preview-2026-default",
+            "sample-long-text-validation-2026-east",
+        ),
+        (8745, "日光备选", "sample-river-blue", "lake-arch"),
+        (8746, "城南图册", "gpt-image-2", "gpt-image-example"),
+    ] {
+        let mut row = demo(id, name, a);
+        row["models"][1]["name"] = json!(b);
+        directory.push(row);
+    }
+    assert_eq!(directory.len(), 27);
+    w.state.put("groups", data);
+}
+
+fn wheel(w: &mut Window, delta: f32) {
+    w.run(vec![
+        Event::PointerMoved(pos2(651., 518.)),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., delta),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..24 {
+        w.idle();
+    }
+}
+
+#[tokio::test]
+async fn two_search_surfaces_agree_on_48_terms_including_chinese_labels_with_slashes() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    w.density = Some(1.5);
+    sample_directory(&mut w);
+    w.state.goto(Page::Groups);
+    w.idle();
+    let start = w.state.data_epoch;
+    let before = w.state.data("providers");
+    let cases: &[(&str, &[i64])] = &[
+        ("#8741", &[8741]),
+        ("8741", &[8741]),
+        ("874", &[]),
+        ("日光译制", &[8741, 8742]),
+        ("river-blue-forecast", &[8741]),
+        ("river-blue", &[8741, 8745]),
+        ("日光 river-blue", &[8741, 8745]),
+        ("river-blue 日光", &[8741, 8745]),
+        ("日光译制 8741", &[8741]),
+        ("#8741 river", &[8741]),
+        ("8741 日光", &[8741]),
+        ("demo-sand-v2", &[8741, 8742]),
+        ("river blue", &[8741, 8745]),
+        ("日光 译制", &[8741, 8742]),
+        ("demo-sand river-gold", &[]),
+        (
+            "sample-night",
+            &[
+                8601, 8602, 8603, 8604, 8605, 8606, 8607, 8608, 8609, 8610, 8611, 8612, 8613, 8614,
+            ],
+        ),
+        ("星砂 star-14", &[8614]),
+        ("生图-image gpt-image-2", &[32]),
+        ("8741 不存在", &[]),
+        ("OpenAI 日光", &[8741, 8742, 8745]),
+        ("海岛", &[8743]),
+        ("周末备用", &[8744]),
+        ("  RIVER-GOLD  ", &[8742]),
+        ("  #8742  ", &[8742]),
+        ("8742 river-blue", &[]),
+        ("river-blue 8741", &[8741]),
+        ("日光", &[8741, 8742, 8745]),
+        ("日光   river-blue", &[8741, 8745]),
+        ("gpt-image-2", &[32, 8746]),
+        ("#874", &[]),
+        ("日光译制 river-blue-forecast", &[8741]),
+        ("海岛/东区", &[8743]),
+        ("星砂 14", &[8614]),
+        ("blue-forecast", &[8741]),
+        ("日光 8741 river-blue", &[8741]),
+        ("#8743", &[8743]),
+        ("lake-arch", &[8743, 8745]),
+        ("forecast 日光", &[8741]),
+        ("874 river", &[]),
+        ("译制 41", &[]),
+        ("blue #8741", &[8741]),
+        ("8741 forecast 日光", &[8741]),
+        ("日译", &[]),
+        ("Astra gpt-6.3", &[155]),
+        ("8741 日光 forecast", &[8741]),
+        ("译制 sample-river-blue", &[]),
+        ("海岛 lake-arch", &[8743]),
+        ("OpenAI 译制", &[8741, 8742]),
+    ];
+    assert_eq!(cases.len(), 48);
+    for &(term, expected) in cases {
+        open(&mut w, term);
+        let mut global = std::collections::BTreeSet::new();
+        for _ in 0..3 {
+            let frame = texts(&w.idle());
+            global.extend(
+                frame
+                    .iter()
+                    .filter_map(|(s, _)| s.strip_prefix("分组 #")?.parse::<i64>().ok()),
+            );
+            if !frame.iter().any(|(s, _)| {
+                s.split_once(" / ")
+                    .and_then(|(_, n)| n.parse::<usize>().ok())
+                    .is_some_and(|n| n > 7)
+            }) {
+                break;
+            }
+            w.run((0..6).map(|_| key_press(Key::ArrowDown)).collect());
+        }
+        w.key(Key::Escape, Modifiers::NONE);
+        click(&mut w, "查找分组、编号或模型");
+        w.run(vec![Event::Text(term.to_owned())]);
+        locate(&mut w, &format!("匹配 {} 个分组", expected.len()));
+        let mut local = std::collections::BTreeSet::new();
+        for step in 0..9 {
+            let frame = texts(&w.idle());
+            // 排除输入框里恰好也是 #编号 的查词；只取卡片标题的编号。
+            let start = frame
+                .iter()
+                .rposition(|(s, _)| s == "清空筛选")
+                .map_or(0, |index| index + 1);
+            local.extend(
+                frame[start..]
+                    .iter()
+                    .filter_map(|(s, _)| s.strip_prefix('#')?.parse::<i64>().ok()),
+            );
+            if local.len() >= expected.len() {
+                if step > 0 {
+                    wheel(&mut w, 4000.);
+                }
+                break;
+            }
+            wheel(&mut w, -285.);
+        }
+        let catalog = local.into_iter().collect::<Vec<_>>();
+        let quick = global.into_iter().collect::<Vec<_>>();
+        println!("同词核对：{term:?}，快速查找={quick:?}，广场={catalog:?}");
+        assert_eq!(catalog, expected, "广场编号不符：{term}");
+        assert_eq!(quick, expected, "快速查找编号不符：{term}");
+        click(&mut w, "清空筛选");
+    }
+    verify(&w, &before, start);
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn catalog_restores_category_query_and_page_while_clear_wipes_the_filters() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    w.density = Some(1.5);
+    sample_directory(&mut w);
+    w.state.goto(Page::Groups);
+    w.idle();
+    let start = w.state.data_epoch;
+    let before = w.state.data("providers");
+    click(&mut w, "Claude");
+    click(&mut w, "查找分组、编号或模型");
+    w.run(vec![Event::Text("示例".into())]);
+    locate(&mut w, "匹配 1 个分组");
+    locate(&mut w, "#107");
+    for by_mouse in [true, false] {
+        open(&mut w, "#874");
+        w.run(vec![Event::Text("3".into()), key_press(Key::Enter)]);
+        w.release_key(Key::Enter, Modifiers::NONE);
+        assert!(w.state.search.is_none());
+        locate(&mut w, "已定位");
+        locate(&mut w, "海岛/东区");
+        if by_mouse {
+            click(&mut w, "退出定位");
+        } else {
+            w.key(Key::Escape, Modifiers::NONE);
+        }
+        locate(&mut w, "匹配 1 个分组");
+        locate(&mut w, "#107");
+        assert!(texts(&w.idle()).iter().any(|(s, _)| s == "示例"));
+    }
+    open(&mut w, "#8743");
+    w.key(Key::Enter, Modifiers::NONE);
+    click(&mut w, "清空筛选");
+    locate(&mut w, "共 27 个分组");
+    locate(&mut w, "查找分组、编号或模型");
+    assert!(!texts(&w.idle()).iter().any(|(s, _)| s == "退出定位"));
+
+    wheel(&mut w, -4000.);
+    click(&mut w, "下一页");
+    wheel(&mut w, -4000.);
+    let bottom = locate(&mut w, "第 2 / 2 页");
+    open(&mut w, "#32");
+    w.key(Key::Enter, Modifiers::NONE);
+    locate(&mut w, "配置原生生图");
+    click(&mut w, "退出定位");
+    let back = locate(&mut w, "第 2 / 2 页");
+    println!("分组第二页页脚：出发 {bottom:?}，返回 {back:?}");
+    assert!(bottom.center().distance(back.center()) < 2.);
+    verify(&w, &before, start);
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn catalog_filter_and_login_fit_on_one_row_at_minimum_width() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    w.density = Some(1.5);
+    let material = std::env::var("PHUKET_QA_GLASS").unwrap_or_default();
+    if matches!(material.as_str(), "mist" | "dragon") {
+        w.state.appearance = glass::Appearance::new(&w.state.ctx, w._profile.path(), true);
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while !w.state.appearance.ready_to_capture() {
+                w.idle();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("磨砂预览未就绪");
+    }
+    sample_directory(&mut w);
+    w.state.goto(Page::Groups);
+    w.idle();
+    let start = w.state.data_epoch;
+    let before = w.state.data("providers");
+    for theme in ["light", "dark"] {
+        w.state.apply_theme(theme);
+        click(&mut w, "查找分组、编号或模型");
+        w.run(vec![Event::Text("日光 river-blue".into())]);
+        let count = locate(&mut w, "匹配 2 个分组");
+        let filter = locate(&mut w, "日光 river-blue");
+        let clear = locate(&mut w, "清空筛选");
+        let login = locate(&mut w, "登录 PhuketAI");
+        assert!((w.state.ctx.pixels_per_point() - 1.5).abs() < 0.01);
+        println!(
+            "920×620，{theme}，磨砂={}，数量、筛选、清空、登录：{count:?} {filter:?} {clear:?} {login:?}",
+            glass::skin(&w.state.ctx).is_some()
+        );
+        for (left, right) in [(count, filter), (filter, clear), (clear, login)] {
+            assert!(
+                left.right() + 3. < right.left() && (left.center().y - right.center().y).abs() < 4.,
+                "同一行的控件不应被挤开或重叠：{left:?} {right:?}"
+            );
+        }
+        click(&mut w, "清空筛选");
+    }
     verify(&w, &before, start);
     w.state.core.close().await;
 }

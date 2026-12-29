@@ -1045,9 +1045,15 @@ impl Studio {
                 } else {
                     main
                 };
+                // 定位使用独立的滚动状态。退出后复用原列表的偏移量，由 egui 按新内容长度钳制。
+                let locating = match self.page {
+                    Page::Providers => self.providers.locating(),
+                    Page::Groups if self.tab == 0 => groups::catalog::locating(self),
+                    _ => false,
+                };
                 area.auto_shrink([false, false])
                     .id_salt((
-                        "主区",
+                        if locating { "主区定位" } else { "主区" },
                         self.page,
                         self.tab,
                         if self.page == Page::Settings && self.tab == 1 {

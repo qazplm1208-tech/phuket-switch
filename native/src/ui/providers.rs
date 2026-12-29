@@ -13,12 +13,20 @@ use context::context_bar;
 use overview::{client_cards, summary};
 use surface::*;
 
+struct ListOrigin {
+    client: String,
+    search: String,
+    page: usize,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     editor: Option<Editor>,
     search: String,
     matches: find::Matches,
     pinned: Option<find::Hit>,
+    origin: Option<ListOrigin>,
+    exit_requested: bool,
     reveal_match: bool,
     page: usize,
     preview: Option<String>,
@@ -30,19 +38,47 @@ pub(super) struct State {
     reveal_saved: bool,
 }
 impl State {
+    pub(super) fn locating(&self) -> bool {
+        self.pinned.is_some()
+    }
+
+    fn forget_location(&mut self) {
+        self.origin = None;
+        self.pinned = None;
+        self.exit_requested = false;
+        self.reveal_match = false;
+    }
+
     fn clear_filter(&mut self) {
+        self.forget_location();
         self.search.clear();
         self.matches = find::Matches::default();
-        self.pinned = None;
-        self.reveal_match = false;
         self.page = 0;
     }
 
-    pub(super) fn locate(&mut self, hit: find::Hit, term: &str) {
+    pub(super) fn locate(&mut self, client: &mut String, hit: find::Hit, term: &str) {
+        // 连续查找保留第一次出发的列表；不保留供应商记录、表单或凭据。
+        let origin = self.origin.take().unwrap_or_else(|| ListOrigin {
+            client: client.clone(),
+            search: std::mem::take(&mut self.search),
+            page: self.page,
+        });
         self.select_client();
+        *client = hit.client.into();
+        self.origin = Some(origin);
         self.search = term.to_owned();
         self.pinned = Some(hit);
         self.reveal_match = true;
+    }
+
+    fn restore_list(&mut self, client: &mut String) {
+        if let Some(origin) = self.origin.take() {
+            self.clear_filter();
+            self.options = None;
+            *client = origin.client;
+            self.search = origin.search;
+            self.page = origin.page;
+        }
     }
 
     pub(super) fn select_client(&mut self) {
@@ -300,14 +336,22 @@ fn provider_filter(app: &mut Studio, ui: &mut Ui) {
         )
         .on_hover_text("按供应商名称、分组、默认模型或可用模型筛选");
     if field.changed() {
-        app.providers.pinned = None;
+        app.connection.reveal |= app.providers.locating();
+        app.providers.forget_location();
         app.providers.page = 0;
     }
+    let locating = app.providers.locating();
     let escape = app.search.is_none()
+        && !app.providers.editing()
+        && app.providers.preview.is_none()
         && ui.memory(|m| m.top_modal_layer().is_none())
-        && (field.has_focus() || field.lost_focus() || app.providers.pinned.is_some())
+        && !egui::Popup::is_any_open(ui.ctx())
+        && (field.has_focus() || field.lost_focus() || locating)
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-    if filled && (escape || button(ui, "清空筛选").clicked()) {
+    if escape && locating {
+        app.providers.exit_requested = true;
+    } else if filled && (escape || button(ui, "清空筛选").clicked()) {
+        app.connection.reveal |= locating;
         app.providers.clear_filter();
         field.request_focus();
     }
@@ -589,9 +633,14 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
             let page = index / per_page;
             app.providers.reveal_match |= app.providers.page != page;
             app.providers.page = page;
-        } else if !providers.is_null() || app.error("providers").is_some() {
-            app.providers.pinned = None;
+        } else if (!providers.is_null() || app.error("providers").is_some())
+            && !app.providers.editing()
+            && app.providers.preview.is_none()
+            && app.modal.is_none()
+        {
+            // 刷新时编辑器仍持有原稿。等它退出再提示与返回，避免遮住保存按钮。
             app.warn("供应商或模型已变化，已取消定位。请重新查找。");
+            app.providers.exit_requested = true;
         }
     }
     app.providers.page = app.providers.page.min(pages - 1);
@@ -612,7 +661,8 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
                     .inner
                     .clicked()
                 {
-                    app.providers.pinned = None;
+                    app.connection.reveal |= app.providers.locating();
+                    app.providers.forget_location();
                     app.providers.page += 1;
                 }
                 if ui
@@ -620,7 +670,8 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
                     .inner
                     .clicked()
                 {
-                    app.providers.pinned = None;
+                    app.connection.reveal |= app.providers.locating();
+                    app.providers.forget_location();
                     app.providers.page -= 1;
                 }
             });
@@ -646,6 +697,16 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         });
     }
     app.provider_overlay(ui.ctx());
+    // 当前帧所有控件仍属于原客户端。编辑或预览尚未完成时不得在其下方换页。
+    if app.page == Page::Providers
+        && app.providers.exit_requested
+        && !app.providers.editing()
+        && app.providers.preview.is_none()
+        && app.modal.is_none()
+    {
+        app.providers.restore_list(&mut app.client);
+        ui.ctx().request_repaint();
+    }
 }
 fn confirm_switch(app: &mut Studio, row: &Value, activated: bool, apply: bool) {
     let root = format!("/api/providers/{}", s(row, "id"));

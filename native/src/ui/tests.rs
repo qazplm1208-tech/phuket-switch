@@ -17,6 +17,7 @@ struct Window {
     state: Studio,
     frame: eframe::Frame,
     size: Vec2,
+    density: Option<f32>,
     tick: u64,
     _profile: tempfile::TempDir,
 }
@@ -37,18 +38,24 @@ impl Window {
             state,
             frame: eframe::Frame::_new_kittest(),
             size: vec2(1140., 760.),
+            density: None,
             tick: 0,
         }
     }
     fn run(&mut self, events: Vec<Event>) -> egui::FullOutput {
         self.tick += 1;
-        let input = egui::RawInput {
+        let mut input = egui::RawInput {
             time: Some(self.tick as f64 / 60.),
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             events,
             focused: true,
             ..Default::default()
         };
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = self.density;
         let ctx = self.state.ctx.clone();
         ctx.run(input, |ctx| self.state.update(ctx, &mut self.frame))
     }
@@ -79,6 +86,10 @@ impl Window {
             repeat: false,
             modifiers,
         }]);
+        self.release_key(key, modifiers);
+        self.idle();
+    }
+    fn release_key(&mut self, key: Key, modifiers: Modifiers) {
         self.run(vec![Event::Key {
             key,
             physical_key: Some(key),
@@ -86,7 +97,6 @@ impl Window {
             repeat: false,
             modifiers,
         }]);
-        self.idle();
     }
 }
 fn texts(frame: &egui::FullOutput) -> Vec<(String, Rect)> {

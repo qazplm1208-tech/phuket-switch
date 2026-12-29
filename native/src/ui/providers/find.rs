@@ -18,6 +18,70 @@ pub(in crate::ui) fn quality(text: &str, term: &str) -> Option<u8> {
     }
 }
 
+// 半角斜杠既可分隔中文标签，也可能是文件路径。紧凑写法只接受一处分隔，
+// 多段名称要求斜杠两侧都有空格；路径根、扩展名、空段、反斜杠等仍不展示。
+fn label_separators(text: &str) -> bool {
+    if text.contains([':', '.', '~', '%', '\\', '#']) {
+        return false;
+    }
+    let mut count = 0;
+    for part in text.split('/') {
+        let label = part.trim();
+        if !label
+            .chars()
+            .any(|c| matches!(c, '㐀'..='䶿' | '一'..='鿿'))
+            || matches!(
+                label,
+                "用户" | "桌面" | "文档" | "下载" | "文件夹" | "凭据" | "配置文件"
+            )
+        {
+            return false;
+        }
+        count += 1;
+    }
+    count == 2 || text.matches(" / ").count() + 1 == count
+}
+
+fn model_segments(text: &str) -> bool {
+    crate::api::model_slug(text)
+        && text.split_once('/').is_some_and(|(vendor, name)| {
+            !vendor.contains(['.', ':'])
+                && !name.contains(['/', ':'])
+                && !matches!(
+                    vendor.to_ascii_lowercase().as_str(),
+                    "users"
+                        | "home"
+                        | "etc"
+                        | "tmp"
+                        | "var"
+                        | "private"
+                        | "root"
+                        | "usr"
+                        | "appdata"
+                        | "windows"
+                        | "config"
+                        | "credentials"
+                        | "secrets"
+                )
+                && !name.rsplit_once('.').is_some_and(|(_, ext)| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "toml"
+                            | "json"
+                            | "yaml"
+                            | "yml"
+                            | "ini"
+                            | "pem"
+                            | "key"
+                            | "log"
+                            | "txt"
+                            | "conf"
+                    )
+                })
+                && crate::api::model_slug(name)
+        })
+}
+
 // 字段白名单之外，拒绝错填在名称里的地址、密钥、账号和路径；不让隐藏值成为搜索侧信道。
 pub(in crate::ui) fn safe(text: &str, model: bool) -> bool {
     static PRIVATE: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -25,6 +89,7 @@ pub(in crate::ui) fn safe(text: &str, model: bool) -> bool {
             r"(?i-u)://|[\\@?=&]|(?:^|\s)(?:[a-z]:|[~.]/)|\.\.|",
             r"\b(?:[a-z0-9-]+\.)+(?:com|net|org|cn|dev|io|ai|app|local|invalid|test|site|cloud)\b|",
             r"\b(?:\d{1,3}\.){3}\d{1,3}\b|\d{11,}|[a-z0-9_]{32,}|",
+            r"\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b|",
             r"\bsk-|gh[pousr]_|github_pat_|(?:token|bearer|cookie|api[_ -]?key|password|secret|",
             r"authorization|account|email|login|user(?:name)?)[\s:=_-]|账号|帐号|邮箱|密码|密钥|令牌"
         ))
@@ -36,13 +101,11 @@ pub(in crate::ui) fn safe(text: &str, model: bool) -> bool {
             c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
         && (!text.contains('/')
-            || model
-                && crate::api::model_slug(text)
-                && text.split_once('/').is_some_and(|(vendor, name)| {
-                    !vendor.contains(['.', ':'])
-                        && !name.contains('/')
-                        && crate::api::model_slug(name)
-                }))
+            || if model {
+                model_segments(text)
+            } else {
+                label_separators(text)
+            })
         && !PRIVATE.is_match(text)
         && crate::redact(text) == text
 }
@@ -80,25 +143,28 @@ pub(in crate::ui) struct Matches {
 }
 
 impl Matches {
-    // 快照不变时，方向键、滚动和闪烁的光标都不重新遍历模型。弱引用不延长原始配置的寿命。
-    pub(in crate::ui) fn update(&mut self, app: &Studio, term: &str) -> bool {
+    pub(in crate::ui) fn current(&self, app: &Studio) -> bool {
         let data = app.data("providers");
         let catalogs = APPS.map(|client| Source::catalog(app, client));
-        let revisions: Vec<_> = std::iter::once(&data)
+        self.revisions
+            .iter()
+            .map(Weak::as_ptr)
+            .eq(std::iter::once(&data)
+                .chain(catalogs.iter().flatten().copied())
+                .map(Arc::as_ptr))
+    }
+
+    // 快照不变时，方向键、滚动和闪烁的光标都不重新遍历模型。弱引用不延长原始配置的寿命。
+    pub(in crate::ui) fn update(&mut self, app: &Studio, term: &str) -> bool {
+        if self.term == term && self.current(app) {
+            return false;
+        }
+        let data = app.data("providers");
+        let catalogs = APPS.map(|client| Source::catalog(app, client));
+        self.revisions = std::iter::once(&data)
             .chain(catalogs.iter().flatten().copied())
             .map(Arc::downgrade)
             .collect();
-        if self.term == term
-            && self.revisions.len() == revisions.len()
-            && self
-                .revisions
-                .iter()
-                .zip(&revisions)
-                .all(|(a, b)| a.ptr_eq(b))
-        {
-            return false;
-        }
-        self.revisions = revisions;
         self.term = term.to_owned();
         if term.is_empty() {
             let changed = !self.rows.is_empty();
@@ -114,6 +180,7 @@ impl Matches {
                     let tag = s(row, "sourceTag");
                     if row["appType"] == client
                         && tag.len() == 8
+                        && tag != s(row, "id")
                         && tag.bytes().all(|b| b.is_ascii_hexdigit())
                     {
                         tags.insert((client, s(row, "id"), s(row, "name")), tag);
@@ -134,6 +201,10 @@ impl Matches {
     }
 }
 
+fn displayable(text: &str, id: &str, model: bool) -> bool {
+    text != id && !(id.len() >= 8 && text.contains(id)) && safe(text, model)
+}
+
 fn collect(rows: &[Value], term: &str, tags: &HashMap<(&str, &str, &str), &str>) -> Vec<Hit> {
     let mut ids = HashSet::new();
     let mut repeated = HashSet::new();
@@ -149,7 +220,7 @@ fn collect(rows: &[Value], term: &str, tags: &HashMap<(&str, &str, &str), &str>)
             continue;
         };
         let raw = s(row, "name").trim();
-        let name = if safe(raw, false) {
+        let name = if displayable(raw, id, false) {
             raw
         } else {
             "自定义供应商"
@@ -182,8 +253,16 @@ fn collect(rows: &[Value], term: &str, tags: &HashMap<(&str, &str, &str), &str>)
         };
         let model = s(row, "model").trim();
         let group = s(row, "phuketGroupName").trim();
-        let model = if safe(model, true) { model } else { "" };
-        let group = if safe(group, false) { group } else { "" };
+        let model = if displayable(model, id, true) {
+            model
+        } else {
+            ""
+        };
+        let group = if displayable(group, id, false) {
+            group
+        } else {
+            ""
+        };
         let group_id = row["phuketGroupId"].as_u64().filter(|&n| n > 0);
         let mut best = [(name, 0), (&tag, 0), (model, 1), (group, 3)]
             .into_iter()
@@ -198,7 +277,7 @@ fn collect(rows: &[Value], term: &str, tags: &HashMap<(&str, &str, &str), &str>)
                 && extra != model
                 && let Some(q) = quality(extra, term)
                 && best.is_none_or(|(rank, kind, _)| (q, 2) < (rank, kind))
-                && safe(extra, true)
+                && displayable(extra, id, true)
             {
                 best = Some((q, 2, extra));
             }

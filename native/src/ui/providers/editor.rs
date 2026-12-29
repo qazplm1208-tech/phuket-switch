@@ -798,6 +798,7 @@ impl Studio {
             return;
         }
         let mut keep = true;
+        let mut close_requested = false;
         let new = state.id.is_empty();
         let auth = self.data("auth");
         let logged = auth["authenticated"] == true;
@@ -835,12 +836,9 @@ impl Studio {
                         );
                     }
                     right(ui, |ui| {
-                        if action(ui, None, "关闭", Tone::Plain)
-                            .on_hover_text("关闭表单，不保存本次修改")
-                            .clicked()
-                        {
-                            keep = false;
-                        }
+                        close_requested = action(ui, None, "关闭", Tone::Plain)
+                            .on_hover_text("关闭表单，有修改时先确认")
+                            .clicked();
                         if new
                             && ui
                                 .add_enabled_ui(!self.busy("保存供应商"), |ui| {
@@ -976,8 +974,10 @@ impl Studio {
         if !keep {
             return;
         }
-        // 下拉菜单先处理自己的 Esc 和外部点击。只有编辑器本身的非显式退出需要确认。
-        if state.leaving.is_none() && !modal.any_popup_open && modal.should_close() {
+        // 顶部关闭、Esc、遮罩走同一保留确认。只有底部的明确放弃按钮直接退出。
+        if state.leaving.is_none()
+            && (close_requested || !modal.any_popup_open && modal.should_close())
+        {
             if !state.has_draft() {
                 return;
             }

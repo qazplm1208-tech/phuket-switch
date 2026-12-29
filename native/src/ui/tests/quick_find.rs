@@ -170,6 +170,8 @@ async fn focus_clear_cancel_and_filter_two_providers_without_touching_routes() {
     let mark = find_text(&mut w, "退出定位");
     assert!(mark.top() >= alt.bottom() && mark.center().y - alt.center().y < 60.);
     click_text(&mut w, "退出定位");
+    find_text(&mut w, "可用模型 · gpt-6-astra");
+    click_text(&mut w, "清空筛选");
     find_text(&mut w, "筛选名称、模型或分组");
     search(&mut w, "Claude");
     click_text(&mut w, "取消");
@@ -316,14 +318,31 @@ async fn long_names_shared_codes_model_fragments_and_reopening_keep_their_space(
         let before = find_text(&mut w, "Enter 前往");
         let head = find_text(&mut w, "搜索页面、客户端");
         assert!(before.top() - head.bottom() > 300.);
+        let clear = find_text(&mut w, "清空");
+        let cancel = find_text(&mut w, "取消");
         w.run(vec![Event::Text("abc00123".into())]);
-        find_text(&mut w, "1 / 1");
+        let single = find_text(&mut w, "1 / 1");
+        assert!(
+            single.top() - head.bottom() < 110.,
+            "单条结果底部不应留出整屏空位"
+        );
+        assert!(clear.center().distance(find_text(&mut w, "清空").center()) < 1.);
+        assert!(cancel.center().distance(find_text(&mut w, "取消").center()) < 1.);
+        println!(
+            "快速查找 {theme}：输入下沿 {:.1}，满列表页脚 {:.1}，单条页脚 {:.1}",
+            head.bottom(),
+            before.top(),
+            single.top()
+        );
         w.key(Key::Escape, Modifiers::NONE);
         search(&mut w, "");
         let after = find_text(&mut w, "Enter 前往");
         assert!((before.top() - after.top()).abs() < 2.);
         w.run(vec![Event::Text("不存在的分组名".into())]);
         find_text(&mut w, "没有找到匹配项");
+        let empty = find_text(&mut w, "0 / 0");
+        assert!(empty.top() - head.bottom() < 150.);
+        assert!(clear.center().distance(find_text(&mut w, "清空").center()) < 1.);
         click_text(&mut w, "清空");
         assert!((before.top() - find_text(&mut w, "Enter 前往").top()).abs() < 2.);
         w.run(vec![Event::Text("experimental-south".into())]);
@@ -464,6 +483,9 @@ async fn exact_model_group_numbers_and_client_take_priority_without_replaying_an
         press(Key::Enter),
     ]);
     assert!(w.state.search.is_some(), "输入法确认不应跳转");
+    w.run(vec![press(Key::Enter)]);
+    assert!(w.state.search.is_some(), "候选确认的按键连发不能误跳");
+    w.release_key(Key::Enter, Modifiers::NONE);
     click_text(&mut w, "可用模型 · gpt-6.3-astra-plus");
     assert_eq!(
         (w.state.page, w.state.client.as_str()),
@@ -516,5 +538,230 @@ async fn wheel_changes_the_visible_cursor_and_query_resets_it_to_the_top() {
     w.key(Key::Enter, Modifiers::NONE);
     find_text(&mut w, "退出定位");
     unchanged(&w, &data);
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn same_frame_text_uses_fresh_results_and_escape_only_cancels_preedit() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    w.state.goto(Page::Lab);
+    w.idle();
+    let before = w.state.data("providers");
+    search(&mut w, "Pro");
+    w.run(vec![
+        Event::Ime(egui::ImeEvent::Enabled),
+        Event::Ime(egui::ImeEvent::Preedit("haifeng".into())),
+    ]);
+    w.key(Key::Escape, Modifiers::NONE);
+    assert!(w.state.search.is_some(), "第一次 Esc 只撤销输入法选词");
+    assert!(texts(&w.idle()).iter().any(|(s, _)| s == "Pro"));
+    assert!(!texts(&w.idle()).iter().any(|(s, _)| s.contains("haifeng")));
+    w.run(vec![Event::Text(" 50".into())]);
+    w.run(vec![Event::Text("0".into()), press(Key::Enter)]);
+    w.release_key(Key::Enter, Modifiers::NONE);
+    assert_eq!(w.state.page, Page::Providers);
+    assert!(w.state.search.is_none());
+    find_text(&mut w, "退出定位");
+    find_text(&mut w, "默认模型 · gpt-6.2-sol");
+    w.key(Key::Escape, Modifiers::NONE);
+
+    search(&mut w, "Pro");
+    w.run(vec![
+        Event::Ime(egui::ImeEvent::Enabled),
+        Event::Ime(egui::ImeEvent::Preedit("pin".into())),
+    ]);
+    w.run(vec![
+        Event::Ime(egui::ImeEvent::Preedit(String::new())),
+        Event::Ime(egui::ImeEvent::Disabled),
+        press(Key::Escape),
+    ]);
+    assert!(w.state.search.is_some());
+    assert!(texts(&w.idle()).iter().any(|(s, _)| s == "Pro"));
+    w.key(Key::Escape, Modifiers::NONE);
+    assert!(w.state.search.is_none());
+
+    w.state.goto(Page::Lab);
+    for change in ["目录", "账户", "供应商", "模型"] {
+        search(&mut w, "Pro 50");
+        let mut rows = (*before).clone();
+        match change {
+            "目录" => w.state.put("groups", json!({"groups":[]})),
+            "账户" => w
+                .state
+                .put("auth", json!({"authenticated":false,"changed":true})),
+            "供应商" => {
+                rows[1]["id"] = json!("替代项");
+                w.state.put("providers", rows);
+            }
+            _ => {
+                rows[1]["model"] = json!("alternate-variant");
+                w.state.put("providers", rows);
+            }
+        };
+        w.run(vec![Event::Text("0".into()), press(Key::Enter)]);
+        w.release_key(Key::Enter, Modifiers::NONE);
+        assert!(w.state.search.is_some(), "{change}变化时不能按原索引跳转");
+        assert_eq!(w.state.page, Page::Lab);
+        w.key(Key::Escape, Modifiers::NONE);
+        w.state.put("providers", (*before).clone());
+    }
+    unchanged(&w, &before);
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn provider_lookup_returns_to_the_previous_client_filter_page_and_bottom() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    w.density = Some(1.5);
+    let mut data = batch(32, 2);
+    data.as_array_mut().unwrap().push(json!({
+        "id":"other-provider","appType":"claude","name":"跨端测试来源","model":"target-claude",
+        "protocol":"anthropic-messages"
+    }));
+    w.state.put("providers", data.clone());
+    click_text(&mut w, "筛选名称、模型或分组");
+    w.run(vec![Event::Text("样本来源".into())]);
+    click_text(&mut w, "下一页");
+    find_text(&mut w, "第 2 / 3 页");
+    w.run(vec![
+        Event::PointerMoved(pos2(651., 520.)),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -4000.),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..35 {
+        w.idle();
+    }
+    let bottom = find_text(&mut w, "样本来源-0023");
+    for by_mouse in [true, false] {
+        search(&mut w, "跨端测试来源");
+        w.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(w.state.client, "claude");
+        find_text(&mut w, "退出定位");
+        if by_mouse {
+            click_text(&mut w, "退出定位");
+        } else {
+            w.key(Key::Escape, Modifiers::NONE);
+        }
+        assert_eq!(w.state.client, "codex");
+        let restored = find_text(&mut w, "样本来源-0023");
+        assert!(
+            restored.center().distance(bottom.center()) < 2.,
+            "返回前后卡片位置：{bottom:?} → {restored:?}"
+        );
+        println!("供应商第 2 页底部，鼠标退出={by_mouse}，原位置 {bottom:?}，返回 {restored:?}");
+    }
+    // 主动清空只作用于当前查看的客户端，不恢复之前的筛选。
+    search(&mut w, "跨端测试来源");
+    w.key(Key::Enter, Modifiers::NONE);
+    click_text(&mut w, "清空筛选");
+    assert_eq!(w.state.client, "claude");
+    find_text(&mut w, "筛选名称、模型或分组");
+    assert!(!texts(&w.idle()).iter().any(|(s, _)| s == "退出定位"));
+    unchanged(&w, &data);
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn slash_in_human_labels_preserves_both_long_names_but_not_paths_or_private_ids() {
+    let mut w = Window::open();
+    let data = json!([
+        {"id":"review-03","appType":"codex","name":"长线 · 多语种文案审阅与跨地区协作测试 / 华东节点 / 周末备用 · 甲",
+            "model":"demo-long-text-completion-multilingual-draft-experimental-north"},
+        {"id":"review-04","appType":"codex","name":"长线 · 多语种文案审阅与跨地区协作测试 / 华东节点 / 周末备用 · 乙",
+            "model":"demo-long-text-completion-multilingual-draft-experimental-south"},
+        {"id":"review-05","appType":"codex","name":"海岛/东区","model":"lake-arch"}
+    ]);
+    w.state.put("providers", data.clone());
+    w.state.goto(Page::Lab);
+    search(&mut w, "长线");
+    find_text(&mut w, "1 / 2");
+    let frame = texts(&w.idle());
+    for ending in ['甲', '乙'] {
+        assert!(
+            frame
+                .iter()
+                .any(|(s, _)| s.starts_with("长线") && s.ends_with(ending))
+        );
+    }
+    assert!(!frame.iter().any(|(s, _)| s.contains("review-")));
+    w.key(Key::Escape, Modifiers::NONE);
+    search(&mut w, "海岛/东区");
+    w.key(Key::Enter, Modifiers::NONE);
+    find_text(&mut w, "海岛/东区");
+    find_text(&mut w, "默认模型 · lake-arch");
+    w.key(Key::Escape, Modifiers::NONE);
+    click_text(&mut w, "筛选名称、模型或分组");
+    w.run(vec![Event::Text("华东节点".into())]);
+    assert_eq!(
+        texts(&w.idle())
+            .iter()
+            .filter(|(s, _)| s.starts_with("长线") && s.contains("华东节点"))
+            .count(),
+        2
+    );
+    for s in [
+        "C:/用户/东区",
+        "/用户/东区",
+        "~/桌面",
+        "海岛/文件.json",
+        "海岛/..",
+        "用户/东区",
+        "https://host.invalid/path",
+        "海岛/东区@host.invalid",
+        "海岛/东区 sk-fake",
+        "海岛/token=sample",
+        "海岛//东区",
+        "海岛/东区/文件",
+        "12345678-1234-4321-8765-1234567890ab",
+    ] {
+        assert!(!providers::find::safe(s, false), "敏感字段不能显示或搜索");
+    }
+    assert!(!providers::find::safe("etc/passwd", true));
+    assert!(!providers::find::safe("project/config.toml", true));
+    assert!(providers::find::safe("vendor/model", true));
+    unchanged(&w, &data);
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn disappearing_target_defers_return_until_the_active_editor_has_closed() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    click_text(&mut w, "筛选名称、模型或分组");
+    w.run(vec![Event::Text("Pro 500".into())]);
+    search(&mut w, "Only Astra");
+    w.key(Key::Enter, Modifiers::NONE);
+    find_text(&mut w, "退出定位");
+    click_text(&mut w, "编辑");
+    click_text(&mut w, "Only Astra");
+    w.key(Key::A, Modifiers::COMMAND);
+    w.run(vec![Event::Text("尚未保存的新名称".into())]);
+    let mut next = (*w.state.data("providers")).clone();
+    next.as_array_mut().unwrap().remove(0);
+    w.state.put("providers", next.clone());
+    find_text(&mut w, "尚未保存的新名称");
+    assert!(
+        w.state.message.is_none(),
+        "编辑过程中不应产生遮挡操作的过期提示"
+    );
+    w.key(Key::Escape, Modifiers::NONE);
+    find_text(&mut w, "要放弃未保存的修改吗");
+    w.key(Key::Escape, Modifiers::NONE);
+    find_text(&mut w, "尚未保存的新名称");
+    click_text(&mut w, "放弃修改");
+    find_text(&mut w, "默认模型 · gpt-6.2-sol");
+    assert!(
+        w.state
+            .message
+            .as_ref()
+            .is_some_and(|(text, _, _)| text.contains("已取消定位"))
+    );
+    assert!(!texts(&w.idle()).iter().any(|(s, _)| s == "退出定位"));
+    unchanged(&w, &next);
     w.state.core.close().await;
 }

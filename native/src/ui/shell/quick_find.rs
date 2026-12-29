@@ -26,6 +26,14 @@ pub(in crate::ui) struct QuickFind {
     composing: bool,
 }
 
+#[derive(Default)]
+struct Navigation {
+    enter: bool,
+    text_then_enter: bool,
+    up: usize,
+    down: usize,
+}
+
 fn field_id() -> Id {
     Id::new("快速切换输入")
 }
@@ -152,9 +160,9 @@ impl QuickFind {
             }
             Target::Provider(i) => {
                 let hit = &self.results.rows[i];
-                app.client = hit.client.into();
+                app.providers
+                    .locate(&mut app.client, hit.clone(), self.text.trim());
                 app.goto(Page::Providers);
-                app.providers.locate(hit.clone(), self.text.trim());
             }
             Target::Group(i) => {
                 groups::catalog::open_cached(app, Some(&self.groups.rows[i]));
@@ -266,29 +274,78 @@ impl QuickFind {
             .clicked()
     }
 
+    fn navigation(&mut self, ui: &Ui) -> Navigation {
+        use egui::{Event, ImeEvent};
+        ui.input_mut(|input| {
+            let mut keys = Navigation::default();
+            let mut ime = self.composing;
+            let mut had_mark = self.composing;
+            let mut mark = self.composing;
+            let mut typed = false;
+            for event in &input.events {
+                match event {
+                    Event::Ime(event) => {
+                        ime = true;
+                        match event {
+                            ImeEvent::Enabled => {}
+                            ImeEvent::Preedit(text) => {
+                                mark = !text.is_empty();
+                                had_mark |= mark;
+                                self.composing = mark;
+                            }
+                            ImeEvent::Commit(_) => {
+                                mark = false;
+                                self.composing = false;
+                            }
+                            ImeEvent::Disabled => self.composing = false,
+                        }
+                    }
+                    Event::Text(text) | Event::Paste(text) => {
+                        typed = !text.trim().is_empty();
+                        keys.text_then_enter = false;
+                    }
+                    Event::Key {
+                        key: Key::Enter,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    } => {
+                        keys.enter = true;
+                        keys.text_then_enter = typed;
+                    }
+                    _ => {}
+                }
+            }
+            if ime {
+                // 有些平台只发 Esc，不发空预编辑。让原编辑器撤回选中的候选，
+                // 而不是清空已上屏的前缀或把 Esc 传给整个弹层。
+                if had_mark && input.consume_key(Modifiers::NONE, Key::Escape) {
+                    if mark {
+                        input
+                            .events
+                            .push(Event::Ime(ImeEvent::Preedit(String::new())));
+                    }
+                    input.events.push(Event::Ime(ImeEvent::Disabled));
+                    self.composing = false;
+                }
+                return Navigation::default();
+            }
+            keys.up = input.count_and_consume_key(Modifiers::NONE, Key::ArrowUp);
+            keys.down = input.count_and_consume_key(Modifiers::NONE, Key::ArrowDown);
+            keys.enter &= input.consume_key(Modifiers::NONE, Key::Enter);
+            keys
+        })
+    }
+
     fn body(&mut self, app: &Studio, ui: &mut Ui) -> Option<Target> {
         let screen = ui.ctx().content_rect();
         ui.set_width((screen.width() - 60.).clamp(260., 510.));
-        let height = (screen.height() - 158.).clamp(ROW * 2., 360.);
-        let mut enter = false;
-        let mut up = 0;
-        let mut down = 0;
-        // 先处理方向键，保留左右键给编辑器；输入法确认候选的回车不是一次跳转。
-        ui.input_mut(|input| {
-            let mut ime = self.composing;
-            for event in &input.events {
-                if let egui::Event::Ime(event) = event {
-                    ime = true;
-                    self.composing =
-                        matches!(event, egui::ImeEvent::Preedit(text) if !text.is_empty());
-                }
-            }
-            if !ime {
-                up = input.count_and_consume_key(Modifiers::NONE, Key::ArrowUp);
-                down = input.count_and_consume_key(Modifiers::NONE, Key::ArrowDown);
-                enter = input.consume_key(Modifiers::NONE, Key::Enter);
-            }
-        });
+        let Navigation {
+            mut enter,
+            text_then_enter,
+            up,
+            down,
+        } = self.navigation(ui);
         // 新弹层的首帧只测量布局，egui 会禁用 TextEdit。保留与快捷键同时到达的输入。
         if ui.is_sizing_pass() && self.revision == 0 {
             ui.input_mut(|i| {
@@ -326,8 +383,25 @@ impl QuickFind {
             }
         });
 
+        // 只接受先上屏、再回车的普通文字。目录、来源或登录快照刚变时仍须重新确认。
+        let completed = enter
+            && text_then_enter
+            && up + down == 0
+            && !self.text.trim().is_empty()
+            && self.term != self.text.trim().to_lowercase()
+            && self.results.current(app)
+            && self.groups.current(app);
         let updated = self.rebuild(app);
         let count = self.targets.len();
+        let height = if count == 0 {
+            if self.groups.unavailable.is_some() {
+                118.
+            } else {
+                78.
+            }
+        } else {
+            (count as f32 * (ROW + GAP) - GAP).min(max_height(screen.height()))
+        };
         let moved = count > 0 && up + down > 0;
         if moved {
             self.cursor = Some(match self.cursor {
@@ -338,7 +412,7 @@ impl QuickFind {
         }
         let mut chosen = None;
         let p = palette(ui);
-        ui.spacing_mut().item_spacing.y = 4.;
+        ui.spacing_mut().item_spacing.y = GAP;
         let stride = ROW + ui.spacing().item_spacing.y;
         let mut area = ScrollArea::vertical()
             .id_salt("快速结果")
@@ -353,7 +427,7 @@ impl QuickFind {
         }
         let out = area.show_rows(ui, ROW, count.max(1), |ui, range| {
             if count == 0 {
-                ui.add_space(22.);
+                ui.add_space(12.);
                 ui.vertical_centered(|ui| {
                     if let Some(note) = self.groups.unavailable {
                         section(ui, "已读取的内容中没有匹配项");
@@ -425,7 +499,7 @@ impl QuickFind {
                 }
             });
         });
-        if enter && !updated && !cleared {
+        if enter && (!updated || completed) && !cleared {
             chosen = self.cursor.map(|i| self.targets[i]);
         }
         chosen
@@ -433,6 +507,12 @@ impl QuickFind {
 }
 
 const ROW: f32 = 48.;
+const GAP: f32 = 4.;
+
+fn max_height(screen: f32) -> f32 {
+    let rows = ((screen - 154.) / (ROW + GAP)).floor().clamp(2., 7.);
+    rows * (ROW + GAP) - GAP
+}
 
 impl Studio {
     fn editing_before_search(&self) -> bool {
@@ -477,7 +557,14 @@ impl Studio {
             ctx.memory_mut(|m| m.surrender_focus(field_id()));
             return;
         }
-        let modal = egui::Modal::new(Id::new("快速切换")).show(ctx, |ui| search.body(self, ui));
+        // 用最多七行时的顶部定位，结果减少只收起底边，输入框及其操作始终在原处。
+        let id = Id::new("快速切换");
+        let screen = ctx.content_rect().height();
+        let top = ((screen - max_height(screen) - 86.) * 0.5).max(8.);
+        let area = egui::Modal::default_area(id).anchor(Align2::CENTER_TOP, vec2(0., top));
+        let modal = egui::Modal::new(id)
+            .area(area)
+            .show(ctx, |ui| search.body(self, ui));
         if modal.should_close() {
             ctx.memory_mut(|m| m.surrender_focus(field_id()));
         } else if let Some(target) = modal.inner {

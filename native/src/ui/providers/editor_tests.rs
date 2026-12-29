@@ -192,6 +192,13 @@ async fn edit_uses_a_single_default_model_and_preserves_the_saved_key() {
     assert_eq!(draft.models, ["gpt-6.3-astra", "gpt-6.2-astra"]);
     assert_eq!(draft.form(None)["model"], "gpt-6.2-astra");
     hit(&mut w, "关闭");
+    visible(&w.idle(), DISCARD);
+    key(&mut w, egui::Key::Escape);
+    let retained = w.app.providers.editor.as_ref().unwrap();
+    assert_eq!(retained.model, "gpt-6.2-astra");
+    assert_eq!(retained.models, ["gpt-6.3-astra", "gpt-6.2-astra"]);
+    hit(&mut w, "关闭");
+    hit(&mut w, "放弃并关闭");
     assert!(w.app.providers.editor.is_none());
     w.click("编辑");
     assert_eq!(w.app.providers.editor.as_ref().unwrap().models, before);
@@ -688,6 +695,9 @@ async fn escape_distinguishes_unchanged_form_and_nested_menus_from_a_modified_mo
     key(&mut w, egui::Key::Escape);
     assert!(!w.app.providers.editing());
     w.app.edit_provider(None);
+    hit(&mut w, "关闭");
+    assert!(!w.app.providers.editing(), "未改动的表单无需放弃确认");
+    w.app.edit_provider(None);
     hit(&mut w, "取消");
     assert!(!w.app.providers.editing());
     w.click("编辑");
@@ -759,6 +769,13 @@ async fn first_provider_keeps_name_after_blocked_search_and_can_explicitly_disca
     w.app.put("providers", json!([]));
     w.click("自定义服务地址");
     type_in(&mut w, "例如：日常开发", "第一份未保存输入");
+    hit(&mut w, "关闭");
+    visible(&w.idle(), DISCARD);
+    hit(&mut w, "继续填写");
+    assert_eq!(
+        w.app.providers.editor.as_ref().unwrap().name,
+        "第一份未保存输入"
+    );
     command_key(&mut w, egui::Key::K);
     key(&mut w, egui::Key::Escape);
     let confirmation = w.idle();

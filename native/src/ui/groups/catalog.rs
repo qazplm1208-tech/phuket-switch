@@ -15,6 +15,12 @@ const CATEGORIES: [(&str, &str); 8] = [
     ("image_prompt", "生图适配"),
 ];
 
+struct ListOrigin {
+    category: String,
+    query: String,
+    page: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Catalog {
     category: String,
@@ -23,37 +29,60 @@ pub(super) struct Catalog {
     model_pages: HashMap<i64, usize>,
     pub(super) cached_only: bool,
     pinned: Option<find::Hit>,
+    origin: Option<ListOrigin>,
     reveal: bool,
 }
 
 impl Catalog {
     fn reset_filter(&mut self) {
+        self.origin = None;
         self.pinned = None;
         self.category = "all".into();
         self.query.clear();
         self.page = 1;
     }
 
-    pub(super) fn leave_lookup(&mut self) {
-        if self.pinned.is_some() {
-            self.reset_filter();
+    fn restore_list(&mut self) {
+        if let Some(origin) = self.origin.take() {
+            self.query = origin.query;
+            self.category = origin.category;
+            self.page = origin.page;
         }
-        self.cached_only = false;
+        self.pinned = None;
         self.reveal = false;
     }
+
+    pub(super) fn leave_lookup(&mut self) {
+        self.restore_list();
+        self.cached_only = false;
+    }
+}
+
+pub(in crate::ui) fn locating(app: &Studio) -> bool {
+    app.groups.catalog.pinned.is_some()
 }
 
 // 快捷入口只定位已读取的内容。刷新和普通方式进入广场仍沿用原始加载流程。
 pub(in crate::ui) fn open_cached(app: &mut Studio, hit: Option<&find::Hit>) {
     app.go_tab(Page::Groups, 0);
     let catalog = &mut app.groups.catalog;
-    catalog.reset_filter();
-    catalog.cached_only = true;
-    catalog.reveal = true;
     if let Some(hit) = hit {
+        if catalog.origin.is_none() {
+            catalog.origin = Some(ListOrigin {
+                category: std::mem::take(&mut catalog.category),
+                query: std::mem::take(&mut catalog.query),
+                page: catalog.page,
+            });
+        }
+        catalog.category = "all".into();
+        catalog.page = 1;
         catalog.query = format!("#{}", hit.id);
         catalog.pinned = Some(hit.clone());
+    } else {
+        catalog.reset_filter();
     }
+    catalog.cached_only = true;
+    catalog.reveal = true;
 }
 
 pub(super) struct Binding {
@@ -563,8 +592,7 @@ fn group_card(app: &mut Studio, ui: &mut Ui, g: &Value, auth: &Value) {
                     })
                     .inner;
                 if exit {
-                    app.groups.catalog.reset_filter();
-                    app.groups.catalog.reveal = true;
+                    app.groups.catalog.restore_list();
                 }
             }
             ui.horizontal_wrapped(|ui| {
@@ -713,26 +741,30 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
             egui::style::ScrollAnimation::none(),
         );
     }
+    if locating(app)
+        && app.search.is_none()
+        && ui.memory(|m| m.top_modal_layer().is_none())
+        && !egui::Popup::is_any_open(ui.ctx())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        app.groups.catalog.restore_list();
+        ui.ctx().request_repaint();
+    }
     if app.groups.catalog.cached_only
         && let Some(note) = find::unavailable(app, &data, auth)
     {
         card(ui, |ui| {
             section(ui, note);
             hint(ui, "快速切换只查本机已读取的目录。需要时可手动加载。");
+            if locating(app) && button(ui, "退出定位").clicked() {
+                app.groups.catalog.restore_list();
+            }
             if !app.busy("groups") && button(ui, "加载分组目录").clicked() {
                 app.groups.catalog.leave_lookup();
                 app.invalidate("groups");
             }
         });
         return;
-    }
-    if app.groups.catalog.pinned.is_some()
-        && app.search.is_none()
-        && ui.memory(|m| m.top_modal_layer().is_none())
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-    {
-        app.groups.catalog.reset_filter();
-        app.groups.catalog.reveal = true;
     }
     let offline = !all.is_empty()
         && all
@@ -765,16 +797,43 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
                 if show_count {
                     match_count = Some(ui.allocate_exact_size(vec2(99., 24.), Sense::hover()).0);
                 }
-                if filter(ui, &mut app.groups.catalog.query, "查找分组、编号或模型").changed()
-                {
+                // 先按当前字体为清空与登录留位，再让输入框使用余宽；过窄时仍由外层换行。
+                let reserve = |text: &str| {
+                    let label = ui.painter().layout_no_wrap(
+                        text.into(),
+                        FontId::proportional(12.8),
+                        p.text,
+                    );
+                    label.size().x
+                        + 2. * ui.spacing().button_padding.x
+                        + ui.spacing().item_spacing.x
+                        + 2.
+                };
+                let remaining = ui.available_size_before_wrap().x
+                    - reserve("清空筛选")
+                    - if logged {
+                        0.
+                    } else {
+                        reserve("登录 PhuketAI")
+                    };
+                let field = ui.add(
+                    TextEdit::singleline(&mut app.groups.catalog.query)
+                        .hint_text("查找分组、编号或模型")
+                        .margin(Margin::symmetric(9, 6))
+                        .desired_width((remaining - 20.).clamp(148., 250.)),
+                );
+                if field.changed() {
+                    app.groups.catalog.reveal |= locating(app);
                     app.groups.catalog.pinned = None;
+                    app.groups.catalog.origin = None;
                     app.groups.catalog.page = 1;
                 }
-                if app.groups.catalog.pinned.is_none()
-                    && !app.groups.catalog.query.is_empty()
+                if (!app.groups.catalog.query.is_empty() || app.groups.catalog.category != "all")
                     && button(ui, "清空筛选").clicked()
                 {
+                    app.groups.catalog.reveal |= locating(app);
                     app.groups.catalog.reset_filter();
+                    field.request_focus();
                 }
                 if !logged && button(ui, "登录 PhuketAI").clicked() {
                     app.groups.login.return_tab = Some(0);
@@ -836,8 +895,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
             section(ui, "原分组或模型已变化");
             hint(ui, "请退出定位后重新查找。");
             if button(ui, "退出定位").clicked() {
-                app.groups.catalog.reset_filter();
-                app.groups.catalog.reveal = true;
+                app.groups.catalog.restore_list();
             }
         });
         return;

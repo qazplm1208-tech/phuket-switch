@@ -215,11 +215,10 @@ pub(super) fn provider_card(
         ui.horizontal(|ui| {
             if located {
                 if action(ui, None, "退出定位", Tone::Soft)
-                    .on_hover_text("清空筛选，返回全部供应商")
+                    .on_hover_text("返回查找前的客户端、筛选和页码（Esc）")
                     .clicked()
                 {
-                    app.providers.clear_filter();
-                    app.connection.reveal = true;
+                    app.providers.exit_requested = true;
                 }
             } else if hit.is_some() {
                 hint(ui, protocol_name(s(row, "protocol")));

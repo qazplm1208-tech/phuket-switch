@@ -118,7 +118,7 @@ fn matched<'a>(group: &'a Value, term: &str) -> Option<Field<'a>> {
 }
 
 pub(super) fn matches(group: &Value, term: &str) -> bool {
-    term.is_empty() || matched(group, term).is_some()
+    term.is_empty() || (matched(group, term).is_some() && safe(s(group, "name").trim(), false))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -204,6 +204,14 @@ pub(in crate::ui) struct Matches {
 }
 
 impl Matches {
+    pub(in crate::ui) fn current(&self, app: &Studio) -> bool {
+        let groups = app.data("groups");
+        let auth = app.data("auth");
+        self.directory.ptr_eq(&Arc::downgrade(&groups))
+            && self.auth.ptr_eq(&Arc::downgrade(&auth))
+            && self.unavailable == unavailable(app, &groups, &auth)
+    }
+
     pub(in crate::ui) fn update(&mut self, app: &Studio, term: &str) -> bool {
         let data = app.data("groups");
         let auth = app.data("auth");
