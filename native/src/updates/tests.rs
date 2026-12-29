@@ -1,4 +1,5 @@
 //! 原生更新只连接隔离的 127.0.0.1 模拟服务，不启动安装器。
+mod integrity;
 mod repair;
 
 use super::*;

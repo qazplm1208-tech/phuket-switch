@@ -4,6 +4,7 @@ mod delta;
 mod download;
 mod feed;
 mod install;
+mod integrity;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -268,6 +269,7 @@ struct State {
     trust: Trust,
     handed_off: bool,
     failures: [usize; 2],
+    integrity: integrity::Failures,
     retry: Option<Retry>,
 }
 impl State {
@@ -318,6 +320,11 @@ impl State {
         self.approved = None;
         Some((offer, permission))
     }
+    fn paused(&self) -> bool {
+        self.offer
+            .as_ref()
+            .is_some_and(|offer| self.integrity.paused(offer))
+    }
     fn read(&self, core: &Core) -> Value {
         let platform = &core.updates.0.platform;
         let mut v = if self.value.is_null() {
@@ -327,6 +334,15 @@ impl State {
         };
         v["mode"] = json!(platform.mode);
         v["currentVersion"] = json!(platform.current);
+        // 提示只属于当前可下载目标，不写入清单，恢复后不带到下一次检查。
+        if self.status() == "available" && self.paused() {
+            v["error"] = match v["error"].as_str() {
+                Some(reason) if reason != Issue::new(Kind::Integrity).message(false) => {
+                    json!(format!("{reason} {}", integrity::PAUSED))
+                }
+                _ => json!(integrity::PAUSED),
+            };
+        }
         if let Some(ready) = self.ready() {
             v["readyVersion"] = json!(ready.version);
             v["autoInstallOnQuit"] =
@@ -363,6 +379,12 @@ impl State {
             Duration::ZERO
         };
         let delay = backoff.max(minimum).max(failure.retry);
+        // 保留退避与限流时刻，但暂停后只安排轻量清单复查。
+        let op = if op == Operation::Download && self.paused() {
+            Operation::Check
+        } else {
+            op
+        };
         self.retry = Some(Retry {
             op,
             due: Instant::now() + delay,
@@ -544,11 +566,13 @@ async fn check(core: &Core, background: bool) -> Result<Value> {
                 {
                     state.failures[1] = 0;
                 }
+                state.integrity.select(&core.data, &inner.platform, &offer);
                 offer.state["checkedAt"] = json!(now());
                 state.value = offer.state.clone();
                 state.previous_ready = ready;
                 state.offer = Some(offer);
                 silent = inner.platform.mode == Mode::Nsis
+                    && !state.paused()
                     && prefs(core).is_some_and(|p| p.silent && (!background || p.check));
             }
             (Ok(other), _) => {
@@ -624,6 +648,11 @@ async fn download(core: &Core, silent: bool, background: bool) -> Result<Value> 
                 "此包没有可验证的 SHA-512 清单，请从正式发布页手动下载。",
             ));
         }
+        // 设置重开、网络恢复及排队中的旧任务均须在真正下载前重新判定。
+        state.integrity.select(&core.data, &inner.platform, &offer);
+        if silent && state.paused() {
+            return Ok(state.read(core));
+        }
         state.clear_retry();
         state.value = offer.state.clone();
         state.value["status"] = json!("downloading");
@@ -660,6 +689,11 @@ async fn download(core: &Core, silent: bool, background: bool) -> Result<Value> 
     };
     let mut state = inner.state.lock();
     state.value = offer.state.clone();
+    let persist = match &result {
+        Ok(_) => state.integrity.finish(true),
+        Err(e) if e.kind == Kind::Integrity => state.integrity.finish(false),
+        _ => None,
+    };
     match result {
         Ok(trust) => {
             state.previous_ready = None;
@@ -687,8 +721,13 @@ async fn download(core: &Core, silent: bool, background: bool) -> Result<Value> 
             );
         }
     }
+    let value = state.read(core);
+    drop(state);
+    if let Some(record) = persist {
+        let _ = record.persist(&core.data);
+    }
     inner.wake.notify_one();
-    Ok(state.read(core))
+    Ok(value)
 }
 
 async fn approve(core: &Core, params: Value) -> Result<Value> {
