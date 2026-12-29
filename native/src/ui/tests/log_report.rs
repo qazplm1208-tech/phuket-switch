@@ -204,6 +204,7 @@ async fn filtered_report_uses_all_four_then_one_and_copies_only_the_approved_sna
     let open = t.visible(OPEN);
     assert!(t.visible("清空").left() - open.right() > 45.);
     t.click(OPEN);
+    t.visible("仅含当前范围内符合筛选的记录");
     let four = t.job("filtered", 4);
     assert!(four.params["items"] == json!([rows[28], rows[36], rows[37], rows[38]]));
     t.ready(&four);
@@ -338,11 +339,16 @@ async fn single_uses_clicked_row_beyond_page_three_despite_duplicate_ids_and_ref
 async fn changing_scope_ignores_late_and_duplicate_replies_including_identical_counts() {
     let mut t = Check::new(vec![sample("a"), sample("b")]).await;
     t.click("完成");
+    t.w.state.cache.get_mut("logs").unwrap().failure = Some(crate::Error::bad("合成失败"));
     t.click(OPEN);
+    t.visible("刷新失败 · 使用旧数据");
     let old = t.job("filtered", 2);
     t.click("最近记录 · 2 条");
     let recent = t.job("recent", 2);
     assert_ne!(old.generation, recent.generation);
+    t.w.state.cache.get_mut("logs").unwrap().failure = None;
+    t.visible("刷新失败 · 使用旧数据");
+    t.visible("所有来源 · 不受当前来源和筛选限制");
     t.send(&old, Ok(fixture(&old)));
     t.visible("正在生成预览…");
     for key in [Key::K, Key::R] {
@@ -363,6 +369,11 @@ async fn changing_scope_ignores_late_and_duplicate_replies_including_identical_c
     t.unchanged();
     t.click("复制最近 2 条");
     assert!(t.copies == [text]);
+    assert!(t.w.state.proxy.report_notice);
+    t.w.state
+        .put("auth", json!({"authenticated":true,"account":{"id":7281}}));
+    t.draw();
+    assert!(!t.w.state.proxy.report_notice);
     t.w.state.core.close().await;
 }
 

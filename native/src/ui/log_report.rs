@@ -62,6 +62,7 @@ pub(super) struct Preview {
     scope: Scope,
     matched: usize,
     generation: u64,
+    stale: Option<String>,
     phase: Phase,
 }
 
@@ -163,6 +164,7 @@ fn begin<'a>(app: &mut Studio, scope: Scope, rows: impl ExactSizeIterator<Item =
         scope,
         matched,
         generation: app.data_epoch,
+        stale: log_snapshot::stale_note(app),
         phase,
     });
     app.ctx.request_repaint();
@@ -275,6 +277,7 @@ pub(super) fn show_single(app: &mut Studio, ui: &Ui) {
 }
 
 fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<bool> {
+    let health = app.proxy.health_scope();
     let preview = app.proxy.report.as_mut()?;
     let (mut close, mut copy, mut change) = (false, false, None);
     let ready = matches!(preview.phase, Phase::Ready { .. });
@@ -305,6 +308,14 @@ fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<b
                         .selectable(false),
                     )
                     .on_hover_text("报告中的时间都为 UTC；日志列表显示本地时间。");
+                    if !compact
+                        && let Phase::Ready {
+                            table: Some(table), ..
+                        } = &preview.phase
+                        && let Some(index) = table.index_label()
+                    {
+                        hint(ui, &index);
+                    }
                 }
                 if preview.scope == Scope::Single {
                     chip(ui, "单条请求 · 1 条", palette(ui).muted);
@@ -358,12 +369,39 @@ fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<b
                     }
                 });
             }
+            // 范围和数据新旧只作本地提醒，不进入复制原文。长表让出提示实际占用的高度。
+            let top = ui.cursor().top();
+            let note = match preview.scope {
+                Scope::Filtered if health => Some("仅所选来源 · 保留当前筛选"),
+                Scope::Filtered => Some("仅含当前范围内符合筛选的记录"),
+                Scope::Recent if counts.is_some() => Some("所有来源 · 不受当前来源和筛选限制"),
+                _ => None,
+            };
+            if note.is_some() || preview.stale.is_some() {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(note) = note {
+                        let p = palette(ui);
+                        let color = if preview.scope == Scope::Recent {
+                            p.warn
+                        } else {
+                            p.secondary()
+                        };
+                        ui.label(RichText::new(note).size(12.5).color(color));
+                    }
+                    if let Some(warning) = &preview.stale {
+                        ui.label(RichText::new(warning).size(12.5).color(palette(ui).warn));
+                    }
+                });
+            }
+            let extra = ui.cursor().top() - top;
             ui.separator();
             let scroll = ScrollArea::vertical()
                 .animated(false)
                 .id_salt(("报告正文", preview.generation, preview.original))
                 .auto_shrink([false, true])
-                .max_height((screen.height() - if compact { 262. } else { 218. }).clamp(76., 500.))
+                .max_height(
+                    (screen.height() - extra - if compact { 262. } else { 218. }).clamp(76., 500.),
+                )
                 .show_viewport(ui, |ui, viewport| {
                     ui.set_min_height(72.);
                     match &mut preview.phase {
@@ -465,6 +503,7 @@ fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<b
         };
         app.notice(notice);
         app.proxy.report_notice = true;
+        log_snapshot::bind_notice(app);
     }
     None
 }

@@ -235,3 +235,57 @@ async fn returning_follows_reordered_source_and_restores_the_ordinary_log_page()
     assert!(normal.contains("第 3 / 3 页") && !normal.contains("健康范围"));
     w.state.core.close().await;
 }
+
+#[tokio::test]
+async fn visible_health_badges_search_without_selecting_a_private_id_or_breaking_ties() {
+    let mut w = small_window().await;
+    let mut a = row(1, 85301, "同名");
+    a["providerId"] = json!("group:85301");
+    let mut b = a.clone();
+    b["model"] = json!("model-2");
+    b["providerId"] = json!("other");
+    let mut standalone = sample("no-group");
+    // 同一段可见短码既代表组又代表无分组供应商。只有显式前缀能区分两种来源。
+    standalone["providerId"] = a["providerId"].clone();
+    standalone["providerName"] = json!("独立");
+    let code = usage::labels::code("group:85301");
+    let mut lookalike = row(3, 85302, "同名");
+    lookalike["model"] = json!(format!("other-{code}"));
+    let mut unsent = b.clone();
+    unsent["attempts"] = json!(0);
+    put(&mut w, &[a.clone(), b, standalone, lookalike, unsent]);
+    let before = w.state.data_epoch;
+    w.state.go_tab(Page::Monitor, 0);
+    let group = format!("分组 [{code}]");
+    let supplier = format!("供应商 [{code}]");
+    let health = labels(&mut w);
+    assert!(health.contains(&group) && health.contains(&supplier));
+    click_n(&mut w, "同名", 0);
+    let search = |w: &mut Window, q: &str, expected: usize| {
+        w.press_text("搜索模型、分组、会话、来源或状态码");
+        w.run(vec![Event::Text(q.into())]);
+        let view = labels(w);
+        assert!(
+            view.contains(&format!("共 {expected} 条")),
+            "短码检索不符：{q}，{view}"
+        );
+        for _ in q.chars() {
+            w.key(Key::Backspace, Modifiers::NONE);
+        }
+    };
+    assert!(labels(&mut w).contains("健康范围 2 条"));
+    for q in [&code, &format!("[{}]", code.to_uppercase()), &group] {
+        search(&mut w, q, 2);
+    }
+    search(&mut w, "85301", 0);
+    w.press_text("查看全部日志");
+    search(&mut w, &code, 3);
+    search(&mut w, &format!("[{code}]"), 3);
+    search(&mut w, &group, 2);
+    search(&mut w, &supplier, 1);
+    search(&mut w, "group:85301", 0);
+    put(&mut w, &[a]);
+    search(&mut w, &code, 1);
+    assert_eq!(before, w.state.data_epoch);
+    w.state.core.close().await;
+}

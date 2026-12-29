@@ -1,4 +1,4 @@
-//! 只用本机快照定位。短码、名称及排序位置只供显示，不能用来反查日志。
+//! 点击定位只认本机快照内的真实来源。短码可作可见文字筛选，但不能作为唯一定位键。
 use super::*;
 use std::{borrow::Cow, sync::Weak};
 
@@ -32,6 +32,21 @@ impl Source<'_> {
             Self::Group(id) => format!("分组 [{}]", usage::labels::code(&format!("group:{id}"))),
             Self::Provider(id) => format!("供应商 [{}]", usage::labels::code(id)),
         }
+    }
+}
+
+// 只在构造日志搜索索引时暂存来源。复用健康统计的可见标题与参与条件，重名或撞码全部保留。
+#[derive(Default)]
+pub(in crate::ui) struct Badges<'a>(HashMap<Source<'a>, String>);
+
+impl<'a> Badges<'a> {
+    pub(in crate::ui) fn for_row(&mut self, row: &'a Value) -> Option<String> {
+        Some(
+            self.0
+                .entry(source(row)?)
+                .or_insert_with_key(Source::caption)
+                .clone(),
+        )
     }
 }
 

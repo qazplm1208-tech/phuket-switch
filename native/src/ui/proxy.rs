@@ -39,7 +39,10 @@ enum LogLink {
         ordinary: LogView,
     },
     Released(Origin),
-    Expired(Origin),
+    Expired {
+        origin: Origin,
+        cleared: bool,
+    },
 }
 impl LogLink {
     fn origin(&self) -> Origin {
@@ -48,7 +51,7 @@ impl LogLink {
                 LogScope::Usage(_) => Origin::Usage,
                 LogScope::Health(_) => Origin::Health,
             },
-            Self::Released(source) | Self::Expired(source) => *source,
+            Self::Released(source) | Self::Expired { origin: source, .. } => *source,
         }
     }
 }
@@ -169,6 +172,10 @@ impl State {
         matches!(self.log_link, Some(LogLink::Scoped { .. }))
     }
 
+    pub(super) fn health_scope(&self) -> bool {
+        matches!(&self.log_link, Some(LogLink::Scoped{scope,..}) if matches!(&**scope, LogScope::Health(_)))
+    }
+
     pub(super) fn all_logs(&mut self, ctx: &egui::Context) {
         self.reset_editor(ctx);
         self.view = LogView::default();
@@ -210,7 +217,16 @@ impl State {
         let origin = self.log_link.as_ref().map(LogLink::origin);
         self.all_logs(ctx);
         self.log_sources = Default::default();
-        self.log_link = origin.map(LogLink::Expired);
+        self.log_link = origin.map(|origin| LogLink::Expired {
+            origin,
+            cleared: false,
+        });
+    }
+
+    pub(super) fn mark_logs_cleared(&mut self) {
+        if let Some(LogLink::Expired { cleared, .. }) = &mut self.log_link {
+            *cleared = true;
+        }
     }
     pub(super) fn reset_speed(&mut self) {
         self.fast = None;
@@ -1349,7 +1365,7 @@ impl State {
         for (index, row) in arr(&data["items"]).iter().enumerate() {
             match &self.log_link {
                 Some(LogLink::Scoped { scope, .. }) if !scope.includes(row) => continue,
-                Some(LogLink::Expired(_)) => break,
+                Some(LogLink::Expired { .. }) => break,
                 _ => {}
             }
             total += 1;
@@ -1437,8 +1453,12 @@ fn log_scope_bar(app: &mut Studio, ui: &mut Ui, totals: Option<(usize, usize)>) 
             false,
             None,
         ),
-        LogLink::Expired(_) => (
-            format!("{from}已失效，请返回重新选择。"),
+        LogLink::Expired { cleared, .. } => (
+            if *cleared {
+                format!("本机日志已清空，原{from}不再适用。")
+            } else {
+                format!("{from}已失效，请返回重新选择。")
+            },
             &[][..],
             "",
             true,
@@ -1584,7 +1604,7 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
         log_snapshot::status(app, ui);
         return;
     }
-    if matches!(app.proxy.log_link, Some(LogLink::Expired(_))) {
+    if matches!(app.proxy.log_link, Some(LogLink::Expired { .. })) {
         quiet_group(ui, |ui| log_scope_bar(app, ui, None));
         return;
     }
@@ -1592,7 +1612,7 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
     let data = app.data("logs");
     let items = arr(&data["items"]);
     app.proxy.log_sources.observe(&data);
-    app.proxy.log_sources.set_health(matches!(&app.proxy.log_link,Some(LogLink::Scoped{scope,..}) if matches!(&**scope,LogScope::Health(_))));
+    app.proxy.log_sources.set_health(app.proxy.health_scope());
     log_save_status(ui, &data);
     let selection = quiet_group(ui, |ui| {
         ui.scope(|ui| {

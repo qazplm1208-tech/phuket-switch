@@ -107,6 +107,20 @@ impl Table {
         })
     }
 
+    fn current(&self) -> usize {
+        let pos = &self.position;
+        pos.selected.unwrap_or(if pos.end && !pos.top {
+            self.rows.len() - 1
+        } else {
+            pos.first
+        })
+    }
+
+    pub(super) fn index_label(&self) -> Option<String> {
+        (self.rows.len() > 1 && self.position.scrollable)
+            .then(|| format!("第 {} / {} 条", self.current() + 1, self.rows.len()))
+    }
+
     pub(super) fn controls(&self, ui: &mut Ui, switched: bool) -> Option<Jump> {
         let pos = &self.position;
         if self.rows.len() <= 1 {
@@ -123,7 +137,7 @@ impl Table {
         if !pos.scrollable || room < 164. {
             return jump;
         }
-        let current = pos.selected.unwrap_or(pos.first);
+        let current = self.current();
         let next = (current + 1..self.rows.len())
             .chain(0..=current)
             .find(|&i| abnormal(&self.rows[i][5]));
@@ -194,9 +208,9 @@ impl Table {
         pos.scrollable = bottom - start.y > viewport.height() + 1.;
         pos.top = viewport.top() < 1.;
         pos.end = bottom <= view.bottom() + 1.;
-        // 顶部可能落在两条之间的间隔里，此时从第一条仍可见的记录继续。
+        // 上一条只露出尾行时，以首个完整标题为准；只给像素对齐留半点容差。
         pos.first = spans
-            .partition_point(|r| r.bottom() <= view.top() + 1.)
+            .partition_point(|r| r.top() < view.top() - 0.5)
             .min(spans.len() - 1);
         if let Some(target) = jump {
             let rect = match target {

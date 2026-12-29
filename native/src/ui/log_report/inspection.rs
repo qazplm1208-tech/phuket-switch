@@ -63,6 +63,7 @@ fn receipt(value: Value, scope: Scope, n: usize, generated: &str) -> Option<Opti
         scope,
         matched: n,
         generation: 0,
+        stale: None,
         phase: Phase::Empty,
     };
     let body = candidate.checked_body(value)?;
@@ -156,6 +157,7 @@ impl Batch {
             scope,
             matched: n,
             generation: app.data_epoch,
+            stale: None,
             phase: Phase::Ready {
                 body: body.clone(),
                 table: Some(table),
@@ -256,6 +258,7 @@ pub(in crate::ui) fn global(app: &mut Studio) {
         scope: Scope::Global,
         matched: 0,
         generation: job.generation,
+        stale: None,
         phase: Phase::Pending(Instant::now()),
     });
 }

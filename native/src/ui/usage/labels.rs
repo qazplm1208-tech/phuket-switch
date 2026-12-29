@@ -45,6 +45,7 @@ pub(in crate::ui) struct Sources {
 pub(in crate::ui) struct LogTerms {
     alias: String,
     source_code: Option<String>,
+    health_badge: Option<String>,
     pub(in crate::ui) text: String,
 }
 
@@ -70,9 +71,18 @@ pub(in crate::ui) fn log_query(raw: &str) -> String {
 
 impl LogTerms {
     pub(in crate::ui) fn exact_label(&self, query: &str) -> bool {
+        let bare = query
+            .strip_prefix('[')
+            .and_then(|v| v.strip_suffix(']'))
+            .unwrap_or(query);
+        if let Some(badge) = &self.health_badge
+            && (query == badge
+                || bare.len() == 8 && badge.strip_suffix(']').is_some_and(|s| s.ends_with(bare)))
+        {
+            return true;
+        }
         if let Some(code) = &self.source_code
-            && (query == code
-                || query.ends_with(']') && self.text.lines().any(|line| line == query))
+            && (bare == code || query.ends_with(']') && self.text.lines().any(|line| line == query))
         {
             return true;
         }
@@ -187,6 +197,7 @@ impl Sources {
         self.observe(log);
         if self.log_terms.is_empty() {
             let mut aliases = HashMap::new();
+            let mut badges = lab::health::Badges::default();
             self.log_terms = arr(&log["items"])
                 .iter()
                 .map(|row| {
@@ -216,6 +227,7 @@ impl Sources {
                     LogTerms {
                         alias,
                         source_code: self.codes.get(s(row, "providerId")).cloned(),
+                        health_badge: badges.for_row(row),
                         text,
                     }
                 })

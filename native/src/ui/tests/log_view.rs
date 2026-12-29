@@ -210,11 +210,12 @@ async fn hidden_owner_delete_and_global_entry_forget_the_displaced_search() {
             }
         }
         if action < 3 {
-            assert!(
-                texts(&w.idle())
-                    .iter()
-                    .any(|(s, _)| s.contains("用量范围已失效"))
-            );
+            let expected = if action == 2 {
+                "本机日志已清空，原用量范围不再适用。"
+            } else {
+                "用量范围已失效，请返回重新选择。"
+            };
+            assert!(texts(&w.idle()).iter().any(|(s, _)| s == expected));
             ordinary(&mut w);
         }
         assert!(shown(&mut w, SEARCH) && shown(&mut w, "共 39 条 · 第 1 / 3 页"));

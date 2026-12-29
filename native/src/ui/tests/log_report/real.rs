@@ -260,6 +260,7 @@ async fn long_report_uses_actual_rows_in_both_views_and_preserves_approved_bytes
     t.visible("UTC");
     t.click("下一条异常");
     t.visible("#09");
+    t.visible("第 9 / 100 条");
     assert!(
         texts(&t.draw())
             .iter()
@@ -295,6 +296,7 @@ async fn long_report_uses_actual_rows_in_both_views_and_preserves_approved_bytes
     t.visible("#99");
     t.click("到末条");
     t.visible("#100");
+    t.visible("第 100 / 100 条");
     t.click("查看复制原文");
     let (_, end) = texts(&t.draw())
         .into_iter()
@@ -309,6 +311,52 @@ async fn long_report_uses_actual_rows_in_both_views_and_preserves_approved_bytes
     assert!(start.top() > t.visible("UTC").bottom());
     t.click("易读预览");
     t.visible("#01");
+    // 把易读首项、原文首项分别滚到只剩后半。切换前后第一个完整标题都是第 2 条。
+    for raw in [false, true] {
+        let f = t.draw();
+        let text = if raw { original.as_str() } else { "#01" };
+        let (top, block) = f
+            .shapes
+            .iter()
+            .find_map(|s| {
+                let egui::Shape::Text(g) = &s.shape else {
+                    return None;
+                };
+                (g.galley.text() == text).then_some((s.clip_rect.top(), g))
+            })
+            .expect("未找到完整报告或首个记录标题");
+        let middle = if raw {
+            let mut ends = block
+                .galley
+                .rows
+                .iter()
+                .filter(|r| r.ends_with_newline)
+                .skip(original.lines().count() - 100 - 1);
+            block.pos.y
+                + (ends.next().unwrap().rect().bottom() + ends.next().unwrap().rect().bottom()) / 2.
+        } else {
+            (block.pos.y + label(&f, "#02").top()) / 2.
+        };
+        t.frame(vec![
+            Event::PointerMoved(pos2(550., 360.)),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., top - middle),
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        for _ in 0..20 {
+            t.draw();
+        }
+        t.visible("第 2 / 100 条");
+        t.click(if raw {
+            "易读预览"
+        } else {
+            "查看复制原文"
+        });
+        t.visible("第 2 / 100 条");
+        t.click("回顶部");
+    }
     assert_eq!(t.visible("复制最近 100 条"), footer);
     t.unchanged();
     t.click("复制最近 100 条");

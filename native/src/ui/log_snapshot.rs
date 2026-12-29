@@ -35,6 +35,8 @@ pub(super) struct State {
     confirmation: Option<Owner>,
     // 从提交到重新读回的边界。只保留归属；不备份日志或报告。
     clearing: Option<Owner>,
+    // 只标记本次日志通知；换账号时不能清掉后来覆盖它的其它操作提示。
+    notice: Option<(Owner, Instant)>,
     #[cfg(test)]
     pub(super) clear_requests: Option<mpsc::Sender<Query>>,
     #[cfg(test)]
@@ -69,7 +71,20 @@ pub(super) fn defer(app: &mut Studio) {
     }
 }
 
+pub(super) fn bind_notice(app: &mut Studio) {
+    app.log_snapshot.notice = app.message.as_ref().map(|(_, _, at)| (identity(app), *at));
+}
+
 pub(super) fn guard(app: &mut Studio) {
+    if let Some((owner, at)) = app.log_snapshot.notice {
+        if app.message.as_ref().is_none_or(|(_, _, time)| *time != at) {
+            app.log_snapshot.notice = None;
+        } else if app.hidden || app.quit || owner != identity(app) {
+            app.message = None;
+            app.proxy.report_notice = false;
+            app.log_snapshot.notice = None;
+        }
+    }
     if let Some(auth) = app.log_snapshot.confirmation {
         if !app.modal.as_ref().is_some_and(|m| m.query.key == CLEAR) {
             app.log_snapshot.confirmation = None;
@@ -270,6 +285,19 @@ pub(super) fn verified(app: &Studio) -> bool {
         .is_some_and(|cache| app.log_snapshot.attached(cache).is_some())
 }
 
+// 固定在打开报告时的读数；生成报告的 UTC 时间不代表日志刷新成功时间。
+pub(super) fn stale_note(app: &Studio) -> Option<String> {
+    let cache = app.cache.get(KEY)?;
+    cache.failure.as_ref()?;
+    Some(match app.log_snapshot.attached(cache) {
+        Some(saved) => format!(
+            "刷新失败 · 使用旧数据（本地 {}）",
+            saved.checked.format("%m-%d %H:%M:%S")
+        ),
+        None => "刷新失败 · 使用旧数据".into(),
+    })
+}
+
 pub(super) fn awaiting_check(app: &Studio) -> bool {
     app.log_snapshot.clearing.is_some()
 }
@@ -352,11 +380,13 @@ pub(super) fn cleared(app: &mut Studio, reply: Reply) {
         usage::clear_context(app);
         app.invalidate("billing");
         app.invalidate("logs-health");
+        app.proxy.mark_logs_cleared();
         app.notice("已清空全部本机请求日志。");
     } else {
         // 下一次可见时只重新读取完整快照，绝不补发 DELETE 或把旧页装回去。
         app.warn("清空未完成，请以重新核对的本机记录为准。");
     }
+    bind_notice(app);
 }
 
 // 固定显示本地绝对时间，不依赖相对倒计时，也不申请额外重绘。
@@ -419,7 +449,12 @@ pub(super) fn status(app: &mut Studio, ui: &mut Ui) {
                 )
                 .on_hover_text("本机时间。刷新成功表示已核对日志；最近请求取自全部记录的第一条，不随筛选变化。");
             }
-            let label = if cache.busy { "重试中…" } else { "重试" };
+            let label = match (app.log_snapshot.clearing.is_some(),cache.busy) {
+                (true, false) => "重新读取记录",
+                (true, true) => "正在读取记录…",
+                (false, true) => "重试中…",
+                (false, false) => "重试",
+            };
             failed && ui.add_enabled(!cache.busy, Button::new(label).small()).clicked()
         })
         .inner;

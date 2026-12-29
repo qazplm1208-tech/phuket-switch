@@ -489,8 +489,9 @@ async fn rejected_clear_preserves_scope_filter_and_only_the_verified_row() {
     assert!(t.draw().contains("清空未完成"));
     let reread = t.request(None);
     t.deliver(&reread, Err(crate::Error::bad("临时无法读取")));
-    assert!(t.draw().contains("暂时无法核对"));
-    t.w.press_text("重试");
+    let failed = t.draw();
+    assert!(failed.contains("暂时无法核对") && failed.contains("重新读取记录"));
+    t.w.press_text("重新读取记录");
     let check = t.request(None);
     t.deliver(&check, Ok(list("before")));
     assert!(t.detail());
@@ -557,4 +558,49 @@ async fn account_change_dismisses_clear_and_empty_failure_is_not_empty_loading()
     t.deliver(&read, Err(crate::Error::bad("合成空库错误")));
     assert!(t.draw().contains("上次成功时为 0 条") && t.draw().contains("重试"));
     t.close().await;
+}
+
+#[tokio::test]
+async fn confirmed_clear_explains_the_old_range_until_leaving_but_never_crosses_owners() {
+    for health in [false, true] {
+        let (_, requests) = mpsc::channel();
+        let mut t = Test {
+            w: super::usage_log::small_window().await,
+            requests,
+        };
+        let deletes = t.clear_in_memory();
+        let mut row = super::usage_log::sample("clear-row");
+        row["phuketGroupId"] = json!(13);
+        row["phuketGroupName"] = json!("仅供演示");
+        t.w.state.put(KEY, json!({"total":1,"items":[row]}));
+        let origin = if health {
+            t.w.state.go_tab(Page::Monitor, 0);
+            t.w.press_text("仅供演示");
+            "健康范围"
+        } else {
+            t.w.state.go_tab(Page::Usage, 2);
+            t.w.press_text("查看请求日志");
+            "用量范围"
+        };
+        assert!(t.draw().contains(origin));
+        t.w.press_text("清空");
+        t.w.press_text(log_snapshot::CONFIRM);
+        let job = deletes.try_recv().unwrap();
+        assert_eq!(job.method, "DELETE");
+        t.deliver(&job, Ok(Value::Null));
+        assert!(
+            t.draw()
+                .contains(&format!("本机日志已清空，原{origin}不再适用"))
+        );
+        if health {
+            t.w.state.message = None;
+            assert!(t.draw().contains("本机日志已清空"));
+        }
+        t.w.state
+            .put("auth", json!({"authenticated":true,"account":{"id":222}}));
+        let view = t.draw();
+        assert!(view.contains(&format!("{origin}已失效")) && !view.contains("已清空"));
+        assert!(deletes.try_recv().is_err());
+        t.close().await;
+    }
 }
