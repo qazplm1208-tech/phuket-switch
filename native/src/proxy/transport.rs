@@ -361,6 +361,7 @@ impl Post<'_> {
                 if !safe || self.follow_up {
                     trace.block();
                 }
+                trace.before_headers();
                 return Err(if timed_out {
                     timeout_error()
                 } else {
@@ -368,6 +369,7 @@ impl Post<'_> {
                 });
             }
         };
+        trace.http_headers(response.status().as_u16());
         lease.observe(&response);
         let mut wire = Wire::new(response, self.deadline, plan);
         if (300..400).contains(&wire.status) {

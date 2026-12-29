@@ -881,6 +881,7 @@ impl Session {
                             continue 'attempt;
                         }
                         Err(e) => {
+                            trace.interrupted_output();
                             if e.code == "WS_UPSTREAM_INTERRUPTED"
                                 && let Source::Native(socket) = &source
                             {

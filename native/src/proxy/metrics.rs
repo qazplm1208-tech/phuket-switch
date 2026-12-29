@@ -171,6 +171,7 @@ pub(super) struct Metrics {
     pub tokens: Option<u64>,
     total: Option<u64>,
     pub output: bool,
+    attempt_output: bool,
     pub generation: bool,
     pub unknown: bool,
     pub done: bool,
@@ -320,10 +321,12 @@ impl Metrics {
         };
         self.generation |= retry::generated(v);
         let choice = &v["choices"][0];
-        self.output |= retry::output(&data["output"])
+        let produced = retry::output(&data["output"])
             || retry::output_event(v)
             || !list(&choice["delta"]["tool_calls"]).is_empty()
             || !list(&choice["message"]["tool_calls"]).is_empty();
+        self.output |= produced;
+        self.attempt_output |= produced;
         let text = match kind {
             "response.output_text.delta"
             | "response.function_call_arguments.delta"
@@ -350,6 +353,7 @@ impl Metrics {
                         .any(|p| !s(p, "text").is_empty())))
         {
             self.output = true;
+            self.attempt_output = true;
             self.first_token.get_or_insert(elapsed);
         }
         if kind.is_empty() || kind == "response.completed" || v["status"] == "completed" {
@@ -464,11 +468,53 @@ fn label(all: &[Value], text: &str) -> String {
     clean.chars().take(256).collect()
 }
 
+// 仅记录最后一次实际尝试的传输证据。正文里的错误码和响应头状态不能互相代替。
+#[derive(Clone, Copy)]
+enum FailureStage {
+    BeforeHeaders,
+    UpstreamStatus,
+    StreamInterrupted,
+}
+#[derive(Default)]
+struct AttemptEvidence {
+    status: Option<u16>,
+    failure: Option<FailureStage>,
+}
+impl AttemptEvidence {
+    fn record(&self, log: &mut Value, code: u16) {
+        if let Some(status) = self.status {
+            log["upstreamStatus"] = json!(status);
+        }
+        if code < 400 || code == 499 {
+            return;
+        }
+        let (stage, message) = match self.failure {
+            Some(FailureStage::BeforeHeaders) => (
+                "before_headers",
+                "本机 HTTP 502：未取到上游响应头，送达未知。",
+            ),
+            Some(FailureStage::UpstreamStatus) if self.status == Some(code) => {
+                ("upstream_status", "上游返回 HTTP 502。")
+            }
+            Some(FailureStage::StreamInterrupted) => (
+                "stream_interrupted",
+                "已收到部分输出，随后响应中断（本机 502）。",
+            ),
+            _ => return,
+        };
+        log["failureStage"] = json!(stage);
+        if code == 502 {
+            log["error"] = json!(message);
+        }
+    }
+}
+
 pub(super) struct Trace {
     pub core: Core,
     pub start: Instant,
     pub log: Value,
     pub metrics: Metrics,
+    evidence: AttemptEvidence,
     pub monitor: cache::Monitor,
     binding: Option<history::Binding>,
     owner: Option<i64>,
@@ -540,6 +586,7 @@ impl Trace {
             core: core.clone(),
             log,
             metrics: Metrics::default(),
+            evidence: AttemptEvidence::default(),
             start,
             monitor,
             binding: if ws {
@@ -601,11 +648,43 @@ impl Trace {
         }
     }
     pub fn attempt(&mut self, transport: &str) {
+        self.evidence = AttemptEvidence::default();
+        self.metrics.attempt_output = false;
+        // 上次拒绝的终态不属于本次尝试。整轮已有输出、用量与防重放证据继续保留。
+        if self.metrics.failed.take().is_some() {
+            self.metrics.terminal = None;
+            self.metrics.rejected = None;
+        }
         self.log["upstreamTransport"] = json!(transport);
         self.log["attempts"] = json!(self.log["attempts"].as_u64().unwrap_or_default() + 1);
         self.metrics.retry_at = None;
     }
+    pub fn http_headers(&mut self, status: u16) {
+        if (100..=599).contains(&status) {
+            self.evidence.status = Some(status);
+            if status >= 400 {
+                self.evidence.failure = Some(FailureStage::UpstreamStatus);
+            }
+        }
+    }
+    pub fn before_headers(&mut self) {
+        self.evidence.failure = Some(FailureStage::BeforeHeaders);
+    }
+    pub fn interrupted_output(&mut self) {
+        // 心跳、首字节、请求的流式参数，单独都不能证明已输出。
+        if self.log["streaming"] == true
+            && self.metrics.attempt_output
+            && self.metrics.terminal.is_none()
+            && self.metrics.failed.is_none()
+            && self.evidence.failure.is_none()
+        {
+            self.evidence.failure = Some(FailureStage::StreamInterrupted);
+        }
+    }
+
     pub fn retry(&mut self, reason: &str, code: u16) {
+        // 若回退准备阶段被取消或本地拒绝，前一笔状态也只能出现在重试记录里。
+        self.evidence = AttemptEvidence::default();
         if reason != "failover" {
             self.log["retryCount"] = json!(self.log["retryCount"].as_u64().unwrap_or_default() + 1);
         }
@@ -663,6 +742,7 @@ impl Trace {
         self.finish(error.status);
     }
     pub fn truncated(&mut self) {
+        self.interrupted_output();
         self.log["outcome"] = json!("truncated");
         self.log["error"] = json!("上游响应未完整结束，未收到有效的结果。");
         self.block();
@@ -729,6 +809,7 @@ impl Trace {
         if !self.enabled {
             return;
         }
+        self.evidence.record(&mut self.log, code);
         self.log["latencyMs"] = json!(self.elapsed());
         self.log["firstTokenMs"] = json!(m.first_token);
         self.log["ttftMs"] = json!(m.first_token.or(m.first_byte));

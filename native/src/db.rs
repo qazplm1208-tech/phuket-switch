@@ -894,6 +894,29 @@ impl Db {
                 v[k] = val.clone();
             }
         }
+        // 暂存恢复也经过这里。只允许明确的传输阶段及合法 HTTP 整数，不能搬入任意对象。
+        let upstream = entry["upstreamStatus"]
+            .as_u64()
+            .filter(|n| (100..=599).contains(n));
+        if let Some(status) = upstream {
+            v["upstreamStatus"] = json!(status);
+        }
+        let code = entry["statusCode"].as_u64();
+        if let Some(stage) = entry["failureStage"].as_str()
+            && matches!(code, Some(400..=498 | 500..=599))
+            && match stage {
+                "before_headers" => entry["upstreamStatus"].is_null(),
+                "upstream_status" => upstream == code,
+                "stream_interrupted" => {
+                    entry["streamInterrupted"] == true
+                        && (entry["upstreamStatus"].is_null()
+                            || matches!(upstream, Some(200..=299)))
+                }
+                _ => false,
+            }
+        {
+            v["failureStage"] = json!(stage);
+        }
         if let Some(owner) = owner {
             v["_billingOwner"] = owner.into()
         }

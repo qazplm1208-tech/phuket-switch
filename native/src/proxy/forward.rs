@@ -513,7 +513,7 @@ impl Pipe {
         while !self.done {
             let chunk = tokio::select! {
                 _=self.stop.cancelled()=>return Err(cancelled()),
-                chunk=self.wire.next()=>chunk?
+                chunk=self.wire.next()=>chunk.inspect_err(|_| self.trace.interrupted_output())?
             };
             let Some(chunk) = chunk else {
                 return self.finish();
