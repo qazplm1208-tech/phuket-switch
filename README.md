@@ -1,6 +1,6 @@
 # Phuket Switch
 
-**[v2.0.0 · Rust 原生正式版](https://github.com/qazplm1208-tech/phuket-switch/releases/tag/v2.0.0)**　[使用指南](native/README.md) · [更新日志](CHANGELOG.md) · [构建与打包](native/packaging/使用说明.md) · [旧版 1.x](README-1.x.md)
+**[v2.0.1 · Rust 原生正式版](https://github.com/qazplm1208-tech/phuket-switch/releases/tag/v2.0.1)**　[使用指南](native/README.md) · [更新日志](CHANGELOG.md) · [构建与打包](native/packaging/使用说明.md) · [旧版 1.x](README-1.x.md)
 
 Phuket Switch 在本机管理多个 AI 供应商、模型目录、账号和代理。支持 Codex、Claude Code 与 Claude 桌面端、Gemini CLI、Antigravity CLI 和 DeepSeek Harness。既可以用 [PhuketAI](https://ai.pukitcore.com) 的分组，也可以添加自己的兼容 API。
 
@@ -8,11 +8,17 @@ Phuket Switch 在本机管理多个 AI 供应商、模型目录、账号和代�
 
 | 设备 | 对应版本 |
 | --- | --- |
-| Windows x64 | [安装版](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.0/Phuket.Switch.Native.Setup.2.0.0.exe) · [便携 ZIP](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.0/Phuket.Switch.Native.2.0.0.zip) · [便携自解压](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.0/Phuket.Switch.Native.2.0.0.exe) |
-| Mac（Apple Silicon） | [ARM64 DMG](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.0/Phuket.Switch.Native.2.0.0-arm64.dmg) |
-| Mac（Intel） | [x64 DMG](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.0/Phuket.Switch.Native.2.0.0-x64.dmg) |
+| Windows x64 | [安装版](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.1/Phuket.Switch.Native.Setup.2.0.1.exe) · [便携 ZIP](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.1/Phuket.Switch.Native.2.0.1.zip) · [便携自解压](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.1/Phuket.Switch.Native.2.0.1.exe) |
+| Mac（Apple Silicon） | [ARM64 DMG](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.1/Phuket.Switch.Native.2.0.1-arm64.dmg) |
+| Mac（Intel） | [x64 DMG](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.1/Phuket.Switch.Native.2.0.1-x64.dmg) |
 
-安装包自带下载器、FFmpeg 和 FFprobe，不需要安装 Electron、Node 或 Python。Windows 为当前用户安装，无发行商签名；macOS 为临时签名，未经 Apple 公证。请核对[文件摘要](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.0/SHA256SUMS.txt)。
+安装包自带下载器、FFmpeg 和 FFprobe，不需要安装 Electron、Node 或 Python。Windows 为当前用户安装，无发行商签名；macOS 为临时签名，未经 Apple 公证。请核对[文件摘要](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.1/SHA256SUMS.txt)。
+
+## 2.0.1 的界面变化
+
+「供应商」把客户端、上下文和常用操作放在同一屏。编辑供应商时，点模型名设为默认，点右侧的 × 才会移除。选「配置来源」可直接带入分组；要对比价格，打开「分组与密钥」即可并排查看。
+
+经典主题仍是默认。打开「扩展与设置 → 外观与壁纸」，或在窗口内按 Ctrl + 逗号（Mac 用 ⌘ + 逗号），可切换磨砂玻璃、调整圆角或选择壁纸。[完整更新说明](native/发行说明.md)
 
 ## 把不同供应商的模型放到同一份列表
 
@@ -26,9 +32,9 @@ Phuket Switch 在本机管理多个 AI 供应商、模型目录、账号和代�
 
 聚合不是并发请求。预览目录无需调用推理接口，实际请求按选中的 API 来源计费。只接入你信任的供应商。不同客户端的发现方式、可用协议和重载要求见[聚合指南](native/README.md#在一个客户端里选多家供应商的模型)。
 
-## 从预览版或 1.x 迁移
+## 更新与迁移
 
-- Rust 预览版可以在软件更新中检查正式版。Windows 未签名包需确认安装；便携版与 Mac 手动替换。1.x 请手动下载新版，不会覆盖原 Electron 安装目录。
+- Rust 原生版用户可点击左下角版本号检查更新。Windows 未签名包需确认安装；便携版与 Mac 手动替换。1.x 请手动下载新版，不会覆盖原 Electron 安装目录。
 - **先等请求结束，再从托盘退出旧程序。** 普通启动沿用本机业务数据和端口，首次迁移前备份数据库。便携包也使用同一工作区。只看界面可用 `--demo`，独立体验用 `--preview`。
 - 已有供应商和分组可继续使用。1.x 另存的 Codex 备用登录需重新授权。切换官方账号与 API 后可接续旧对话，生成独立分支，不双向同步。
 - 回退到 [1.5.14](https://github.com/qazplm1208-tech/phuket-switch/releases/tag/v1.5.14) 前，先在原生版退出聚合，解除不再使用的接管与下载规则，再退出原生版。
