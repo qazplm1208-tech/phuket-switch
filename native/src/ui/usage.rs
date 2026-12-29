@@ -215,6 +215,7 @@ fn user_label(text: &str, show: bool) -> String {
     }
 }
 pub(super) fn clear_threads(app: &mut Studio) {
+    log_report::cancel(app);
     app.usage.local.close_detail();
     threads::clear(app);
 }

@@ -502,7 +502,12 @@ impl View {
         }
     }
 
-    fn details(&mut self, ui: &mut Ui, history: &[Value]) {
+    fn details<'a>(
+        &mut self,
+        ui: &mut Ui,
+        history: &'a [Value],
+        reporting: bool,
+    ) -> Option<&'a Value> {
         let mut expanded = !self.collapse_requests;
         let indices = &self.cache.report.indices;
         ui.horizontal_wrapped(|ui| {
@@ -511,7 +516,7 @@ impl View {
         });
         self.collapse_requests = !expanded;
         if !expanded || indices.is_empty() {
-            return;
+            return None;
         }
         let shown = data::page_range(&mut self.requests, indices.len(), ROWS_PER_PAGE);
         let visible = &indices[shown];
@@ -571,18 +576,20 @@ impl View {
             });
             pages(ui, &mut self.requests, indices.len(), ROWS_PER_PAGE);
         });
-        let Some(selection) = &self.selected else {
-            return;
-        };
+        if reporting {
+            return None;
+        }
+        let selection = self.selected.as_ref()?;
         let Some(row) = history
             .get(selection.index)
             .filter(|row| visible.contains(&selection.index) && request_key(row) == selection.key)
         else {
             self.close_detail();
-            return;
+            return None;
         };
         let screen = ui.ctx().content_rect();
         let mut close = false;
+        let mut request_report = false;
         let modal = egui::Modal::new(selection.key.with("用量.请求详情")).show(ui.ctx(), |ui| {
             ui.set_width((screen.width() - 64.).clamp(220., 580.));
             // 折叠状态的上帧高度不是滚动上限，展开后按视口重新给出可用空间。
@@ -610,12 +617,14 @@ impl View {
                     );
                 }
                 ui.label(format!("配对命中率：{}", data::cache_label(row)));
-                proxy::log_item(ui, row, sources, None);
+                request_report = proxy::log_item(ui, row, sources, None);
             });
         });
         if close || modal.should_close() {
             self.close_detail();
+            return None;
         }
+        request_report.then_some(row)
     }
 }
 
@@ -812,6 +821,11 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
     );
     let log = app.data("logs");
     let history = arr(&log["items"]);
+    // 报告与请求详情互相替换；取消报告回原详情，不把两个弹层叠起来。
+    let reporting = app.proxy.report.is_some();
+    if reporting {
+        log_report::show_single(app, ui);
+    }
     let logged = app.data("auth")["authenticated"] == true;
     if logged && !history.is_empty() {
         app.load("billing", "/api/proxy/billing");
@@ -957,5 +971,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         &mut view.models,
         &view.cache.options.sources,
     );
-    view.details(ui, history);
+    if let Some(row) = view.details(ui, history, reporting) {
+        log_report::single(app, row);
+    }
 }

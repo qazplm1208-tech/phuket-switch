@@ -3,7 +3,8 @@ use super::usage_log::{sample, small_window};
 use super::*;
 
 const SEARCH: &str = "搜索模型、分组、会话、来源或状态码";
-const SINGLE: &str = "预览单条报告";
+// 单条报告已移出折叠区，以仅在展开后可见的会话行核对真实状态。
+const DETAIL: &str = "会话  ca11aabb0011";
 
 fn rows() -> Vec<Value> {
     (0..39)
@@ -47,7 +48,7 @@ fn open_third(w: &mut Window) {
     for _ in 0..12 {
         w.idle();
     }
-    assert!(shown(w, SINGLE));
+    assert!(shown(w, DETAIL));
 }
 
 fn from_usage(w: &mut Window) {
@@ -75,12 +76,12 @@ async fn temporary_scope_preserves_the_ordinary_page_and_expanded_row() {
     assert!(shown(&mut w, "共 39 条 · 第 1 / 3 页"));
     w.press_text("下一页");
     w.press_text("下一页");
-    assert!(!shown(&mut w, SINGLE));
+    assert!(!shown(&mut w, DETAIL));
     w.press_text("返回用量");
     ordinary(&mut w);
     assert!(shown(&mut w, "共 39 条 · 第 3 / 3 页"));
-    assert!(shown(&mut w, SINGLE) && shown(&mut w, "429 · 失败"));
-    w.press_text(SINGLE);
+    assert!(shown(&mut w, DETAIL) && shown(&mut w, "429 · 失败"));
+    w.press_text("预览单条报告");
     assert!(w.state.proxy.report.is_some());
     w.key(Key::Escape, Modifiers::NONE);
     assert!(w.state.proxy.report.is_none());
@@ -128,7 +129,7 @@ async fn moved_or_removed_rows_and_stale_data_cannot_select_a_neighbor() {
     w.idle();
     w.press_text("返回用量");
     ordinary(&mut w);
-    assert!(shown(&mut w, "共 21 条 · 第 2 / 2 页") && shown(&mut w, SINGLE));
+    assert!(shown(&mut w, "共 21 条 · 第 2 / 2 页") && shown(&mut w, DETAIL));
     from_usage(&mut w);
     let mut changed = initial[18..].to_vec();
     // 原行号、旧编号和时间没有变化，但内容已是另一条。
@@ -139,20 +140,20 @@ async fn moved_or_removed_rows_and_stale_data_cannot_select_a_neighbor() {
     w.idle();
     w.press_text("返回用量");
     ordinary(&mut w);
-    assert!(shown(&mut w, "429 · 失败") && !shown(&mut w, SINGLE));
+    assert!(shown(&mut w, "429 · 失败") && !shown(&mut w, DETAIL));
     w.press_text("用量与转发详情");
     for _ in 0..10 {
         w.idle();
     }
-    assert!(shown(&mut w, SINGLE));
+    assert!(shown(&mut w, DETAIL));
     from_usage(&mut w);
     w.state.cache.get_mut("logs").unwrap().failure = Some(crate::Error::bad("合成读取错误"));
     w.idle();
     w.press_text("返回用量");
     ordinary(&mut w);
-    assert!(shown(&mut w, "合成读取错误") && !shown(&mut w, SINGLE));
+    assert!(shown(&mut w, "合成读取错误") && !shown(&mut w, DETAIL));
     put(&mut w, &initial[18..]);
-    assert!(!shown(&mut w, SINGLE));
+    assert!(!shown(&mut w, DETAIL));
     assert!(w.state.core.db.snapshot().unwrap().is_empty());
     w.state.core.close().await;
 }

@@ -3,7 +3,7 @@ use super::usage_log::{sample, small_window};
 use super::*;
 
 const OPEN: &str = "预览脱敏报告";
-const COPY: &str = "复制预览内容";
+mod real;
 const PATH: &str = "/api/desktop/report/selection";
 
 struct Check {
@@ -30,8 +30,10 @@ impl Check {
     fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
         let frame = self.w.run(events);
         for command in &frame.platform_output.commands {
-            if let egui::OutputCommand::CopyText(text) = command {
-                self.copies.push(text.clone());
+            match command {
+                egui::OutputCommand::CopyText(text) => self.copies.push(text.clone()),
+                egui::OutputCommand::OpenUrl(_) => panic!("报告文字不能触发外部链接"),
+                _ => {}
             }
         }
         frame
@@ -127,11 +129,15 @@ impl Check {
             texts(&frame).iter().any(|(s, _)| s == &body),
             "未预览完整的回执正文"
         );
-        assert!(
+        // 模拟回执没有正式的九列表，只能退回完整原文，不能另造生成时间。
+        assert_eq!(
             texts(&frame)
                 .iter()
-                .any(|(s, _)| s.starts_with("预览生成于") && s.ends_with("UTC"))
+                .map(|(s, _)| s.matches("生成于 ").count())
+                .sum::<usize>(),
+            1
         );
+        assert!(!texts(&frame).iter().any(|(s, _)| s == "易读预览"));
         assert!(self.copies.is_empty());
         body
     }
@@ -222,7 +228,7 @@ async fn filtered_report_uses_all_four_then_one_and_copies_only_the_approved_sna
     t.visible("当前匹配 · 1 条");
     t.frame(vec![Event::Copy]);
     t.unchanged();
-    t.click(COPY);
+    t.click("复制当前 1 条");
     assert!(t.copies == [text]);
     println!("原生用量 39 → 4 → 1 条 429；回执和刷新均零复制，明确确认后与预览逐字相同。");
     assert!(t.w.state.proxy.report.is_none() && t.jobs.try_recv().is_err());
@@ -237,11 +243,16 @@ async fn zero_match_never_requests_recent_without_an_explicit_choice() {
     t.click(OPEN);
     t.visible("当前匹配 · 0 条");
     t.click("当前匹配 · 0 条");
-    t.click(COPY);
+    t.click("复制当前 0 条");
     t.unchanged();
     t.click("最近记录 · 2 条");
     let recent = t.job("recent", 2);
-    t.ready(&recent);
+    let body = t.ready(&recent);
+    t.click("当前匹配 · 0 条");
+    t.send(&recent, Ok(fixture(&recent)));
+    t.click("复制当前 0 条");
+    t.unchanged();
+    assert!(!texts(&t.draw()).iter().any(|(s, _)| s == &body));
     t.escape();
     t.unchanged();
     assert!(t.w.state.proxy.report.is_none());
@@ -261,11 +272,11 @@ async fn first_hundred_are_from_the_whole_match_not_the_page_and_body_scrolls() 
     assert!(arr(&job.params["items"]) == &rows[..100]);
     t.visible("当前匹配 · 1000 条");
     t.visible("仅含最近 100 条");
-    t.click(COPY);
+    t.click("复制当前 100 条");
     t.unchanged();
     let body = t.ready(&job);
     let before = label(&t.draw(), &body);
-    let copy = t.visible(COPY);
+    let copy = t.visible("复制当前 100 条");
     t.frame(vec![
         Event::PointerMoved(pos2(490., 320.)),
         Event::MouseWheel {
@@ -282,8 +293,8 @@ async fn first_hundred_are_from_the_whole_match_not_the_page_and_body_scrolls() 
         after.top() < before.top() - 500. && after.bottom() < copy.top(),
         "滚动后仍看不到完整正文末尾：{before:?} → {after:?}"
     );
-    assert_eq!(t.visible(COPY), copy);
-    t.click(COPY);
+    assert_eq!(t.visible("复制当前 100 条"), copy);
+    t.click("复制当前 100 条");
     assert!(t.copies == [body]);
     println!(
         "第 2 页预览 1000 条，实收原序前 100 条。正文前后 {before:?} → {after:?}；复制按钮 {copy:?}，磨砂={}",
@@ -316,7 +327,7 @@ async fn single_uses_clicked_row_beyond_page_three_despite_duplicate_ids_and_ref
     let text = t.ready(&job);
     assert!(text.contains("429") && !text.contains("502"));
     t.visible("单条请求 · 1 条");
-    t.click(COPY);
+    t.click("复制这 1 条");
     assert!(t.copies == [text]);
     println!("56 条同编号同时间，第 4 页单条 429 与相邻 502 换位，预览及唯一复制仍为所选请求。");
     assert!(t.w.state.core.db.snapshot().unwrap().is_empty());
@@ -350,7 +361,7 @@ async fn changing_scope_ignores_late_and_duplicate_replies_including_identical_c
     assert!(text.contains("最近记录"));
     t.send(&recent, Err(crate::Error::bad("迟到的回执")));
     t.unchanged();
-    t.click(COPY);
+    t.click("复制最近 2 条");
     assert!(t.copies == [text]);
     t.w.state.core.close().await;
 }
@@ -411,7 +422,7 @@ async fn invalid_or_legacy_receipts_never_use_the_old_copy_channel() {
         t.send(&job, Ok(payload));
         t.send(&job, Ok(fixture(&job)));
         t.visible("返回的报告与预览范围不符或无效，未复制任何内容。");
-        t.click(COPY);
+        t.click("复制最近 1 条");
         t.unchanged();
         assert!(
             !texts(&t.draw())
@@ -428,7 +439,7 @@ async fn invalid_or_legacy_receipts_never_use_the_old_copy_channel() {
         t.click(OPEN);
         let job = t.job("recent", 1);
         t.send(&job, rejected);
-        t.click(COPY);
+        t.click("复制最近 1 条");
         t.unchanged();
         assert!(
             !texts(&t.draw())
@@ -442,7 +453,7 @@ async fn invalid_or_legacy_receipts_never_use_the_old_copy_channel() {
     t.w.state.cache.remove(crate::ui::log_report::KEY);
     t.visible("暂时无法生成指定范围的报告，请关闭后重试。");
     t.send(&lost, Ok(fixture(&lost)));
-    t.click(COPY);
+    t.click("复制最近 1 条");
     t.unchanged();
     t.w.state.core.close().await;
 }

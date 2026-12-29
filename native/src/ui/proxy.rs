@@ -1053,19 +1053,11 @@ pub(super) fn log_item(
     if let Some(e) = row["error"].as_str().filter(|t| !t.is_empty()) {
         ui.colored_label(p.bad, short(&crate::redact(e), 195));
     }
-    let mut preview = false;
     let open = expanded.as_deref().copied();
     let header = egui::CollapsingHeader::new("用量与转发详情")
         .default_open(open.unwrap_or(false))
         .open(open);
     let detail = header.show(ui, |ui| {
-        if in_logs {
-            // 快照变化后，旧行上按下的鼠标不能在新行上触发预览。
-            preview = ui
-                .push_id(std::ptr::from_ref(row), |ui| ui.link("预览单条报告"))
-                .inner
-                .clicked();
-        }
         if usage::file_request(row) {
             hint(
                 ui,
@@ -1142,7 +1134,39 @@ pub(super) fn log_item(
         *opened = !*opened;
         ui.ctx().request_repaint();
     }
-    preview
+    // 与展开按钮共用一行，但点击区域和按键身份独立。换快照后不能在新行完成旧点击。
+    let line = detail.header_response.rect;
+    let action = |ui: &mut Ui| {
+        ui.push_id(std::ptr::from_ref(row), |ui| ui.link("预览单条报告"))
+            .inner
+            .clicked()
+    };
+    let width = ui
+        .painter()
+        .layout_no_wrap(
+            "预览单条报告".into(),
+            egui::TextStyle::Body.resolve(ui.style()),
+            p.text,
+        )
+        .size()
+        .x
+        .ceil()
+        + 2.;
+    let left = ui.max_rect().right() - width;
+    if left >= line.right() + 12. {
+        let rect = Rect::from_min_max(
+            pos2(left, line.top()),
+            pos2(ui.max_rect().right(), line.bottom()),
+        );
+        let mut controls = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        action(&mut controls)
+    } else {
+        action(ui)
+    }
 }
 fn log_status_matches(v: &Value, filter: usize) -> bool {
     use usage::Outcome;
@@ -1288,7 +1312,7 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
             })
             .inner
             .on_hover_text(
-                "先查看报告范围和完整正文，确认后再复制。单条报告在「用量与转发详情」中。",
+                "先查看报告范围和完整正文，确认后再复制。单条报告可直接在对应记录上预览。",
             )
             .clicked();
         right(ui, |ui| {

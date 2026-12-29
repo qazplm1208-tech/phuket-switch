@@ -1,0 +1,231 @@
+//! 正式进程内接口与真实 egui 输入联验。只截取回执再原样交还，不重建正文。
+use super::*;
+
+async fn open(t: &mut Check, label: &str) -> String {
+    t.w.state.proxy.report_requests = None;
+    let (tx, rx) = mpsc::channel();
+    let original = std::mem::replace(&mut t.w.state.tx, tx);
+    t.click(label);
+    t.w.state.tx = original;
+    let body = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            while let Ok(reply) = rx.try_recv() {
+                let ours = reply.key == crate::ui::log_report::KEY;
+                let text = ours.then(|| {
+                    assert_eq!(reply.path, PATH);
+                    let value = reply.done.as_ref().expect("真实内核未返回范围报告");
+                    s(value, "report").to_string()
+                });
+                t.w.state.tx.send(reply).unwrap();
+                if let Some(body) = text {
+                    return body;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("读取合成范围回执超时");
+    for _ in 0..5 {
+        t.draw();
+    }
+    t.visible("易读预览");
+    t.visible("查看复制原文");
+    t.unchanged();
+    body
+}
+
+fn failure() -> Value {
+    let mut row = sample("synthetic-record");
+    row["outcome"] = json!("failed");
+    row["statusCode"] = json!(429);
+    row["retryAfterMs"] = json!(30000);
+    row["phuketGroupId"] = json!(45);
+    row["clientServiceTier"] = json!("standard");
+    row["serviceTier"] = json!("priority");
+    row["actualServiceTier"] = json!("default");
+    row["error"] = json!("仅合成错因 demo@example.invalid");
+    row["requestBody"] = json!("合成输入不可见");
+    row
+}
+
+#[tokio::test]
+async fn approved_body_is_the_exact_reply_and_all_nine_fields_are_readable() {
+    let mut t = Check::new(vec![failure(), sample("other")]).await;
+    t.click("失败或断流");
+    let body = open(&mut t, OPEN).await;
+    let shown = texts(&t.draw());
+    let values: Vec<_> = body
+        .lines()
+        .last()
+        .unwrap()
+        .trim_matches('|')
+        .split('|')
+        .map(str::trim)
+        .collect();
+    assert_eq!(values.len(), 9);
+    let names = [
+        "",
+        "客户端与通道",
+        "会话 / 模型",
+        "连接",
+        "档位",
+        "",
+        "发送次数",
+        "重试与回退",
+        "总耗时 / 首字（ms）",
+    ];
+    for (name, value) in names.into_iter().zip(values) {
+        assert!(
+            shown.iter().any(|(text, rect)| text.contains(name)
+                && text.contains(value)
+                && Rect::from_min_size(Pos2::ZERO, t.w.size).contains_rect(*rect)),
+            "单条易读预览缺少字段：{name}"
+        );
+    }
+    let generation = body.lines().find(|s| s.starts_with("生成于 ")).unwrap();
+    assert_eq!(
+        shown.iter().filter(|(s, _)| s.contains("生成于 ")).count(),
+        1
+    );
+    t.visible(generation);
+    t.visible("429 失败 限流");
+    t.visible("复制当前 1 条");
+    assert!(
+        ![
+            "qa-orchid",
+            "ca11aabb0011",
+            "合成错因",
+            "demo@example",
+            "合成输入"
+        ]
+        .iter()
+        .any(|name| body.contains(name))
+    );
+    t.click("查看复制原文");
+    let raw = texts(&t.draw());
+    assert!(raw.iter().any(|(s, _)| s.as_bytes() == body.as_bytes()));
+    assert_eq!(raw.iter().filter(|(s, _)| s.contains("生成于 ")).count(), 1);
+    t.click("易读预览");
+    t.visible("429 失败 限流");
+    t.unchanged();
+    t.w.state
+        .put("logs", json!({"items":[sample("replacement")],"total":1}));
+    t.click("复制当前 1 条");
+    assert!(t.copies == [body]);
+    println!(
+        "正式接口：9 列值均在小窗可见，生成时间一处，回执、绘制原文及唯一一次确认输出逐字节相等。"
+    );
+    assert!(t.w.state.core.db.snapshot().unwrap().is_empty());
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn single_from_log_or_usage_replaces_detail_and_returns_to_the_same_row() {
+    let row = failure();
+    let mut t = Check::new(vec![row.clone()]).await;
+    let report = open(&mut t, "预览单条报告").await;
+    assert!(report.contains("单条请求"));
+    t.escape();
+    t.w.state.go_tab(Page::Usage, 2);
+    t.draw();
+    t.frame(vec![
+        Event::PointerMoved(pos2(640., 440.)),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -2400.),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..20 {
+        t.draw();
+    }
+    let when = format!("{}\nca11aabb0011", time_label(s(&row, "createdAt")));
+    let original = t.visible(&when);
+    t.click(&when);
+    t.visible("本次请求");
+    let first = open(&mut t, "预览单条报告").await;
+    assert!(first.contains("单条请求") && first.contains("429 失败 限流"));
+    assert!(!texts(&t.draw()).iter().any(|(s, _)| s == "本次请求"));
+    t.escape();
+    t.visible("本次请求");
+    t.unchanged();
+    let again = open(&mut t, "预览单条报告").await;
+    t.click("复制这 1 条");
+    assert!(t.copies == [again]);
+    t.visible("本次请求");
+    t.click("关闭");
+    assert_eq!(t.visible(&when), original);
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn zero_can_replace_a_recent_report_and_no_copy_survives() {
+    let mut rows = vec![failure(); 127];
+    rows[99]["statusCode"] = json!(502);
+    rows[100]["statusCode"] = json!(503);
+    let mut t = Check::new(rows).await;
+    t.click("文件");
+    t.click(OPEN);
+    t.unchanged();
+    let body = open(&mut t, "最近记录 · 127 条").await;
+    assert!(body.contains("实际收录 100 条") && body.contains("仅含最近 100 条"));
+    assert!(body.contains("502 失败 网关或响应异常") && !body.contains("503 失败 暂不可用"));
+    let footer = t.visible("复制最近 100 条");
+    t.frame(vec![
+        Event::PointerMoved(pos2(470., 318.)),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -32000.),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..20 {
+        t.draw();
+    }
+    let tail = t.visible("502 失败 网关或响应异常");
+    assert!(t.visible("#100").bottom() < footer.top() && tail.bottom() < footer.top());
+    assert_eq!(t.visible("复制最近 100 条"), footer);
+    t.visible("最近记录 · 127 条");
+    t.visible("仅含最近 100 条");
+    println!("正式内核 127 条仅收 100：末行 {tail:?}；确认按钮 {footer:?} 始终在视区。");
+    t.click("当前匹配 · 0 条");
+    t.visible("当前匹配为 0 条，未生成报告。");
+    t.click("复制当前 0 条");
+    assert!(
+        !texts(&t.draw())
+            .iter()
+            .any(|(s, _)| s == "易读预览" || s.contains("429 失败 限流"))
+    );
+    t.unchanged();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn a_new_column_or_unknown_section_is_displayed_as_inert_complete_text() {
+    let mut t = Check::new(vec![failure()]).await;
+    for extra in [false, true] {
+        t.click(OPEN);
+        let job = t.job("recent", 1);
+        let mut answer =
+            t.w.state
+                .core
+                .call("GET", PATH, job.params.clone())
+                .await
+                .unwrap();
+        let source = s(&answer, "report");
+        let body = if extra {
+            format!("{source}\n## [合成链接](local)\n")
+        } else {
+            source.replace("| 时间 |", "| 未知列 | 时间 |")
+        };
+        answer["report"] = json!(body);
+        t.send(&job, Ok(answer));
+        let rendered = texts(&t.draw());
+        assert!(rendered.iter().any(|(s, _)| s == &body));
+        assert!(!rendered.iter().any(|(s, _)| s == "易读预览"));
+        t.escape();
+        t.unchanged();
+    }
+    t.w.state.core.close().await;
+}

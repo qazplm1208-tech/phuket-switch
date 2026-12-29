@@ -1,5 +1,6 @@
 //! 日志报告只接受当前预览的进程内回执。页面不保存源记录，也不从数据库二次定位。
 use super::*;
+mod readable;
 
 pub(super) const KEY: &str = "请求日志.范围报告";
 const PATH: &str = "/api/desktop/report/selection";
@@ -38,11 +39,16 @@ enum Phase {
     Empty,
     Pending(Instant),
     Failed(&'static str),
-    Ready { body: String, stamp: String },
+    Ready {
+        body: String,
+        table: Option<readable::Table>,
+    },
 }
 
 pub(super) struct Preview {
     owner: Option<u64>,
+    origin: (Page, usize),
+    original: bool,
     scope: Scope,
     matched: usize,
     generation: u64,
@@ -62,8 +68,7 @@ pub(super) fn guard(app: &mut Studio) {
     };
     if app.hidden
         || app.quit
-        || app.page != Page::Proxy
-        || app.tab != 5
+        || (app.page, app.tab) != preview.origin
         || app.modal.is_some()
         || app.connection.open()
         || app.exit_confirm
@@ -122,6 +127,8 @@ fn begin<'a>(app: &mut Studio, scope: Scope, rows: impl ExactSizeIterator<Item =
     });
     app.proxy.report = Some(Preview {
         owner: usage::owner(&app.data("auth")),
+        origin: (app.page, app.tab),
+        original: false,
         scope,
         matched,
         generation: app.data_epoch,
@@ -188,15 +195,25 @@ pub(super) fn receive(app: &mut Studio, reply: Reply) {
             Err(_) => Phase::Failed(FAILED),
             Ok(value) => match preview.checked_body(value) {
                 Some(body) => Phase::Ready {
+                    table: readable::Table::parse(&body, preview.scope, preview.matched),
                     body,
-                    stamp: chrono::Utc::now()
-                        .format("预览生成于 %Y-%m-%d %H:%M:%S UTC")
-                        .to_string(),
                 },
                 None => Phase::Failed(INVALID),
             },
         }
     };
+}
+
+fn choice(ui: &mut Ui, selected: bool, name: impl Into<String>) -> bool {
+    let p = palette(ui);
+    let text = RichText::new(name.into())
+        .font(if selected {
+            heading(13.)
+        } else {
+            FontId::proportional(13.)
+        })
+        .color(if selected { p.accent } else { p.secondary() });
+    ui.selectable_label(selected, text).clicked() && !selected
 }
 
 pub(super) fn show(
@@ -217,101 +234,147 @@ pub(super) fn show(
     if open {
         choose(app, filtered);
     }
-    let Some(preview) = &app.proxy.report else {
-        return;
-    };
+    if let Some(current) = dialog(app, ui, filtered.then_some((rows.len(), items.len()))) {
+        choose(app, current);
+    }
+}
+
+pub(super) fn show_single(app: &mut Studio, ui: &Ui) {
+    dialog(app, ui, None);
+}
+
+fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<bool> {
+    let preview = app.proxy.report.as_mut()?;
     let (mut close, mut copy, mut change) = (false, false, None);
+    let ready = matches!(preview.phase, Phase::Ready { .. });
+    let readable = matches!(preview.phase, Phase::Ready { table: Some(_), .. });
     let screen = ui.ctx().content_rect();
-    let modal = egui::Modal::new(Id::new("请求日志.预览")).show(ui.ctx(), |ui| {
-        ui.set_width((screen.width() - 80.).clamp(250., 760.));
-        ui.set_max_height((screen.height() - 64.).max(220.));
-        ui.horizontal_wrapped(|ui| {
-            section(ui, "脱敏报告预览");
-            if let Phase::Ready { stamp, .. } = &preview.phase {
-                hint(ui, stamp);
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            if filtered && preview.scope != Scope::Single {
-                for (scope, count) in [(Scope::Filtered, rows.len()), (Scope::Recent, items.len())]
-                {
-                    let selected = scope == preview.scope;
-                    let n = if selected { preview.matched } else { count };
-                    if ui
-                        .add_enabled_ui(n > 0, |ui| {
-                            ui.selectable_label(selected, format!("{} · {n} 条", scope.title()))
-                        })
-                        .inner
-                        .clicked()
-                        && !selected
-                    {
-                        change = Some(scope == Scope::Filtered);
-                    }
+    let width = (screen.width() - 96.).clamp(250., 760.);
+    let compact = width < 570.;
+    let frame = Frame::popup(ui.style())
+        .inner_margin(Margin::symmetric(18, 14))
+        .corner_radius(14);
+    let modal = egui::Modal::new(Id::new("请求日志.预览"))
+        .frame(frame)
+        .show(ui.ctx(), |ui| {
+            ui.set_width(width);
+            ui.set_max_height((screen.height() - 64.).max(220.));
+            ui.horizontal_wrapped(|ui| {
+                section(ui, "脱敏报告预览");
+                if preview.scope == Scope::Single {
+                    chip(ui, "单条请求 · 1 条", palette(ui).muted);
                 }
+                if readable {
+                    right(ui, |ui| {
+                        if choice(ui, preview.original, "查看复制原文") {
+                            preview.original = true;
+                        }
+                        if choice(ui, !preview.original, "易读预览") {
+                            preview.original = false;
+                        }
+                    });
+                } else if ready {
+                    right(ui, |ui| hint(ui, "原文预览"));
+                }
+            });
+            if preview.scope != Scope::Single {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some((current, recent)) = counts {
+                        for (scope, count) in [(Scope::Filtered, current), (Scope::Recent, recent)]
+                        {
+                            let selected = scope == preview.scope;
+                            let n = if selected { preview.matched } else { count };
+                            if choice(ui, selected, format!("{} · {n} 条", scope.title())) {
+                                // 即使匹配为零也要允许撤回「最近记录」，但绝不能生成空报告。
+                                change = Some(scope == Scope::Filtered);
+                            }
+                        }
+                    } else {
+                        ui.strong(format!(
+                            "{} · {} 条",
+                            preview.scope.title(),
+                            preview.matched
+                        ));
+                    }
+                    if preview.matched > LIMIT {
+                        hint(ui, "仅含最近 100 条");
+                    } else if ready {
+                        hint(ui, &format!("收录 {} 条", preview.matched));
+                    }
+                });
+            }
+            ui.separator();
+            let scroll = ScrollArea::vertical()
+                .id_salt(("报告正文", preview.generation, preview.original))
+                .auto_shrink([false, true])
+                .max_height((screen.height() - if compact { 262. } else { 218. }).clamp(76., 500.))
+                .show(ui, |ui| {
+                    ui.set_min_height(72.);
+                    match &preview.phase {
+                        Phase::Empty => {
+                            ui.add_space(10.);
+                            ui.strong("当前匹配为 0 条，未生成报告。");
+                            hint(
+                                ui,
+                                "可取消并调整筛选，或选择「最近记录」，最多收录最近 100 条。",
+                            );
+                        }
+                        Phase::Pending(_) => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                hint(ui, "正在生成预览…");
+                            });
+                        }
+                        Phase::Failed(message) => {
+                            ui.colored_label(palette(ui).bad, *message);
+                        }
+                        Phase::Ready {
+                            table: Some(table), ..
+                        } if !preview.original => table.show(ui),
+                        Phase::Ready { body, .. } => {
+                            // 原文直接绘制，链接和指令均为普通文字，不作富文本解释。
+                            ui.add(
+                                Label::new(RichText::new(body).monospace().size(12.8))
+                                    .selectable(false)
+                                    .wrap(),
+                            );
+                        }
+                    }
+                });
+            ui.separator();
+            let n = preview.matched.min(LIMIT);
+            let label = match preview.scope {
+                Scope::Filtered => format!("复制当前 {n} 条"),
+                Scope::Recent => format!("复制最近 {n} 条"),
+                Scope::Single => "复制这 1 条".to_owned(),
+            };
+            let note = if scroll.content_size.y > scroll.inner_rect.height() + 1. {
+                "滚动核对全文。只复制本次快照的 Markdown 原文。"
             } else {
-                ui.strong(format!(
-                    "{} · {} 条",
-                    preview.scope.title(),
-                    preview.matched
-                ));
+                "只复制本次快照的 Markdown 原文，刷新不会改变内容。"
+            };
+            if ready && compact {
+                hint(ui, note);
             }
-            if preview.matched > LIMIT {
-                hint(ui, "仅含最近 100 条");
-            } else if matches!(preview.phase, Phase::Ready { .. }) {
-                hint(ui, &format!("收录 {} 条", preview.matched));
-            }
-        });
-        hint(
-            ui,
-            "按选择范围时的快照预览。记录刷新不改变正文，确认后只复制下方内容。",
-        );
-        ui.separator();
-        ScrollArea::vertical()
-            .id_salt(("报告正文", preview.generation))
-            .auto_shrink([false, true])
-            .max_height((screen.height() - 238.).clamp(80., 480.))
-            .show(ui, |ui| {
-                ui.set_min_height(72.);
-                match &preview.phase {
-                    Phase::Empty => {
-                        ui.label("当前匹配为 0 条，未生成报告。如需全部范围，请选择「最近记录」。");
+            ui.horizontal(|ui| {
+                close = button(ui, "取消").clicked();
+                right(ui, |ui| {
+                    copy = ui
+                        .add_enabled_ui(ready, |ui| primary(ui, label))
+                        .inner
+                        .clicked();
+                    if ready && !compact {
+                        hint(ui, note);
                     }
-                    Phase::Pending(_) => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            hint(ui, "正在生成预览…");
-                        });
-                    }
-                    Phase::Failed(message) => {
-                        ui.colored_label(palette(ui).bad, *message);
-                    }
-                    Phase::Ready { body, .. } => {
-                        ui.add(
-                            Label::new(RichText::new(body).monospace().size(12.8))
-                                .selectable(false)
-                                .wrap(),
-                        );
-                    }
-                }
-            });
-        ui.separator();
-        ui.horizontal(|ui| {
-            close = button(ui, "取消").clicked();
-            right(ui, |ui| {
-                copy = ui
-                    .add_enabled_ui(matches!(preview.phase, Phase::Ready { .. }), |ui| {
-                        primary(ui, "复制预览内容")
-                    })
-                    .inner
-                    .clicked();
+                });
             });
         });
-    });
     if close || modal.should_close() {
         cancel(app);
-    } else if let Some(current) = change {
-        choose(app, current);
+    } else if change.is_some() {
+        return change;
     } else if copy
+        && ready
         && let Some(Preview {
             phase: Phase::Ready { body, .. },
             ..
@@ -320,4 +383,5 @@ pub(super) fn show(
         ui.ctx().copy_text(body);
         app.notice("已复制预览中的脱敏报告。");
     }
+    None
 }
