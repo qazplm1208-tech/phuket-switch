@@ -14,8 +14,11 @@ use serde_json::Value;
 use url::Url;
 
 pub use insights::{conversation_costs, health};
+pub(crate) use report::inspection as inspection_report;
 pub use report::report;
 pub(crate) use report::selection as report_selection;
+
+pub(crate) const INSPECTION_LIMIT: usize = 25;
 
 const MAX_ID: i64 = 9_007_199_254_740_991;
 

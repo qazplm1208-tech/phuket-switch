@@ -5,12 +5,16 @@ mod config;
 mod flow;
 mod health;
 mod inspect;
+#[cfg(test)]
+mod inspection_tests;
 mod privacy;
 mod rescue;
 #[cfg(test)]
 mod tests;
 mod tools;
 mod wire;
+
+pub(crate) use rescue::desktop_diagnose;
 
 use crate::{APPS, Core, Error, Result, canonical, id, now};
 use parking_lot::Mutex;

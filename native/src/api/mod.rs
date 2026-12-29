@@ -224,6 +224,11 @@ pub fn not_applied() -> Value {
     json!({"applied":false,"backupId":null,"changedPaths":[]})
 }
 pub async fn handle(core: &Core, method: &str, path: &str, mut params: Value) -> Result<Value> {
+    // 只接受显式空对象，不接受任意修复命令或外部传入的日志。
+    if method == "POST" && path == "/api/desktop/assistant/diagnose" {
+        only(&params, &[])?;
+        return crate::assistant::desktop_diagnose(core).await;
+    }
     // 桌面反馈严格要求对象，特别是清除不能把空值当成用户传入的空对象。
     if let Some(action) = path.strip_prefix("/api/desktop/feedback/") {
         return crate::feedback::handle(core, method, action, params).await;

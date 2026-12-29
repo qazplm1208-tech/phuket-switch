@@ -78,7 +78,21 @@ fn net_finding(core: &Core, rec: &Value, full: bool) -> Result<Value> {
     ))
 }
 
-async fn diagnose(core: &Core, items: &mut Vec<Value>, p: &mut Progress) -> Result<String> {
+fn unavailable() -> Value {
+    finding(
+        "recent-proxy-unavailable",
+        "warn",
+        "本次请求记录不可用",
+        "无法可靠读取本次记录，未生成报告。其他检查不受影响。",
+        None,
+    )
+}
+async fn diagnose(
+    core: &Core,
+    items: &mut Vec<Value>,
+    p: &mut Progress,
+    inspection: Option<&mut Value>,
+) -> Result<String> {
     let status = core.proxy_status()?;
     let apps = inspect::takeovers(&status);
     if status["running"] != true && !apps.is_empty() {
@@ -111,9 +125,32 @@ async fn diagnose(core: &Core, items: &mut Vec<Value>, p: &mut Progress) -> Resu
             None,
         ));
     }
-    let logs = core.db.logs(None, 25)?;
-    if let Some(item) = health::finding(list(&logs["items"]), &status) {
-        items.push(item);
+    let logs = match core.db.logs(None, crate::diagnostics::INSPECTION_LIMIT) {
+        Ok(logs) => Some(logs),
+        Err(e) if inspection.is_none() => return Err(e),
+        // 桌面日志不可读时，不能以空库或全量替代。仍完成其余检查。
+        Err(_) => None,
+    };
+    if let Some(logs) = logs {
+        let sampled_at = chrono::Utc::now();
+        let rows = list(&logs["items"]);
+        let assessment = health::assess(rows, &status, sampled_at);
+        if let Some(item) = assessment.finding {
+            items.push(item);
+        }
+        if let Some(slot) = inspection {
+            *slot = crate::diagnostics::inspection_report(
+                rows,
+                &assessment.pending,
+                assessment.unknown,
+                sampled_at,
+            );
+            if slot.is_null() {
+                items.push(unavailable());
+            }
+        }
+    } else {
+        items.push(unavailable());
     }
     let (rec, _) = network(core, p, "run_network_check").await;
     items.push(net_finding(core, &rec, true)?);
@@ -207,6 +244,29 @@ fn uncertain_results_do_not_prompt_paid_verification() {
 }
 
 pub(super) async fn run(core: &Core, params: &Value, review: Option<&str>) -> Result<Value> {
+    execute(core, params, review, None).await
+}
+
+/// 仅供原生窗口调用。先按原流程清理体检结果，再附上独立白名单渲染的收据。
+pub(crate) async fn desktop_diagnose(core: &Core) -> Result<Value> {
+    let mut inspection = Value::Null;
+    let mut result = execute(
+        core,
+        &json!({"action":"diagnose_all"}),
+        None,
+        Some(&mut inspection),
+    )
+    .await?;
+    result["inspection"] = inspection;
+    Ok(result)
+}
+
+async fn execute(
+    core: &Core,
+    params: &Value,
+    review: Option<&str>,
+    inspection: Option<&mut Value>,
+) -> Result<Value> {
     only(params, &["action", "appType", "backupId"])?;
     let action = s(params, "action");
     if !ACTIONS.contains(&action)
@@ -223,7 +283,7 @@ pub(super) async fn run(core: &Core, params: &Value, review: Option<&str>) -> Re
     let mut ok = true;
     let summary = match action {
         "diagnose_all" => {
-            let summary = diagnose(core, &mut findings, &mut p).await?;
+            let summary = diagnose(core, &mut findings, &mut p, inspection).await?;
             p.record(action, "一键全面体检", &summary, true, false, start);
             summary
         }

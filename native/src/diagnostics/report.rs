@@ -5,7 +5,7 @@ use super::{
     s, timestamp,
 };
 use crate::{Core, Error, Result, VERSION};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -47,6 +47,56 @@ pub(crate) fn selection(params: &Value) -> Result<Value> {
         return Err(Error::bad("报告记录不完整或格式不正确。"));
     }
 
+    receipt(scope, title, matched, rows.iter(), Utc::now())
+        .ok_or_else(|| Error::bad("报告缺少请求记录。"))
+}
+
+// 体检范围仅由内核生成，不加入 selection 的可选参数。空范围不是可复制的报告。
+pub(crate) fn inspection(
+    rows: &[Value],
+    pending: &[usize],
+    unknown: usize,
+    sampled_at: DateTime<Utc>,
+) -> Value {
+    if rows.len() > super::INSPECTION_LIMIT
+        || rows
+            .iter()
+            .any(|r| r.as_object().is_none_or(|row| row.is_empty()))
+        || unknown.saturating_add(pending.len()) > rows.len()
+        || pending.iter().any(|&i| i >= rows.len())
+        || pending.windows(2).any(|p| p[0] >= p[1])
+    {
+        return Value::Null;
+    }
+    let all = receipt(
+        "inspection",
+        "本次体检",
+        rows.len(),
+        rows.iter(),
+        sampled_at,
+    );
+    let unresolved = receipt(
+        "unresolved",
+        "待核实失败",
+        pending.len(),
+        pending.iter().map(|&i| &rows[i]),
+        sampled_at,
+    );
+    json!({"version":1,"sampledAt":sampled_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi,true),
+        "inspected":rows.len(),"pending":pending.len(),"unknown":unknown,"all":all,"unresolved":unresolved})
+}
+
+fn receipt<'a>(
+    scope: &str,
+    title: &str,
+    matched: usize,
+    rows: impl ExactSizeIterator<Item = &'a Value>,
+    at: DateTime<Utc>,
+) -> Option<Value> {
+    let included = rows.len();
+    if included == 0 {
+        return None;
+    }
     let limit = if matched > REPORT_LIMIT {
         format!("，仅含最近 {REPORT_LIMIT} 条")
     } else {
@@ -54,22 +104,22 @@ pub(crate) fn selection(params: &Value) -> Result<Value> {
     };
     let mut lines = vec![
         format!("# Phuket Switch 故障报告 · {title}\n"),
-        generated(),
-        format!("命中 {matched} 条，实际收录 {} 条{limit}。", rows.len()),
+        generated(at),
+        format!("命中 {matched} 条，实际收录 {included} 条{limit}。"),
         "所有时间为 UTC。代号只在本报告内有效。未包含账号、地址、密钥、对话正文及原始错误文本。\n"
             .into(),
     ];
-    log_table(&mut lines, rows.iter().map(Reading::new));
-    Ok(json!({
-        "version":1, "scope":scope, "matched":matched, "included":rows.len(),
+    log_table(&mut lines, rows.map(Reading::new));
+    Some(json!({
+        "version":1, "scope":scope, "matched":matched, "included":included,
         "report":lines.join("\n") + "\n"
     }))
 }
 
-fn generated() -> String {
+fn generated(at: DateTime<Utc>) -> String {
     format!(
         "生成于 {} UTC，版本 {VERSION}\n",
-        Utc::now().format("%Y-%m-%d %H:%M:%S")
+        at.format("%Y-%m-%d %H:%M:%S")
     )
 }
 
@@ -574,7 +624,7 @@ pub(super) fn render(rows: &[Value], network: &Value, proxy: &Value) -> String {
     };
     let mut lines = vec![
         "# Phuket Switch 故障报告\n".into(),
-        generated(),
+        generated(Utc::now()),
         "仅含本机最近的请求概要，所有时间为 UTC。代号只在本报告内有效。未包含账号、地址、密钥、对话正文及原始错误文本。\n".into(),
         "## 本地代理\n".into(),status,
         format!("\n共 {} 条。模型请求：成功 {completed}，异常或未完成 {}，取消 {cancelled}，未发送 {unsent}{extra}；非模型或未识别 {other} 条。\n",rows.len(),failed.len()),

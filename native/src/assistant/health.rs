@@ -58,19 +58,21 @@ fn route(row: &Value) -> Option<Route<'_>> {
 
 #[derive(Clone, Copy)]
 struct Record<'a> {
+    index: usize,
     entry: Reading<'a>,
     start: Option<DateTime<Utc>>,
     route: Option<Route<'a>>,
 }
 
 impl<'a> Record<'a> {
-    fn new(row: &'a Value, now: DateTime<Utc>) -> Self {
+    fn new(index: usize, row: &'a Value, now: DateTime<Utc>) -> Self {
         let entry = Reading::new(row);
         let start = DateTime::parse_from_rfc3339(s(row, "createdAt"))
             .ok()
             .map(|v| v.with_timezone(&Utc))
             .filter(|t| *t <= now);
         Self {
+            index,
             entry,
             start,
             route: if entry.kind == Kind::Model {
@@ -206,14 +208,24 @@ fn limit_reason(record: Record<'_>, now: DateTime<Utc>) -> String {
 }
 
 pub(super) fn finding(rows: &[Value], status: &Value) -> Option<Value> {
-    let now = Utc::now();
+    assess(rows, status, Utc::now()).finding
+}
+
+#[derive(Default)]
+pub(super) struct Assessment {
+    pub finding: Option<Value>,
+    pub pending: Vec<usize>,
+    pub unknown: usize,
+}
+
+pub(super) fn assess(rows: &[Value], status: &Value, now: DateTime<Utc>) -> Assessment {
     let cutoff = now - chrono::Duration::minutes(30);
     let recent = |r: Record<'_>| r.start.is_some_and(|t| t >= cutoff);
     let mut errors = Vec::new();
     let mut successes = Vec::new();
     let (mut cancelled, mut unknown, mut used) = (0, 0, 0);
-    for row in rows {
-        let r = Record::new(row, now);
+    for (index, row) in rows.iter().enumerate() {
+        let r = Record::new(index, row, now);
         match r.entry.outcome {
             Outcome::Unsent => continue,
             Outcome::Cancelled => cancelled += 1,
@@ -225,7 +237,7 @@ pub(super) fn finding(rows: &[Value], status: &Value) -> Option<Value> {
         used += 1;
     }
     if used == 0 {
-        return None;
+        return Assessment::default();
     }
     let mut note = String::new();
     if cancelled > 0 {
@@ -250,6 +262,16 @@ pub(super) fn finding(rows: &[Value], status: &Value) -> Option<Value> {
                     .any(|ok| ok.after(r) && (!r.ws_error() || ok.http() || ok.ws()))
         })
         .collect();
+    // 文案按请求开始时间挑选证据，报告按原快照顺序呈现。编号、时间和名称都可能重复。
+    let finish = |item: Value| {
+        let mut indices = pending.iter().map(|r| r.index).collect::<Vec<_>>();
+        indices.sort_unstable();
+        Assessment {
+            finding: Some(item),
+            pending: indices,
+            unknown,
+        }
+    };
     let enabled = status["settings"]["openaiWebSocket"] == true;
     let recommend = |r: Record<'_>| {
         enabled
@@ -282,17 +304,17 @@ pub(super) fn finding(rows: &[Value], status: &Value) -> Option<Value> {
             if recommend(r) {
                 out["recommendedAction"] = json!("switch_to_http");
             }
-            return Some(out);
+            return finish(out);
         }
     }
     if errors.is_empty() {
         if unknown > 0 || successes.is_empty() {
-            return Some(
+            return finish(
                 json!({"id":"recent-proxy-unknown","severity":"warn","title":"现有记录不足以判断模型请求状态",
                 "detail":format!("{note}请核对请求日志中的终态与用量。")}),
             );
         }
-        return Some(
+        return finish(
             json!({"id":"recent-proxy-ok","severity":"ok","title":format!("所查 {used} 条记录未发现转发错误"),
             "detail":format!("有 {} 条可核实的模型完成记录。{note}",successes.len())}),
         );
@@ -303,7 +325,7 @@ pub(super) fn finding(rows: &[Value], status: &Value) -> Option<Value> {
         } else {
             "这些失败已超过 30 分钟，不能代表当前状态。"
         };
-        return Some(
+        return finish(
             json!({"id":"recent-proxy-history","severity":if unknown>0{"warn"}else{"ok"},
             "title":format!("有 {} 条历史错误",errors.len()),"detail":format!("{text}{note}")}),
         );
@@ -382,5 +404,5 @@ pub(super) fn finding(rows: &[Value], status: &Value) -> Option<Value> {
         ""
     };
     out["detail"] = json!(format!("{} {task}{reason}{note}", label(r)));
-    Some(out)
+    finish(out)
 }
