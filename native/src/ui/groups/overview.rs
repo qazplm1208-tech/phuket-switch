@@ -191,7 +191,7 @@ fn chart(ui: &mut Ui, timeline: &web::Timeline<'_>) {
         return;
     }
     let (bounds, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), (160. - extra).max(94.)),
+        vec2(ui.available_width(), (134. - extra).max(86.)),
         Sense::hover(),
     );
     if !ui.is_rect_visible(bounds) {
@@ -290,21 +290,7 @@ fn chart(ui: &mut Ui, timeline: &web::Timeline<'_>) {
         (p.muted, false),
         hovered,
     );
-    if let Some(index) = hovered {
-        let v = points[index];
-        if v.is_null()
-            && let Some(day) = timeline.date(index)
-        {
-            response.on_hover_text(format!("{day}　当日未返回数据"));
-            return;
-        }
-        response.on_hover_text(format!(
-            "{}\n消耗：{}\n请求：{} 次",
-            s(v, "date"),
-            web::credits(web::price(&v["actual_cost"])),
-            web::count_text(&v["requests"])
-        ));
-    }
+    timeline.footer(ui, hovered);
 }
 
 fn trend(ui: &mut Ui, points: &[Value], end: chrono::NaiveDate) {

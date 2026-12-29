@@ -174,6 +174,7 @@ pub(in crate::ui) struct Timeline<'a> {
     pub gaps: usize,
     detail: String,
     outside: usize,
+    query: Option<(chrono::NaiveDate, chrono::NaiveDate)>,
 }
 
 fn day(row: &Value) -> Option<chrono::NaiveDate> {
@@ -258,6 +259,7 @@ impl<'a> Timeline<'a> {
             gaps: 0,
             detail,
             outside,
+            query: range,
         };
         // 出现重日或非日条目时原序逐条保留，不将其合并为一天，也不按天数裁掉开头。
         if !mixed
@@ -294,6 +296,99 @@ impl<'a> Timeline<'a> {
         } else {
             None
         }
+    }
+
+    // 图上的悬停位置不拿来推算日期或数值。只有已核实日历中的空位才有合成日期。
+    fn reading(&self, index: usize) -> (String, String) {
+        let row = self.rows[index];
+        if row.is_null()
+            && let Some(date) = self.date(index)
+        {
+            return (date.to_string(), "当日未返回数据".to_owned());
+        }
+        let field = |key: &str| match &row[key] {
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        };
+        let date = field("date").or_else(|| field("day"));
+        let time = field("time")
+            .or_else(|| field("hour").map(|v| format!("小时 {v}")))
+            .or_else(|| field("timestamp").map(|v| format!("时间戳 {v}")));
+        let when = match (date, time) {
+            (Some(date), Some(time)) if date != time => format!("{date} {time}"),
+            (Some(date), _) | (_, Some(date)) => date,
+            _ => "时间未上报".to_owned(),
+        };
+        let ordinal = if self.first.is_none() {
+            format!("#{}  ", index + 1)
+        } else {
+            String::new()
+        };
+        let charge = price(&row["actual_cost"])
+            .map_or_else(|| "实扣未上报".to_owned(), |c| format!("{c} 点"));
+        let requests = count(&row["requests"])
+            .map_or_else(|| "次数未上报".to_owned(), |n| format!("{} 次", number(n)));
+        (format!("{ordinal}{when}"), format!("{charge}　{requests}"))
+    }
+
+    // 用图内读数栏代替指针下方的浮层。给查询范围与当前读数分别排版，宽度不够时整段换行。
+    pub fn footer(&self, ui: &mut egui::Ui, hovered: Option<usize>) {
+        use chrono::Datelike;
+        let Some((start, end)) = self.query else {
+            return;
+        };
+        let p = super::palette(ui);
+        let width = ui.available_width();
+        let (start, end, label) = match (self.first, self.date(self.rows.len().saturating_sub(1))) {
+            (Some(a), Some(b)) if (a, b) != (start, end) => (a, b, "图示日期"),
+            _ => (start, end, "查询范围"),
+        };
+        let span = if start == end {
+            start.to_string()
+        } else if width < 520. && start.year() == end.year() {
+            format!("{}～{}", start.format("%m-%d"), end.format("%m-%d"))
+        } else {
+            format!("{start} 至 {end}")
+        };
+        let range = format!("{label}：{span}");
+        let ink = egui::FontId::proportional(12.5);
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = 17.;
+            ui.spacing_mut().item_spacing.y = 2.;
+            let mut second_line = None;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(range).font(ink.clone()).color(p.muted));
+                let Some(i) = hovered else { return };
+                let (when, values) = self.reading(i);
+                let layout = |s| ui.painter().layout_no_wrap(s, ink.clone(), p.text);
+                let line = layout(format!("{when}　{values}"));
+                let room = ui.available_width();
+                let inline = if line.size().x <= room {
+                    line
+                } else {
+                    let stamp = layout(when);
+                    if stamp.size().x > room {
+                        second_line = Some(line.text().to_owned());
+                        return;
+                    }
+                    second_line = Some(values);
+                    stamp
+                };
+                super::right(ui, |ui| ui.add(egui::Label::new(inline).selectable(false)));
+            });
+            if let Some(text) = second_line {
+                ui.horizontal(|ui| {
+                    super::right(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(text).font(ink).color(p.text))
+                                .wrap()
+                                .selectable(false),
+                        )
+                    })
+                });
+            }
+        });
     }
 
     // 提示固定在图上方，悬停首项时仍能核对查询边界；占用的是原图表的高度。
@@ -498,6 +593,45 @@ mod tests {
             assert_eq!(band.outside, 1);
             assert!(band.first.is_none() && band.gaps == 0);
         }
+    }
+
+    #[test]
+    fn hover_preserves_reported_time_and_distinguishes_a_gap_from_missing_fields() {
+        let end = chrono::NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let rows = [
+            json!({"date":"2026-12-31","actual_cost":0,"requests":0}),
+            json!({"date":"2027-01-02","requests":1}),
+        ];
+        let read = |timeline: &Timeline<'_>, i| {
+            let (when, values) = timeline.reading(i);
+            format!("{when}　{values}")
+        };
+        let daily = Timeline::new(&rows, 7, Some(end));
+        assert_eq!(read(&daily, 0), "2026-12-31　0.00 点　0 次");
+        assert_eq!(read(&daily, 1), "2027-01-01　当日未返回数据");
+        assert_eq!(read(&daily, 2), "2027-01-02　实扣未上报　1 次");
+        let mixed = [
+            json!({"date":"2026-12-31T23:50:13+09:00","actual_cost":"1e-11"}),
+            json!({"date":"2027-01-01","time":"08:12:41","requests":7}),
+            json!({"date":"2027-01-01","hour":0,"actual_cost":"12345678.12345678"}),
+            json!({"date":"2026-12-20","actual_cost":123}),
+            Value::Null,
+        ];
+        let series = Timeline::new(&mixed, 7, Some(end));
+        assert_eq!(series.rows.len(), 4);
+        assert_eq!(
+            read(&series, 0),
+            "#1  2026-12-31T23:50:13+09:00　<0.00000001 点　次数未上报"
+        );
+        assert_eq!(
+            read(&series, 1),
+            "#2  2027-01-01 08:12:41　实扣未上报　7 次"
+        );
+        assert_eq!(
+            read(&series, 2),
+            "#3  2027-01-01 小时 0　12345678.12345678 点　次数未上报"
+        );
+        assert_eq!(read(&series, 3), "#4  时间未上报　实扣未上报　次数未上报");
     }
 
     #[test]

@@ -271,3 +271,144 @@ async fn both_trends_explain_outside_rows_repeated_days_and_partial_coverage() {
     assert!(w.state.core.db.snapshot().unwrap().is_empty());
     w.state.core.close().await;
 }
+
+#[tokio::test]
+async fn both_charts_keep_the_query_visible_while_reading_same_day_charges() {
+    let mut w = super::usage_log::small_window().await;
+    let mut data = sample();
+    let mut week: Vec<_> = (0..7)
+        .rev()
+        .map(|d| json!({"date":days_ago(d).to_string(),"requests":1,"actual_cost":0.23}))
+        .collect();
+    week[1]["actual_cost"] = json!(0.70);
+    week.insert(
+        2,
+        json!({"date":days_ago(5).to_string(),"requests":1,"actual_cost":0.30}),
+    );
+    data["dashboard"]["trend"] = json!(week);
+    seed(&mut w, &data);
+    let epoch = w.state.data_epoch;
+    for (page, tab) in [(Page::Groups, 2), (Page::Usage, 0)] {
+        w.state.go_tab(page, tab);
+        for size in [vec2(1140., 760.), vec2(920., 620.)] {
+            w.size = size;
+            w.run(vec![Event::PointerMoved(pos2(4., 4.))]);
+            let f = w.idle();
+            let mut positions = vec![];
+            if page == Page::Groups {
+                for i in 1..=3 {
+                    positions.push(label(&f, &format!("#{i}")).center() - vec2(0., 45.));
+                }
+            } else {
+                let line = f
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::LineSegment { points, .. }
+                            if points[1].x - points[0].x > size.x / 2.
+                                && points[0].y > size.y * 0.6 =>
+                        {
+                            Some(*points)
+                        }
+                        _ => None,
+                    })
+                    .expect("未找到柱状图底部");
+                for i in 0..3 {
+                    positions.push(
+                        line[0] + vec2((line[1].x - line[0].x) * (i as f32 + 0.5) / 8., -18.),
+                    );
+                }
+            }
+            for (i, point) in positions.into_iter().enumerate() {
+                w.run(vec![Event::PointerMoved(point)]);
+                let frame = w.idle();
+                let ink = |prefix: &str| {
+                    frame
+                        .shapes
+                        .iter()
+                        .find_map(|item| {
+                            let egui::Shape::Text(t) = &item.shape else {
+                                return None;
+                            };
+                            let r = t.visual_bounding_rect();
+                            (t.galley.text().starts_with(prefix)
+                                && !t.galley.elided
+                                && item
+                                    .clip_rect
+                                    .intersect(Rect::from_min_size(Pos2::ZERO, size))
+                                    .expand(1.)
+                                    .contains_rect(r))
+                            .then_some(r)
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("未见完整文字：{prefix}，窗口 {size:?}，位置 {point:?}")
+                        })
+                };
+                let detail = ink(&format!(
+                    "#{}  {}　{} 点　1 次",
+                    i + 1,
+                    days_ago([6, 5, 5][i]),
+                    ["0.23", "0.70", "0.30"][i]
+                ));
+                assert!(!detail.intersects(ink("查询范围：")));
+                assert!(!detail.intersects(ink("范围内 8 条")));
+            }
+            w.run(vec![Event::PointerMoved(pos2(4., 4.))]);
+            assert!(
+                !texts(&w.idle())
+                    .iter()
+                    .any(|(s, _)| s.contains("　0.30 点　1 次"))
+            );
+        }
+    }
+    assert_eq!(w.state.data_epoch, epoch);
+    assert_eq!(*w.state.data("usage"), data);
+    assert_eq!(*w.state.data("分组.用量概览"), data);
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn cross_year_readout_wraps_without_clipping_the_time_charge_or_count() {
+    let w = super::usage_log::small_window().await;
+    let rows = [
+        json!({"date":"2026-12-31","time":"08:12:41","requests":"9007199254740991","actual_cost":"12345678.12345678"}),
+    ];
+    let timeline = usage::web::Timeline::new(&rows, 7, chrono::NaiveDate::from_ymd_opt(2027, 1, 2));
+    for width in [370., 478., 680.] {
+        let frame = w.state.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width + 24., 140.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(width);
+                    timeline.footer(ui, Some(0));
+                });
+            },
+        );
+        let mut boxes = Vec::new();
+        let mut shown = String::new();
+        for item in frame.shapes {
+            if let egui::Shape::Text(t) = item.shape {
+                let rect = t.visual_bounding_rect();
+                assert!(!t.galley.elided && item.clip_rect.expand(1.).contains_rect(rect));
+                assert!(
+                    !boxes.iter().any(|prev| rect.intersects(*prev)),
+                    "跨年日期、金额和次数不应重叠"
+                );
+                boxes.push(rect);
+                shown.push_str(t.galley.text());
+            }
+        }
+        for part in [
+            "查询范围：2026-12-27 至 2027-01-02",
+            "2026-12-31 08:12:41",
+            "12345678.12345678 点",
+            "9,007,199,254,740,991 次",
+        ] {
+            assert!(shown.contains(part), "缺少原始读数 {part}：{shown}");
+        }
+    }
+    w.state.core.close().await;
+}

@@ -77,7 +77,6 @@ fn trend(
     ui: &mut Ui,
     points: &[Value],
     period: Period,
-    start: chrono::NaiveDate,
     end: chrono::NaiveDate,
     costs: &data::AccountCosts,
 ) {
@@ -130,11 +129,8 @@ fn trend(
             .flatten()
             .map(|c| c.points())
             .fold(0.0_f64, f64::max);
-        let height = if ui.ctx().content_rect().height() < 660. {
-            74.
-        } else {
-            128.
-        };
+        // 在最小窗口与常规高度之间连续调整，避免刚过临界高度时读数贴到窗口下沿。
+        let height = (ui.ctx().content_rect().height() - 546.).clamp(74., 128.);
         let (r, _) = ui.allocate_exact_size(
             vec2(ui.available_width(), (height - extra).max(44.)),
             Sense::hover(),
@@ -147,28 +143,29 @@ fn trend(
                 Stroke::new(1_f32, p.border),
             );
         }
+        let mut hovered = None;
         for (i, entry) in points.iter().enumerate() {
             let value = charges[i];
             let x = r.left() + span * (i as f32 + 0.5);
             let w = (span * 0.52).clamp(2., 28.);
-            let label = ["date", "time", "day", "hour"]
-                .into_iter()
-                .map(|k| s(entry, k))
-                .find(|x| !x.is_empty())
-                .unwrap_or("本时段");
             let target = Rect::from_min_size(pos2(x - span / 2., r.top()), vec2(span, r.height()));
             let response = ui.interact(target, ui.id().with(("网站消耗", i)), Sense::hover());
-            if entry.is_null()
-                && let Some(day) = timeline.date(i)
-            {
+            if response.hovered() {
+                hovered = Some(i);
+            }
+            let marker_color = if response.hovered() {
+                p.accent
+            } else {
+                p.muted
+            };
+            if entry.is_null() && timeline.date(i).is_some() {
                 ui.painter().text(
                     pos2(x, r.bottom() - 3.),
                     Align2::CENTER_BOTTOM,
                     "缺",
                     FontId::proportional(11.5),
-                    p.muted,
+                    marker_color,
                 );
-                response.on_hover_text(format!("{day}　当日未返回数据"));
                 continue;
             }
             match value.map(web::Cost::points) {
@@ -187,26 +184,12 @@ fn trend(
                         Align2::CENTER_BOTTOM,
                         text,
                         FontId::proportional(11.5),
-                        p.muted,
+                        marker_color,
                     );
                 }
             }
-            let charge = value.map_or_else(|| "实扣未上报".into(), |c| format!("{c} 点"));
-            response.on_hover_text(format!(
-                "{label}　{charge}　{} 次",
-                count(&entry["requests"])
-            ));
         }
-        ui.horizontal(|ui| {
-            if let (Some(from), Some(to)) = (timeline.first, timeline.date(points.len() - 1)) {
-                hint(ui, &from.to_string());
-                if from != to {
-                    right(ui, |ui| hint(ui, &to.to_string()));
-                }
-            } else {
-                hint(ui, &format!("查询范围：{start} 至 {end}"));
-            }
-        });
+        timeline.footer(ui, hovered);
     });
 }
 
@@ -378,7 +361,6 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         ui,
         arr(&dashboard["trend"]),
         period,
-        start,
         end,
         &app.usage.online.costs,
     );
