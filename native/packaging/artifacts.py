@@ -13,6 +13,7 @@ import struct
 import sys
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path
 
 NATIVE = Path(__file__).resolve().parent.parent
@@ -152,16 +153,131 @@ def windows_stage(args):
             z.write(dst/name,name)
 
 
-def blockmap(setup):
-    # 原生更新器用版本号区分切分算法。块索引仅优化区间复制，整包以 SHA-512 为准。
+# 差分协议标识不变：每块仍以（SHA-256，长度）匹配，短块可出现在载荷交界处。
+BLOCK = 64 * 1024
+ANCHORS = Path(__file__).resolve().with_name("blockmap-anchors.json")
+MARKER_BYTES = 32
+NSIS_HEADER = struct.Struct("<I16sII")
+NSIS_MAGIC = b"\xef\xbe\xad\xdeNullsoftInst"
+
+
+def nsis_payloads(stream, size):
+    """只认当前带 CRC 的非固实 NSIS 长度链。无法完整识别就沿用全文件等长切分。"""
+    # 小窗口前探最多 1 MiB，重叠一个头长，兼容跨窗口的标记。
+    for offset in range(0, min(size, 1024 * 1024), BLOCK):
+        stream.seek(offset)
+        stub = stream.read(BLOCK + NSIS_HEADER.size)
+        if offset == 0 and not stub.startswith(b"MZ"):
+            return []
+        index = stub.find(NSIS_MAGIC, 4) - 4
+        if 0 <= index < BLOCK and index + NSIS_HEADER.size <= len(stub):
+            header = offset + index
+            flags, _, unpacked, span = NSIS_HEADER.unpack_from(stub, index)
+            break
+    else:
+        return []
+    # 只处理 windows.nsi 的 CRCCheck force 布局，拒绝同时声明无 CRC 的头。
+    if not flags & 8 or flags & 4 or not unpacked or header + span > size:
+        return []
+    pos, end = header + NSIS_HEADER.size, header + span - 4  # 末尾为 CRC
+    starts = []
+    for _ in range(1024):
+        if pos == end:
+            return starts
+        if pos + 4 > end:
+            break
+        stream.seek(pos)
+        length = struct.unpack("<I", stream.read(4))[0] & 0x7fffffff  # 高位表示压缩
+        pos += 4
+        if not length or length > end - pos:
+            break
+        if length >= 2 * BLOCK:  # 至少容得下一个完整的旧块，不必解压载荷
+            starts.append(pos)
+        pos += length
+    return []
+
+
+def read_anchors():
+    require(regular(ANCHORS) <= 64 * 1024, "差分定位指纹文件过大。")
+    try:
+        anchors = json.loads(ANCHORS.read_bytes())
+    except (ValueError, RecursionError):
+        raise ValueError("差分定位指纹不是有效 JSON。") from None
+    require(isinstance(anchors, dict) and 0 < len(anchors) <= 256 and all(
+        re.fullmatch("[0-9a-f]{64}", key) and isinstance(item, dict)
+        and set(item) == {"crc32", "sha256"}
+        and isinstance(item["crc32"], str) and re.fullmatch("[0-9a-f]{8}", item["crc32"])
+        and isinstance(item["sha256"], str) and re.fullmatch("[0-9a-f]{64}", item["sha256"])
+        for key, item in anchors.items()), "差分定位指纹格式错误。")
+    return anchors
+
+
+def aligned_start(stream, start, anchors, previous):
+    # 先按载荷内容筛选；CRC32 只加速查找，必须再匹配完整旧块 SHA-256。
+    stream.seek(start)
+    head = stream.read(BLOCK)
+    anchor = anchors.get(hashlib.sha256(head).hexdigest())
+    if anchor:
+        marker = int(anchor["crc32"], 16)
+        data = head + stream.read(BLOCK)
+        # 连续未变载荷通常整体平移。先试上个网格的下一块，首次则试原等长网格。
+        candidate = (previous - start) % BLOCK
+        if hashlib.sha256(data[candidate:candidate+BLOCK]).hexdigest() == anchor["sha256"]:
+            return start + candidate
+        for i in range(BLOCK):
+            if zlib.crc32(data[i:i+MARKER_BYTES]) == marker:
+                if hashlib.sha256(data[i:i+BLOCK]).hexdigest() == anchor["sha256"]:
+                    return start + i
+                break  # 标记碰撞或载荷已变，避免在重复数据上反复计算整块摘要
+    return start
+
+
+def encode_blocks(stream, size, cuts):
     sizes, checksums = [], []
-    with setup.open("rb") as stream:
-        for data in iter(lambda: stream.read(65536), b""):
-            sizes.append(len(data))
+    stream.seek(0)
+    pos = 0
+    for end in [*cuts, size]:
+        while pos < end:
+            count = min(BLOCK, end - pos)
+            data = stream.read(count)
+            require(len(data) == count, "生成差分块表时安装包被截断。")
+            sizes.append(count)
             checksums.append(base64.b64encode(hashlib.sha256(data).digest()).decode("ascii"))
+            pos += count
+    require(pos == size and not stream.read(1), "生成差分块表时安装包大小已改变。")
     table = {"version":"native-sha256-64k-v1","files":[{"name":"file","offset":0,
              "sizes":sizes,"checksums":checksums}]}
     return json.dumps(table,separators=(",",":")).encode("ascii")
+
+
+def blockmap(setup, *, anchors=None):
+    size = regular(setup)
+    if anchors is None:
+        anchors = read_anchors()
+    with setup.open("rb") as stream:
+        cuts = []
+        for start in nsis_payloads(stream, size):
+            cuts.append(aligned_start(stream, start, anchors, cuts[-1] if cuts else 0))
+        return encode_blocks(stream, size, cuts)
+
+
+def legacy_anchors(setup, table):
+    """离线提取固定网格向分段网格过渡的内容指纹，不保存旧包、路径、版本号或偏移。"""
+    size = regular(setup)
+    require(regular(table) <= 4 * 1024 * 1024, "原始差分块表过大。")
+    anchors = {}
+    with setup.open("rb") as stream, gzip.open(table, "rb") as source:
+        require(source.read(8 * 1024 * 1024 + 1) == encode_blocks(stream, size, []),
+                "旧包与原始等长差分块表不一致。")
+        for start in nsis_payloads(stream, size):
+            stream.seek(start)
+            head = hashlib.sha256(stream.read(BLOCK)).hexdigest()
+            stream.seek(start + (-start % BLOCK))
+            data = stream.read(BLOCK)
+            anchors.setdefault(head, {"crc32": f"{zlib.crc32(data[:MARKER_BYTES]):08x}",
+                                      "sha256": hashlib.sha256(data).hexdigest()})
+    require(0 < len(anchors) <= 256, "未找到适合提取定位指纹的原生安装包载荷。")
+    return anchors
 
 
 def metadata(directory,platforms,test=False):
@@ -269,6 +385,9 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     subs=parser.add_subparsers(dest="action",required=True)
     subs.add_parser("version")
+    extract=subs.add_parser("legacy-anchors",help="从已核验的旧等长块表和安装包提取过渡指纹")
+    extract.add_argument("--setup",type=Path,required=True)
+    extract.add_argument("--table",type=Path,required=True)
     prep=subs.add_parser("stage-windows")
     prep.add_argument("--directory",type=Path,required=True)
     prep.add_argument("--bin-dir",type=Path,required=True)
@@ -286,6 +405,8 @@ def main():
     args=parser.parse_args()
     if args.action=="version":
         print(version())
+    elif args.action=="legacy-anchors":
+        print(json.dumps(legacy_anchors(args.setup,args.table),indent=2,sort_keys=True))
     elif args.action=="stage-windows":
         windows_stage(args)
     elif args.action=="merge":
@@ -302,6 +423,6 @@ def main():
 if __name__=="__main__":
     try:
         main()
-    except (OSError,ValueError,struct.error,zipfile.BadZipFile) as exc:
+    except (OSError,EOFError,ValueError,struct.error,zlib.error,zipfile.BadZipFile) as exc:
         print(f"打包失败：{exc}",file=sys.stderr)
         sys.exit(1)

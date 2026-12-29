@@ -7,6 +7,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging"))
 import preview as release
+from blockmap import BlockmapTests  # 由下方 unittest.main 一并收集，失败即阻断发行校验。
 
 
 class ReleaseTests(TestCase):
