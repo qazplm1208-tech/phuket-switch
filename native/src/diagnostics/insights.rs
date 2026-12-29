@@ -2,16 +2,110 @@ use super::{array, s};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-pub(super) fn success(row: &Value) -> bool {
-    row["statusCode"]
-        .as_u64()
-        .is_some_and(|v| (200..300).contains(&v))
-        && (row["error"].is_null() || row["error"] == "")
-        && (row["outcome"].is_null() || row["outcome"] == "completed")
+#[cfg(test)]
+#[path = "health_tests.rs"]
+mod health_tests;
+
+/// 旧版日志可能把整数保存为浮点数。文本、负数、小数和不安全的整数都不是读数。
+pub(super) fn counter(value: &Value) -> Option<u64> {
+    let n = value.as_f64()?;
+    (n.fract() == 0.0 && (0.0..=super::MAX_ID as f64).contains(&n)).then_some(n as u64)
 }
 
-pub(super) fn cancelled(row: &Value) -> bool {
-    row["outcome"] == "cancelled" || row["statusCode"] == 499
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Model,
+    File,
+    Other,
+}
+
+fn kind(row: &Value) -> Kind {
+    let model = s(row, "model").trim();
+    let effective = s(row, "effectiveModel").trim();
+    if row["fileAction"].is_string() || [model, effective].iter().any(|v| v.starts_with("files:")) {
+        return Kind::File;
+    }
+    // 缺推理标记的旧记录至少要有有效的模型名，不能覆盖明确的非推理标记。
+    let name = if effective.is_empty() {
+        model
+    } else {
+        effective
+    };
+    let inference = &row["inference"];
+    if row["fileAction"].is_null()
+        && (inference == true || inference.is_null() && !matches!(name, "" | "—"))
+    {
+        Kind::Model
+    } else {
+        Kind::Other
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Unsent,
+    Cancelled,
+    Interrupted,
+    Incomplete,
+    Completed,
+    Failed,
+}
+
+fn unsent(row: &Value, attempts: Option<u64>) -> bool {
+    row["outcome"] == "not_sent" || attempts == Some(0)
+}
+
+/// 状态列、整份报告与通道统计共享同一判定；文件虽有终态，但不是模型用量。
+#[derive(Clone, Copy)]
+pub(super) struct Reading<'a> {
+    pub row: &'a Value,
+    pub kind: Kind,
+    pub outcome: Outcome,
+    pub status: Option<u64>,
+    pub attempts: Option<u64>,
+}
+
+impl<'a> Reading<'a> {
+    pub fn new(row: &'a Value) -> Self {
+        let status = counter(&row["statusCode"]);
+        let attempts = counter(&row["attempts"]);
+        let state = &row["outcome"];
+        let interrupted = &row["streamInterrupted"];
+        let outcome = if unsent(row, attempts) {
+            Outcome::Unsent
+        } else if state == "cancelled" || status == Some(499) {
+            Outcome::Cancelled
+        } else if interrupted == true || state == "truncated" {
+            Outcome::Interrupted
+        } else if state == "incomplete" {
+            Outcome::Incomplete
+        } else if matches!(status, Some(200..=299))
+            && (row["error"].is_null() || row["error"] == "")
+            && (interrupted.is_null() || interrupted == false)
+            && (row["attempts"].is_null() || attempts.is_some())
+            && (state.is_null() || state == "completed")
+        {
+            Outcome::Completed
+        } else {
+            Outcome::Failed
+        };
+        Self {
+            row,
+            kind: kind(row),
+            outcome,
+            status,
+            attempts,
+        }
+    }
+
+    fn cache_pair(self) -> Option<(u64, u64)> {
+        if self.kind != Kind::Model || self.outcome != Outcome::Completed {
+            return None;
+        }
+        let input = counter(&self.row["inputTokens"])?;
+        let read = counter(&self.row["cachedTokens"])?;
+        (input > 0 && read <= input).then_some((read, input))
+    }
 }
 
 fn tier(tier: &str) -> &'static str {
@@ -34,7 +128,7 @@ pub(super) fn tier_trace(row: &Value) -> String {
     } else {
         format!("客户端 {} → ", tier(client))
     };
-    if row["attempts"] == 0 {
+    if unsent(row, counter(&row["attempts"])) {
         return format!("{source}未发出");
     }
     let sent =
@@ -62,6 +156,7 @@ struct Group {
     key: String,
     name: String,
     grouped: bool,
+    sample_index: usize,
     count: usize,
     completed: usize,
     cancelled: usize,
@@ -70,84 +165,137 @@ struct Group {
     tokens: Vec<u64>,
     input: u128,
     read: u128,
+    pairs: usize,
+}
+
+// 只保留可准确表示的 JSON 整数。极端总数用十进制文本交给桌面，不转浮点数。
+fn total(n: u128) -> Value {
+    if n <= super::MAX_ID as u128 {
+        Value::from(n as u64)
+    } else {
+        Value::String(n.to_string())
+    }
 }
 
 impl Group {
-    fn add(&mut self, row: &Value) {
-        if cancelled(row) {
+    fn add(&mut self, entry: Reading<'_>) {
+        if entry.outcome == Outcome::Cancelled {
             self.cancelled += 1;
             return;
         }
-        if row["attempts"] == 0 {
-            return;
-        }
         self.count += 1;
-        let truncated = row["outcome"] == "truncated";
-        if row["streaming"] == true || row["transport"] == "websocket" || truncated {
+        let row = entry.row;
+        let interrupted = entry.outcome == Outcome::Interrupted;
+        if row["streaming"] == true || row["transport"] == "websocket" || interrupted {
             self.streams += 1;
-            self.interrupted += usize::from(truncated || row["streamInterrupted"] == true);
+            self.interrupted += usize::from(interrupted);
         }
-        if !success(row) {
+        if entry.outcome != Outcome::Completed {
             return;
         }
         self.completed += 1;
-        if let Some(ms) = row["firstTokenMs"].as_u64() {
+        if let Some(ms) = counter(&row["firstTokenMs"]) {
             self.tokens.push(ms);
         }
-        // 未报告缓存与报告零命中不同。只按可核实的 token 数加权，不能平均每行百分比。
-        if let (Some(input), Some(cached)) =
-            (row["inputTokens"].as_u64(), row["cachedTokens"].as_u64())
-            && input > 0
-            && cached <= input
-        {
+        // 必须成对加入分子和分母；明确零命中也算一次有效上报。
+        if let Some((read, input)) = entry.cache_pair() {
+            self.pairs += 1;
             self.input += u128::from(input);
-            self.read += u128::from(cached);
+            self.read += u128::from(read);
+        }
+    }
+
+    fn cache_pct(&self) -> Option<f64> {
+        if self.input == 0 {
+            None
+        } else if self.read == self.input {
+            Some(100.0)
+        } else {
+            // 合计超过浮点精度时，相差一个词元的两数可能被舍入为相等。
+            Some((self.read as f64 * 100.0 / self.input as f64).min(100.0_f64.next_down()))
         }
     }
 
     fn finish(self) -> Value {
         let ratio = |a: usize, b: usize| (b > 0).then(|| 100.0 * a as f64 / b as f64);
+        let cache = self.cache_pct();
         let count = self.tokens.len();
         let first = median(self.tokens).map(|v| v.round() as u64);
         json!({
-            "key":self.key,"name":self.name,"grouped":self.grouped,"count":self.count,"completed":self.completed,
+            "key":self.key,"name":self.name,"grouped":self.grouped,"sampleIndex":self.sample_index,
+            "count":self.count,"completed":self.completed,
             "successPct":ratio(self.completed,self.count),"firstToken":first,"firstTokenCount":count,
             "streams":self.streams,"interrupted":self.interrupted,"interruptionPct":ratio(self.interrupted,self.streams),
-            "cachePct":(self.input>0).then(||self.read as f64*100.0/self.input as f64),"cancelled":self.cancelled,
+            "cachePct":cache,"cancelled":self.cancelled,"cachePairs":self.pairs,
+            "cacheReadTokens":total(self.read),"cacheInputTokens":total(self.input),
         })
     }
 }
 
+// 真实编号只用来聚合，不能出现在返回的键或被误填成名称的字段里。
+#[derive(Hash, PartialEq, Eq)]
+enum Channel<'a> {
+    Group(u64),
+    Provider(&'a str),
+}
+
+fn channel_name(row: &Value, group: Option<u64>, provider: &str) -> String {
+    let name = [s(row, "phuketGroupName"), s(row, "providerName")]
+        .into_iter()
+        .map(str::trim)
+        .find(|name| !name.is_empty())
+        .unwrap_or("未命名供应商");
+    if name == provider
+        || provider.len() >= 8 && name.contains(provider)
+        || group.is_some_and(|id| {
+            let digits = id.to_string();
+            name == digits || digits.len() >= 8 && name.contains(&digits)
+        })
+        || name.len() > 2048
+        || name.chars().any(char::is_control)
+        || name.contains(['@', '\\'])
+        || name.contains("://")
+        || crate::redact(name) != name
+    {
+        "名称已隐藏".into()
+    } else {
+        name.to_owned()
+    }
+}
+
 /// 按请求最终使用的官网分组或独立供应商统计。数据量相同时按最新日志中的出现顺序返回。
+/// `key` 只是本次显示的代号；`sampleIndex` 是该组首条纳入统计的记录在本次输入中的零基下标。
+/// 只可在同一快照中据此取得内部身份。刷新后不能按代号、名称或下标反查。
 pub fn health(rows: &[Value]) -> Value {
     let mut slots = HashMap::new();
     let mut groups = Vec::<Group>::new();
-    for row in rows {
-        if row["inference"] == false || row["outcome"] == "not_sent" {
+    for (sample_index, row) in rows.iter().enumerate() {
+        let entry = Reading::new(row);
+        if entry.kind != Kind::Model || entry.outcome == Outcome::Unsent {
             continue;
         }
         let group = row["phuketGroupId"].as_u64().filter(|&v| v > 0);
+        let provider = s(row, "providerId");
         let key = if let Some(id) = group {
-            format!("group-{id}")
-        } else if !s(row, "providerId").is_empty() {
-            format!("provider-{}", s(row, "providerId"))
+            Channel::Group(id)
+        } else if !provider.trim().is_empty() {
+            Channel::Provider(provider)
         } else {
             continue;
         };
-        let slot = *slots.entry(key.clone()).or_insert_with(|| {
-            let name = [s(row, "phuketGroupName"), s(row, "providerName")]
-                .into_iter()
-                .find(|name| !name.is_empty())
-                .unwrap_or("未命名供应商");
+        let slot = *slots.entry(key).or_insert_with(|| {
+            let index = groups.len();
+            let prefix = if group.is_some() { 'G' } else { 'P' };
             groups.push(Group {
-                key,
-                name: crate::redact(name),
+                key: format!("{prefix}{}", index + 1),
+                name: channel_name(row, group, provider),
                 grouped: group.is_some(),
+                sample_index,
                 ..Group::default()
             });
-            groups.len() - 1
+            index
         });
-        groups[slot].add(row);
+        groups[slot].add(entry);
     }
     groups.sort_by_key(|g| std::cmp::Reverse(g.count));
     Value::Array(groups.into_iter().map(Group::finish).collect())

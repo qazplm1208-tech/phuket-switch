@@ -1,7 +1,7 @@
 //! 故障报告采用字段白名单。任何自由文本（包括上游错误、网址、模型名和用户标签）都不拼接到报告。
 use super::{
     array,
-    insights::{cancelled, success, tier_trace},
+    insights::{Kind, Outcome, Reading, counter, tier_trace},
     s, timestamp,
 };
 use crate::{Core, Error, Result, VERSION};
@@ -59,7 +59,7 @@ pub(crate) fn selection(params: &Value) -> Result<Value> {
         "所有时间为 UTC。代号只在本报告内有效。未包含账号、地址、密钥、对话正文及原始错误文本。\n"
             .into(),
     ];
-    log_table(&mut lines, rows);
+    log_table(&mut lines, rows.iter().map(Reading::new));
     Ok(json!({
         "version":1, "scope":scope, "matched":matched, "included":rows.len(),
         "report":lines.join("\n") + "\n"
@@ -329,7 +329,11 @@ fn network_info(lines: &mut Vec<String>, network: &Value) {
     path_info(lines, &routing["proxyPath"]);
 }
 
-fn retry_trace(row: &Value) -> String {
+fn retry_trace(entry: Reading<'_>) -> String {
+    if entry.outcome == Outcome::Unsent {
+        return "—".into();
+    }
+    let row = entry.row;
     let mut events = Vec::new();
     for event in array(&row["retryEvents"]).iter().take(32) {
         let label = match s(event, "reason") {
@@ -342,13 +346,13 @@ fn retry_trace(row: &Value) -> String {
             "ws" => "WS 转 HTTP",
             _ => "未知",
         };
-        events.push(if event["status"].as_u64().is_some_and(|v| v > 0) {
+        events.push(if counter(&event["status"]).is_some_and(|v| v > 0) {
             format!("{} {label}", numeric(&event["status"]))
         } else {
             label.to_owned()
         });
     }
-    if events.is_empty() && row["retryCount"].as_u64().is_some_and(|v| v > 0) {
+    if events.is_empty() && counter(&row["retryCount"]).is_some_and(|v| v > 0) {
         events.push(format!("重试 {} 次", numeric(&row["retryCount"])));
     }
     if let Some(reason) = row["fallbackReason"].as_str() {
@@ -377,7 +381,7 @@ fn retry_trace(row: &Value) -> String {
     if !row["retryAfterMs"].is_null() {
         events.push(format!("限流等待 {} ms", numeric(&row["retryAfterMs"])));
     }
-    if matches!(row["statusCode"].as_u64(), Some(400 | 422)) && row["nativeCache"].is_object() {
+    if matches!(entry.status, Some(400 | 422)) && row["nativeCache"].is_object() {
         let cache = &row["nativeCache"];
         let diagnostic = match s(cache, "diagnostic") {
             "sent" => Some("自动对照"),
@@ -409,39 +413,43 @@ fn retry_trace(row: &Value) -> String {
     }
 }
 
-fn outcome(row: &Value) -> String {
-    let status = numeric(&row["statusCode"]);
-    let reason = match status.as_str() {
-        _ if row["outcome"] == "not_sent" => "未发送",
-        "400" => "参数被拒",
-        "401" => "认证失败",
-        "402" => "余额或额度",
-        "403" => "无权访问",
-        "408" => "请求超时",
-        "409" => "冲突",
-        "429" => "限流",
-        "499" => "客户端断开",
-        "500" => "服务内部错误",
-        "502" => "网关或响应异常",
-        "503" => "暂不可用",
-        "504" => "网关超时",
-        "529" => "服务繁忙",
-        _ => "",
+// 沿用报告的数字上限。日志计数不能通过四舍五入伪造合法的状态码或发送次数。
+fn logged(n: Option<u64>) -> String {
+    n.filter(|v| *v < 1_000_000_000)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "—".into())
+}
+
+fn outcome(entry: Reading<'_>) -> String {
+    let status = logged(entry.status);
+    let label = match entry.outcome {
+        Outcome::Unsent => return format!("{status} 未发送"),
+        Outcome::Cancelled => "已取消",
+        Outcome::Interrupted => "流中断",
+        Outcome::Incomplete => "未完成",
+        Outcome::Completed => "完成",
+        Outcome::Failed => "失败",
     };
-    let label = match s(row, "outcome") {
-        "completed" => "完成",
-        "incomplete" => "未完成",
-        "failed" => "失败",
-        "cancelled" => "已取消",
-        "truncated" => "流中断",
-        "not_sent" => "旧版未发送",
-        _ if success(row) => "成功",
+    let reason = match entry.status {
+        Some(400) => "参数被拒",
+        Some(401) => "认证失败",
+        Some(402) => "余额或额度",
+        Some(403) => "无权访问",
+        Some(408) => "请求超时",
+        Some(409) => "冲突",
+        Some(429) => "限流",
+        Some(499) => "客户端断开",
+        Some(500) => "服务内部错误",
+        Some(502) => "网关或响应异常",
+        Some(503) => "暂不可用",
+        Some(504) => "网关超时",
+        Some(529) => "服务繁忙",
         _ => "",
     };
     format!("{status} {label} {reason}").trim_end().to_owned()
 }
 
-fn log_table(lines: &mut Vec<String>, rows: &[Value]) {
+fn log_table<'a>(lines: &mut Vec<String>, rows: impl IntoIterator<Item = Reading<'a>>) {
     lines.extend([
         "## 请求记录\n".into(),
         "| 时间 | 客户端与通道 | 会话 / 模型 | 连接 | 档位 | 结果 | 发送次数 | 重试与回退 | 总耗时 / 首字（ms） |".into(),
@@ -458,7 +466,13 @@ fn log_table(lines: &mut Vec<String>, rows: &[Value]) {
         let next = group.len() + 1;
         format!("{prefix}{}", group.entry(value).or_insert(next))
     };
-    for row in rows {
+    for entry in rows {
+        let row = entry.row;
+        let category = match entry.kind {
+            Kind::Model => "",
+            Kind::File => "（文件）",
+            Kind::Other => "（非模型或未识别）",
+        };
         let client = match s(row, "appType") {
             "codex" => "Codex",
             "claude" => "Claude Code",
@@ -474,7 +488,7 @@ fn log_table(lines: &mut Vec<String>, rows: &[Value]) {
         } else {
             &row["effectiveModel"]
         };
-        let upstream = if row["attempts"] == 0 {
+        let upstream = if entry.outcome == Outcome::Unsent {
             "未发送"
         } else {
             transport(s(row, "upstreamTransport"))
@@ -488,31 +502,46 @@ fn log_table(lines: &mut Vec<String>, rows: &[Value]) {
             "未记录".to_owned()
         };
         lines.push(format!(
-            "| {} | {client} {} {} | {} / {} | {} → {upstream} | {tier} | {} | {} | {} | {} / {} |",
+            "| {} | {client}{category} {} {} | {} / {} | {} → {upstream} | {tier} | {} | {} | {} | {} / {} |",
             stamp(&row["createdAt"]),
             alias('P', &row["providerId"]),
             alias('G', &row["phuketGroupId"]),
             alias('C', &row["conversationTag"]),
             alias('M', model),
             transport(s(row, "transport")),
-            outcome(row),
-            numeric(&row["attempts"]),
-            retry_trace(row),
-            numeric(&row["latencyMs"]),
-            numeric(&row["firstTokenMs"])
+            outcome(entry),
+            if entry.outcome == Outcome::Unsent { "0".into() } else { logged(entry.attempts) },
+            retry_trace(entry),
+            logged(counter(&row["latencyMs"])),
+            logged(counter(&row["firstTokenMs"]))
         ));
     }
 }
 
 pub(super) fn render(rows: &[Value], network: &Value, proxy: &Value) -> String {
     let rows = &rows[..rows.len().min(REPORT_LIMIT)];
-    let failed: Vec<_> = rows
-        .iter()
-        .filter(|r| !success(r) && !cancelled(r) && r["outcome"] != "not_sent")
-        .collect();
-    let unsent = rows.iter().filter(|r| r["outcome"] == "not_sent").count();
-    let extra = if unsent > 0 {
-        format!("，旧版未发送 {unsent}")
+    let entries: Vec<_> = rows.iter().map(Reading::new).collect();
+    let (mut completed, mut cancelled, mut unsent, mut legacy, mut other) = (0, 0, 0, 0, 0);
+    let mut failed = Vec::new();
+    for entry in &entries {
+        if entry.kind != Kind::Model {
+            other += 1;
+            continue;
+        }
+        match entry.outcome {
+            Outcome::Completed => completed += 1,
+            Outcome::Cancelled => cancelled += 1,
+            Outcome::Unsent => {
+                unsent += 1;
+                if entry.row["outcome"] == "not_sent" {
+                    legacy += 1;
+                }
+            }
+            _ => failed.push(entry),
+        }
+    }
+    let extra = if legacy > 0 {
+        format!("（其中旧版未发送 {legacy}）")
     } else {
         String::new()
     };
@@ -542,19 +571,20 @@ pub(super) fn render(rows: &[Value], network: &Value, proxy: &Value) -> String {
         generated(),
         "仅含本机最近的请求概要，所有时间为 UTC。代号只在本报告内有效。未包含账号、地址、密钥、对话正文及原始错误文本。\n".into(),
         "## 本地代理\n".into(),status,
-        format!("\n共 {} 条，成功 {}，异常或未完成 {}，取消 {}{extra}\n",rows.len(),
-            rows.iter().filter(|r|success(r)).count(),failed.len(),rows.iter().filter(|r|cancelled(r)).count()),
+        format!("\n共 {} 条。模型请求：成功 {completed}，异常或未完成 {}，取消 {cancelled}，未发送 {unsent}{extra}；非模型或未识别 {other} 条。\n",rows.len(),failed.len()),
         "## 最近网络检测\n".into(),
     ];
     network_info(&mut lines, network);
     lines.push("\n入口可达不代表模型推理成功。导出期间没有执行新测试。\n".into());
-    log_table(&mut lines, rows);
+    log_table(&mut lines, entries.iter().copied());
     lines.push("\n## 排查建议\n".into());
     let before = lines.len();
     if rows
         .iter()
         .any(|r| s(r, "fallbackReason").starts_with("ws_"))
-        || failed.iter().any(|r| r["upstreamTransport"] == "websocket")
+        || failed
+            .iter()
+            .any(|r| r.row["upstreamTransport"] == "websocket")
     {
         lines.push(
             "- 临时切换到 HTTP 后，请用同一分组及模型后续的 WS → WS 完成记录确认恢复。".into(),
@@ -563,28 +593,16 @@ pub(super) fn render(rows: &[Value], network: &Value, proxy: &Value) -> String {
     if rows.iter().any(|r| r["retryBlocked"].is_string()) {
         lines.push("- 先核对上次请求和实扣明细，避免重复提交。".into());
     }
-    if failed
-        .iter()
-        .any(|r| matches!(r["statusCode"].as_u64(), Some(402 | 403)))
-    {
+    if failed.iter().any(|r| matches!(r.status, Some(402 | 403))) {
         lines.push("- 核查账户余额、分组权限及密钥状态。".into());
     }
-    if failed
-        .iter()
-        .any(|r| matches!(r["statusCode"].as_u64(), Some(400 | 422)))
-    {
+    if failed.iter().any(|r| matches!(r.status, Some(400 | 422))) {
         lines.push("- 核对分组、模型和请求参数。如果只有续聊失败，请注明是否刚压缩上下文、切换模型或添加附件。缓存字段记录仅说明发送情况。".into());
     }
-    if rows
-        .iter()
-        .any(|r| r["outcome"] != "not_sent" && r["statusCode"] == 429)
-    {
+    if failed.iter().any(|r| r.status == Some(429)) {
         lines.push("- 等待限流窗口结束，检查并发请求。".into());
     }
-    if rows
-        .iter()
-        .any(|r| matches!(r["statusCode"].as_u64(), Some(502..=504)))
-    {
+    if failed.iter().any(|r| matches!(r.status, Some(502..=504))) {
         lines.push("- 对照通道健康度与网络检测，确认失败集中在哪个分组或连接方式。".into());
     }
     if lines.len() == before {
