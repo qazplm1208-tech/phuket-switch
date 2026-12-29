@@ -1,8 +1,8 @@
 //! 只识别内核 v1 的固定九列表。这里不执行 Markdown，也不从原始请求补字段。
 use super::*;
 
-const COLUMNS: &str = "| 时间 | 客户端与通道 | 会话 / 模型 | 连接 | 档位 | 结果 | 发送次数 | 重试与回退 | 总耗时 / 首字（ms） |";
-const RULE: &str = "| --- | --- | --- | --- | --- | --- | ---: | --- | ---: |";
+pub(super) const COLUMNS: &str = "| 时间 | 客户端与通道 | 会话 / 模型 | 连接 | 档位 | 结果 | 发送次数 | 重试与回退 | 总耗时 / 首字（ms） |";
+pub(super) const RULE: &str = "| --- | --- | --- | --- | --- | --- | ---: | --- | ---: |";
 
 pub(super) struct Table {
     title: String,
@@ -46,7 +46,7 @@ fn wait_seconds(retry: &str) -> Option<String> {
     Some(format!("{head}限流等待 {digits} ms（{seconds} 秒）{tail}"))
 }
 
-fn abnormal(result: &str) -> bool {
+pub(super) fn abnormal(result: &str) -> bool {
     matches!(
         result.split_whitespace().nth(1),
         Some("失败" | "流中断" | "未完成")

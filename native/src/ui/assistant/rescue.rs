@@ -6,7 +6,7 @@ pub(super) struct Panel {
     backup_id: String,
 }
 
-fn label(action: &str) -> &'static str {
+pub(super) fn label(action: &str) -> &'static str {
     match action {
         "diagnose_all" => "一键全面体检",
         "run_network_check" => "双路测网与 DNS 检查",
@@ -21,6 +21,10 @@ fn label(action: &str) -> &'static str {
 }
 
 pub(super) fn trigger(app: &mut Studio, action: &str, target: &str, backup: &str) {
+    if action == "diagnose_all" {
+        inspection::confirm(app, false);
+        return;
+    }
     let mut data = json!({"action":action});
     let client = if target.is_empty() {
         "所有接管中的客户端"
@@ -28,7 +32,6 @@ pub(super) fn trigger(app: &mut Studio, action: &str, target: &str, backup: &str
         app_name(target)
     };
     let info=match action{
-        "diagnose_all"=>"读取本地配置警告和最近 25 条代理日志，并发起直连、已有代理和 DNS 检测。只检测入口，不发送模型请求，不写入配置。".into(),
         "run_network_check"=>"向当前服务的非计费入口发起直连和已有代理检测，并检查 DNS。不会发送推理请求。".into(),
         "restart_proxy"=>"将先停止再启动本地代理。已有连接可能中断，请先等待其他任务完成。".into(),
         "switch_to_http"=>"将关闭本地代理的 OpenAI WebSocket 并同步 Codex 配置，现有连接可能断开。分组、密钥和速度档位保持不变。".into(),
@@ -49,7 +52,7 @@ pub(super) fn trigger(app: &mut Studio, action: &str, target: &str, backup: &str
         &info,
         RESCUE,
         "POST",
-        "/api/assistant/rescue",
+        inspection::OLD,
         data,
         "",
         &[],
@@ -131,7 +134,7 @@ fn pulse(ui: &mut Ui, proxy: &Value, direct: &Value) {
                 };
                 for (col, (name, value)) in cols
                     .iter_mut()
-                    .zip([("本地代理", service.as_str()), ("网络直连", enabled)])
+                    .zip([("当前监听", service.as_str()), ("网络直连", enabled)])
                 {
                     col.spacing_mut().item_spacing.y = 2.;
                     col.label(RichText::new(name).size(11.5).color(p.muted));
@@ -155,7 +158,9 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         || app.busy(extensions::RESCUE_PREVIEW)
         || app.busy(SAVE)
         || app.assistant.approval.is_some()
-        || app.assistant.form.is_some();
+        || app.assistant.form.is_some()
+        || app.proxy.report.is_some()
+        || app.busy("清空日志");
     let p = palette(ui);
     let mut frame = content_frame(ui);
     if app.assistant.highlight_rescue {
@@ -163,7 +168,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
     }
     frame.inner_margin(14.).show(ui, |ui| {
         ui.set_min_width(ui.available_width().max(1.));
-        ui.spacing_mut().item_spacing.y = 10.;
+        ui.spacing_mut().item_spacing.y = 7.;
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(17., 17.), Sense::hover());
             draw_icon(
@@ -180,15 +185,48 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
             ui.label(RichText::new("离线救急工具箱").font(heading(14.5)));
             right(ui, |ui| chip(ui, "无需 AI", p.muted));
         });
-        ui.label(
-            RichText::new("检查代理、最近的请求和网络入口。修复后发条消息，确认模型能回复。")
-                .size(12.5)
-                .color(p.muted),
-        );
         pulse(ui, &proxy, &direct);
-        for key in ["status", DIRECT, RESCUE, REPORT] {
+        for key in ["status", DIRECT, RESCUE] {
             app.feedback(ui, key);
         }
+        if let Some(err) = app.assistant.inspection.error {
+            ui.colored_label(p.warn, err);
+        }
+        if app.assistant.inspection.legacy
+            && ui
+                .add_enabled_ui(!busy, |ui| button(ui, "使用旧版体检"))
+                .inner
+                .clicked()
+        {
+            inspection::confirm(app, true);
+        }
+        if !result.is_null() && !app.busy(RESCUE) && app.error(RESCUE).is_none() {
+            ui.label(
+                RichText::new(s(&result, "summary"))
+                    .size(12.5)
+                    .color(p.secondary()),
+            );
+        }
+        if let Some(summary) = app.assistant.inspection.last.take() {
+            summary.show(app, ui, busy);
+            app.assistant.inspection.last = Some(summary);
+        } else if !app.busy(RESCUE) {
+            hint(
+                ui,
+                "检查本机配置、最近 25 条请求及网络入口，不测试模型回复。",
+            );
+        }
+        if ui
+            .add_enabled_ui(!busy && !app.busy(CHAT), |ui| {
+                wide_button(ui, "预览最近记录与网络状态", Icon::Update, false)
+            })
+            .inner
+            .on_hover_text("独立报告：最近最多 100 条与已有网络检测结果。仅预览，不发起新检测。")
+            .clicked()
+        {
+            log_report::inspection::global(app);
+        }
+        ui.separator();
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 6.;
             let bypass = if direct["config"]["enabled"] == true {
@@ -217,104 +255,10 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
                     trigger(app, action, "", "");
                 }
             }
-            if ui
-                .add_enabled_ui(!app.busy(REPORT), |ui| {
-                    wide_button(ui, "导出脱敏报告", Icon::Update, false)
-                })
-                .inner
-                .on_hover_text(
-                    "导出最近 100 条请求概要和已有网络检测结果，复制为 Markdown，不含对话或密钥。",
-                )
-                .clicked()
-            {
-                app.reload(REPORT, "/api/desktop/report");
-            }
         });
-        if let Some(done) = app.take_result(REPORT) {
-            match done {
-                Ok(v) if v.is_string() => {
-                    ui.ctx()
-                        .copy_text(v.as_str().unwrap_or_default().to_owned());
-                    app.notice("已将脱敏报告以 Markdown 格式复制到剪贴板。");
-                }
-                Ok(_) => app.warn("未生成有效的脱敏报告。"),
-                Err(e) => app.warn(e.message),
-            }
-        }
-        if !result.is_null() && app.error(RESCUE).is_none() {
-            ui.separator();
-            ui.strong(s(&result, "summary"));
-            if result["action"] == "restore_latest_backup" {
-                if let Some(detail) = result["findings"][0]["detail"]
-                    .as_str()
-                    .filter(|v| *v != s(&result, "summary"))
-                {
-                    ui.collapsing("查看恢复详情", |ui| {
-                        ui.add(Label::new(detail).selectable(true).wrap());
-                    });
-                }
-            } else {
-                for (index, item) in arr(&result["findings"]).iter().enumerate() {
-                    ui.push_id((s(item, "id"), index), |ui| {
-                        let color = match s(item, "severity") {
-                            "error" => p.bad,
-                            "warn" => p.warn,
-                            _ => p.good,
-                        };
-                        let panel = Frame::new()
-                            .fill(p.bg)
-                            .stroke(Stroke::new(1_f32, p.border))
-                            .corner_radius(7.)
-                            .inner_margin(9.)
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width().max(1.));
-                                ui.spacing_mut().item_spacing.y = 5.;
-                                ui.label(RichText::new(s(item, "title")).size(13.).strong());
-                                hint(ui, s(item, "detail"));
-                                let action = s(item, "recommendedAction");
-                                if !action.is_empty()
-                                    && ui
-                                        .add_enabled_ui(!busy && !app.busy(CHAT), |ui| {
-                                            button(ui, label(action))
-                                        })
-                                        .inner
-                                        .clicked()
-                                {
-                                    trigger(app, action, s(item, "recommendedAppType"), "");
-                                }
-                            })
-                            .response
-                            .rect;
-                        ui.painter().vline(
-                            panel.left() + 1.,
-                            (panel.top() + 5.)..=(panel.bottom() - 5.),
-                            Stroke::new(2_f32, color),
-                        );
-                    });
-                }
-                steps(ui, arr(&result["steps"]));
-            }
-        }
         ui.collapsing("指定客户端、备份与连接方式", |ui| {
             ui.add_enabled_ui(!busy && !app.busy(CHAT), |ui| advanced(app, ui, &proxy));
         });
-        if let Some(text) = app
-            .data(REPORT)
-            .as_str()
-            .filter(|_| app.error(REPORT).is_none())
-        {
-            ui.collapsing("查看已导出的脱敏报告", |ui| {
-                if button(ui, "再次复制").clicked() {
-                    ui.ctx().copy_text(text.into());
-                }
-                ScrollArea::vertical()
-                    .id_salt("助手.报告内容")
-                    .max_height(220.)
-                    .show(ui, |ui| {
-                        ui.add(Label::new(text).selectable(true).wrap());
-                    });
-            });
-        }
     });
 }
 
@@ -408,4 +352,134 @@ fn advanced(app: &mut Studio, ui: &mut Ui, proxy: &Value) {
             }
         }
     });
+}
+
+impl inspection::Summary {
+    fn show(&self, app: &mut Studio, ui: &mut Ui, busy: bool) {
+        let p = palette(ui);
+        let errors = self
+            .findings
+            .iter()
+            .filter(|f| f.severity == "error")
+            .count();
+        let warnings = self
+            .findings
+            .iter()
+            .filter(|f| f.severity == "warn")
+            .count();
+        let n = self.steps.len();
+        let done = self.steps.iter().filter(|s| s.ok).count();
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            section(ui, "上次体检");
+            chip(
+                ui,
+                &format!("异常 {errors} 项 · 提醒 {warnings} 项"),
+                if errors > 0 {
+                    p.bad
+                } else if warnings > 0 {
+                    p.warn
+                } else {
+                    p.muted
+                },
+            );
+        });
+        if let Some(b) = &self.batch {
+            ui.label(
+                RichText::new(format!("日志采样 {} UTC", b.sampled))
+                    .size(12.)
+                    .color(p.muted),
+            );
+            ui.label(RichText::new(format!("检查 {} 条 · 待核实 {} 条 · 证据不足 {} 条",b.inspected,b.pending,b.unknown)).size(12.5))
+                .on_hover_text("证据不足包含结果未知以及缺少时间或来源、不能用于确认恢复的完成记录，并不等于失败。");
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled_ui(!busy && b.pending > 0, |ui| {
+                        soft_action(ui, format!("查看待核实 {} 条", b.pending))
+                    })
+                    .inner
+                    .clicked()
+                {
+                    b.open(app, true);
+                }
+                if ui
+                    .add_enabled_ui(!busy && b.inspected > 0, |ui| {
+                        button(ui, format!("本次全部 {} 条", b.inspected))
+                    })
+                    .inner
+                    .clicked()
+                {
+                    b.open(app, false);
+                }
+            });
+        } else {
+            ui.colored_label(p.warn, self.reason);
+        }
+        let steps = format!("检查步骤 {done}/{n} 完成 · 未修改配置");
+        egui::CollapsingHeader::new(steps)
+            .id_salt("救急.本次步骤")
+            .show(ui, |ui| {
+                for step in &self.steps {
+                    ui.horizontal_wrapped(|ui| {
+                        chip(
+                            ui,
+                            if step.ok { "完成" } else { "失败" },
+                            if step.ok { p.muted } else { p.bad },
+                        );
+                        ui.label(step.name);
+                        if let Some(ms) = step.duration {
+                            hint(ui, &format!("{ms} 毫秒"));
+                        }
+                    });
+                }
+            });
+        if errors + warnings > 0 {
+            for problem in self.findings.iter().filter(|v| v.severity != "ok") {
+                ui.horizontal_wrapped(|ui| {
+                    let text = if problem.client.is_empty() {
+                        problem.title.to_owned()
+                    } else {
+                        format!("{} · {}", app_name(problem.client), problem.title)
+                    };
+                    let ink = if problem.severity == "error" {
+                        p.bad
+                    } else {
+                        p.warn
+                    };
+                    if problem.pending
+                        && let Some(batch) = &self.batch
+                        && batch.pending > 0
+                    {
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Link::new(RichText::new(text).size(12.5).color(ink)),
+                            )
+                            .on_hover_text("查看本次待核实记录")
+                            .clicked()
+                        {
+                            batch.open(app, true);
+                        }
+                    } else {
+                        ui.label(RichText::new(text).size(12.5).color(ink));
+                    }
+                    if let Some(action) = problem.action
+                        && ui
+                            .add_enabled_ui(!busy && !app.busy(CHAT), |ui| {
+                                button(ui, label(action))
+                            })
+                            .inner
+                            .clicked()
+                    {
+                        trigger(app, action, problem.client, "");
+                    }
+                });
+            }
+        }
+        ui.label(
+            RichText::new("入口可达或监听恢复，不代表模型已回复。")
+                .size(12.)
+                .color(p.muted),
+        );
+    }
 }

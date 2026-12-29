@@ -441,6 +441,9 @@ impl Studio {
         }
     }
     fn go_tab(&mut self, page: Page, tab: usize) {
+        if self.page == Page::Assistant && (page != self.page || tab != self.tab) {
+            assistant::inspection::leave(self);
+        }
         if self.page == Page::Proxy && self.tab == 5 {
             log_report::cancel(self);
             self.proxy.leave_usage_logs(&self.ctx);
@@ -579,6 +582,7 @@ impl Studio {
     }
     fn send(&mut self, mut job: Query) {
         if job.method == "DELETE" && job.path == "/api/proxy/logs" {
+            assistant::inspection::clear(self);
             if self.launch.demo {
                 log_report::cancel(self);
             } else {
@@ -610,7 +614,8 @@ impl Studio {
         }
         self.data_epoch += 1;
         job.generation = self.data_epoch;
-        if !thread_activity::begin(self, &job)
+        if (job.key == assistant::RESCUE && !assistant::inspection::begin(self, &job))
+            || !thread_activity::begin(self, &job)
             || (job.key == lab::speed::KEY && !lab::speed::begin(self, &job))
         {
             return;
@@ -623,6 +628,17 @@ impl Studio {
         }
         cache.busy = true;
         cache.received = false;
+        #[cfg(test)]
+        if matches!(
+            job.key.as_str(),
+            assistant::RESCUE | log_report::inspection::GLOBAL
+        ) && let Some(sink) = &self.assistant.rescue_requests
+        {
+            if sink.send(job).is_err() {
+                cache.busy = false;
+            }
+            return;
+        }
         #[cfg(test)]
         if job.key == log_snapshot::KEY
             && let Some(sink) = &self.log_snapshot.requests
@@ -724,7 +740,15 @@ impl Studio {
     fn drain(&mut self) -> usize {
         let replies = self.rx.try_iter().take(REPLY_BATCH).collect::<Vec<_>>();
         let count = replies.len();
-        for result in replies {
+        for mut result in replies {
+            if result.key == log_report::inspection::GLOBAL {
+                log_report::inspection::receive(self, result);
+                continue;
+            }
+            if result.key == assistant::RESCUE && assistant::inspection::receive(self, &mut result)
+            {
+                continue;
+            }
             if result.key == log_snapshot::KEY {
                 log_snapshot::receive(self, result);
                 continue;
@@ -922,6 +946,9 @@ impl Studio {
         self.cache.values().any(|c| c.busy)
     }
     fn refresh(&mut self) {
+        if self.page == Page::Assistant {
+            assistant::inspection::leave(self);
+        }
         log_snapshot::defer(self);
         self.cache.retain(|key, c| {
             c.busy
@@ -1087,6 +1114,7 @@ impl eframe::App for Studio {
             self.quit = true;
         }
         if self.quit {
+            assistant::inspection::clear(self);
             log_snapshot::guard(self);
             lab::speed::guard(self);
             log_report::cancel(self);
@@ -1105,6 +1133,7 @@ impl eframe::App for Studio {
             }
         }
         groups::privacy_tick(self);
+        assistant::inspection::guard(self);
         log_snapshot::guard(self);
         proxy::observe_logs(self);
         log_report::guard(self);

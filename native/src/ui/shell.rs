@@ -1212,13 +1212,15 @@ impl Studio {
                 self.exit_confirm = false;
             }
         }
+        // 救急报告可连续核对。上一份的提示不能盖住下一份的确认键或接收其点击。
+        let reviewing = self.proxy.report.is_some() || self.modal.is_some() || self.exit_confirm;
         if !self.connection.open()
             && let Some((text, failed, start)) = self.message.clone()
         {
             let duration = Duration::from_secs(if failed { 6 } else { 3 });
             if start.elapsed() >= duration {
                 self.message = None;
-            } else {
+            } else if !reviewing {
                 let mut close = false;
                 egui::Area::new(Id::new("通知"))
                     .order(egui::Order::Tooltip)

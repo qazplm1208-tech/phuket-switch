@@ -1,5 +1,6 @@
 //! 日志报告只接受当前预览的进程内回执。页面不保存源记录，也不从数据库二次定位。
 use super::*;
+pub(super) mod inspection;
 mod readable;
 
 pub(super) const KEY: &str = "请求日志.范围报告";
@@ -15,6 +16,9 @@ enum Scope {
     Filtered,
     Recent,
     Single,
+    Inspection,
+    Unresolved,
+    Global,
 }
 
 impl Scope {
@@ -23,6 +27,9 @@ impl Scope {
             Self::Filtered => "filtered",
             Self::Recent => "recent",
             Self::Single => "single",
+            Self::Inspection => "inspection",
+            Self::Unresolved => "unresolved",
+            Self::Global => "global",
         }
     }
 
@@ -31,6 +38,9 @@ impl Scope {
             Self::Filtered => "当前匹配",
             Self::Recent => "最近记录",
             Self::Single => "单条请求",
+            Self::Inspection => "本次体检",
+            Self::Unresolved => "待核实失败",
+            Self::Global => "最近记录与网络状态",
         }
     }
 }
@@ -56,8 +66,12 @@ pub(super) struct Preview {
 }
 
 pub(super) fn cancel(app: &mut Studio) {
-    if app.proxy.report.take().is_some() {
-        app.cache.remove(KEY);
+    if let Some(preview) = app.proxy.report.take() {
+        app.cache.remove(if preview.scope == Scope::Global {
+            inspection::GLOBAL
+        } else {
+            KEY
+        });
         app.ctx.request_repaint();
     }
 }
@@ -66,8 +80,10 @@ pub(super) fn guard(app: &mut Studio) {
     let Some(preview) = &app.proxy.report else {
         return;
     };
+    let rescue = preview.origin.0 == Page::Assistant;
     if app.hidden
         || app.quit
+        || (rescue && (!app.ctx.input(|i| i.focused) || app.busy(assistant::RESCUE)))
         || (app.page, app.tab) != preview.origin
         || app.modal.is_some()
         || app.connection.open()
@@ -80,13 +96,18 @@ pub(super) fn guard(app: &mut Studio) {
         || preview.owner != usage::owner(&app.data("auth"))
     {
         cancel(app);
-    } else if arr(&app.data("logs")["items"]).is_empty() {
+    } else if !rescue && arr(&app.data("logs")["items"]).is_empty() {
         cancel(app);
         app.notice("请求记录已不可用，原预览已关闭。");
     } else if let Phase::Pending(start) = preview.phase {
         let remaining = TIMEOUT.saturating_sub(start.elapsed());
-        if !app.busy(KEY) || remaining.is_zero() {
-            app.cache.remove(KEY);
+        let key = if preview.scope == Scope::Global {
+            inspection::GLOBAL
+        } else {
+            KEY
+        };
+        if !app.busy(key) || remaining.is_zero() {
+            app.cache.remove(key);
             if let Some(report) = &mut app.proxy.report {
                 report.phase = Phase::Failed(FAILED);
             }
@@ -303,6 +324,8 @@ fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<b
                                 change = Some(scope == Scope::Filtered);
                             }
                         }
+                    } else if preview.scope == Scope::Global {
+                        ui.strong("最近记录（最多 100 条）与已有网络状态");
                     } else {
                         ui.strong(format!(
                             "{} · {} 条",
@@ -312,7 +335,9 @@ fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<b
                     }
                     if preview.matched > LIMIT {
                         hint(ui, "仅含最近 100 条");
-                    } else if ready {
+                    } else if ready
+                        && !matches!(preview.scope, Scope::Inspection | Scope::Unresolved)
+                    {
                         hint(ui, &format!("收录 {} 条", preview.matched));
                     }
                     if let Phase::Ready {
@@ -332,6 +357,9 @@ fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<b
                 .show_viewport(ui, |ui, viewport| {
                     ui.set_min_height(72.);
                     match &mut preview.phase {
+                        Phase::Empty if preview.scope == Scope::Global => {
+                            hint(ui, "最近记录为 0 条，没有可复制的请求报告。");
+                        }
                         Phase::Empty => {
                             ui.add_space(10.);
                             ui.strong("当前匹配为 0 条，未生成报告。");
@@ -374,6 +402,10 @@ fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<b
                 Scope::Filtered => format!("复制当前 {n} 条"),
                 Scope::Recent => format!("复制最近 {n} 条"),
                 Scope::Single => "复制这 1 条".to_owned(),
+                Scope::Inspection => format!("复制本次全部 {n} 条"),
+                Scope::Unresolved => format!("复制待核实 {n} 条"),
+                Scope::Global if ready => format!("复制最近 {n} 条及网络状态"),
+                Scope::Global => "复制最近记录".into(),
             };
             let note = if scroll.content_size.y > scroll.inner_rect.height() + 1. {
                 "滚动核对全文。只复制本次快照的 Markdown 原文。"
@@ -402,6 +434,8 @@ fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<b
         return change;
     } else if copy
         && ready
+        && (preview.origin.0 != Page::Assistant
+            || ui.input(|i| i.focused && !i.key_pressed(egui::Key::Escape)))
         && let Some(Preview {
             phase: Phase::Ready { body, .. },
             ..

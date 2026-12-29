@@ -1,5 +1,6 @@
 use super::*;
 
+pub(super) mod inspection;
 mod model;
 mod preview;
 mod rescue;
@@ -11,7 +12,7 @@ const SAVE: &str = "助手.保存";
 pub(super) const RESCUE: &str = "助手.救急";
 pub(super) const BACKUPS: &str = "助手.备份";
 const DIRECT: &str = "助手.直连";
-const REPORT: &str = "助手.报告";
+const REPORT: &str = log_report::inspection::GLOBAL;
 
 const PROMPTS: [(&str, &str, &str); 6] = [
     (
@@ -68,6 +69,9 @@ pub(super) struct State {
     approval: Option<Approval>,
     form: Option<model::Form>,
     rescue: rescue::Panel,
+    inspection: inspection::Inspection,
+    #[cfg(test)]
+    pub(super) rescue_requests: Option<mpsc::Sender<Query>>,
     account: Option<i64>,
     scope: String,
     started: Option<Instant>,
@@ -86,6 +90,9 @@ impl Default for State {
             approval: None,
             form: None,
             rescue: Default::default(),
+            inspection: Default::default(),
+            #[cfg(test)]
+            rescue_requests: None,
             account: None,
             scope: String::new(),
             started: None,
@@ -246,7 +253,8 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         app.assistant.approval = None;
         app.assistant.draft.clear();
         app.assistant.scope.clear();
-        for key in [CHAT, REPORT, RESCUE, SAVE] {
+        inspection::clear(app);
+        for key in [CHAT, REPORT, SAVE] {
             app.invalidate(key);
         }
         app.assistant.account = app.account_owner;
@@ -293,11 +301,14 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
                 rescue::show(app, ui);
             });
         });
+    } else if app.assistant.inspection.open {
+        rescue::show(app, ui);
     } else {
         conversation(app, ui, &status, height);
-        rescue::show(app, ui);
     }
-    if app.modal.is_none() {
+    if app.proxy.report.is_some() && app.page == Page::Assistant {
+        log_report::show_single(app, ui);
+    } else if app.modal.is_none() {
         if app.assistant.approval.is_some() {
             approval(app, ui);
         } else if app.assistant.form.is_some() && !status.is_null() {
@@ -328,8 +339,12 @@ fn top_bar(app: &mut Studio, ui: &mut Ui, status: &Value) {
         .inner_margin(Margin::symmetric(14, 11))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width().max(1.));
-            let info_width =
-                (ui.available_width() - if has_history { 240. } else { 150. }).max(120.);
+            let compact =
+                ui.ctx().content_rect().width() <= 980. || ui.available_width() + 28. < 702.;
+            let info_width = (ui.available_width()
+                - if has_history { 240. } else { 150. }
+                - if compact { 118. } else { 0. })
+            .max(90.);
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(
                     vec2(info_width, 33.),
@@ -361,6 +376,18 @@ fn top_bar(app: &mut Studio, ui: &mut Ui, status: &Value) {
                     },
                 );
                 right(ui, |ui| {
+                    if compact {
+                        let heading = if app.assistant.inspection.open {
+                            "返回对话"
+                        } else if app.assistant.inspection.last.is_some() {
+                            "查看上次体检"
+                        } else {
+                            "离线救急"
+                        };
+                        if soft_action(ui, heading).clicked() {
+                            app.assistant.inspection.open = !app.assistant.inspection.open;
+                        }
+                    }
                     if has_history
                         && ui
                             .add_enabled_ui(!locked, |ui| button(ui, "清空对话"))
@@ -421,7 +448,8 @@ fn conversation(app: &mut Studio, ui: &mut Ui, status: &Value, height: f32) {
         && !app.busy(RESCUE)
         && !status.is_null()
         && app.assistant.form.is_none()
-        && app.modal.is_none();
+        && app.modal.is_none()
+        && app.proxy.report.is_none();
     card(ui, |ui| {
         let wrap_modes = ui.available_width() < 455.;
         let messages = (height - if wrap_modes { 177. } else { 151. }).max(198.);

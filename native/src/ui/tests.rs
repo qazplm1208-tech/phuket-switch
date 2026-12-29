@@ -7,6 +7,7 @@ mod appearance;
 mod classic;
 mod connection_mode;
 mod group_find;
+mod inspection;
 mod log_report;
 mod log_snapshot;
 mod log_view;
