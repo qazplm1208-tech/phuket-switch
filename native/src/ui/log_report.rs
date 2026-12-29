@@ -259,8 +259,22 @@ fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<b
         .show(ui.ctx(), |ui| {
             ui.set_width(width);
             ui.set_max_height((screen.height() - 64.).max(220.));
+            let previous = preview.original;
+            let mut jump = None;
             ui.horizontal_wrapped(|ui| {
                 section(ui, "脱敏报告预览");
+                if ready {
+                    ui.add(
+                        Label::new(
+                            RichText::new("UTC")
+                                .size(12.)
+                                .monospace()
+                                .color(palette(ui).muted),
+                        )
+                        .selectable(false),
+                    )
+                    .on_hover_text("报告中的时间都为 UTC；日志列表显示本地时间。");
+                }
                 if preview.scope == Scope::Single {
                     chip(ui, "单条请求 · 1 条", palette(ui).muted);
                 }
@@ -301,16 +315,23 @@ fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<b
                     } else if ready {
                         hint(ui, &format!("收录 {} 条", preview.matched));
                     }
+                    if let Phase::Ready {
+                        table: Some(table), ..
+                    } = &preview.phase
+                    {
+                        jump = table.controls(ui, previous != preview.original);
+                    }
                 });
             }
             ui.separator();
             let scroll = ScrollArea::vertical()
+                .animated(false)
                 .id_salt(("报告正文", preview.generation, preview.original))
                 .auto_shrink([false, true])
                 .max_height((screen.height() - if compact { 262. } else { 218. }).clamp(76., 500.))
-                .show(ui, |ui| {
+                .show_viewport(ui, |ui, viewport| {
                     ui.set_min_height(72.);
-                    match &preview.phase {
+                    match &mut preview.phase {
                         Phase::Empty => {
                             ui.add_space(10.);
                             ui.strong("当前匹配为 0 条，未生成报告。");
@@ -329,12 +350,18 @@ fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<b
                             ui.colored_label(palette(ui).bad, *message);
                         }
                         Phase::Ready {
-                            table: Some(table), ..
-                        } if !preview.original => table.show(ui),
+                            table: Some(table),
+                            body,
+                        } => table.show(
+                            ui,
+                            viewport,
+                            preview.original.then_some(body.as_str()),
+                            jump,
+                        ),
                         Phase::Ready { body, .. } => {
                             // 原文直接绘制，链接和指令均为普通文字，不作富文本解释。
                             ui.add(
-                                Label::new(RichText::new(body).monospace().size(12.8))
+                                Label::new(RichText::new(body.as_str()).monospace().size(12.8))
                                     .selectable(false)
                                     .wrap(),
                             );

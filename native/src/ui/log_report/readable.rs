@@ -9,6 +9,48 @@ pub(super) struct Table {
     generated: String,
     note: String,
     rows: Vec<[String; 9]>,
+    position: Position,
+}
+
+#[derive(Default)]
+struct Position {
+    scrollable: bool,
+    top: bool,
+    end: bool,
+    first: usize,
+    selected: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Jump {
+    Top,
+    Row(usize),
+}
+
+// 只解释固定的限流等待字段，不能把耗时、首字、重试次数或状态码换算为等待时间。
+fn wait_seconds(retry: &str) -> Option<String> {
+    let (head, wait) = retry.split_once("限流等待 ")?;
+    let (digits, tail) = wait.split_once(" ms")?;
+    if !(head.is_empty() || head.ends_with(" → "))
+        || !(tail.is_empty() || tail.starts_with(" → "))
+        || !digits.bytes().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let ms = digits.parse::<u64>().ok()?;
+    if ms < 1000 {
+        return None;
+    }
+    let value = format!("{}.{:03}", ms / 1000, ms % 1000);
+    let seconds = value.trim_end_matches('0').trim_end_matches('.');
+    Some(format!("{head}限流等待 {digits} ms（{seconds} 秒）{tail}"))
+}
+
+fn abnormal(result: &str) -> bool {
+    matches!(
+        result.split_whitespace().nth(1),
+        Some("失败" | "流中断" | "未完成")
+    )
 }
 
 impl Table {
@@ -47,7 +89,11 @@ impl Table {
             if fields.iter().any(|s| s.is_empty() || s.contains('|')) {
                 return None;
             }
-            rows.push(fields.map(str::to_owned));
+            let mut display = fields.map(str::to_owned);
+            if let Some(retry) = wait_seconds(fields[7]) {
+                display[7] = retry;
+            }
+            rows.push(display);
         }
         if lines.next().is_some() {
             return None;
@@ -57,10 +103,138 @@ impl Table {
             generated: generated.into(),
             note: note.into(),
             rows,
+            position: Position::default(),
         })
     }
 
-    pub(super) fn show(&self, ui: &mut Ui) {
+    pub(super) fn controls(&self, ui: &mut Ui, switched: bool) -> Option<Jump> {
+        let pos = &self.position;
+        if self.rows.len() <= 1 {
+            return None;
+        }
+        let last = self.rows.len() - 1;
+        let mut jump = switched.then_some(match pos.selected {
+            Some(index) => Jump::Row(index),
+            None if pos.top => Jump::Top,
+            None if pos.end => Jump::Row(last),
+            None => Jump::Row(pos.first),
+        });
+        let room = ui.available_size_before_wrap().x;
+        if !pos.scrollable || room < 164. {
+            return jump;
+        }
+        let current = pos.selected.unwrap_or(pos.first);
+        let next = (current + 1..self.rows.len())
+            .chain(0..=current)
+            .find(|&i| abnormal(&self.rows[i][5]));
+        let small = room < 255.;
+        right(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.;
+            let mut action = |label: &str, tip: &str, destination: Jump| {
+                if ui
+                    .selectable_label(
+                        false,
+                        RichText::new(label).size(12.5).color(palette(ui).accent),
+                    )
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    jump = Some(destination);
+                }
+            };
+            action(
+                if small { "末条" } else { "到末条" },
+                "定位到本报告最后一条收录记录",
+                Jump::Row(last),
+            );
+            action(
+                if small { "顶部" } else { "回顶部" },
+                "返回报告开头",
+                Jump::Top,
+            );
+            if let Some(i) = next {
+                action(
+                    if small {
+                        "下个异常"
+                    } else {
+                        "下一条异常"
+                    },
+                    &format!(
+                        "下一条为第 {} 条。只定位失败、流中断或未完成，末尾从头继续。",
+                        i + 1
+                    ),
+                    Jump::Row(i),
+                );
+            }
+        });
+        jump
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        viewport: Rect,
+        original: Option<&str>,
+        jump: Option<Jump>,
+    ) {
+        let start = ui.cursor().min;
+        let view = viewport.translate(start.to_vec2());
+        let paint = ui.painter().add(egui::Shape::Noop);
+        let spans = if let Some(text) = original {
+            raw_rows(ui, text, self.rows.len())
+        } else {
+            self.cards(ui)
+        };
+        if spans.len() != self.rows.len() {
+            self.position = Position::default();
+            return;
+        }
+        let pos = &mut self.position;
+        let bottom = ui.min_rect().bottom();
+        pos.scrollable = bottom - start.y > viewport.height() + 1.;
+        pos.top = viewport.top() < 1.;
+        pos.end = bottom <= view.bottom() + 1.;
+        // 顶部可能落在两条之间的间隔里，此时从第一条仍可见的记录继续。
+        pos.first = spans
+            .partition_point(|r| r.bottom() <= view.top() + 1.)
+            .min(spans.len() - 1);
+        if let Some(target) = jump {
+            let rect = match target {
+                Jump::Top => {
+                    pos.selected = None;
+                    Rect::from_min_size(start, Vec2::splat(1.))
+                }
+                Jump::Row(i) => {
+                    pos.selected = Some(i);
+                    spans[i]
+                }
+            };
+            ui.scroll_to_rect_animation(
+                rect,
+                Some(Align::Min),
+                egui::style::ScrollAnimation::none(),
+            );
+        } else if ui.input(|i| {
+            i.raw_scroll_delta.y != 0.
+                || i.pointer.is_decidedly_dragging()
+                || i.pointer.any_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|p| view.expand(12.).contains(p) && p.x >= view.right() - 12.)
+        }) {
+            // 定位本身的滚动可能延后一帧，只有手动滚动或操作滚动条才放弃定位行。
+            pos.selected = None;
+        }
+        if let Some(i) = pos.selected {
+            let p = palette(ui);
+            ui.painter().set(
+                paint,
+                egui::Shape::rect_filled(spans[i].expand(2.), 5., p.accent.gamma_multiply(0.10)),
+            );
+        }
+    }
+
+    fn cards(&self, ui: &mut Ui) -> Vec<Rect> {
         let p = palette(ui);
         ui.spacing_mut().interact_size.y = 20.;
         ui.spacing_mut().item_spacing.y = 4.;
@@ -76,14 +250,47 @@ impl Table {
             );
         });
         ui.label(RichText::new(&self.note).size(12.2).color(p.muted));
+        let mut spans = Vec::with_capacity(self.rows.len());
         for (i, fields) in self.rows.iter().enumerate() {
             ui.add_space(5.);
             ui.separator();
             ui.add_space(4.);
+            let top = ui.cursor().min;
             record(ui, i + 1, fields);
+            spans.push(Rect::from_min_max(top, ui.min_rect().max));
         }
         ui.add_space(4.);
+        spans
     }
+}
+
+// 原文始终是同一整段。按排版后的真实换行聚合逻辑行，长重试链可能跨多行。
+fn raw_rows(ui: &mut Ui, body: &str, count: usize) -> Vec<Rect> {
+    let galley = ui.painter().layout(
+        body.to_owned(),
+        FontId::monospace(12.8),
+        palette(ui).text,
+        ui.available_width(),
+    );
+    let rect = ui.add(Label::new(galley.clone()).selectable(false)).rect;
+    let skip = body.lines().count().saturating_sub(count);
+    let mut spans = Vec::with_capacity(count);
+    let mut top = rect.top();
+    let mut line = 0;
+    for (i, row) in galley.rows.iter().enumerate() {
+        if row.ends_with_newline || i + 1 == galley.rows.len() {
+            let bottom = rect.top() + row.rect().bottom();
+            if line >= skip && spans.len() < count {
+                spans.push(Rect::from_min_max(
+                    pos2(rect.left(), top),
+                    pos2(rect.right(), bottom),
+                ));
+            }
+            top = bottom;
+            line += 1;
+        }
+    }
+    spans
 }
 
 fn pair(ui: &Ui, name: &str, value: &str) -> egui::text::LayoutJob {
@@ -146,7 +353,7 @@ fn record(ui: &mut Ui, number: usize, row: &[String; 9]) {
     let p = palette(ui);
     let tone = match result.split_whitespace().nth(1) {
         Some("完成") => p.good,
-        Some("失败" | "流中断" | "未完成") => p.bad,
+        _ if abnormal(result) => p.bad,
         Some("已取消" | "未发送") => p.warn,
         _ => p.text,
     };

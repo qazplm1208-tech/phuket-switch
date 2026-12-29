@@ -90,6 +90,18 @@ async fn approved_body_is_the_exact_reply_and_all_nine_fields_are_readable() {
     );
     t.visible(generation);
     t.visible("429 失败 限流");
+    t.visible("UTC");
+    assert!(
+        shown
+            .iter()
+            .any(|(s, _)| s.contains("限流等待 30000 ms（30 秒）"))
+    );
+    assert!(!body.contains("（30 秒）"));
+    assert!(
+        !shown
+            .iter()
+            .any(|(s, _)| matches!(s.as_str(), "到末条" | "回顶部" | "下一条异常"))
+    );
     t.visible("复制当前 1 条");
     assert!(
         ![
@@ -192,11 +204,10 @@ async fn zero_can_replace_a_recent_report_and_no_copy_survives() {
     t.click("当前匹配 · 0 条");
     t.visible("当前匹配为 0 条，未生成报告。");
     t.click("复制当前 0 条");
-    assert!(
-        !texts(&t.draw())
-            .iter()
-            .any(|(s, _)| s == "易读预览" || s.contains("429 失败 限流"))
-    );
+    assert!(!texts(&t.draw()).iter().any(|(s, _)| matches!(
+        s.as_str(),
+        "易读预览" | "到末条" | "回顶部" | "下一条异常"
+    ) || s.contains("429 失败 限流")));
     t.unchanged();
     t.w.state.core.close().await;
 }
@@ -227,5 +238,102 @@ async fn a_new_column_or_unknown_section_is_displayed_as_inert_complete_text() {
         t.escape();
         t.unchanged();
     }
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn long_report_uses_actual_rows_in_both_views_and_preserves_approved_bytes() {
+    let mut rows = vec![sample("same"); 100];
+    rows[1]["outcome"] = json!("cancelled");
+    rows[2]["statusCode"] = Value::Null;
+    rows[3]["attempts"] = json!(0);
+    rows[5]["retryEvents"] = json!(vec![json!({"status":502,"reason":"continuation"}); 29]);
+    rows[8] = failure();
+    rows[8]["retryAfterMs"] = json!(1250);
+    rows[9]["outcome"] = json!("incomplete");
+    rows[35]["streamInterrupted"] = json!(true);
+    rows[98]["statusCode"] = json!(504);
+    rows[99]["statusCode"] = json!(502);
+    let mut t = Check::new(rows).await;
+    let original = open(&mut t, OPEN).await;
+    let footer = t.visible("复制最近 100 条");
+    t.visible("UTC");
+    t.click("下一条异常");
+    t.visible("#09");
+    assert!(
+        texts(&t.draw())
+            .iter()
+            .any(|(s, _)| s.contains("限流等待 1250 ms（1.25 秒）"))
+    );
+    t.click("查看复制原文");
+    let (_, raw) = texts(&t.draw())
+        .into_iter()
+        .find(|(s, _)| s == &original)
+        .expect("跳转后仍应绘制同一份原文");
+    assert!(raw.top() < 0.);
+    t.visible("UTC");
+    t.click("下一条异常");
+    t.click("易读预览");
+    assert!(t.visible("#10").top() < 180.);
+    for goal in ["#36", "#99", "#100", "#09"] {
+        t.click("下一条异常");
+        t.visible(goal);
+    }
+    // 手动滚过第 36 条后应从实际位置继续，而不是从旧高亮的第 9 条倒回。
+    t.frame(vec![
+        Event::PointerMoved(pos2(550., 360.)),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -3400.),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..20 {
+        t.draw();
+    }
+    t.click("下一条异常");
+    t.visible("#99");
+    t.click("到末条");
+    t.visible("#100");
+    t.click("查看复制原文");
+    let (_, end) = texts(&t.draw())
+        .into_iter()
+        .find(|(s, _)| s == &original)
+        .unwrap();
+    assert!(end.bottom() < footer.top() && end.top() < raw.top());
+    t.click("回顶部");
+    let (_, start) = texts(&t.draw())
+        .into_iter()
+        .find(|(s, _)| s == &original)
+        .unwrap();
+    assert!(start.top() > t.visible("UTC").bottom());
+    t.click("易读预览");
+    t.visible("#01");
+    assert_eq!(t.visible("复制最近 100 条"), footer);
+    t.unchanged();
+    t.click("复制最近 100 条");
+    assert!(t.copies == [original]);
+    println!("实际回执：变高行与相邻异常按 9 → 10 → 36 → 99 → 100 → 9 定位，原文与复制一致。");
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn no_failure_does_not_offer_a_false_jump_and_reopening_starts_fresh() {
+    let mut rows = vec![sample("test"); 28];
+    rows[4]["retryEvents"] = json!([{"status":502,"reason":"retry"}]);
+    rows[7]["outcome"] = json!("cancelled");
+    rows[8]["statusCode"] = Value::Null;
+    rows[20]["outcome"] = json!("not_sent");
+    let mut t = Check::new(rows).await;
+    open(&mut t, OPEN).await;
+    assert!(!texts(&t.draw()).iter().any(|(s, _)| s == "下一条异常"));
+    t.click("到末条");
+    t.visible("#28");
+    t.escape();
+    t.unchanged();
+    open(&mut t, OPEN).await;
+    t.visible("#01");
+    t.escape();
+    t.unchanged();
     t.w.state.core.close().await;
 }
