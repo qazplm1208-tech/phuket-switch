@@ -196,6 +196,10 @@ fn read_bytes(core: &Core, file: &Path) -> Result<Option<Vec<u8>>> {
         Err(e) => return Err(e.into()),
         Ok(input) => input,
     };
+    read_open_file(file, &input).map(Some)
+}
+
+fn read_open_file(file: &Path, input: &fs::File) -> Result<Vec<u8>> {
     let info = input.metadata()?;
     if !info.is_file() {
         return Err(unsafe_path());
@@ -235,7 +239,7 @@ fn read_bytes(core: &Core, file: &Path) -> Result<Option<Vec<u8>>> {
     if data.len() as u64 > limit {
         return Err(Error::conflict("配置文件过大，未修改。"));
     }
-    Ok(Some(data))
+    Ok(data)
 }
 
 fn utf8(data: &[u8]) -> Result<&str> {
@@ -365,6 +369,97 @@ pub(crate) fn replace_pending_logs(
     let path = core.data.join("native-pending-logs.jsonl");
     check_path(core, &path)?;
     replace(core, &path, old, new)
+}
+
+// 固定只处理本程序的暂存文件。Windows 保持同一文件句柄直到数据库给出提交结果，
+// 提交被拒绝时撤销删除标记，保留原件、权限和文件身份，无需把日志另存一份。
+#[cfg(windows)]
+fn mark_pending(file: &fs::File, delete: bool) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
+    // 句柄由 file 持有，结构体在同步调用期间有效，传入的是该结构体的实际字节数。
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+// 接受原始提交错误，先撤销删除，再进行错误转换、脱敏和提示格式化。
+pub(crate) fn clear_pending_logs<E: Into<Error>>(
+    core: &Core,
+    before: Option<&[u8]>,
+    commit: impl FnOnce() -> std::result::Result<(), E>,
+) -> Result<()> {
+    let Some(bytes) = before else {
+        // 等待写锁时新出现的文件不属于本轮清空。
+        replace_pending_logs(core, None, None)?;
+        return commit().map_err(Into::into);
+    };
+
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        };
+        let path = core.data.join("native-pending-logs.jsonl");
+        check_path(core, &path)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .access_mode(FILE_GENERIC_READ | DELETE)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)
+            .map_err(|e| {
+                if e.kind() == ErrorKind::NotFound {
+                    changed()
+                } else {
+                    e.into()
+                }
+            })?;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(unsafe_path());
+        }
+        if read_open_file(&path, &file)? != bytes {
+            return Err(changed());
+        }
+        mark_pending(&file, true)?;
+        file
+    };
+    #[cfg(not(windows))]
+    replace_pending_logs(core, Some(bytes), None)?;
+
+    let Err(error) = commit() else {
+        return Ok(());
+    };
+    #[cfg(windows)]
+    {
+        if mark_pending(&file, false).is_ok() {
+            drop(file);
+            return Err(error.into());
+        }
+        drop(file);
+    }
+    // 非 Windows 或撤销标记也失败时，只能在原位置仍为空时复原，绝不替换新文件或异物。
+    if pending_logs(core)?.as_deref() != Some(bytes) {
+        replace_pending_logs(core, None, Some(bytes)).map_err(|_| {
+            Error::conflict(
+                "数据库未能提交清空，暂存日志也未能还原。未覆盖其他文件，请核对数据目录。",
+            )
+        })?;
+    }
+    Err(error.into())
 }
 
 pub(crate) struct Entry {

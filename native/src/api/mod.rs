@@ -377,9 +377,14 @@ pub async fn handle(core: &Core, method: &str, path: &str, mut params: Value) ->
                 core.db.logs(params["cursor"].as_str(), limit as usize)
             }
             ("DELETE", "/api/proxy/logs") => {
-                core.db.clear_history(core)?;
-                proxy::clear_cache_monitor(core);
-                Ok(Value::Null)
+                // 清空可能等待外部写锁，不占用处理代理响应的工作线程。
+                let core = core.clone();
+                tokio::task::spawn_blocking(move || {
+                    core.db.clear_history(&core)?;
+                    proxy::clear_cache_monitor(&core);
+                    Ok(Value::Null)
+                })
+                .await?
             }
             _ => proxy::handle(core, method, path, params).await,
         },

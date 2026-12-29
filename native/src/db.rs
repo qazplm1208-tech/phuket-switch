@@ -878,7 +878,7 @@ impl Db {
         conn: &mut Connection,
         rows: &[Arc<LogRow>],
         background: bool,
-        resume: bool,
+        resume: Option<(&crate::Core, &[u8])>,
     ) -> Result<bool> {
         // 日志事务遇到外部写锁立即让出主连接。禁止在持有共享锁时等待五秒，
         // 也不能改变用户配置与凭据写入时使用的 FULL 同步级别。
@@ -905,7 +905,15 @@ impl Db {
                 Err(e) => return Err(e.into()),
             };
             {
-                let sql = if resume {
+                // 启动读取后可能等过写锁。另一实例已清空或替换暂存时，不把旧副本重新写回。
+                if let Some((core, expected)) = resume
+                    && crate::configs::files::pending_logs(core)?.as_deref() != Some(expected)
+                {
+                    return Err(Error::conflict(
+                        "暂存日志已变化，未导入旧副本。请核对数据目录。",
+                    ));
+                }
+                let sql = if resume.is_some() {
                     "INSERT INTO proxy_logs(id,metadata) VALUES(?,?) ON CONFLICT(id) DO NOTHING"
                 } else {
                     "INSERT INTO proxy_logs(id,metadata) VALUES(?,?)"
@@ -932,7 +940,7 @@ impl Db {
             return Ok(());
         }
         let row = Arc::new(Self::log_record(entry, owner)?);
-        Self::insert_logs(&mut self.0.lock().conn, &[row], false, false)?;
+        Self::insert_logs(&mut self.0.lock().conn, &[row], false, None)?;
         Ok(())
     }
 
@@ -981,7 +989,7 @@ impl Db {
                     self.update_log_switch(&config);
                     Ok(true)
                 }
-                Ok(_) => Self::insert_logs(&mut db.conn, &batch, true, false),
+                Ok(_) => Self::insert_logs(&mut db.conn, &batch, true, None),
                 Err(e) => Err(e),
             };
             let mut q = self.1.buffer.lock();
@@ -1026,6 +1034,8 @@ impl Db {
     pub(crate) async fn close_logs(&self, core: &crate::Core) -> Result<()> {
         self.1.buffer.lock().closing = true;
         self.flush_logs().await;
+        // 不跨等待持锁。退出取快照与暂存发布之间，不能插入一次清空。
+        let _db = self.0.lock();
         let rows: Vec<_> = self.1.buffer.lock().pending.iter().cloned().collect();
         if rows.is_empty() {
             return Ok(());
@@ -1049,6 +1059,7 @@ impl Db {
 
     pub(crate) fn recover_logs(&self, core: &crate::Core) -> Result<()> {
         use crate::configs::files;
+        let mut db = self.0.lock();
         if !core.data.join("native-pending-logs.jsonl").try_exists()? {
             return Ok(());
         }
@@ -1077,11 +1088,13 @@ impl Db {
                 )?));
             }
             if !batch.is_empty() {
-                Self::insert_logs(&mut self.0.lock().conn, &batch, false, true)?;
+                Self::insert_logs(&mut db.conn, &batch, false, Some((core, &data)))?;
             }
         }
         // 按编号去重，若提交后意外退出，下次读取也不会重复计算用量。
-        files::replace_pending_logs(core, Some(&data), None)
+        files::clear_pending_logs(core, Some(&data), || Ok::<(), Error>(()))?;
+        self.1.buffer.lock().recovery_failed = false;
+        Ok(())
     }
 
     fn recent(&self, cursor: Option<&str>, limit: usize) -> Result<LogPage> {
@@ -1179,27 +1192,80 @@ impl Db {
         Ok(logs)
     }
     pub(crate) fn clear_history(&self, core: &crate::Core) -> Result<()> {
-        // 先确认上次退出遗留的本程序暂存不会在下次开启时重新出现。
-        if let Some(data) = crate::configs::files::pending_logs(core)? {
-            if !data.starts_with(LOG_HEADER) {
-                return Err(Error::conflict(
-                    "暂存日志格式异常，保留原文件。请先核对数据目录。",
-                ));
-            }
-            crate::configs::files::replace_pending_logs(core, Some(&data), None)?;
-        }
-        self.clear_logs()?;
-        self.1.buffer.lock().recovery_failed = false;
-        Ok(())
+        self.clear_log_rows(Some(core))
     }
+
     pub fn clear_logs(&self) -> Result<()> {
-        let db = self.0.lock();
-        db.conn.execute("DELETE FROM proxy_logs", [])?;
-        let mut q = self.1.buffer.lock();
-        q.pending.clear();
-        q.waiting = None;
-        q.failed = 0;
-        Ok(())
+        self.clear_log_rows(None)
+    }
+
+    fn clear_log_rows(&self, core: Option<&crate::Core>) -> Result<()> {
+        use crate::configs::files;
+        use rusqlite::{ErrorCode, Transaction, TransactionBehavior};
+
+        let before = core.map(files::pending_logs).transpose()?.flatten();
+        if before
+            .as_deref()
+            .is_some_and(|data| !data.starts_with(LOG_HEADER))
+        {
+            return Err(Error::conflict(
+                "暂存日志格式异常，保留原文件。请先核对数据目录。",
+            ));
+        }
+
+        // 沿用连接原有等待预算，争取写事务期间让出主连接。等待期间可读日志和接收响应。
+        let millis: u32 = self
+            .0
+            .lock()
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+        let budget = Duration::from_millis(u64::from(millis));
+        let start = Instant::now();
+        let mut delay = Duration::from_millis(3);
+        loop {
+            {
+                let db = self.0.lock();
+                db.conn.busy_timeout(Duration::ZERO)?;
+                // 持有唯一数据库锁，借用同一连接以便在任何分支、任何写入前恢复原超时。
+                let attempt = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate);
+                db.conn.busy_timeout(budget)?;
+                match attempt {
+                    Err(e)
+                        if matches!(
+                            e.sqlite_error_code(),
+                            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+                        ) && start.elapsed() < budget => {}
+                    Err(e) => return Err(e.into()),
+                    Ok(tx) => {
+                        tx.execute("DELETE FROM proxy_logs", [])?;
+                        // 触发器可忽略部分删除而不报错。只要还有行就让整个事务回滚。
+                        if tx.query_row("SELECT EXISTS(SELECT 1 FROM proxy_logs)", [], |r| {
+                            r.get::<_, bool>(0)
+                        })? {
+                            return Err(Error::conflict(
+                                "未能清空全部请求日志，已保留原记录。请刷新后重试。",
+                            ));
+                        }
+                        if let Some(core) = core {
+                            files::clear_pending_logs(core, before.as_deref(), || tx.commit())?;
+                        } else {
+                            tx.commit()?;
+                        }
+                        // 此时仍持有数据库锁，后台写入不可能把旧批次重新落盘。
+                        let mut q = self.1.buffer.lock();
+                        q.pending.clear();
+                        q.waiting = None;
+                        q.failed = 0;
+                        if core.is_some() {
+                            q.recovery_failed = false;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            std::thread::sleep(delay.min(budget.saturating_sub(start.elapsed())));
+            delay = (delay * 2).min(Duration::from_millis(50));
+        }
     }
     pub fn add_backup(&self, item: &Value) -> Result<()> {
         self.0.lock().conn.execute(
@@ -1290,6 +1356,9 @@ impl Db {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod history_tests;
 
 #[cfg(test)]
 mod snapshot_tests;
