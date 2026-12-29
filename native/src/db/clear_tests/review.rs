@@ -39,8 +39,7 @@ async fn denied(c: &Core, p: Value, code: u16) {
     let e = c
         .call("POST", PATH, p.clone())
         .await
-        .err()
-        .expect("无效请求不能成功");
+        .expect_err("无效请求不能成功");
     assert_eq!(e.status, code);
     if let Some(s) = p["revision"].as_str().filter(|s| !s.is_empty()) {
         assert!(!e.message.contains(s));
