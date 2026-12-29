@@ -446,6 +446,7 @@ impl Studio {
             assistant::inspection::leave(self);
         }
         if self.page == Page::Proxy && self.tab == 5 {
+            self.log_snapshot.recovery.leave();
             log_report::cancel(self);
             self.proxy.leave_usage_logs(&self.ctx);
         }
@@ -954,7 +955,7 @@ impl Studio {
         )
     }
     fn busy_any(&self) -> bool {
-        self.cache.values().any(|c| c.busy)
+        self.log_snapshot.recovery.writing() || self.cache.values().any(|c| c.busy)
     }
     fn refresh(&mut self) {
         if self.page == Page::Assistant {
@@ -1171,6 +1172,7 @@ impl eframe::App for Studio {
         if !self.tutorial
             && self.modal.is_none()
             && self.proxy.report.is_none()
+            && !self.log_snapshot.recovery.open()
             && !self.connection.open()
             && !self.exit_confirm
             && !self.feedback_box.visible

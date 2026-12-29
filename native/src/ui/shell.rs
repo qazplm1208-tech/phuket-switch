@@ -1221,7 +1221,10 @@ impl Studio {
             }
         }
         // 救急报告可连续核对。上一份的提示不能盖住下一份的确认键或接收其点击。
-        let reviewing = self.proxy.report.is_some() || self.modal.is_some() || self.exit_confirm;
+        let reviewing = self.proxy.report.is_some()
+            || self.modal.is_some()
+            || self.exit_confirm
+            || self.log_snapshot.recovery.open();
         if !self.connection.open()
             && let Some((text, failed, start)) = self.message.clone()
         {

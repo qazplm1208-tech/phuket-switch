@@ -3,6 +3,8 @@ use super::*;
 use chrono::{DateTime, Local};
 use std::sync::Weak;
 
+pub(super) mod recovery;
+
 pub(super) const KEY: &str = "logs";
 const SNAPSHOT: &str = "/api/desktop/logs/snapshot";
 const LEGACY: &str = "/api/proxy/logs";
@@ -27,6 +29,7 @@ struct Saved {
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) recovery: recovery::State,
     saved: Option<Saved>,
     owner: Option<u64>,
     demo: bool,
@@ -76,6 +79,7 @@ pub(super) fn bind_notice(app: &mut Studio) {
 }
 
 pub(super) fn guard(app: &mut Studio) {
+    recovery::guard(app);
     if let Some((owner, at)) = app.log_snapshot.notice {
         if app.message.as_ref().is_none_or(|(_, _, time)| *time != at) {
             app.log_snapshot.notice = None;
@@ -125,7 +129,12 @@ pub(super) fn load(app: &mut Studio) {
 
 pub(super) fn refresh(app: &mut Studio) {
     guard(app);
-    if app.hidden || app.quit || app.busy(CLEAR) || app.busy(KEY) {
+    if app.hidden
+        || app.quit
+        || app.busy(CLEAR)
+        || app.busy(KEY)
+        || app.log_snapshot.recovery.writing()
+    {
         return;
     }
     app.log_snapshot.due = false;
@@ -308,6 +317,7 @@ fn can_confirm(app: &Studio) -> bool {
         && !app.hidden
         && !app.quit
         && !app.busy(CLEAR)
+        && !app.log_snapshot.recovery.active()
         && app.proxy.report.is_none()
         && app.ctx.input(|i| i.focused)
 }

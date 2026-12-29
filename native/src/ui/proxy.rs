@@ -384,6 +384,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         &mut tab,
         &["代理与接管", "极速模式", "跨协议路由", "请求日志"],
     ) {
+        app.log_snapshot.recovery.leave();
         log_report::cancel(app);
         app.proxy.clear_binding();
         app.proxy.leave_usage_logs(&app.ctx);
@@ -1402,9 +1403,13 @@ pub(super) fn log_save_status(ui: &mut Ui, data: &Value) {
     if data["pendingRecoveryError"] == true {
         ui.colored_label(
             palette(ui).warn,
-            "上次退出的暂存日志未能完整恢复，已保留原文件。请检查数据目录和写入权限。",
+            "暂存日志未能完整恢复或收尾。请到「本地代理 → 请求日志」核查暂存。",
         );
     }
+    write_status(ui, data);
+}
+
+fn write_status(ui: &mut Ui, data: &Value) {
     if let Some(count) = data["pendingLogWrites"].as_u64() {
         hint(
             ui,
@@ -1537,6 +1542,7 @@ fn log_scope_bar(app: &mut Studio, ui: &mut Ui, totals: Option<(usize, usize)>) 
 }
 
 fn log_tools(app: &mut Studio, ui: &mut Ui, enabled: bool) -> (bool, bool) {
+    let enabled = enabled && !app.log_snapshot.recovery.active();
     let mut preview = false;
     let mut clear = false;
     ui.horizontal_wrapped(|ui| {
@@ -1606,6 +1612,13 @@ fn log_pages(app: &mut Studio, ui: &mut Ui, total: usize) {
 
 fn logs(app: &mut Studio, ui: &mut Ui) {
     usage::check_owner(app);
+    if app.log_snapshot.recovery.writing() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            hint(ui, "正在更新本机暂存状态，请稍候…");
+        });
+        return;
+    }
     if app.busy(log_snapshot::CLEAR) {
         log_snapshot::status(app, ui);
         return;
@@ -1621,7 +1634,8 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
     app.proxy
         .log_sources
         .set_health(app.proxy.health_scope().is_some());
-    log_save_status(ui, &data);
+    log_snapshot::recovery::show(app, ui, &data);
+    write_status(ui, &data);
     let selection = quiet_group(ui, |ui| {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 6.;

@@ -1,0 +1,512 @@
+//! 所有核查和处理仅走合成内存通道，不接入用户文件。
+use super::*;
+use crate::ui::log_snapshot::{self, KEY, recovery};
+
+const REVIEW: &str = "/api/desktop/logs/recovery";
+const READ: &str = "核查暂存";
+const RESTORE: &str = "恢复这批暂存";
+const DISCARD: &str = "放弃这批暂存";
+type Response = mpsc::Sender<crate::Result<Value>>;
+
+struct Rig {
+    w: Window,
+    reads: mpsc::Receiver<Query>,
+    jobs: mpsc::Receiver<recovery::Job>,
+    deletes: mpsc::Receiver<Query>,
+}
+
+fn marker(n: u64) -> String {
+    format!("{n:064x}")
+}
+
+fn batch(n: u64) -> Value {
+    json!({"version":1,"state":"ambiguous","count":2,"fileState":"missing",
+        "canRestore":true,"canDiscard":true,"revision":marker(n),
+        "message":"清空时原库为空，无法判定是否曾在旧版清空。请核对后选择恢复或放弃这批记录。"})
+}
+
+fn snapshot(version: &str, added: bool) -> Value {
+    let mut second = super::usage_log::sample("other");
+    second["model"] = json!("qa-cedar");
+    let mut rows = vec![super::usage_log::sample("original"), second];
+    if added {
+        rows.push(super::usage_log::sample("returned"));
+    }
+    json!({"snapshotVersion":1,"revision":version,"unchanged":false,"items":rows,"total":rows.len(),"pendingRecoveryError":!added})
+}
+
+impl Rig {
+    async fn start() -> Self {
+        let mut w = super::usage_log::small_window().await;
+        let (tx, reads) = mpsc::channel();
+        w.state.log_snapshot.requests = Some(tx);
+        let (tx, jobs) = mpsc::channel();
+        w.state.log_snapshot.recovery.requests = Some(tx);
+        let (tx, deletes) = mpsc::channel();
+        w.state.log_snapshot.clear_requests = Some(tx);
+        w.state.launch.demo = false;
+        w.state.invalidate(KEY);
+        w.state.go_tab(Page::Proxy, 5);
+        let mut t = Self {
+            w,
+            reads,
+            jobs,
+            deletes,
+        };
+        t.draw();
+        t.reply_read(snapshot("start", false));
+        let text = t.draw();
+        assert!(
+            text.contains("未能完整恢复") && text.contains(READ) && !text.contains("已保留原文件")
+        );
+        t.no_action();
+        t
+    }
+    fn draw(&mut self) -> String {
+        self.w.state.last_poll = Instant::now();
+        let f = self.w.idle();
+        assert!(!f.platform_output.commands.iter().any(|c| matches!(
+            c,
+            egui::OutputCommand::CopyText(_) | egui::OutputCommand::OpenUrl(_)
+        )));
+        let text = texts(&f)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let safe = |s: &str| {
+            !s.as_bytes()
+                .windows(64)
+                .any(|part| part.iter().all(u8::is_ascii_hexdigit))
+                && !s.contains("private.invalid")
+                && !s.contains("fixture-pending")
+        };
+        assert!(safe(&text));
+        for cache in self.w.state.cache.values() {
+            assert!(cache.value.as_ref().is_none_or(|v| safe(&v.to_string())));
+            assert!(cache.failure.as_ref().is_none_or(|e| safe(&e.message)));
+        }
+        assert!(
+            self.w
+                .state
+                .message
+                .as_ref()
+                .is_none_or(|(s, _, _)| safe(s))
+        );
+        text
+    }
+    fn click(&mut self, name: &str) {
+        let f = self.w.idle();
+        let point = texts(&f)
+            .into_iter()
+            .rfind(|(s, _)| s == name)
+            .unwrap_or_else(|| panic!("缺少核查控件 {name}"))
+            .1
+            .center();
+        assert!(
+            Rect::from_min_size(Pos2::ZERO, self.w.size).contains(point),
+            "按钮不在首屏：{name}"
+        );
+        self.w.click(point.x, point.y);
+        self.draw();
+    }
+    fn reply_read(&mut self, body: Value) {
+        let q = self.reads.try_recv().expect("未按需读取本机快照");
+        assert_eq!(q.method, "GET");
+        assert_eq!(q.path, "/api/desktop/logs/snapshot");
+        assert!(self.reads.try_recv().is_err());
+        self.w
+            .state
+            .tx
+            .send(Reply {
+                key: q.key,
+                path: q.path,
+                generation: q.generation,
+                done: Ok(body),
+                success: String::new(),
+                refresh: vec![],
+            })
+            .unwrap();
+        self.draw();
+    }
+    fn no_action(&self) {
+        assert!(self.jobs.try_recv().is_err() && self.deletes.try_recv().is_err());
+    }
+    fn get(&mut self, label: &str) -> Response {
+        self.click(label);
+        let (method, path, params, tx) = self.jobs.try_recv().expect("必须由用户点击核查");
+        assert!(method == "GET" && path == REVIEW && params == json!({}));
+        self.no_action();
+        tx
+    }
+    fn offer(&mut self, body: Value) {
+        assert!(self.get(READ).send(Ok(body)).is_ok());
+        self.draw();
+        self.no_action();
+    }
+    fn post(&mut self, label: &str, verb: &str, n: u64) -> Response {
+        self.click(label);
+        let (method, path, params, tx) = self.jobs.try_recv().expect("缺少明确确认的操作");
+        assert!(method == "POST" && path == REVIEW);
+        assert!(params == json!({"action":verb,"confirm":true,"revision":marker(n)}));
+        assert!(self.w.state.log_snapshot.recovery.writing());
+        self.no_action();
+        tx
+    }
+    async fn close(self) {
+        self.no_action();
+        assert!(self.w.state.core.db.snapshot().unwrap().is_empty());
+        self.w.state.core.close().await;
+    }
+}
+
+#[tokio::test]
+async fn checks_are_explicit_cancel_is_final_and_clear_is_mutually_exclusive() {
+    let mut t = Rig::start().await;
+    log_snapshot::refresh(&mut t.w.state);
+    t.reply_read(json!({"snapshotVersion":1,"revision":"start","unchanged":true}));
+    t.no_action();
+    let late = t.get(READ);
+    t.click("取消");
+    assert!(late.send(Ok(batch(1))).is_err());
+    assert!(!t.draw().contains(RESTORE));
+    for choice in [RESTORE, DISCARD] {
+        t.offer(batch(2));
+        let screen = t.draw();
+        assert!(screen.contains("可核对 2 条") && screen.contains("原位置未找到文件"));
+        log_snapshot::confirm_clear(&mut t.w.state, Some(1));
+        assert!(t.w.state.modal.is_none());
+        t.click(choice);
+        t.no_action();
+        if choice == RESTORE {
+            assert!(t.draw().contains("若以前在旧版清空过"));
+            t.click("取消");
+        } else {
+            assert!(t.draw().contains("不删除已入库历史"));
+            t.w.key(Key::Escape, Modifiers::NONE);
+        }
+        t.no_action();
+        assert!(!t.w.state.log_snapshot.recovery.active());
+    }
+    t.click("清空");
+    assert!(t.w.state.modal.is_some());
+    t.w.key(Key::Escape, Modifiers::NONE);
+    t.no_action();
+    t.close().await;
+}
+
+#[tokio::test]
+async fn restoring_rereads_the_list_once_without_releasing_original_usage_filters() {
+    let mut t = Rig::start().await;
+    t.w.state.go_tab(Page::Usage, 2);
+    t.draw();
+    t.reply_read(json!({"snapshotVersion":1,"revision":"start","unchanged":true}));
+    t.click("全部模型");
+    t.click("qa-orchid");
+    t.click("查看请求日志");
+    t.reply_read(json!({"snapshotVersion":1,"revision":"start","unchanged":true}));
+    assert!(t.draw().contains("用量范围 1 条 / 最近 2 条"));
+    t.offer(batch(3));
+    t.click(RESTORE);
+    log_snapshot::refresh(&mut t.w.state);
+    t.click("确认恢复");
+    t.no_action();
+    t.reply_read(json!({"snapshotVersion":1,"revision":"start","unchanged":true}));
+    let tx = t.post("确认恢复", "restore", 3);
+    log_snapshot::confirm_clear(&mut t.w.state, Some(1));
+    assert!(t.w.state.modal.is_none());
+    log_snapshot::refresh(&mut t.w.state);
+    assert!(t.reads.try_recv().is_err());
+    assert!(
+        tx.send(Ok(
+            json!({"ok":true,"action":"restore","pendingRecoveryError":false})
+        ))
+        .is_ok()
+    );
+    t.draw();
+    t.reply_read(snapshot("after", true));
+    let page = t.draw();
+    assert!(!page.contains(READ) && page.contains("用量范围 2 条 / 最近 3 条"));
+    t.click("返回用量");
+    assert!(t.draw().contains("匹配 2 条 / 最近 3 条"));
+    t.close().await;
+}
+
+#[tokio::test]
+async fn snapshot_race_and_conflict_both_require_a_new_review_and_explicit_confirmation() {
+    let mut t = Rig::start().await;
+    t.offer(batch(4));
+    t.click(DISCARD);
+    let p = label(&t.w.idle(), "确认放弃").center();
+    let press = |pressed| {
+        vec![
+            Event::PointerMoved(p),
+            Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    };
+    t.w.run(press(true));
+    log_snapshot::refresh(&mut t.w.state);
+    t.reply_read(snapshot("replacement", false));
+    t.w.run(press(false));
+    assert!(t.draw().contains("已变化"));
+    t.no_action();
+    assert!(t.get("重新核查").send(Ok(batch(5))).is_ok());
+    t.draw();
+    t.click(DISCARD);
+    let tx = t.post("确认放弃", "discard", 5);
+    assert!(
+        tx.send(Err(crate::Error::conflict(
+            "fixture-pending private.invalid"
+        )))
+        .is_ok()
+    );
+    assert!(t.draw().contains("已变化"));
+    t.no_action();
+    assert!(t.reads.try_recv().is_err());
+    assert!(t.get("重新核查").send(Ok(batch(6))).is_ok());
+    t.draw();
+    t.click(DISCARD);
+    t.no_action();
+    let tx = t.post("确认放弃", "discard", 6);
+    assert!(
+        tx.send(Ok(
+            json!({"ok":true,"action":"discard","pendingRecoveryError":true})
+        ))
+        .is_ok()
+    );
+    t.draw();
+    t.reply_read(snapshot("remaining", false));
+    assert!(t.draw().contains("本次处理已生效，仍有暂存需要核查"));
+    t.close().await;
+}
+
+#[tokio::test]
+async fn stale_reviews_never_survive_ownership_visibility_or_page_changes() {
+    for mode in 0..4 {
+        let mut t = Rig::start().await;
+        t.offer(batch(7));
+        t.click(RESTORE);
+        match mode {
+            0 => t.w.state.hidden = true,
+            1 => {
+                t.w.state
+                    .put("auth", json!({"authenticated":true,"account":{"id":123}}))
+            }
+            2 => t.w.state.go_tab(Page::Monitor, 0),
+            _ => t.w.state.launch.demo = true,
+        }
+        t.draw();
+        t.no_action();
+        assert!(!t.w.state.log_snapshot.recovery.active());
+        t.close().await;
+    }
+}
+
+#[tokio::test]
+async fn consumed_and_cleared_offer_cleanup_only_without_claiming_empty_history() {
+    for state in ["consumed", "cleared"] {
+        let mut t = Rig::start().await;
+        let mut v = batch(8);
+        v["state"] = json!(state);
+        v["count"] = json!(0);
+        v["fileState"] = json!("same");
+        v["canRestore"] = json!(false);
+        v["message"] = json!(
+            "上次暂存已处理，不会再次导入。可清理核对一致的原件及残留标记，不删除已入库日志或后来文件。"
+        );
+        t.offer(v);
+        let page = t.draw();
+        assert!(
+            page.contains("清理残留")
+                && page.contains("不代表历史为空")
+                && !page.contains("可核对 0 条")
+        );
+        assert!(!page.contains(RESTORE) && !page.contains(DISCARD));
+        t.click("清理残留");
+        t.no_action();
+        let tx = t.post("确认清理", "discard", 8);
+        assert!(
+            tx.send(Ok(
+                json!({"ok":true,"action":"discard","pendingRecoveryError":false})
+            ))
+            .is_ok()
+        );
+        t.draw();
+        let mut same = snapshot("cleaned", false);
+        same["pendingRecoveryError"] = json!(false);
+        t.reply_read(same);
+        assert!(t.draw().contains("共 2 条"));
+        t.close().await;
+    }
+}
+
+#[tokio::test]
+async fn no_inferred_permission_and_no_fallback_on_legacy_or_untrusted_receipts() {
+    let mut t = Rig::start().await;
+    assert!(
+        t.get(READ)
+            .send(Err(crate::Error::missing("fixture-pending")))
+            .is_ok()
+    );
+    assert!(t.draw().contains("此版本不支持核查暂存"));
+    t.click("关闭");
+    t.no_action();
+    for (key, invalid) in [
+        ("version", json!(2)),
+        ("count", json!(-1)),
+        ("canRestore", json!("true")),
+        ("revision", json!("ABC")),
+        ("extra", json!(1)),
+    ] {
+        let mut body = batch(9);
+        body[key] = invalid;
+        t.offer(body);
+        let screen = t.draw();
+        assert!(
+            screen.contains("无法核实") && !screen.contains(RESTORE) && !screen.contains(DISCARD)
+        );
+        t.click("关闭");
+    }
+    let mut v = batch(9);
+    v["canRestore"] = json!(false);
+    v["canDiscard"] = json!(false);
+    v["revision"] = json!("");
+    v["message"] = json!("fixture-pending private.invalid");
+    t.offer(v);
+    assert!(!t.draw().contains(RESTORE) && !t.draw().contains(DISCARD));
+    t.click("关闭");
+    for state in ["file_only", "future_state"] {
+        let mut v = batch(10);
+        v["state"] = json!(state);
+        v["fileState"] = json!("untracked");
+        v["canDiscard"] = json!(false);
+        t.offer(v);
+        assert!(t.draw().contains(RESTORE) && !t.draw().contains(DISCARD));
+        t.click(RESTORE);
+        t.click("取消");
+    }
+    t.close().await;
+}
+
+#[tokio::test]
+async fn ordinary_untracked_batch_then_pending_cleanup_never_restores_twice() {
+    let mut t = Rig::start().await;
+    let mut v = batch(11);
+    v["fileState"] = json!("untracked");
+    v["message"] =
+        json!("暂存缺少可核对的原库见证，无法判定是否曾清空。恢复可能让旧记录重新出现。");
+    t.offer(v);
+    assert!(t.draw().contains("恢复可能让旧记录重新出现"));
+    t.click(RESTORE);
+    let post = t.post("确认恢复", "restore", 11);
+    assert!(
+        post.send(Ok(
+            json!({"ok":true,"action":"restore","pendingRecoveryError":true})
+        ))
+        .is_ok()
+    );
+    t.draw();
+    let mut update = snapshot("restored", true);
+    update["pendingRecoveryError"] = json!(true);
+    t.reply_read(update);
+    assert!(t.draw().contains("本次处理已生效，仍有暂存需要核查"));
+    t.no_action();
+    let mut remaining = batch(12);
+    remaining["state"] = json!("consumed");
+    remaining["fileState"] = json!("different");
+    remaining["count"] = json!(0);
+    remaining["canRestore"] = json!(false);
+    remaining["message"] = json!(
+        "上次暂存已处理，不会再次导入。可清理核对一致的原件及残留标记，不删除已入库日志或后来文件。"
+    );
+    t.offer(remaining);
+    let status = t.draw();
+    assert!(
+        status.contains("清理残留")
+            && status.contains("另一文件，会保留")
+            && !status.contains(RESTORE)
+    );
+    t.click("清理残留");
+    t.click("取消");
+    t.close().await;
+}
+
+#[tokio::test]
+async fn wrong_or_detached_commit_receipts_are_neither_success_nor_retry() {
+    for detach in [false, true] {
+        let mut t = Rig::start().await;
+        t.offer(batch(13));
+        t.click(RESTORE);
+        let post = t.post("确认恢复", "restore", 13);
+        if detach {
+            t.w.state.hidden = true;
+            t.draw();
+            t.w.state.hidden = false;
+        }
+        let action = if detach { "restore" } else { "discard" };
+        assert!(
+            post.send(Ok(
+                json!({"ok":true,"action":action,"pendingRecoveryError":false})
+            ))
+            .is_ok()
+        );
+        let view = t.draw();
+        assert!(!view.contains("已恢复这批") && !view.contains("已放弃这批"));
+        if !detach {
+            assert!(view.contains("没有取得可核对的处理结果"));
+        }
+        assert!(!t.w.state.log_snapshot.recovery.writing());
+        t.close().await;
+    }
+}
+
+#[tokio::test]
+async fn denied_and_read_only_states_do_not_create_cleanup_or_restore_permissions() {
+    let mut t = Rig::start().await;
+    for (name, file, discard) in [
+        ("none", "missing", false),
+        ("file_only", "untracked", false),
+        ("unavailable", "unavailable", false),
+        ("busy", "same", false),
+        ("damaged", "untracked", false),
+        ("damaged", "missing", true),
+        ("different", "different", true),
+        ("disabled", "same", true),
+        ("conflict", "missing", true),
+        ("capacity", "untracked", true),
+        ("consumed", "same", false),
+        ("cleared", "same", false),
+    ] {
+        let mut v = batch(14);
+        v["state"] = json!(name);
+        v["fileState"] = json!(file);
+        v["canRestore"] = json!(false);
+        v["canDiscard"] = json!(discard);
+        v["message"] = json!("仅限合成状态核对");
+        if !discard {
+            v["revision"] = json!("");
+        }
+        if matches!(
+            name,
+            "cleared" | "consumed" | "damaged" | "busy" | "unavailable" | "file_only" | "none"
+        ) {
+            v["count"] = json!(0);
+        }
+        t.offer(v);
+        let text = t.draw();
+        assert!(
+            !text.contains("无法核实暂存状态")
+                && !text.contains(RESTORE)
+                && !text.contains("清理残留")
+        );
+        assert_eq!(text.contains(DISCARD), discard);
+        t.click("关闭");
+        t.no_action();
+    }
+    t.close().await;
+}
