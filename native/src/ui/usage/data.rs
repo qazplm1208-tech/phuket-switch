@@ -240,6 +240,7 @@ pub(in crate::ui) enum Outcome {
     Completed,
     Incomplete,
     Interrupted,
+    Unknown,
     Failed,
 }
 impl Outcome {
@@ -250,25 +251,36 @@ impl Outcome {
             Self::Completed => "完成",
             Self::Incomplete => "未完成",
             Self::Interrupted => "流中断",
+            Self::Unknown => "结果未知",
             Self::Failed => "失败",
         }
     }
 }
 
+// 与内核 Reading::new 保持同一优先级；两端用同一组合成记录交叉验证。
 pub(in crate::ui) fn outcome(row: &Value) -> Outcome {
-    if row["outcome"] == "not_sent" || counter(&row["attempts"]) == Some(0) {
+    let status = counter(&row["statusCode"]);
+    let attempts = counter(&row["attempts"]);
+    let state = &row["outcome"];
+    let interrupted = &row["streamInterrupted"];
+    if state == "not_sent" || attempts == Some(0) {
         Outcome::Unsent
-    } else if row["outcome"] == "cancelled" || counter(&row["statusCode"]) == Some(499) {
+    } else if state == "cancelled" || status == Some(499) {
         Outcome::Cancelled
-    } else if row["streamInterrupted"] == true || row["outcome"] == "truncated" {
+    } else if interrupted == true || state == "truncated" {
         Outcome::Interrupted
-    } else if row["outcome"] == "incomplete" {
+    } else if state == "incomplete" {
         Outcome::Incomplete
-    } else if counter(&row["statusCode"]).is_some_and(|code| (200..300).contains(&code))
+    } else if !matches!(status, Some(200..=599))
+        && state != "failed"
+        && (row["error"].is_null() || row["error"].as_str().is_some_and(|s| s.trim().is_empty()))
+    {
+        Outcome::Unknown
+    } else if matches!(status, Some(200..=299))
         && (row["error"].is_null() || row["error"] == "")
-        && (row["streamInterrupted"].is_null() || row["streamInterrupted"] == false)
-        && (row["attempts"].is_null() || counter(&row["attempts"]).is_some())
-        && (row["outcome"].is_null() || row["outcome"] == "completed")
+        && (interrupted.is_null() || interrupted == false)
+        && (row["attempts"].is_null() || attempts.is_some())
+        && (state.is_null() || state == "completed")
     {
         Outcome::Completed
     } else {
@@ -276,13 +288,42 @@ pub(in crate::ui) fn outcome(row: &Value) -> Outcome {
     }
 }
 
-pub(in crate::ui) fn cache_pair(row: &Value) -> Option<(u64, u64)> {
-    if !model_request(row) || outcome(row) != Outcome::Completed {
-        return None;
+// 配对资格与无读数原因同源。缺失、无效、真实 0 不能互相替代。
+pub(in crate::ui) fn cache_reading(row: &Value) -> Result<(u64, u64), &'static str> {
+    if !model_request(row) {
+        return Err("非模型请求，不计入缓存配对");
     }
-    let input = counter(&row["inputTokens"])?;
-    let read = counter(&row["cachedTokens"])?;
-    (input > 0 && read <= input).then_some((read, input))
+    match outcome(row) {
+        Outcome::Unknown => return Err("缺少可靠终态，不计入成功率或缓存配对"),
+        Outcome::Unsent => return Err("请求未发送，不计入缓存配对"),
+        Outcome::Cancelled => return Err("请求已取消，不计入缓存配对"),
+        Outcome::Interrupted | Outcome::Incomplete => return Err("请求未完成，不计入缓存配对"),
+        Outcome::Failed => return Err("请求失败，不计入缓存配对"),
+        Outcome::Completed => {}
+    }
+    let (input, read) = (&row["inputTokens"], &row["cachedTokens"]);
+    if input.is_null() {
+        return Err(if read.is_null() {
+            "未上报输入量和缓存读取量"
+        } else {
+            "未上报输入量"
+        });
+    }
+    let input = counter(input).ok_or("输入量无效")?;
+    if input == 0 {
+        return Err("输入为 0，无法计算命中率");
+    }
+    if read.is_null() {
+        return Err("未上报缓存读取量");
+    }
+    let read = counter(read).ok_or("缓存读取量无效")?;
+    if read > input {
+        return Err("缓存读取量超过输入量");
+    }
+    Ok((read, input))
+}
+pub(in crate::ui) fn cache_pair(row: &Value) -> Option<(u64, u64)> {
+    cache_reading(row).ok()
 }
 fn rounded_rate(read: u128, input: u128) -> Option<f64> {
     (input > 0 && read <= input).then(|| ((read * 10_000 + input / 2) / input) as f64 / 100.)
@@ -443,6 +484,7 @@ pub(super) struct Report {
     pub indices: Vec<usize>,
     pub cancelled: usize,
     pub unsent: usize,
+    pub unknown: usize,
     pub stats: Counters,
     pub groups: Vec<ModelGroup>,
     pub clients: Vec<(String, usize)>,
@@ -478,6 +520,11 @@ impl Report {
                 }
                 Outcome::Unsent => {
                     report.unsent += 1;
+                    continue;
+                }
+                Outcome::Unknown => {
+                    // 仍在筛选结果、明细和账单核对内，但不进入任何已知终态统计。
+                    report.unknown += 1;
                     continue;
                 }
                 Outcome::Completed => true,

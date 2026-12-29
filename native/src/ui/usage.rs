@@ -9,8 +9,8 @@ use data::{Period, amount, money, numeric as n};
 pub(super) use local::LogScope;
 // 统一供本地统计、转发详情和请求日志使用，不改变后台日志或计费接口。
 pub(super) use data::{
-    Outcome, cache_pair, conversation, counter, file_request, model_request, outcome, pair_label,
-    total_tokens,
+    Outcome, cache_pair, cache_reading, conversation, counter, file_request, model_request,
+    outcome, pair_label, total_tokens,
 };
 
 #[derive(Default)]
@@ -29,7 +29,7 @@ pub(super) struct State {
     model_page: usize,
     local: local::View,
 }
-fn number(n: impl Into<u128>) -> String {
+pub(super) fn number(n: impl Into<u128>) -> String {
     let s = n.into().to_string();
     s.chars().enumerate().fold(String::new(), |mut t, (i, c)| {
         if i > 0 && (s.len() - i).is_multiple_of(3) {

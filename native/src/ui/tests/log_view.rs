@@ -96,16 +96,16 @@ async fn ordinary_search_and_status_survive_until_the_user_requests_every_log() 
     w.state.go_tab(Page::Proxy, 5);
     type_query(&mut w, "qa-cedar");
     w.press_text("失败或断流");
-    assert!(shown(&mut w, "共 2 条 · 第 1 / 1 页"));
+    assert!(shown(&mut w, "共 2 条"));
     from_usage(&mut w);
     type_query(&mut w, "qa-orchid");
     w.press_text("完成");
-    assert!(shown(&mut w, "共 2 条 · 第 1 / 1 页"));
-    w.press_text("全部");
-    assert!(shown(&mut w, "共 3 条 · 第 1 / 1 页"));
+    assert!(shown(&mut w, "共 2 条"));
+    w.press_text("全部状态");
+    assert!(shown(&mut w, "共 3 条"));
     w.press_text("返回用量");
     ordinary(&mut w);
-    assert!(shown(&mut w, "共 2 条 · 第 1 / 1 页"));
+    assert!(shown(&mut w, "共 2 条"));
     assert!(shown(&mut w, "503 · 失败") && shown(&mut w, "429 · 失败"));
     from_usage(&mut w);
     w.press_text("查看全部日志");
@@ -168,7 +168,7 @@ async fn hidden_owner_delete_and_global_entry_forget_the_displaced_search() {
         w.state.go_tab(Page::Proxy, 5);
         type_query(&mut w, "qa-cedar");
         w.press_text("失败或断流");
-        assert!(shown(&mut w, "共 2 条 · 第 1 / 1 页"));
+        assert!(shown(&mut w, "共 2 条"));
         from_usage(&mut w);
         type_query(&mut w, "qa-orchid");
         match action {
@@ -246,11 +246,11 @@ async fn both_visible_source_names_and_colliding_codes_are_searchable() {
     ] {
         w.state.proxy.all_logs(&w.state.ctx);
         type_query(&mut w, q);
-        assert!(shown(&mut w, "共 1 条 · 第 1 / 1 页") && shown(&mut w, "缓存 0%"));
+        assert!(shown(&mut w, "共 1 条") && shown(&mut w, "缓存 0%"));
     }
     w.state.proxy.all_logs(&w.state.ctx);
     type_query(&mut w, &code.to_uppercase());
-    assert!(shown(&mut w, "共 2 条 · 第 1 / 1 页"));
+    assert!(shown(&mut w, "共 2 条"));
     a["providerName"] = json!("西岸");
     b["providerName"] = json!("东岸");
     a["phuketGroupName"] = json!("合成同名组");
@@ -258,7 +258,7 @@ async fn both_visible_source_names_and_colliding_codes_are_searchable() {
     put(&mut w, &[a, b]);
     w.state.proxy.all_logs(&w.state.ctx);
     type_query(&mut w, &format!("合成同名组 [{code}]"));
-    assert!(shown(&mut w, "共 1 条 · 第 1 / 1 页") && shown(&mut w, "缓存 0%"));
+    assert!(shown(&mut w, "共 1 条") && shown(&mut w, "缓存 0%"));
     assert!(
         !texts(&w.idle())
             .iter()

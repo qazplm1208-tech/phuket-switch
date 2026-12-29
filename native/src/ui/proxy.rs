@@ -942,19 +942,52 @@ pub(super) fn transport(val: &str) -> &'static str {
         _ => "未知",
     }
 }
+// 只去掉和结构化等待值完全相同的重试尾句，保留原因和其他时间信息。
+fn log_reason(row: &Value) -> String {
+    let reason = short(&crate::redact(s(row, "error").trim()), 195);
+    if let Some(ms) = usage::counter(&row["retryAfterMs"])
+        && ms.is_multiple_of(1000)
+        && !reason.is_empty()
+    {
+        let seconds = ms / 1000;
+        for suffix in [
+            format!("，请在 {seconds} 秒后重试。"),
+            format!("，请在{seconds}秒后重试。"),
+        ] {
+            if let Some(body) = reason.strip_suffix(&suffix).filter(|head| !head.is_empty()) {
+                return format!("{body}。");
+            }
+        }
+    }
+    reason
+}
+
+pub(super) enum LogAction {
+    Report,
+    Feedback,
+}
+
 pub(super) fn log_item(
     ui: &mut Ui,
     row: &Value,
     sources: &usage::labels::Sources,
     mut expanded: Option<&mut bool>,
-) -> bool {
+) -> Option<LogAction> {
     let in_logs = expanded.is_some();
+    if in_logs {
+        ui.spacing_mut().interact_size.y = 24.;
+        ui.spacing_mut().item_spacing.y = 5.;
+    }
     let p = palette(ui);
     let (label, ok) = status(row);
     let is_model = usage::model_request(row);
-    let pair = usage::cache_pair(row);
+    let reading = usage::cache_reading(row);
+    let pair = reading.ok();
+    let unknown = label == usage::Outcome::Unknown.label();
     let code = log_count(&row["statusCode"]);
-    let color = if ok {
+    let color = if unknown {
+        p.muted
+    } else if ok {
         p.good
     } else if matches!(label, "已取消" | "未发送") {
         p.warn
@@ -971,23 +1004,27 @@ pub(super) fn log_item(
         }
     );
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().interact_size.y = 23.;
         let t = time_label(s(row, "createdAt"));
-        ui.label(RichText::new(t).size(12.).monospace().color(p.muted));
-        ui.strong(app_name(s(row, "appType")));
+        ui.label(RichText::new(t).size(12.5).monospace().color(p.muted));
+        hint(ui, app_name(s(row, "appType")));
         let (requested, actual) = (s(row, "model"), s(row, "effectiveModel"));
         let model = if !requested.is_empty() && !actual.is_empty() && requested != actual {
-            format!(
-                "{} → {}",
-                short(sources.model(requested), 24),
-                short(sources.model(actual), 24)
-            )
+            format!("{} → {}", sources.model(requested), sources.model(actual))
         } else {
-            short(
-                sources.model(if actual.is_empty() { requested } else { actual }),
-                38,
-            )
+            sources
+                .model(if actual.is_empty() { requested } else { actual })
+                .to_owned()
         };
-        ui.label(model);
+        let budget = (ui.available_size_before_wrap().x
+            - if in_logs && is_model && ok {
+                270.
+            } else {
+                215.
+            })
+        .clamp(94., 360.);
+        let text = connection::Source::plain(&model).layout(ui, budget, heading(13.5), p.text);
+        ui.add(Label::new(text).extend()).on_hover_text(model);
         if !is_model {
             let kind = match s(row, "fileAction") {
                 "upload" => "文件上传",
@@ -1000,13 +1037,18 @@ pub(super) fn log_item(
             };
             chip(ui, kind, p.muted);
         }
-        chip(ui, &format!("{code} · {label}"), color);
+        if unknown {
+            chip(ui, label, color);
+        } else {
+            chip(ui, &format!("{code} · {label}"), color);
+        }
         right(ui, |ui| {
-            ui.strong(if usage::counter(&row["latencyMs"]).is_some() {
-                elapsed(&row["latencyMs"])
+            if usage::counter(&row["latencyMs"]).is_some() {
+                ui.strong(elapsed(&row["latencyMs"]))
+                    .on_hover_text("总耗时");
             } else {
-                "—".into()
-            });
+                hint(ui, "耗时未上报");
+            }
             if in_logs && is_model && ok {
                 chip(
                     ui,
@@ -1020,38 +1062,83 @@ pub(super) fn log_item(
             }
         });
     });
-    ui.horizontal_wrapped(|ui| {
-        hint(ui, &sources.log_source(row));
-        ui.separator();
-        hint(ui, &route);
-        ui.separator();
-        if !is_model {
-            hint(ui, "不计入模型成功率和用量");
-        } else {
-            hint(
-                ui,
-                &format!(
-                    "客户端 {}  /  发出 {}  /  上游 {}",
-                    tier(s(row, "clientServiceTier")),
-                    tier(s(row, "serviceTier")),
-                    tier(s(row, "actualServiceTier"))
-                ),
-            );
-        }
-        if let Some(attempts) = usage::counter(&row["attempts"]) {
-            hint(ui, &format!("发送 {attempts} 次"));
-        }
-        if usage::counter(&row["firstTokenMs"]).is_some() {
-            hint(ui, &format!("首字 {}", elapsed(&row["firstTokenMs"])));
-        }
-    });
     let retry = usage::counter(&row["retryAfterMs"])
         .map(|_| format!("上游建议等待 {}", elapsed(&row["retryAfterMs"])));
-    if !ok && let Some(wait) = &retry {
-        hint(ui, wait);
+    let reason = log_reason(row);
+    if !reason.is_empty() || !ok && retry.is_some() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().interact_size.y = 20.;
+            if !reason.is_empty() {
+                ui.colored_label(p.bad, reason);
+            }
+            if !ok && let Some(wait) = &retry {
+                ui.add(Label::new(RichText::new(wait).size(13.).color(p.muted)).extend());
+            }
+        });
     }
-    if let Some(e) = row["error"].as_str().filter(|t| !t.is_empty()) {
-        ui.colored_label(p.bad, short(&crate::redact(e), 195));
+
+    let mut facts = Vec::new();
+    if ["providerName", "providerId", "phuketGroupName"]
+        .iter()
+        .any(|key| !s(row, key).is_empty())
+    {
+        facts.push(sources.log_source(row));
+    }
+    if !s(row, "transport").is_empty() || !s(row, "upstreamTransport").is_empty() {
+        facts.push(route);
+    }
+    if !is_model {
+        facts.push("不计入模型成功率和用量".into());
+    } else {
+        let [request, sent, upstream] =
+            ["clientServiceTier", "serviceTier", "actualServiceTier"].map(|key| tier(s(row, key)));
+        if request == sent && sent == upstream {
+            if sent != "未知" {
+                facts.push(format!("档位 {sent}"));
+            }
+        } else {
+            facts.push(format!("客户端 {request} / 发出 {sent} / 上游 {upstream}"));
+        }
+    }
+    if let Some(attempts) = usage::counter(&row["attempts"]) {
+        facts.push(format!("发送 {attempts} 次"));
+    }
+    if usage::counter(&row["firstTokenMs"]).is_some() {
+        facts.push(format!("首字 {}", elapsed(&row["firstTokenMs"])));
+    }
+    if !facts.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().interact_size.y = 18.;
+            ui.spacing_mut().item_spacing.x = 14.;
+            for value in facts {
+                ui.add(Label::new(RichText::new(value).size(12.5).color(p.muted)).extend());
+            }
+        });
+    }
+    if is_model {
+        match reading {
+            Ok((read, input)) if !in_logs => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("配对命中率：{}", usage::pair_label(pair)))
+                            .font(heading(14.))
+                            .color(p.accent),
+                    );
+                    hint(
+                        ui,
+                        &format!(
+                            "读取 {} / 输入 {}",
+                            usage::number(read),
+                            usage::number(input)
+                        ),
+                    );
+                });
+            }
+            Err(note) if !in_logs || ok || unknown => {
+                hint(ui, note);
+            }
+            _ => {}
+        }
     }
     let open = expanded.as_deref().copied();
     let header = egui::CollapsingHeader::new("用量与转发详情")
@@ -1136,22 +1223,42 @@ pub(super) fn log_item(
     }
     // 与展开按钮共用一行，但点击区域和按键身份独立。换快照后不能在新行完成旧点击。
     let line = detail.header_response.rect;
+    let feedback = in_logs && log_status_matches(row, 2);
     let action = |ui: &mut Ui| {
-        ui.push_id(std::ptr::from_ref(row), |ui| ui.link("预览单条报告"))
+        ui.spacing_mut().item_spacing.x = 20.;
+        let help = feedback
+            && ui
+                .link("反馈请求问题")
+                .on_hover_text("只选择反馈类型，不带入该条请求或错误原文。")
+                .clicked();
+        let preview = ui
+            .push_id(std::ptr::from_ref(row), |ui| ui.link("预览单条报告"))
             .inner
-            .clicked()
+            .clicked();
+        if help {
+            Some(LogAction::Feedback)
+        } else {
+            preview.then_some(LogAction::Report)
+        }
     };
-    let width = ui
-        .painter()
-        .layout_no_wrap(
-            "预览单条报告".into(),
-            egui::TextStyle::Body.resolve(ui.style()),
-            p.text,
-        )
-        .size()
-        .x
-        .ceil()
-        + 2.;
+    let measure = |name: &str| {
+        ui.painter()
+            .layout_no_wrap(
+                name.into(),
+                egui::TextStyle::Body.resolve(ui.style()),
+                p.text,
+            )
+            .size()
+            .x
+            .ceil()
+    };
+    let width = measure("预览单条报告")
+        + 2.
+        + if feedback {
+            measure("反馈请求问题") + 20.
+        } else {
+            0.
+        };
     let left = ui.max_rect().right() - width;
     if left >= line.right() + 12. {
         let rect = Rect::from_min_max(
@@ -1165,7 +1272,7 @@ pub(super) fn log_item(
         );
         action(&mut controls)
     } else {
-        action(ui)
+        ui.horizontal_wrapped(action).inner
     }
 }
 fn log_status_matches(v: &Value, filter: usize) -> bool {
@@ -1244,30 +1351,53 @@ fn log_scope_bar(app: &mut Studio, ui: &mut Ui, totals: Option<(usize, usize)>) 
         Some((n, _)) => format!(" {n} 条"),
         None => String::new(),
     };
-    let (caption, release) = match &app.proxy.log_link {
-        Some(LogLink::Scoped { scope, .. }) => {
-            (format!("用量范围{count} · {}", scope.caption), true)
-        }
-        Some(LogLink::Released) => (format!("全部日志{count} · 已解除用量范围"), false),
-        Some(LogLink::Expired) => ("用量范围已失效，请返回重新选择。".into(), true),
+    let (title, scope, release) = match &app.proxy.log_link {
+        Some(LogLink::Scoped { scope, .. }) => (format!("用量范围{count}"), Some(scope), true),
+        Some(LogLink::Released) => (
+            format!("全部日志{count} · 已解除用量范围，原查找已重置"),
+            None,
+            false,
+        ),
+        Some(LogLink::Expired) => ("用量范围已失效，请返回重新选择。".into(), None, true),
         None => return false,
     };
-    let label = || egui::Label::new(RichText::new(&caption).size(13.)).truncate();
-    let compact = ui.available_width() < 440.;
-    if compact {
-        ui.add(label());
-    }
     let mut back = false;
     let mut all = false;
-    ui.horizontal(|ui| {
-        right(ui, |ui| {
-            back = button(ui, "返回用量").clicked();
-            all = release && button(ui, "查看全部日志").clicked();
-            if !compact {
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(label()));
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(title).font(heading(13.)));
+        if let Some(scope) = scope {
+            if !scope.wire.is_empty() {
+                chip(ui, scope.wire, palette(ui).accent);
+            } else if scope.labels.is_empty() {
+                hint(ui, "仅模型请求");
             }
+        }
+        right(ui, |ui| {
+            back = soft_action(ui, "返回用量").clicked();
+            all = release
+                && button(ui, "查看全部日志")
+                    .on_hover_text("解除范围并从第 1 页显示全部记录。也会重置原来的普通日志查找。")
+                    .clicked();
         });
     });
+    if let Some(scope) = scope
+        && !scope.labels.is_empty()
+    {
+        let width = ui.available_width();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 18.;
+            ui.spacing_mut().interact_size.y = 20.;
+            for part in &scope.labels {
+                let label = connection::Source::plain(part).layout(
+                    ui,
+                    width.min(465.),
+                    FontId::proportional(12.8),
+                    palette(ui).secondary(),
+                );
+                ui.add(Label::new(label).extend()).on_hover_text(part);
+            }
+        });
+    }
     if back {
         app.go_tab(Page::Usage, 2);
     } else if all {
@@ -1278,21 +1408,7 @@ fn log_scope_bar(app: &mut Studio, ui: &mut Ui, totals: Option<(usize, usize)>) 
     back || all
 }
 
-fn logs(app: &mut Studio, ui: &mut Ui) {
-    usage::check_owner(app);
-    if matches!(app.proxy.log_link, Some(LogLink::Expired)) {
-        log_scope_bar(app, ui, None);
-        return;
-    }
-    app.load_with(
-        "logs",
-        "/api/proxy/logs",
-        json!({"limit":crate::db::LOG_CAPACITY}),
-    );
-    let data = app.data("logs");
-    let items = arr(&data["items"]);
-    app.proxy.log_sources.observe(&data);
-    log_save_status(ui, &data);
+fn log_tools(app: &mut Studio, ui: &mut Ui, enabled: bool) -> bool {
     let mut preview = false;
     ui.horizontal_wrapped(|ui| {
         let search = filter(
@@ -1307,7 +1423,7 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
         }
         toggle(ui, &mut app.proxy.auto_logs, "自动刷新");
         preview = ui
-            .add_enabled_ui(!items.is_empty() && !app.busy("清空日志"), |ui| {
+            .add_enabled_ui(enabled && !app.busy("清空日志"), |ui| {
                 button(ui, "预览脱敏报告")
             })
             .inner
@@ -1333,75 +1449,18 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
             }
         });
     });
-    ui.horizontal_wrapped(|ui| {
-        for (i, t) in ["全部", "完成", "失败或断流", "取消", "命中缓存", "文件"]
-            .iter()
-            .enumerate()
-        {
-            if ui
-                .selectable_value(&mut app.proxy.view.filter, i, *t)
-                .changed()
-            {
-                app.proxy.view.reset_filter();
-            }
-        }
-    });
-    let (total, rows) = app.proxy.matching_logs(&data);
-    let anchor = if data.is_null() {
-        None
-    } else {
-        app.proxy.view.align(&rows)
-    };
-    if app.proxy.log_link.is_some() {
-        if log_scope_bar(app, ui, (!data.is_null()).then_some((total, items.len()))) {
-            return;
-        }
-    } else if !data.is_null() {
-        hint(
-            ui,
-            &format!(
-                "本地保留最近 {} 条（上限 {} 条），在全部保留记录中筛选。",
-                items.len(),
-                crate::db::LOG_CAPACITY
-            ),
-        );
-    }
-    if preview || app.proxy.report.is_some() {
-        let filtered = app.proxy.scoped_logs()
-            || app.proxy.view.filter != 0
-            || !app.proxy.view.search.trim().is_empty();
-        log_report::show(app, ui, items, &rows, filtered, preview);
-    }
-    if app.error("logs").is_some() || (app.busy("logs") && data.is_null()) {
-        app.feedback(ui, "logs");
-        if items.is_empty() {
-            return;
-        }
-    }
-    if rows.is_empty() {
-        empty(
-            ui,
-            "没有符合条件的请求",
-            if app.proxy.scoped_logs() {
-                if total == 0 {
-                    "当前用量范围内没有模型请求。可返回用量调整条件，或查看全部日志。"
-                } else {
-                    "当前用量范围内没有匹配项。请清除搜索或选择「全部」，文件仅在全部日志中显示。"
-                }
-            } else {
-                "仅记录经过本地代理的请求。客户端未接管时，网站请求不会出现在此处。"
-            },
-        );
-        return;
-    }
-    let pages = rows.len().div_ceil(LOG_PAGE_SIZE);
+    preview
+}
+
+fn log_pages(app: &mut Studio, ui: &mut Ui, total: usize) {
+    let pages = total.div_ceil(LOG_PAGE_SIZE);
     app.proxy.view.page = app.proxy.view.page.min(pages - 1);
     ui.horizontal(|ui| {
         hint(
             ui,
             &format!(
                 "共 {} 条 · 第 {} / {} 页",
-                rows.len(),
+                total,
                 app.proxy.view.page + 1,
                 pages
             ),
@@ -1421,6 +1480,124 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
             }
         });
     });
+}
+
+fn logs(app: &mut Studio, ui: &mut Ui) {
+    usage::check_owner(app);
+    if matches!(app.proxy.log_link, Some(LogLink::Expired)) {
+        quiet_group(ui, |ui| log_scope_bar(app, ui, None));
+        return;
+    }
+    app.load_with(
+        "logs",
+        "/api/proxy/logs",
+        json!({"limit":crate::db::LOG_CAPACITY}),
+    );
+    let data = app.data("logs");
+    let items = arr(&data["items"]);
+    app.proxy.log_sources.observe(&data);
+    log_save_status(ui, &data);
+    let selection = quiet_group(ui, |ui| {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.;
+            let preview = log_tools(app, ui, !items.is_empty());
+            let (total, rows) = ui
+                .horizontal_wrapped(|ui| {
+                    for (i, t) in ["全部状态", "完成", "失败或断流", "取消", "命中缓存", "文件"]
+                        .iter()
+                        .enumerate()
+                    {
+                        if ui
+                            .selectable_value(&mut app.proxy.view.filter, i, *t)
+                            .changed()
+                        {
+                            app.proxy.view.reset_filter();
+                        }
+                    }
+                    let (total, rows) = app.proxy.matching_logs(&data);
+                    if !data.is_null() && rows.len() <= LOG_PAGE_SIZE {
+                        right(ui, |ui| {
+                            chip(ui, &format!("共 {} 条", rows.len()), palette(ui).muted);
+                            if app.proxy.log_link.is_none() && items.len() != rows.len() {
+                                hint(ui, &format!("最近 {} 条", items.len()));
+                            }
+                        });
+                    }
+                    (total, rows)
+                })
+                .inner;
+            let anchor = if data.is_null() {
+                None
+            } else {
+                app.proxy.view.align(&rows)
+            };
+            if app.proxy.log_link.is_some()
+                && log_scope_bar(app, ui, (!data.is_null()).then_some((total, items.len())))
+            {
+                return None;
+            }
+            if rows.len() > LOG_PAGE_SIZE {
+                log_pages(app, ui, rows.len());
+            } else if !rows.is_empty() {
+                app.proxy.view.page = 0;
+            }
+            Some((preview, total, rows, anchor))
+        })
+        .inner
+    });
+    let Some((preview, total, rows, anchor)) = selection else {
+        return;
+    };
+    if preview || app.proxy.report.is_some() {
+        let filtered = app.proxy.scoped_logs()
+            || app.proxy.view.filter != 0
+            || !app.proxy.view.search.trim().is_empty();
+        log_report::show(app, ui, items, &rows, filtered, preview);
+    }
+    if app.error("logs").is_some() || (app.busy("logs") && data.is_null()) {
+        app.feedback(ui, "logs");
+        if items.is_empty() {
+            return;
+        }
+    }
+    if rows.is_empty() {
+        if total == 0 {
+            if app.proxy.scoped_logs() {
+                empty(
+                    ui,
+                    "没有符合条件的请求",
+                    "当前用量范围没有模型请求。请返回用量调整条件，或查看全部日志。",
+                );
+            } else {
+                empty(ui, "暂无请求日志", "仅显示经过本地代理并已记录的请求。");
+            }
+        } else {
+            card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    section(ui, "没有符合条件的请求");
+                    right(ui, |ui| {
+                        if button(ui, "重置日志筛选").clicked() {
+                            app.proxy.reset_editor(&app.ctx);
+                            app.proxy.view = LogView::default();
+                            app.proxy.reveal_logs = true;
+                            app.ctx.request_repaint();
+                        }
+                    });
+                });
+                let note = if app.proxy.scoped_logs() {
+                    if app.proxy.view.filter == 5 {
+                        "用量范围只包含模型请求，文件操作请在全部日志中查看。"
+                    } else {
+                        "重置搜索和状态，不改变用量范围。"
+                    }
+                } else {
+                    "请更改搜索词和状态，或重置日志筛选。"
+                };
+                hint(ui, note);
+            });
+        }
+        return;
+    }
     card(ui, |ui| {
         for (index, row) in rows
             .iter()
@@ -1441,16 +1618,10 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
                 .is_some_and(|&(pos, _)| pos == position);
             let mut open = was_open;
             let item = ui.push_id((app.proxy.log_epoch, key, position), |ui| {
-                if log_item(ui, row, &app.proxy.log_sources, Some(&mut open)) {
-                    log_report::single(app, row);
-                }
-                if log_status_matches(row, 2)
-                    && ui
-                        .link("反馈请求问题")
-                        .on_hover_text("只选择反馈类型，不带入该条请求或错误原文。")
-                        .clicked()
-                {
-                    app.feedback_box.open("network");
+                match log_item(ui, row, &app.proxy.log_sources, Some(&mut open)) {
+                    Some(LogAction::Report) => log_report::single(app, row),
+                    Some(LogAction::Feedback) => app.feedback_box.open("network"),
+                    None => {}
                 }
             });
             if anchor == Some(position) && !ui.clip_rect().intersects(item.response.rect) {

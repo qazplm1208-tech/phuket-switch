@@ -16,6 +16,7 @@ mod thread_status;
 mod tray_lifecycle;
 mod usage_link;
 mod usage_log;
+mod usage_state;
 
 struct Window {
     state: Studio,

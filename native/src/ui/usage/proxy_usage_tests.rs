@@ -201,3 +201,44 @@ fn confirmed_cost_is_not_a_success_estimate_and_components_are_never_added_twice
     );
     assert!(bills.entry(&logs[5]).is_none());
 }
+
+#[test]
+fn unknown_is_visible_in_detail_and_billing_but_never_in_success_or_cache_denominators() {
+    let mut missing = sample("no-status", 10000, Some(9999));
+    missing["statusCode"] = Value::Null;
+    missing["latencyMs"] = json!(99);
+    let mut zero = sample("zero", 100, Some(0));
+    zero["latencyMs"] = json!(0);
+    zero["firstTokenMs"] = json!(0);
+    let mut timeout = sample("timeout", 200, Some(100));
+    timeout["statusCode"] = json!(504);
+    timeout["latencyMs"] = json!(29000);
+    let rows = [missing, zero, timeout];
+    let all = Report::build(&rows, &Filters::default());
+    assert_eq!(all.indices, [0, 1, 2]);
+    assert_eq!(
+        (all.unknown, all.stats.requests, all.stats.successful),
+        (1, 2, 1)
+    );
+    assert_eq!((all.stats.paired_read, all.stats.paired_input), (0, 100));
+    assert_eq!(all.median_first, Some(0.));
+    assert_eq!(all.stats.average(), Some(14500.));
+    assert_eq!(all.groups[0].stats.requests, 2);
+    assert_eq!(all.stats.cache_label(), "0%");
+    let only = Report::build(&rows[..1], &Filters::default());
+    assert_eq!(
+        (only.unknown, only.stats.requests, only.stats.successful),
+        (1, 0, 0)
+    );
+    assert!(only.stats.cache_rate().is_none() && only.trend.is_empty() && only.groups.is_empty());
+    let ledger = Ledger::index(
+        &json!({"eligible":["no-status","timeout"],"items":[{"logId":"no-status","actualCost":0.45}]}),
+    );
+    let bill = Reconciliation::build(&rows, &all.indices, &ledger).summary;
+    assert_eq!(amount(bill.actual), "0.45");
+    assert_eq!((bill.other, bill.pending()), (1, 1));
+    assert_eq!(
+        amount(Reconciliation::build(&rows, &[2], &ledger).summary.actual),
+        "—"
+    );
+}

@@ -80,7 +80,7 @@ async fn scope_is_the_intersection_not_a_search_or_a_position() {
             "qa-orchid",
             &first,
             "HTTP",
-            "共 2 条 · 第 1 / 1 页",
+            "共 2 条",
             "返回用量",
             "查看全部日志",
         ],
@@ -91,15 +91,15 @@ async fn scope_is_the_intersection_not_a_search_or_a_position() {
         &mut w,
         &[
             "用量范围 2 条",
-            "共 1 条 · 第 1 / 1 页",
+            "共 1 条",
             &clock,
             "429 · 失败",
             "每分钟请求数超限",
             "上游建议等待 30.00 s",
         ],
     );
-    w.press_text("全部");
-    visible(&mut w, &["共 2 条 · 第 1 / 1 页"]);
+    w.press_text("全部状态");
+    visible(&mut w, &["共 2 条"]);
     w.press_text("返回用量");
     assert!(w.state.page == Page::Usage && w.state.tab == 2);
     visible(&mut w, &["匹配 2 条 / 最近 6 条", "0011"]);
@@ -108,7 +108,7 @@ async fn scope_is_the_intersection_not_a_search_or_a_position() {
     w.key(Key::K, Modifiers::COMMAND);
     w.run(vec![Event::Text("请求日志".into())]);
     w.key(Key::Enter, Modifiers::NONE);
-    visible(&mut w, &["共 6 条 · 第 1 / 1 页"]);
+    visible(&mut w, &["共 6 条"]);
     absent(&mut w, &["返回用量", "用量范围"]);
     assert_eq!(*w.state.data("logs"), logs);
     assert!(w.state.core.db.snapshot().unwrap().is_empty());
@@ -153,7 +153,7 @@ async fn anonymous_scope_holds_during_paging_and_search_until_explicit_release()
     visible(&mut w, &["共 19 条 · 第 2 / 2 页", "model-18"]);
     w.press_text("搜索模型、分组、会话、来源或状态码");
     w.run(vec![Event::Text("model-18".into())]);
-    visible(&mut w, &["用量范围 19 条", "共 1 条 · 第 1 / 1 页"]);
+    visible(&mut w, &["用量范围 19 条", "共 1 条"]);
     w.press_text("文件");
     visible(&mut w, &["没有符合条件的请求", "用量范围 19 条"]);
     w.press_text("查看全部日志");
@@ -220,7 +220,7 @@ async fn stale_scope_never_broadens_or_reveals_hidden_keys() {
     w.press_text("查看请求日志");
     absent(&mut w, &["private-provider", "@example.invalid"]);
     w.state.put("logs", log.clone());
-    visible(&mut w, &["共 1 条 · 第 1 / 1 页"]);
+    visible(&mut w, &["共 1 条"]);
     w.state
         .put("auth", json!({"authenticated":true,"account":{"id":7}}));
     w.state.put("billing", json!({}));
@@ -243,7 +243,7 @@ async fn stale_scope_never_broadens_or_reveals_hidden_keys() {
     w.state.hidden = false;
     visible(&mut w, &["用量范围已失效"]);
     w.press_text("查看全部日志");
-    visible(&mut w, &["共 1 条 · 第 1 / 1 页"]);
+    visible(&mut w, &["共 1 条"]);
     w.state.core.close().await;
 }
 
@@ -357,16 +357,16 @@ async fn log_search_uses_only_visible_session_aliases_and_keeps_exact_ties() {
     };
     for q in [&alias, &suffix.to_uppercase(), &format!("会话  {alias}")] {
         query(&mut w, q);
-        visible(&mut w, &["共 2 条 · 第 1 / 1 页"]);
+        visible(&mut w, &["共 2 条"]);
         absent(&mut w, &["429 · 失败", tag]);
         w.press_text("失败或断流");
         visible(&mut w, &["没有符合条件的请求"]);
     }
     query(&mut w, "aabb0011");
-    visible(&mut w, &["共 2 条 · 第 1 / 1 页"]);
+    visible(&mut w, &["共 2 条"]);
     for q in ["ca11aabb0011", "de22aabb0011"] {
         query(&mut w, q);
-        visible(&mut w, &["共 1 条 · 第 1 / 1 页"]);
+        visible(&mut w, &["共 1 条"]);
     }
     for q in [
         tag,
