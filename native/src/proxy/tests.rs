@@ -23,6 +23,7 @@ const ROUTE: &str = "/v1/responses";
 
 #[path = "aggregate_tests.rs"]
 mod aggregation_loopback;
+mod redaction;
 
 struct Sandbox {
     core: Core,

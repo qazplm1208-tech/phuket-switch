@@ -441,6 +441,14 @@ pub(crate) struct PromptSelection {
     pub id: Option<String>,
 }
 
+fn scrub_log_error(error: &mut Value) {
+    if let Value::String(text) = error {
+        crate::error::redaction::message(text);
+    } else {
+        crate::error::redaction::value(error, &[]);
+    }
+}
+
 fn read_log(raw: &str) -> Result<(Option<i64>, Value)> {
     let mut log: Value = serde_json::from_str(raw)?;
     let obj = log
@@ -470,6 +478,10 @@ fn read_log(raw: &str) -> Result<(Option<i64>, Value)> {
         })
     {
         obj.insert("inference".into(), Value::Bool(false));
+    }
+    // 历史库和待写队列共用出口；只处理返回副本，不更改原始记录或计费归属。
+    if let Some(error) = obj.get_mut("error") {
+        scrub_log_error(error);
     }
     Ok((owner, log))
 }
@@ -794,12 +806,13 @@ impl Db {
         }
         let uid = v["id"].as_str().map(str::to_string).unwrap_or_else(id);
         v["id"] = json!(uid);
-        if let Some(e) = v["error"].as_str() {
-            v["error"] = crate::redact(e)
-                .chars()
-                .take(2000)
-                .collect::<String>()
-                .into()
+        if let Some(error) = v.get_mut("error") {
+            scrub_log_error(error);
+            if let Value::String(text) = error
+                && let Some((end, _)) = text.char_indices().nth(2000)
+            {
+                text.truncate(end);
+            }
         }
         Ok(LogRow {
             id: uid,

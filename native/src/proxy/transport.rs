@@ -266,12 +266,11 @@ impl Wire {
                     .iter()
                     .flat_map(|b| b.iter().copied())
                     .collect::<Vec<_>>();
-                if let Ok(text) = std::str::from_utf8(&joined) {
-                    let safe = metrics::safe(&plan.all, text);
-                    if safe != text {
-                        self.pending.clear();
-                        self.pending.push_back(Bytes::from(safe));
-                    }
+                if let Ok(text) = std::str::from_utf8(&joined)
+                    && let Some(safe) = metrics::safe_error_body(&plan.all, text)
+                {
+                    self.pending.clear();
+                    self.pending.push_back(Bytes::from(safe));
                 }
             }
         } else if injected

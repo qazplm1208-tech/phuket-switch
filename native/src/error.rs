@@ -4,9 +4,11 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use regex::Regex;
 use serde_json::json;
-use std::sync::LazyLock;
+
+pub(crate) mod redaction;
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Error {
@@ -17,10 +19,12 @@ pub struct Error {
 pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
     pub fn new(status: u16, code: &str, message: impl Into<String>) -> Self {
+        let mut message = message.into();
+        redaction::message(&mut message);
         Self {
             status,
             code: code.into(),
-            message: message.into(),
+            message,
         }
     }
     pub fn bad(msg: impl Into<String>) -> Self {
@@ -121,10 +125,9 @@ impl From<tokio::task::JoinError> for Error {
 }
 
 pub fn redact(input: &str) -> String {
-    static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)(?:rt_[\w-]{16,}|AIza[\w-]{12,}|\bsk-[\w-]+|\bccs-[\w-]{8,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+|\bbearer\s+[^\s,"'\\]+|(?:https?|socks[45]h?)://[^\s/@]+@|(?:token|api[_-]?key|password|cookie|secret|authorization)["']?\s*[:=]\s*["']?[^&\s"';,]+)"#).unwrap()
-    });
-    PATTERN.replace_all(input, "[已隐藏]").into_owned()
+    let mut clean = input.to_owned();
+    redaction::scrub(&mut clean, false);
+    clean
 }
 pub fn mask(key: &str) -> String {
     if key.is_empty() {

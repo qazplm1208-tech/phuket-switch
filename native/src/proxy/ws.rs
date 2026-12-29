@@ -892,21 +892,16 @@ impl Session {
                     };
                     if retry::failure(&packet.event) {
                         let mut changed = false;
+                        // 只处理错误字段，不遍历或改写响应中的模型输出和用量。
                         for ptr in [
-                            "/error/message",
-                            "/response/error/message",
+                            "/error",
+                            "/response/error",
                             "/message",
-                            "/error/code",
-                            "/response/error/code",
+                            "/headers",
+                            "/response/headers",
                         ] {
-                            if let Some(value) = packet.event.pointer_mut(ptr)
-                                && let Some(text) = value.as_str()
-                            {
-                                let clean = metrics::safe(&plan.all, text);
-                                if clean != text {
-                                    *value = Value::String(clean);
-                                    changed = true;
-                                }
+                            if let Some(value) = packet.event.pointer_mut(ptr) {
+                                changed |= metrics::safe_error_value(&plan.all, value);
                             }
                         }
                         if changed {

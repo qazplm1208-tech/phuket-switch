@@ -408,15 +408,37 @@ impl Metrics {
 }
 
 pub(super) fn safe(all: &[Value], text: &str) -> String {
-    let mut clean = crate::redact(text);
+    let mut clean = text.to_owned();
     for p in all {
         let key = s(p, "apiKey");
         if !key.is_empty() && clean.contains(key) {
             clean = clean.replace(key, "[已隐藏]");
         }
     }
+    crate::error::redaction::message(&mut clean);
     clean
 }
+
+pub(super) fn safe_error_value(all: &[Value], body: &mut Value) -> bool {
+    let keys = all
+        .iter()
+        .map(|p| s(p, "apiKey"))
+        .filter(|key| !key.is_empty())
+        .collect::<Vec<_>>();
+    crate::error::redaction::value(body, &keys)
+}
+
+// 仅用于已收齐的有限长度 HTTP 错误，不改写成功响应或重试判据。
+pub(super) fn safe_error_body(all: &[Value], text: &str) -> Option<String> {
+    if text.trim_start().starts_with(['{', '['])
+        && let Ok(mut body) = serde_json::from_str::<Value>(text)
+    {
+        return safe_error_value(all, &mut body).then(|| body.to_string());
+    }
+    let clean = safe(all, text);
+    (clean != text).then_some(clean)
+}
+
 fn label(all: &[Value], text: &str) -> String {
     let clean = safe(all, text);
     if clean.contains("://") || clean.chars().any(char::is_control) {
