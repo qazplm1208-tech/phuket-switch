@@ -433,15 +433,90 @@ async fn copy_one_then_immediately_confirm_two_global_rows_is_two_exact_commands
                     .as_str()
                     .unwrap()
     );
+    assert_eq!(
+        t.w.state.message.as_ref().map(|m| m.0.as_str()),
+        Some("已复制待核实 1 条")
+    );
     t.copies.clear();
     let job = t.global();
     t.reply(&job, Ok(global.clone()));
-    assert!(t.w.state.message.is_some());
-    assert!(!t.text().contains("已复制预览中的脱敏报告"));
+    assert!(
+        t.w.state.message.is_none(),
+        "旧成功提示应撤下，而不是仅被弹窗暂时遮住"
+    );
+    assert!(!t.text().contains("已复制待核实"));
     t.click("复制最近 2 条及网络状态");
     assert!(
         t.copies.len() == 1 && t.copies[0] == global.as_str().unwrap(),
         "确认后应只出现全局两条的完整原文"
     );
+    t.close().await;
+}
+
+#[tokio::test]
+async fn cancelling_three_after_global_39_retires_only_the_previous_copy_notice() {
+    let mut t = Check::open().await;
+    let mut value = sample(&t).await;
+    let x = &mut value["inspection"];
+    let one = x["unresolved"]["report"].as_str().unwrap();
+    let line = one.lines().last().unwrap();
+    let text = format!(
+        "{}{}\n{}\n",
+        one.replace("命中 1 条，实际收录 1 条", "命中 3 条，实际收录 3 条"),
+        line,
+        line
+    );
+    x["pending"] = json!(3);
+    x["inspected"] = json!(3);
+    x["unknown"] = json!(0);
+    for (key, scope, title) in [
+        ("all", "inspection", "本次体检"),
+        ("unresolved", "unresolved", "待核实失败"),
+    ] {
+        x[key] = json!({"version":1,"scope":scope,"matched":3,"included":3,"report":text.replace("待核实失败",title)});
+    }
+    for i in 0..39 {
+        t.w.state
+            .core
+            .db
+            .add_log(
+                &json!({"id":format!("mock-{i}"),"statusCode":200,"outcome":"completed"}),
+                None,
+            )
+            .unwrap();
+    }
+    let global =
+        t.w.state
+            .core
+            .call("GET", "/api/desktop/report", json!({}))
+            .await
+            .unwrap();
+    t.inspect(value.clone());
+    let first = t.global();
+    t.reply(&first, Ok(global.clone()));
+    t.click("复制最近 39 条及网络状态");
+    assert!(t.copies.len() == 1 && t.copies[0] == global.as_str().unwrap());
+    assert!(t.text().contains("已复制最近 39 条和网络状态"));
+    t.copies.clear();
+    t.click("查看待核实 3 条");
+    t.click("取消");
+    t.silent();
+    assert!(t.w.state.message.is_none() && !t.text().contains("已复制"));
+    t.click("查看待核实 3 条");
+    t.click("复制待核实 3 条");
+    assert!(
+        t.copies.len() == 1
+            && t.copies[0]
+                == value["inspection"]["unresolved"]["report"]
+                    .as_str()
+                    .unwrap()
+    );
+    assert!(t.text().contains("已复制待核实 3 条"));
+    t.copies.clear();
+    t.w.state.warn("合成无关操作失败");
+    t.click("查看待核实 3 条");
+    t.click("取消");
+    t.silent();
+    assert!(t.text().contains("合成无关操作失败"));
     t.close().await;
 }

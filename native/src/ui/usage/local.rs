@@ -557,6 +557,8 @@ impl View {
         ui: &mut Ui,
         history: &'a [Value],
         reporting: bool,
+        logged: bool,
+        stale: bool,
     ) -> Option<&'a Value> {
         let mut expanded = !self.collapse_requests;
         let indices = &self.cache.report.indices;
@@ -574,10 +576,11 @@ impl View {
         let p = palette(ui);
         card(ui, |ui| {
             ScrollArea::horizontal().id_salt("用量.请求明细").auto_shrink([false,true]).show(ui,|ui|{
-                Grid::new("用量.逐项实扣").num_columns(10).striped(true).spacing(vec2(13.,10.)).show(ui,|ui|{
-                    for label in ["时间 · 详情","客户端","模型 · 供应商","状态","网站实扣 / 计费档位","输入","配对读取 / 配对输入","输出","总词元","耗时"]{
+                Grid::new(("用量.逐项实扣",logged)).num_columns(if logged{10}else{9}).striped(true).spacing(vec2(13.,10.)).show(ui,|ui|{
+                    for label in ["时间 · 详情","状态","耗时","总词元","配对读取 / 配对输入","模型 · 供应商","客户端","输入","输出"]{
                         hint(ui,label);
                     }
+                    if logged {hint(ui,"网站实扣 / 计费档位");}
                     ui.end_row();
                     for &idx in visible {
                         let row=&history[idx];
@@ -589,13 +592,6 @@ impl View {
                             self.selected = Some(Selection { index: idx, key });
                             opened = true;
                         }
-                        ui.label(client(s(row,"appType")));
-                        let name=self.cache.options.sources.model(data::model(row));
-                        let provider=self.cache.options.sources.provider(row,36);
-                        let wire=match s(row,"upstreamTransport"){"http"=>"HTTP","websocket"=>"WS",_=>"—"};
-                        ui.label(format!("{}\n{} · {wire}",short(name,22),self.cache.options.sources.provider(row,16)))
-                            .on_hover_text(format!("{name}\n{provider}\n客户端 {} → 发出 {} → 上游 {}",
-                                proxy::tier(s(row,"clientServiceTier")),proxy::tier(s(row,"serviceTier")),proxy::tier(s(row,"actualServiceTier"))));
                         let status=data::outcome(row);
                         let tone=match status {
                             Outcome::Completed=>p.good,Outcome::Cancelled|Outcome::Unsent=>p.warn,
@@ -603,6 +599,21 @@ impl View {
                         };
                         let code=if status==Outcome::Unknown {None} else {data::counter(&row["statusCode"])};
                         ui.colored_label(tone,format!("{}\n{}",tokens(code),status.label()));
+                        ui.label(ms(data::counter(&row["latencyMs"]).map(|v|v as f64)));
+                        ui.label(tokens(data::total_tokens(row)));
+                        ui.label(if let Some((read,input))=data::cache_pair(row) {
+                            format!("{} / {}\n{}",number(read),number(input),data::pair_label(Some((read,input))))
+                        } else { "—".to_owned() });
+                        let name=self.cache.options.sources.model(data::model(row));
+                        let provider=self.cache.options.sources.provider(row,36);
+                        let wire=match s(row,"upstreamTransport"){"http"=>"HTTP","websocket"=>"WS",_=>"—"};
+                        ui.label(format!("{}\n{} · {wire}",short(name,22),self.cache.options.sources.provider(row,16)))
+                            .on_hover_text(format!("{name}\n{provider}\n客户端 {} → 发出 {} → 上游 {}",
+                                proxy::tier(s(row,"clientServiceTier")),proxy::tier(s(row,"serviceTier")),proxy::tier(s(row,"actualServiceTier"))));
+                        ui.label(client(s(row,"appType")));
+                        ui.label(tokens(data::counter(&row["inputTokens"])));
+                        ui.label(tokens(data::counter(&row["outputTokens"])));
+                        if logged {
                         match self.cache.ledger.entry(row) {
                             Some(Entry::Matched(charge))=>{
                                 ui.label(RichText::new(format!("{} 点\n{}",charge.actual,charge.tier)).strong())
@@ -614,13 +625,7 @@ impl View {
                                 ui.label(match entry { Some(Entry::Ambiguous)=>"有歧义",Some(Entry::Pending)=>"待核对",_=>"—" }).on_hover_text(reason);
                             }
                         }
-                        ui.label(tokens(data::counter(&row["inputTokens"])));
-                        ui.label(if let Some((read,input))=data::cache_pair(row) {
-                            format!("{} / {}\n{}",number(read),number(input),data::pair_label(Some((read,input))))
-                        } else { "—".to_owned() });
-                        ui.label(tokens(data::counter(&row["outputTokens"])));
-                        ui.label(tokens(data::total_tokens(row)));
-                        ui.label(ms(data::counter(&row["latencyMs"]).map(|v|v as f64)));
+                        }
                         ui.end_row();
                     }
                 });
@@ -652,6 +657,9 @@ impl View {
                 ui.set_max_height((screen.height() - 72.).max(148.));
                 ui.horizontal(|ui| {
                     section(ui, "本次请求");
+                    if stale {
+                        chip(ui, "刷新失败 · 旧数据", palette(ui).warn);
+                    }
                     right(ui, |ui| close = button(ui, "关闭").clicked());
                 });
                 ui.separator();
@@ -963,6 +971,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         )
     };
     let compact = ui.available_width() < 500.;
+    let mut show_unknown = false;
     quiet_group(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             section(ui, "本机请求分析");
@@ -970,11 +979,17 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
                 let report = &app.usage.local.cache.report;
                 chip(ui, &status, palette(ui).muted);
                 if report.unknown > 0 {
-                    chip(
-                        ui,
-                        &format!("结果未知 {} 条", report.unknown),
-                        palette(ui).warn,
-                    );
+                    show_unknown = ui
+                        .add(
+                            Button::new(
+                                RichText::new(format!("结果未知 {} 条", report.unknown))
+                                    .size(12.)
+                                    .color(palette(ui).warn),
+                            )
+                            .small(),
+                        )
+                        .on_hover_text("在当前用量范围内查看结果未知的模型请求，不包含已确认失败。")
+                        .clicked();
                 }
                 // 最近请求可能是失败或未上报用量的一次，不冒充最新有效配对。
                 if (app.launch.demo || app.usage.local.filters != Filters::default())
@@ -1002,6 +1017,13 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         });
         log_snapshot::status(app, ui);
     });
+    if show_unknown {
+        let scope = app.usage.local.log_scope();
+        app.go_tab(Page::Proxy, 5);
+        app.proxy.usage_logs(&app.ctx, scope);
+        app.proxy.only_unknown();
+        return;
+    }
     proxy::log_save_status(ui, &log);
     if history.is_empty() {
         app.usage.local.close_detail();
@@ -1123,7 +1145,11 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         &mut view.models,
         &view.cache.options.sources,
     );
-    if let Some(row) = view.details(ui, history, reporting) {
+    let stale = app
+        .cache
+        .get(log_snapshot::KEY)
+        .is_some_and(|c| c.failure.is_some());
+    if let Some(row) = view.details(ui, history, reporting, logged, stale) {
         log_report::single(app, row);
     }
 }

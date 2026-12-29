@@ -6,7 +6,17 @@ use std::sync::Weak;
 pub(super) const KEY: &str = "logs";
 const SNAPSHOT: &str = "/api/desktop/logs/snapshot";
 const LEGACY: &str = "/api/proxy/logs";
-const CLEAR: &str = "清空日志";
+pub(super) const CLEAR: &str = "清空日志";
+pub(super) const CONFIRM: &str = "清空全部本机记录";
+
+type Owner = (Option<i64>, Option<u64>, bool);
+fn identity(app: &Studio) -> Owner {
+    (
+        app.account_owner,
+        usage::owner(&app.data("auth")),
+        app.launch.demo,
+    )
+}
 
 struct Saved {
     source: Weak<Value>,
@@ -22,6 +32,11 @@ pub(super) struct State {
     demo: bool,
     legacy: bool,
     due: bool,
+    confirmation: Option<Owner>,
+    // 从提交到重新读回的边界。只保留归属；不备份日志或报告。
+    clearing: Option<Owner>,
+    #[cfg(test)]
+    pub(super) clear_requests: Option<mpsc::Sender<Query>>,
     #[cfg(test)]
     pub(super) requests: Option<mpsc::Sender<Query>>,
 }
@@ -55,6 +70,20 @@ pub(super) fn defer(app: &mut Studio) {
 }
 
 pub(super) fn guard(app: &mut Studio) {
+    if let Some(auth) = app.log_snapshot.confirmation {
+        if !app.modal.as_ref().is_some_and(|m| m.query.key == CLEAR) {
+            app.log_snapshot.confirmation = None;
+        } else if auth != identity(app) || !can_confirm(app) {
+            app.modal = None;
+            app.log_snapshot.confirmation = None;
+        }
+    }
+    if let Some(auth) = app.log_snapshot.clearing
+        && (app.hidden || app.quit || auth != identity(app))
+    {
+        app.log_snapshot.clearing = None;
+        usage::clear_context(app);
+    }
     if app.log_snapshot.demo != app.launch.demo {
         app.log_snapshot.demo = app.launch.demo;
         app.log_snapshot.legacy = false;
@@ -230,6 +259,104 @@ pub(super) fn receive(app: &mut Studio, reply: Reply) {
             .and_then(|body| state.accept(cache, body))
             .is_some();
     cache.failure = (!success).then(|| crate::Error::bad("本机日志刷新失败"));
+    if success {
+        state.clearing = None;
+    }
+}
+
+pub(super) fn verified(app: &Studio) -> bool {
+    app.cache
+        .get(KEY)
+        .is_some_and(|cache| app.log_snapshot.attached(cache).is_some())
+}
+
+pub(super) fn awaiting_check(app: &Studio) -> bool {
+    app.log_snapshot.clearing.is_some()
+}
+
+fn can_confirm(app: &Studio) -> bool {
+    app.page == Page::Proxy
+        && app.tab == 5
+        && !app.hidden
+        && !app.quit
+        && !app.busy(CLEAR)
+        && app.proxy.report.is_none()
+        && app.ctx.input(|i| i.focused)
+}
+
+pub(super) fn confirm_clear(app: &mut Studio, matched: Option<usize>) {
+    if !can_confirm(app) || app.modal.is_some() {
+        return;
+    }
+    let scope = matched.map_or_else(String::new, |n| {
+        format!("当前匹配 {n} 条，清空不限于这些记录。\n")
+    });
+    let body = format!(
+        "{scope}将永久删除全部本机请求日志，包括当前筛选和用量范围以外、其他页及暂存中的记录。\n\n不可撤销。不会删除网站账单或聊天记录。"
+    );
+    app.confirm(
+        "清空全部本机请求日志？",
+        &body,
+        CLEAR,
+        "DELETE",
+        LEGACY,
+        json!({}),
+        "",
+        &[],
+    );
+    app.log_snapshot.confirmation = Some(identity(app));
+}
+
+pub(super) fn begin_clear(app: &mut Studio, job: &Query) -> bool {
+    // 确认层只在用户点了明确的销毁按钮后才取出待发命令。
+    if app.modal.is_some() {
+        return false;
+    }
+    let permit = app.log_snapshot.confirmation.take();
+    if permit != Some(identity(app))
+        || !can_confirm(app)
+        || job.key != CLEAR
+        || job.path != LEGACY
+        || job.method != "DELETE"
+        || job.params != json!({})
+    {
+        return false;
+    }
+    // 只保留现有视图中的条件、页码及稳定行指纹。旧整页及其回执在发出时立即失效。
+    assistant::inspection::clear(app);
+    log_report::forget_copy(app);
+    log_report::cancel(app);
+    app.log_snapshot.clearing = permit;
+    app.invalidate(KEY);
+    true
+}
+
+pub(super) fn cleared(app: &mut Studio, reply: Reply) {
+    if !app
+        .cache
+        .get(CLEAR)
+        .is_some_and(|c| c.busy && c.generation == reply.generation)
+    {
+        return;
+    }
+    app.cache.remove(CLEAR);
+    guard(app);
+    if app.log_snapshot.clearing.is_none() {
+        return;
+    }
+    app.invalidate(KEY);
+    if reply.path == LEGACY
+        && matches!(&reply.done, Ok(value) if value.is_null()||value==&json!({"ok":true}))
+    {
+        app.log_snapshot.clearing = None;
+        usage::clear_context(app);
+        app.invalidate("billing");
+        app.invalidate("logs-health");
+        app.notice("已清空全部本机请求日志。");
+    } else {
+        // 下一次可见时只重新读取完整快照，绝不补发 DELETE 或把旧页装回去。
+        app.warn("清空未完成，请以重新核对的本机记录为准。");
+    }
 }
 
 // 固定显示本地绝对时间，不依赖相对倒计时，也不申请额外重绘。
@@ -249,7 +376,14 @@ pub(super) fn status(app: &mut Studio, ui: &mut Ui) {
     let failed = cache.failure.is_some();
     if saved.is_none() && !failed {
         if cache.busy {
-            hint(ui, "正在读取本机日志…");
+            hint(
+                ui,
+                if app.log_snapshot.clearing.is_some() {
+                    "清空未完成，正在重新核对本机记录…"
+                } else {
+                    "正在读取本机日志…"
+                },
+            );
         }
         return;
     }
@@ -258,7 +392,11 @@ pub(super) fn status(app: &mut Studio, ui: &mut Ui) {
             let p = palette(ui);
             ui.spacing_mut().interact_size.y = 19.;
             if failed {
-                let text = if saved.is_some() {
+                let text = if app.log_snapshot.clearing.is_some(){
+                    "清空未完成，暂时无法核对记录"
+                }else if saved.is_some() && cache.value.as_ref().is_some_and(|v| arr(&v["items"]).is_empty()){
+                    "刷新失败 · 上次成功时为 0 条"
+                }else if saved.is_some() {
                     "刷新失败 · 显示旧数据"
                 } else {
                     "本机日志读取失败"

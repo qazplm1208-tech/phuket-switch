@@ -65,6 +65,15 @@ pub(super) struct Preview {
     phase: Phase,
 }
 
+// 只撤掉上一份报告的成功通知。其他操作有自己的时限，尤其不能吞掉失败原因。
+pub(super) fn forget_copy(app: &mut Studio) {
+    if std::mem::take(&mut app.proxy.report_notice)
+        && app.message.as_ref().is_some_and(|(_, error, _)| !*error)
+    {
+        app.message = None;
+    }
+}
+
 pub(super) fn cancel(app: &mut Studio) {
     if let Some(preview) = app.proxy.report.take() {
         app.cache.remove(if preview.scope == Scope::Global {
@@ -122,6 +131,7 @@ fn begin<'a>(app: &mut Studio, scope: Scope, rows: impl ExactSizeIterator<Item =
     if app.busy("清空日志") {
         return;
     }
+    forget_copy(app);
     let matched = rows.len();
     let phase = if matched == 0 {
         Phase::Empty
@@ -437,12 +447,24 @@ fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<b
         && (preview.origin.0 != Page::Assistant
             || ui.input(|i| i.focused && !i.key_pressed(egui::Key::Escape)))
         && let Some(Preview {
+            scope,
+            matched,
             phase: Phase::Ready { body, .. },
             ..
         }) = app.proxy.report.take()
     {
         ui.ctx().copy_text(body);
-        app.notice("已复制预览中的脱敏报告。");
+        let n = matched.min(LIMIT);
+        let notice = match scope {
+            Scope::Filtered => format!("已复制当前匹配 {n} 条"),
+            Scope::Recent => format!("已复制最近 {n} 条"),
+            Scope::Single => "已复制单条请求 1 条".into(),
+            Scope::Inspection => format!("已复制本次全部 {n} 条"),
+            Scope::Unresolved => format!("已复制待核实 {n} 条"),
+            Scope::Global => format!("已复制最近 {n} 条和网络状态"),
+        };
+        app.notice(notice);
+        app.proxy.report_notice = true;
     }
     None
 }

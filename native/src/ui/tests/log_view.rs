@@ -183,8 +183,25 @@ async fn hidden_owner_delete_and_global_entry_forget_the_displaced_search() {
                 w.state.put("billing", json!({}));
             }
             2 => {
+                let (tx, rx) = mpsc::channel();
+                w.state.log_snapshot.clear_requests = Some(tx);
                 w.press_text("清空");
-                w.press_text("确认");
+                w.press_text(crate::ui::log_snapshot::CONFIRM);
+                let job = rx.try_recv().expect("应明确确认清空全部");
+                w.state
+                    .tx
+                    .send(Reply {
+                        key: job.key,
+                        path: job.path,
+                        generation: job.generation,
+                        done: Ok(Value::Null),
+                        success: String::new(),
+                        refresh: vec![],
+                    })
+                    .unwrap();
+                w.idle();
+                // 旧范围须经成功回执失效，再给下一次普通访问提供同样的合成记录。
+                put(&mut w, &data);
             }
             _ => {
                 w.key(Key::K, Modifiers::COMMAND);

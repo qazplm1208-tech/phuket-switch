@@ -330,10 +330,15 @@ async fn hidden_account_clear_and_lost_anchors_reject_old_confirmations() {
     let next = t.start(None);
     t.deliver(&next, Ok(full("fourth")));
     let loading = t.start(Some("fourth"));
-    t.w.state
-        .action("清空日志", "DELETE", OLD, json!({}), "", &[KEY]);
+    let (tx, rx) = mpsc::channel();
+    t.w.state.log_snapshot.clear_requests = Some(tx);
+    t.w.press_text("清空");
+    t.w.press_text(log_snapshot::CONFIRM);
+    let clear = rx.try_recv().expect("确认后才应发出清空命令");
+    assert!(clear.method == "DELETE" && clear.path == OLD && clear.params == json!({}));
     t.deliver(&loading, Ok(full("discard")));
     assert!(t.data().is_null());
+    t.deliver(&clear, Ok(Value::Null));
     tokio::time::timeout(Duration::from_secs(5), async {
         while t.w.state.busy("清空日志") {
             t.w.state.drain();
@@ -388,5 +393,168 @@ async fn real_and_demo_modes_never_exchange_records_or_tokens() {
     assert!(t.data().is_null());
     t.deliver(&fresh, Ok(full("new")));
     assert_eq!(t.data()["total"], 1);
+    t.close().await;
+}
+
+fn list(revision: &str) -> Value {
+    let items: Vec<_> = (0..39)
+        .map(|i| {
+            let mut v = super::usage_log::sample(&format!("check-{i}"));
+            if i >= 4 {
+                v["model"] = json!("qa-cedar");
+            }
+            if i == 0 || i == 36 {
+                v["statusCode"] = json!(429);
+                v["outcome"] = json!("failed");
+            }
+            v
+        })
+        .collect();
+    json!({"snapshotVersion":1,"unchanged":false,"revision":revision,"items":items,"total":39})
+}
+
+impl Test {
+    fn detail(&mut self) -> bool {
+        for _ in 0..10 {
+            self.w.idle();
+        }
+        self.draw().contains("会话  ca11aabb0011")
+    }
+
+    fn clear_in_memory(&mut self) -> mpsc::Receiver<Query> {
+        let (tx, rx) = mpsc::channel();
+        self.w.state.log_snapshot.clear_requests = Some(tx);
+        rx
+    }
+}
+
+#[tokio::test]
+async fn rejected_clear_preserves_scope_filter_and_only_the_verified_row() {
+    let mut t = Test::new().await;
+    let actions = t.clear_in_memory();
+    let first = t.start(None);
+    t.deliver(&first, Ok(list("before")));
+    t.w.state.go_tab(Page::Usage, 2);
+    t.draw();
+    let usage = t.request(Some("before"));
+    t.deliver(&usage, Ok(same("before")));
+    t.w.press_text("全部模型");
+    t.w.press_text("qa-orchid");
+    assert!(t.draw().contains("匹配 4 条 / 最近 39 条"));
+    t.w.press_text("查看请求日志");
+    let read = t.request(Some("before"));
+    t.deliver(&read, Ok(same("before")));
+    t.w.press_text("失败或断流");
+    t.w.press_text("用量与转发详情");
+    assert!(t.detail());
+    t.w.press_text("清空");
+    let dialog = t.w.state.modal.as_ref().unwrap();
+    assert!(dialog.title.contains("清空全部本机请求日志"));
+    for part in [
+        "匹配 1 条",
+        "筛选",
+        "其他页",
+        "暂存",
+        "不可撤销",
+        "网站账单",
+        "聊天",
+    ] {
+        assert!(dialog.body.contains(part));
+    }
+    // 日志状态栏另有“取消”，只按最上层确认框的按钮。
+    let cancel = texts(&t.w.idle())
+        .into_iter()
+        .rfind(|(s, _)| s == "取消")
+        .unwrap()
+        .1
+        .center();
+    t.w.click(cancel.x, cancel.y);
+    assert!(t.w.state.modal.is_none() && actions.try_recv().is_err() && t.detail());
+    let prior = Arc::downgrade(&t.data());
+    let late = t.start(Some("before"));
+    t.w.press_text("清空");
+    t.w.press_text(log_snapshot::CONFIRM);
+    let clear = actions.try_recv().unwrap();
+    assert!(
+        prior.upgrade().is_none() && t.data().is_null(),
+        "不得另留旧日志副本"
+    );
+    assert!(clear.path == OLD && clear.method == "DELETE" && clear.params == json!({}));
+    t.w.state
+        .action("清空日志", "DELETE", OLD, json!({}), "", &[]);
+    assert!(actions.try_recv().is_err());
+    t.deliver(&late, Ok(list("discard")));
+    assert!(t.data().is_null());
+    t.deliver(&clear, Err(crate::Error::conflict("合成拒绝")));
+    assert!(t.draw().contains("清空未完成"));
+    let reread = t.request(None);
+    t.deliver(&reread, Err(crate::Error::bad("临时无法读取")));
+    assert!(t.draw().contains("暂时无法核对"));
+    t.w.press_text("重试");
+    let check = t.request(None);
+    t.deliver(&check, Ok(list("before")));
+    assert!(t.detail());
+    assert!(t.draw().contains("用量范围 4 条 / 最近 39 条") && t.draw().contains("共 1 条"));
+    t.w.press_text("返回用量");
+    assert!(t.draw().contains("匹配 4 条 / 最近 39 条"));
+    assert!(actions.try_recv().is_err());
+    t.close().await;
+}
+
+#[tokio::test]
+async fn third_page_keeps_verified_expansion_on_failure_but_not_for_a_twin() {
+    let mut t = Test::new().await;
+    let seed = t.start(None);
+    t.deliver(&seed, Ok(list("stable")));
+    t.w.press_text("下一页");
+    t.w.press_text("下一页");
+    t.w.press_text("用量与转发详情");
+    assert!(t.detail());
+    t.w.state.last_poll = Instant::now() - Duration::from_secs(4);
+    t.draw();
+    let auto = t.request(Some("stable"));
+    t.deliver(&auto, Err(crate::Error::bad("合成自动读取错误")));
+    assert!(t.detail() && t.draw().contains("显示旧数据"));
+    t.w.press_text("重试");
+    let retry = t.request(Some("stable"));
+    t.deliver(&retry, Ok(same("stable")));
+    assert!(t.detail() && t.draw().contains("第 3 / 3 页"));
+    let read = t.start(Some("stable"));
+    t.deliver(&read, Err(crate::Error::bad("合成手动读取错误")));
+    t.w.press_text("用量与转发详情");
+    assert!(!t.detail());
+    t.w.press_text("用量与转发详情");
+    assert!(t.detail());
+    let retry = t.start(Some("stable"));
+    t.deliver(&retry, Ok(same("stable")));
+    assert!(t.detail());
+    let read = t.start(Some("stable"));
+    let mut duplicate = list("duplicate");
+    duplicate["items"][37] = duplicate["items"][36].clone();
+    t.deliver(&read, Ok(duplicate));
+    assert!(!t.detail() && t.draw().contains("第 3 / 3 页"));
+    t.close().await;
+}
+
+#[tokio::test]
+async fn account_change_dismisses_clear_and_empty_failure_is_not_empty_loading() {
+    let mut t = Test::new().await;
+    let actions = t.clear_in_memory();
+    let first = t.start(None);
+    t.deliver(&first, Ok(list("start")));
+    t.w.press_text("清空");
+    assert!(t.w.state.modal.is_some());
+    t.w.state
+        .put("auth", json!({"authenticated":true,"account":{"id":222}}));
+    t.draw();
+    assert!(t.w.state.modal.is_none() && actions.try_recv().is_err());
+    let now = t.request(None);
+    t.deliver(
+        &now,
+        Ok(json!({"snapshotVersion":1,"unchanged":false,"revision":"empty","items":[],"total":0})),
+    );
+    let read = t.start(Some("empty"));
+    t.deliver(&read, Err(crate::Error::bad("合成空库错误")));
+    assert!(t.draw().contains("上次成功时为 0 条") && t.draw().contains("重试"));
     t.close().await;
 }

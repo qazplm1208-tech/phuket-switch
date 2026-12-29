@@ -1165,7 +1165,11 @@ impl Studio {
                     right(ui, |ui| {
                         if ui
                             .add_enabled_ui(confirm.api_consent != Some(false), |ui| {
-                                primary(ui, "确认")
+                                if confirm.query.key == log_snapshot::CLEAR {
+                                    danger(ui, log_snapshot::CONFIRM)
+                                } else {
+                                    primary(ui, "确认")
+                                }
                             })
                             .inner
                             .clicked()

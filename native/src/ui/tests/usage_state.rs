@@ -133,7 +133,15 @@ async fn unknown_stays_visible_but_only_504_is_a_failure_and_zero_is_real() {
     w.press_text("失败或断流");
     visible(&mut w, "共 1 条");
     visible(&mut w, "504 · 失败");
-    assert!(!texts(&w.idle()).iter().any(|(s, _)| s.contains("结果未知")));
+    // 失败列表的记录仍只能是 504；唯一的“结果未知”是固定筛选按钮。
+    let frame = w.idle();
+    let filters = label(&frame, "失败或断流");
+    let unknown: Vec<_> = texts(&frame)
+        .into_iter()
+        .filter(|(s, _)| s.contains("结果未知"))
+        .collect();
+    assert_eq!(unknown.len(), 1);
+    assert!(unknown[0].1.y_range().intersects(filters.y_range()));
     w.press_text("全部状态");
     w.press_text("命中缓存");
     visible(&mut w, "没有符合条件的请求");
@@ -270,5 +278,87 @@ async fn reasons_precede_transport_without_duplicate_wait_or_unpaired_badges() {
         visible(&mut w, "缓存 —");
     }
     assert!(w.state.core.db.snapshot().unwrap().is_empty());
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn unknown_shortcut_and_search_do_not_broaden_the_usage_scope() {
+    let mut w = small_window().await;
+    let mut outside = missing();
+    outside["model"] = json!("qa-cedar");
+    outside["id"] = json!("other");
+    let mut failed = sample("failed");
+    failed["outcome"] = json!("failed");
+    failed["statusCode"] = json!(504);
+    failed["providerName"] = json!("未知来源");
+    w.state.put(
+        "logs",
+        json!({"items":[missing(),outside,failed],"total":3}),
+    );
+    w.state.go_tab(Page::Proxy, 5);
+    w.press_text("失败或断流");
+    w.state.go_tab(Page::Usage, 2);
+    w.press_text("全部模型");
+    w.press_text("qa-orchid");
+    w.press_text("结果未知 1 条");
+    visible(&mut w, "用量范围 2 条 / 最近 3 条");
+    visible(&mut w, "共 1 条");
+    assert!(
+        !texts(&w.idle())
+            .iter()
+            .any(|(s, _)| s.contains("qa-cedar") || s.contains("504 · 失败"))
+    );
+    w.press_text("全部状态");
+    w.press_text("搜索模型、分组、会话、来源或状态码");
+    w.run(vec![Event::Text("未知".into())]);
+    visible(&mut w, "共 1 条");
+    assert!(
+        !texts(&w.idle())
+            .iter()
+            .any(|(s, _)| s.contains("504 · 失败"))
+    );
+    w.press_text("返回用量");
+    visible(&mut w, "匹配 2 条 / 最近 3 条");
+    w.state.go_tab(Page::Proxy, 5);
+    visible(&mut w, "504 · 失败");
+    visible(&mut w, "共 1 条");
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn signed_out_request_table_shows_critical_values_before_horizontal_scrolling() {
+    let mut w = small_window().await;
+    let mut row = sample("narrow");
+    row["providerName"] = json!("合成的超长分组和供应商名称用于验证窄窗口不会挤走关键数字");
+    row["latencyMs"] = json!(1750);
+    w.state.put("logs", json!({"items":[row],"total":1}));
+    w.state.go_tab(Page::Usage, 2);
+    w.idle();
+    w.run(vec![
+        Event::PointerMoved(pos2(660., 480.)),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -2400.),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..20 {
+        w.idle();
+    }
+    let frame = texts(&w.idle());
+    let screen = Rect::from_min_size(Pos2::ZERO, w.size);
+    let x = |name: &str| {
+        frame
+            .iter()
+            .rfind(|(s, r)| s == name && screen.contains_rect(*r))
+            .unwrap_or_else(|| panic!("窄窗未显示 {name}"))
+            .1
+            .center()
+            .x
+    };
+    let values = ["200\n完成", "1.75 s", "103", "50 / 100\n50%"].map(x);
+    assert!(values.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(!frame.iter().any(|(s, _)| s == "网站实扣 / 计费档位"));
+    println!("未登录小窗，状态、耗时、总词元、配对分母横坐标：{values:?}");
     w.state.core.close().await;
 }

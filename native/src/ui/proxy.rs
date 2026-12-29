@@ -1,6 +1,7 @@
 use super::*;
 
 const LOG_PAGE_SIZE: usize = 18;
+const UNKNOWN: usize = 6;
 
 #[derive(Default)]
 struct LogView {
@@ -73,6 +74,7 @@ impl LogView {
 
 pub(super) struct State {
     pub auto_logs: bool,
+    pub(super) report_notice: bool,
     pub(super) report: Option<log_report::Preview>,
     #[cfg(test)]
     pub(super) report_requests: Option<mpsc::Sender<Query>>,
@@ -98,6 +100,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             auto_logs: true,
+            report_notice: false,
             report: None,
             #[cfg(test)]
             report_requests: None,
@@ -153,6 +156,11 @@ impl State {
         self.reveal_logs = true;
     }
 
+    pub(super) fn only_unknown(&mut self) {
+        self.view.filter = UNKNOWN;
+        self.view.reset_filter();
+    }
+
     pub(super) fn leave_usage_logs(&mut self, ctx: &egui::Context) {
         if let Some(LogLink::Scoped { ordinary, .. }) = self.log_link.take() {
             self.reset_editor(ctx);
@@ -193,18 +201,19 @@ pub(super) fn observe_logs(app: &mut Studio) {
     let Some(cache) = app.cache.get("logs") else {
         return;
     };
-    let state = &mut app.proxy;
-    let failed = cache.failure.is_some();
-    if !failed && cache.value.is_none() {
+    // 已核实的同一 Arc 上只有读取状态变化。未核实的缓存仍按旧规则收起，不能凭位置恢复。
+    let failed = cache.failure.is_some() && !log_snapshot::verified(app);
+    if cache.value.is_none() && (!failed || log_snapshot::awaiting_check(app)) {
         return;
     }
+    let state = &mut app.proxy;
     let current = cache.value.as_ref().map(Arc::downgrade).unwrap_or_default();
     if state.log_snapshot.ptr_eq(&current) && failed == state.log_failed {
         return;
     }
     state.log_snapshot = current;
     state.log_failed = failed;
-    // 有错误时缓存可能仍是上次的旧行，不据此恢复选择。重新读取途中则等真实快照。
+    // 未经核实或已失去原引用的旧行不能恢复选择，真实新快照仍要逐行核对。
     let items = cache
         .value
         .as_ref()
@@ -1289,6 +1298,7 @@ fn log_status_matches(v: &Value, filter: usize) -> bool {
         3 => usage::outcome(v) == Outcome::Cancelled,
         4 => usage::cache_pair(v).is_some_and(|(read, _)| read > 0),
         5 => usage::file_request(v),
+        UNKNOWN => usage::outcome(v) == Outcome::Unknown,
         _ => true,
     }
 }
@@ -1296,7 +1306,8 @@ fn log_status_matches(v: &Value, filter: usize) -> bool {
 impl State {
     fn matching_logs<'a>(&mut self, data: &'a Arc<Value>) -> (usize, Vec<&'a Value>) {
         let query = usage::labels::log_query(&self.view.search);
-        let terms = (!query.is_empty()).then(|| self.log_sources.log_terms(data));
+        let unknown = matches!(query.as_str(), "未知" | "结果未知");
+        let terms = (!query.is_empty() && !unknown).then(|| self.log_sources.log_terms(data));
         let mut total = 0;
         let mut rows = Vec::new();
         let mut exact = false;
@@ -1307,6 +1318,9 @@ impl State {
                 _ => {}
             }
             total += 1;
+            if unknown && !log_status_matches(row, UNKNOWN) {
+                continue;
+            }
             if let Some(terms) = terms {
                 let term = &terms[index];
                 // 可见会话或短码精确命中优先于同字样的模型。重名保留全部，状态筛选不能回退到模糊结果。
@@ -1411,15 +1425,16 @@ fn log_scope_bar(app: &mut Studio, ui: &mut Ui, totals: Option<(usize, usize)>) 
     back || all
 }
 
-fn log_tools(app: &mut Studio, ui: &mut Ui, enabled: bool) -> bool {
+fn log_tools(app: &mut Studio, ui: &mut Ui, enabled: bool) -> (bool, bool) {
     let mut preview = false;
+    let mut clear = false;
     ui.horizontal_wrapped(|ui| {
         let search = filter(
             ui,
             &mut app.proxy.view.search,
             "搜索模型、分组、会话、来源或状态码",
         )
-        .on_hover_text("支持会话别名、供应商或分组显示名及其短码。");
+        .on_hover_text("支持会话别名、供应商或分组显示名及其短码；输入“未知”只看结果未知的记录。");
         app.proxy.log_editor = Some(search.id);
         if search.changed() {
             app.proxy.view.reset_filter();
@@ -1435,24 +1450,17 @@ fn log_tools(app: &mut Studio, ui: &mut Ui, enabled: bool) -> bool {
             )
             .clicked();
         right(ui, |ui| {
-            if danger(ui, "清空").clicked() {
-                app.confirm(
-                    "清空请求日志？",
-                    "只清除本机请求记录，不影响网站账单或历史对话。",
-                    "清空日志",
-                    "DELETE",
-                    "/api/proxy/logs",
-                    json!({}),
-                    "已清空请求日志。",
-                    &["logs", "billing", "logs-health"],
-                );
-            }
+            clear = ui
+                .add_enabled_ui(!app.busy(log_snapshot::CLEAR), |ui| danger(ui, "清空"))
+                .inner
+                .on_hover_text("清空全部本机请求日志，包括筛选以外、其他页及暂存的记录。")
+                .clicked();
             if icon_button(ui, Icon::Refresh, "立即刷新").clicked() {
                 log_snapshot::refresh(app);
             }
         });
     });
-    preview
+    (preview, clear)
 }
 
 fn log_pages(app: &mut Studio, ui: &mut Ui, total: usize) {
@@ -1487,6 +1495,10 @@ fn log_pages(app: &mut Studio, ui: &mut Ui, total: usize) {
 
 fn logs(app: &mut Studio, ui: &mut Ui) {
     usage::check_owner(app);
+    if app.busy(log_snapshot::CLEAR) {
+        log_snapshot::status(app, ui);
+        return;
+    }
     if matches!(app.proxy.log_link, Some(LogLink::Expired)) {
         quiet_group(ui, |ui| log_scope_bar(app, ui, None));
         return;
@@ -1499,12 +1511,20 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
     let selection = quiet_group(ui, |ui| {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 6.;
-            let preview = log_tools(app, ui, !items.is_empty());
+            let (preview, clear) = log_tools(app, ui, !items.is_empty());
             let (total, rows) = ui
                 .horizontal_wrapped(|ui| {
-                    for (i, t) in ["全部状态", "完成", "失败或断流", "取消", "命中缓存", "文件"]
-                        .iter()
-                        .enumerate()
+                    for (i, t) in [
+                        "全部状态",
+                        "完成",
+                        "失败或断流",
+                        "取消",
+                        "命中缓存",
+                        "文件",
+                        "结果未知",
+                    ]
+                    .iter()
+                    .enumerate()
                     {
                         if ui
                             .selectable_value(&mut app.proxy.view.filter, i, *t)
@@ -1525,6 +1545,9 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
                     (total, rows)
                 })
                 .inner;
+            if clear {
+                log_snapshot::confirm_clear(app, (!data.is_null()).then_some(rows.len()));
+            }
             let anchor = if data.is_null() {
                 None
             } else {

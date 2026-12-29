@@ -413,6 +413,7 @@ impl Studio {
         self.ctx.request_repaint();
     }
     fn show_notice(&mut self, text: String, err: bool) {
+        self.proxy.report_notice = false;
         self.message = Some((short(&crate::redact(&text), 210), err, Instant::now()));
         self.ctx.request_repaint();
     }
@@ -581,16 +582,13 @@ impl Studio {
         }
     }
     fn send(&mut self, mut job: Query) {
-        if job.method == "DELETE" && job.path == "/api/proxy/logs" {
-            assistant::inspection::clear(self);
-            if self.launch.demo {
-                log_report::cancel(self);
-            } else {
-                self.invalidate(log_snapshot::KEY);
-            }
-            usage::clear_context(self);
-        }
         if self.busy(&job.key) {
+            return;
+        }
+        if (job.key == log_snapshot::CLEAR
+            || job.method == "DELETE" && job.path == "/api/proxy/logs")
+            && !log_snapshot::begin_clear(self, &job)
+        {
             return;
         }
         // 演示数据是只读视图，刷新时不能被空白临时库覆盖。
@@ -628,6 +626,15 @@ impl Studio {
         }
         cache.busy = true;
         cache.received = false;
+        #[cfg(test)]
+        if job.key == log_snapshot::CLEAR
+            && let Some(sink) = &self.log_snapshot.clear_requests
+        {
+            if sink.send(job).is_err() {
+                cache.busy = false;
+            }
+            return;
+        }
         #[cfg(test)]
         if matches!(
             job.key.as_str(),
@@ -741,6 +748,10 @@ impl Studio {
         let replies = self.rx.try_iter().take(REPLY_BATCH).collect::<Vec<_>>();
         let count = replies.len();
         for mut result in replies {
+            if result.key == log_snapshot::CLEAR {
+                log_snapshot::cleared(self, result);
+                continue;
+            }
             if result.key == log_report::inspection::GLOBAL {
                 log_report::inspection::receive(self, result);
                 continue;

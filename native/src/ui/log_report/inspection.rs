@@ -147,6 +147,7 @@ impl Batch {
         if app.page != Page::Assistant || app.busy("清空日志") || app.proxy.report.is_some() {
             return;
         }
+        forget_copy(app);
         app.data_epoch += 1;
         app.proxy.report = Some(Preview {
             origin: (app.page, app.tab),
@@ -243,6 +244,7 @@ pub(in crate::ui) fn global(app: &mut Studio) {
     {
         return;
     }
+    forget_copy(app);
     app.reload(GLOBAL, FULL);
     let Some(job) = app.cache.get(GLOBAL).filter(|job| job.busy) else {
         return;
