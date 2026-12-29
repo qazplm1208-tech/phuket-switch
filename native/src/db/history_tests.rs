@@ -15,6 +15,7 @@ fn fixture() -> (tempfile::TempDir, Core, PathBuf, Vec<u8>) {
     let saved = json!({"id":"待恢复","createdAt":"2026-12-29T12:00:00Z","_billingOwner":7});
     let mut bytes = LOG_HEADER.to_vec();
     writeln!(bytes, "{saved}").unwrap();
+    log_clear::origin::attach(&core.db.0.lock().conn, &mut bytes).unwrap();
     (dir, core, path, bytes)
 }
 

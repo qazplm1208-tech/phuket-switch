@@ -195,7 +195,13 @@ async fn review_cannot_cross_a_file_change_or_remove_a_different_generation() {
     assert_eq!(result["pendingRecoveryError"], true);
     assert_eq!(fs::read(&path).unwrap(), new);
     assert!(c.db.logs(None, 10).unwrap()["pendingRecoveryError"] == true);
-    assert_eq!(read(&c).await["state"], "file_only");
+    let incoming = read(&c).await;
+    assert_eq!(incoming["state"], "ambiguous");
+    assert!(rows(&c).is_empty());
+    // 旧代的放弃不代表授权导入另一份没有见证的文件。
+    c.call("POST", PATH, action(&incoming, "restore"))
+        .await
+        .unwrap();
     denied(&c, post, 409).await;
     drop(c);
     for _ in 0..2 {

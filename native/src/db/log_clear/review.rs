@@ -56,6 +56,7 @@ impl Db {
         } else {
             "missing"
         };
+        let ordinary = matches!(&slot, Ok(None));
         let hold = match slot {
             Err(_) => {
                 return blocked(
@@ -66,12 +67,32 @@ impl Db {
                 );
             }
             Ok(None) if file.is_some() => {
-                return blocked(
-                    post,
-                    "file_only",
-                    place,
-                    "原位置有文件，没有对应的隔离批次。请核对文件和权限后重新打开，正常暂存由启动流程处理。",
-                );
+                // 普通暂存没有第二份正文；只在当前核查中构造过滤后的视图，确认时从原件重新核对。
+                let file = file.as_ref().ok_or_else(stale)?;
+                let Some(data) = file.bytes.strip_prefix(LOG_HEADER) else {
+                    return blocked(
+                        post,
+                        "file_only",
+                        place,
+                        "原位置还有无法识别的文件，请核对数据目录。",
+                    );
+                };
+                let Ok(Some(batch)) = project(data) else {
+                    return blocked(
+                        post,
+                        "damaged",
+                        place,
+                        "暂存内容无法安全核对，未导入。请检查原件。",
+                    );
+                };
+                let origin = origin::classify(&tx, &file.bytes);
+                let witnessed = origin == Origin::Known;
+                Hold {
+                    source: file.stamp,
+                    witnessed,
+                    seal: seal(&file.stamp, witnessed, &batch),
+                    batch: (origin != Origin::Cleared).then_some(batch),
+                }
             }
             Ok(None) => return blocked(post, "none", place, "没有待核查的暂存批次。"),
             Ok(Some(hold)) => hold,
@@ -79,7 +100,7 @@ impl Db {
         let valid = hold.valid();
         let file_state = match &file {
             None => "missing",
-            Some(_) if !valid => "untracked",
+            Some(_) if ordinary || !valid => "untracked",
             Some(f) if f.stamp == hold.source => "same",
             Some(_) => "different",
         };
@@ -118,7 +139,7 @@ impl Db {
         } else if hold.batch.is_none() {
             (
                 "cleared",
-                "旧版已清空日志，不再恢复。可确认移除残留的隔离标记及核对一致的原件，后来文件不会被删除。",
+                "原库历史已清空或代次已变，不再恢复。可确认清理核对一致的残留，后来文件不会被删除。",
             )
         } else if file_state == "different" {
             (
@@ -143,7 +164,7 @@ impl Db {
         } else if !hold.witnessed || !any_rows(&tx)? {
             (
                 "ambiguous",
-                "清空时缺少可核对的原库行，无法判定是否曾在旧版清空。恢复可能让旧记录重新出现。",
+                "暂存缺少可核对的原库见证，无法判定是否曾清空。恢复可能让旧记录重新出现。",
             )
         } else {
             (
@@ -169,6 +190,8 @@ impl Db {
         if let Some(file) = &file {
             mac.update(&file.stamp);
         }
+        mac.update(&[u8::from(ordinary)]);
+        mac.update(file_state.as_bytes());
         mac.update(status.as_bytes());
         let revision = hex::encode(mac.finalize().into_bytes());
         let Some((action, expected)) = request else {
@@ -195,11 +218,29 @@ impl Db {
         if restore {
             import(&tx, &plan)?;
         }
-        if read_slot(&tx)?.as_ref() != Some(&hold)
+        if read_slot(&tx)?.as_ref() != (!ordinary).then_some(&hold)
             || !self.1.buffer.lock().pending.is_empty()
             || core.shutdown.is_cancelled()
         {
             return Err(stale());
+        }
+        if ordinary {
+            if files::pending_snapshot(core)?.is_none_or(|f| f.stamp != hold.source) {
+                return Err(stale());
+            }
+            let receipt = consume(&tx, hold.source)?;
+            #[cfg(test)]
+            super::super::clear_tests::cut("普通核查待提交");
+            tx.commit()?;
+            #[cfg(test)]
+            super::super::clear_tests::cut("普通核查已提交");
+            // 已核准的决定与凭据同库提交，不能把随后清理原件失败误报为本次确认未生效。
+            let waiting = recover(&db.conn, core, &receipt).is_err();
+            self.1.buffer.lock().recovery_failed = waiting;
+            return Ok(
+                json!({"ok":true,"action":action,"pendingRecoveryError":waiting,
+                "visibleChanged":restore&&!plan.missing.is_empty()}),
+            );
         }
         remove(&tx)?;
         let separate = file_state == "different";

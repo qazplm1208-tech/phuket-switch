@@ -146,3 +146,117 @@ async fn a_first_unread_batch_cannot_displace_later_rows() {
         );
     }
 }
+
+#[tokio::test]
+async fn prior_clear_with_identical_reinsert_has_no_permission_to_restore() {
+    let root = temporary();
+    let path = queue(root.path(), 1).await;
+    let other = Connection::open(path.parent().unwrap().join("phuket-switch.db")).unwrap();
+    let (id, raw): (String, String) = other
+        .query_row("SELECT id,metadata FROM proxy_logs", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    other.execute("DELETE FROM proxy_logs", []).unwrap();
+    other
+        .execute(
+            "INSERT INTO proxy_logs(id,metadata) VALUES(?,?)",
+            params![id, raw],
+        )
+        .unwrap();
+    drop(other);
+    for _ in 0..2 {
+        let c = Core::isolated(root.path()).unwrap();
+        let info = c.db.pending_log_review(&c).unwrap();
+        assert_eq!(info["state"], "cleared");
+        assert_eq!(info["canRestore"], false);
+        assert!(c.db.billing_logs(2).unwrap().is_empty());
+        assert!(path.exists());
+        let denied =
+            c.db.resolve_pending_logs(&c, "restore", info["revision"].as_str().unwrap())
+                .expect_err("旧代文件不能复活");
+        assert_eq!(denied.status, 403);
+    }
+    let c = Core::isolated(root.path()).unwrap();
+    let info = c.db.pending_log_review(&c).unwrap();
+    c.db.resolve_pending_logs(&c, "discard", info["revision"].as_str().unwrap())
+        .unwrap();
+    assert!(!path.exists());
+    assert_eq!(c.db.billing_logs(1).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn absent_or_changed_witness_requires_confirmation_and_preserves_later_rows() {
+    for kind in ["旧格式", "改过内容", "后来追加", "丢失代次"] {
+        let dir = temporary();
+        let path = queue(dir.path(), 1).await;
+        let other = Connection::open(path.parent().unwrap().join("phuket-switch.db")).unwrap();
+        match kind {
+            "旧格式" => {
+                let row = Db::log_record(&item("暂存-0"), Some(2)).unwrap();
+                fs::write(&path, [LOG_HEADER, row.body.as_bytes(), b"\n"].concat()).unwrap();
+            }
+            "改过内容" => {
+                let s = fs::read_to_string(&path).unwrap();
+                fs::write(&path, s.replace("暂存-0", "暂存-9")).unwrap();
+            }
+            "后来追加" => {
+                other
+                    .execute(
+                        "INSERT INTO proxy_logs VALUES('后来',?)",
+                        [Db::log_record(&item("后来"), Some(3)).unwrap().body],
+                    )
+                    .unwrap();
+            }
+            _ => other
+                .execute_batch("DROP TRIGGER native_log_epoch_rotate_v1;")
+                .unwrap(),
+        }
+        drop(other);
+        let before = fs::read(&path).unwrap();
+        let c = Core::isolated(dir.path()).unwrap();
+        assert!(c.db.billing_logs(2).unwrap().is_empty());
+        let info = c.db.pending_log_review(&c).unwrap();
+        assert_eq!(info["state"], "ambiguous");
+        assert_eq!(info["fileState"], "untracked");
+        assert!(info["canRestore"] == true && info["canDiscard"] == true);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let key = info["revision"].as_str().unwrap();
+        c.db.resolve_pending_logs(&c, "restore", key).unwrap();
+        assert!(c.db.resolve_pending_logs(&c, "restore", key).is_err());
+        assert_eq!(c.db.billing_logs(2).unwrap().len(), 1);
+        assert_eq!(
+            c.db.billing_logs(3).unwrap().len(),
+            usize::from(kind == "后来追加")
+        );
+        assert!(!path.exists());
+    }
+}
+
+#[tokio::test]
+async fn later_file_is_not_consumed_by_an_earlier_receipt() {
+    let dir = temporary();
+    let c = Core::isolated(dir.path()).unwrap();
+    let file = queue(dir.path(), 1).await;
+    let snap = files::pending_snapshot(&c).unwrap().unwrap();
+    let receipt = {
+        let mut db = c.db.0.lock();
+        let tx = db.conn.transaction().unwrap();
+        let h = consume(&tx, snap.stamp).unwrap();
+        tx.commit().unwrap();
+        h
+    };
+    fs::rename(&file, file.with_extension("old")).unwrap();
+    fs::write(&file, &snap.bytes).unwrap();
+    assert!(recover(&c.db.0.lock().conn, &c, &receipt).is_err());
+    let v = c.db.pending_log_review(&c).unwrap();
+    assert_eq!(v["state"], "consumed");
+    assert_eq!(v["fileState"], "different");
+    assert_eq!(v["canRestore"], false);
+    let result =
+        c.db.resolve_pending_logs(&c, "discard", v["revision"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(result["pendingRecoveryError"], true);
+    assert_eq!(fs::read(&file).unwrap(), snap.bytes);
+    assert_eq!(c.db.billing_logs(2).unwrap().len(), 0);
+}

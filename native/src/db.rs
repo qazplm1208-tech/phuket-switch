@@ -572,6 +572,7 @@ impl Db {
         let defaults = defaults();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         migrate(&tx, &defaults)?;
+        log_clear::origin::install(&tx)?;
         tx.commit()?;
         // 迁移提交后再打开同库只读连接。只看已提交数据，不开共享页缓存，不等写锁。
         guarded(dir)?;
@@ -1092,7 +1093,7 @@ impl Db {
         self.1.buffer.lock().closing = true;
         self.flush_logs().await;
         // 不跨等待持锁。退出取快照与暂存发布之间，不能插入一次清空。
-        let _db = self.0.lock();
+        let db = self.0.lock();
         let rows: Vec<_> = self.1.buffer.lock().pending.iter().cloned().collect();
         if rows.is_empty() {
             return Ok(());
@@ -1104,6 +1105,7 @@ impl Db {
             data.extend_from_slice(row.body.as_bytes());
             data.push(b'\n');
         }
+        log_clear::origin::attach(&db.conn, &mut data)?;
         if crate::configs::files::pending_logs(core)?.as_deref() == Some(data.as_slice()) {
             return Ok(());
         }
@@ -1642,6 +1644,18 @@ mod tests {
         drop(lock);
         drop(c);
         let reopened = crate::Core::isolated(temp.path()).unwrap();
+        // 初始空库中，旧版空删与没有清空在 SQLite 上不可区分，必须让用户核对一次。
+        let pending = reopened.db.pending_log_review(&reopened).unwrap();
+        assert_eq!(pending["state"], "ambiguous");
+        assert_eq!(reopened.db.logs(None, 100).unwrap()["total"], 0);
+        reopened
+            .call(
+                "POST",
+                "/api/desktop/logs/recovery",
+                json!({"action":"restore","revision":pending["revision"],"confirm":true}),
+            )
+            .await
+            .unwrap();
         let rows = reopened.db.logs(None, 100).unwrap();
         assert_eq!(rows["total"], 9);
         assert_eq!(rows["items"][0]["id"], "lock-8");

@@ -1,4 +1,5 @@
 //! 只保护“清空时仍有退出暂存”这一条路径；不在普通日志表插入哨兵或预先导入。
+//! 普通启动也复用单槽，但只写已消费指纹，不写隔离正文。
 //! 准备单独以 FULL 提交，清空、恢复分别与撤下凭据同一事务。隔离表不参与展示、计费或配置。
 use super::{Db, LOG_CAPACITY, LOG_HEADER, state};
 use crate::{
@@ -12,9 +13,11 @@ use std::collections::HashMap;
 
 #[cfg(test)]
 mod ordinary_tests;
+pub(super) mod origin;
 #[cfg(test)]
 mod retry_tests;
 mod review;
+use origin::Origin;
 
 // 单一槽位，沿用暂存文件的最大字节数和日志条数。不把文件原文、其他设置写入库。
 // 旧内核不知道隔离表，但删掉最后一行一定会经过此触发器，即使之后重建完全相同的行。
@@ -229,7 +232,12 @@ pub(super) fn advance(
     if files::pending_snapshot(core)?.is_none_or(|current| current.stamp != file.stamp) {
         return Err(review());
     }
-    let witnessed = any_rows(tx)?;
+    let witnessed = match origin::classify(tx, &file.bytes) {
+        Origin::Known => true,
+        Origin::Unknown => false,
+        // 文件来自已结束的历史，不能通过一次失败的清空把它重新变成待恢复日志。
+        Origin::Cleared => return Ok(None),
+    };
     let stamp = seal(&file.stamp, witnessed, &batch);
     tx.execute_batch(TABLE)?;
     tx.execute_batch(FENCE)?;
@@ -412,11 +420,19 @@ pub(super) fn recover_file(c: &Connection, core: &Core, file: &PendingSnapshot) 
     }
     if state(&tx, "proxySettings")?["logRequests"] != false && data.iter().any(|x| *x != b'\n') {
         let batch = project(data)?.ok_or_else(bad)?;
-        import(&tx, &plan(&tx, &batch)?)?;
+        let checked = plan(&tx, &batch)?;
+        if !checked.missing.is_empty() && origin::classify(&tx, &file.bytes) != Origin::Known {
+            return Err(review());
+        }
+        import(&tx, &checked)?;
     }
     // 按编号去重，若提交后意外退出，下次读取也不会重复计算用量。
     // 身份凭据与导入同一事务提交。旧版清空或自然轮转后，主表可能已没有这些编号。
     let hold = consume(&tx, file.stamp)?;
+    // 核对和插入可能耗时，提交前最后一次核对原件；提交后的后来文件由收尾阶段独立识别。
+    if files::pending_snapshot(core)?.is_none_or(|v| v.stamp != file.stamp) {
+        return Err(review());
+    }
     #[cfg(test)]
     super::clear_tests::cut("普通导入待提交");
     tx.commit()?;

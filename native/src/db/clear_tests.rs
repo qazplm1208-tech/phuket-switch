@@ -29,6 +29,11 @@ fn packet(entries: &[Value]) -> Vec<u8> {
     data
 }
 
+fn tagged(c: &Core, entries: &[Value]) -> Vec<u8> {
+    let mut bytes = packet(entries);
+    log_clear::origin::attach(&c.db.0.lock().conn, &mut bytes).unwrap();
+    bytes
+}
 fn entry(key: &str, owner: i64) -> Value {
     json!({"id":key,"createdAt":TIME,"statusCode":200,"_billingOwner":owner})
 }
@@ -43,7 +48,7 @@ fn temp() -> tempfile::TempDir {
 fn seed(c: &Core) -> PathBuf {
     c.db.add_log(&entry("原行", 1), Some(1)).unwrap();
     let file = c.data.join(NAME);
-    fs::write(&file, packet(&[entry("暂存", 2)])).unwrap();
+    fs::write(&file, tagged(c, &[entry("暂存", 2)])).unwrap();
     file
 }
 
@@ -98,6 +103,7 @@ fn interrupted_clear_and_recovery() {
         );
         let wanted = point
             .strip_prefix("恢复持原件")
+            .or_else(|| point.strip_prefix("普通收尾"))
             .unwrap_or(&point)
             .to_string();
         HOOK.with(|slot| {
@@ -121,12 +127,19 @@ fn interrupted_clear_and_recovery() {
                 c.db.resolve_pending_logs(&c, action, status["revision"].as_str().unwrap());
             panic!("手动确认断点未命中");
         }
+        if point.starts_with("普通核查") {
+            fs::write(c.data.join(NAME), packet(&[entry("暂存", 2)])).unwrap();
+            let current = c.db.pending_log_review(&c).unwrap();
+            let _ =
+                c.db.resolve_pending_logs(&c, "restore", current["revision"].as_str().unwrap());
+            panic!("普通核查断点未命中");
+        }
         assert!(!point.starts_with("恢复"), "恢复断点未命中");
         seed(&c);
         if matches!(point.as_str(), "提交被拒" | "已撤销") {
             refuse(&c);
         }
-        if point == "普通导入已提交" {
+        if point.starts_with("普通导入") || point.starts_with("普通收尾") {
             let _ = c.db.recover_logs(&c);
         } else {
             let _ = c.db.clear_history(&c);
@@ -142,13 +155,19 @@ fn interrupted_clear_and_recovery() {
         "清空已提交",
         "提交被拒",
         "已撤销",
+        "普通导入待提交",
         "普通导入已提交",
+        "普通收尾已标记",
+        "普通收尾清空已提交",
+        "普通收尾恢复待提交",
         "恢复已插入",
         "恢复已核对",
         "恢复待提交",
         "恢复已提交",
         "恢复持原件已标记",
         "恢复持原件清空已提交",
+        "普通核查待提交",
+        "普通核查已提交",
         "手动恢复待提交",
         "手动恢复已提交",
         "手动放弃待提交",
@@ -165,6 +184,14 @@ fn interrupted_clear_and_recovery() {
         for _ in 0..2 {
             let c = Core::isolated(dir.path()).unwrap();
             let rows = c.db.logs(None, 10).unwrap();
+            if point.starts_with("普通核查") {
+                let committed = point.ends_with("已提交");
+                assert_eq!(rows["total"], usize::from(committed));
+                assert_eq!(rows["pendingRecoveryError"] == true, !committed);
+                assert_eq!(c.data.join(NAME).exists(), !committed);
+                assert!(!hold(&c));
+                continue;
+            }
             if point.starts_with("手动") {
                 let pending = point.ends_with("待提交");
                 assert_eq!(rows["total"], usize::from(point == "手动恢复已提交"));
@@ -270,7 +297,7 @@ fn no_trimming_no_owner_drift_or_partial_success() {
         let dir = temp();
         let c = Core::isolated(dir.path()).unwrap();
         fill(&c, count);
-        fs::write(c.data.join(NAME), packet(&entries)).unwrap();
+        fs::write(c.data.join(NAME), tagged(&c, &entries)).unwrap();
         let before = rows(&c);
         staged(&c, false);
         c.db.0.lock().conn.execute_batch(sql).unwrap();
@@ -447,14 +474,17 @@ fn recovery_uses_only_filtered_metadata_and_rejects_changed_proof() {
         let dir = temp();
         let c = Core::isolated(dir.path()).unwrap();
         let file = seed(&c);
-        let data = packet(&[
-            json!({"id":"暂存","createdAt":TIME,"_billingOwner":2,"statusCode":502,
+        let data = tagged(
+            &c,
+            &[
+                json!({"id":"暂存","createdAt":TIME,"_billingOwner":2,"statusCode":502,
             "error":"token=synthetic-no-plaintext","apiKey":"不应保存","requestBody":"不应保存",
             "headers":{"other":"不应保存"},"providerName":{"Authorization":"不应保存"},
             "retryEvents":[{"reason":"ws","status":429,"cookie":"不应保存"}],
             "nativeCache":{"signals":["tools",{"prompt":"不应保存"}],"config":"不应保存",
                 "result":{"type":"cache_miss","secret":"不应保存"}}}),
-        ]);
+            ],
+        );
         fs::write(&file, &data).unwrap();
         staged(&c, false);
         let raw: Vec<u8> =
@@ -675,12 +705,12 @@ fn another_real_close_publishing_a_pending_batch_is_not_deleted() {
     let result = c.db.clear_history(&c);
     HOOK.with(|slot| *slot.borrow_mut() = None);
     assert!(result.is_err());
-    assert_eq!(fs::read(&path).unwrap(), packet(&[entry("后来", 3)]));
+    assert_eq!(fs::read(&path).unwrap(), tagged(&c, &[entry("后来", 3)]));
     assert_eq!(rows(&c), before);
     drop(c);
     for _ in 0..2 {
         let c = Core::isolated(dir.path()).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), packet(&[entry("后来", 3)]));
+        assert_eq!(fs::read(&path).unwrap(), tagged(&c, &[entry("后来", 3)]));
         assert_eq!(rows(&c), before);
         assert!(hold(&c));
     }
@@ -738,4 +768,32 @@ fn normal_clear_does_not_create_objects_and_oversize_is_not_a_target() {
     assert_eq!(rows(&c).len(), 1);
     assert_eq!(version(), initial);
     assert!(!hold(&c));
+}
+
+#[test]
+fn a_late_replacement_rolls_back_an_ordinary_import_and_its_receipt() {
+    for cut_at in ["恢复已插入", "普通导入已提交"] {
+        let dir = temp();
+        let c = Core::isolated(dir.path()).unwrap();
+        let file = seed(&c);
+        let data = fs::read(&file).unwrap();
+        let path = file.clone();
+        let copy = data.clone();
+        HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |point| {
+                if point == cut_at {
+                    fs::rename(&path, path.with_extension("old")).unwrap();
+                    fs::write(&path, &copy).unwrap();
+                }
+            }))
+        });
+        let failed = c.db.recover_logs(&c);
+        HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert!(failed.is_err());
+        let committed = cut_at == "普通导入已提交";
+        assert_eq!(c.db.billing_logs(2).unwrap().len(), usize::from(committed));
+        assert_eq!(hold(&c), committed);
+        assert_eq!(fs::read(&file).unwrap(), data);
+        assert_eq!(fs::read(file.with_extension("old")).unwrap(), data);
+    }
 }
