@@ -61,6 +61,18 @@ pub fn protocol_for(app: &str) -> &'static str {
     }
 }
 
+// 正式启动和继承池换代共用系统代理、证书、重定向与连接超时；只有空闲期限可调。
+fn inherited_client(idle: Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(concat!("PhuketSwitch/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(idle)
+        .connect_timeout(Duration::from_secs(20))
+        .build()
+}
+
 #[derive(Clone)]
 pub struct Core {
     pub db: db::Db,
@@ -87,14 +99,7 @@ impl Core {
             return Err(Error::bad("主目录与数据目录必须是绝对路径。"));
         }
         let db = db::Db::open(&data)?;
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("PhuketSwitch/", env!("CARGO_PKG_VERSION")))
-            .redirect(reqwest::redirect::Policy::none())
-            .tcp_nodelay(true)
-            .pool_max_idle_per_host(8)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .connect_timeout(Duration::from_secs(20))
-            .build()?;
+        let client = inherited_client(network::DEFAULT_IDLE)?;
         let instance = Self {
             db,
             home,

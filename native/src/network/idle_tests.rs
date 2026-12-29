@@ -142,3 +142,191 @@ async fn hints_do_not_cross_origins_or_replace_an_injected_inherited_client() {
     );
     close(&core).await;
 }
+
+// 只为本机测试替换解析和标记；产品入口绑定的是原生默认工厂。
+fn synthetic_inherited(ttl: Duration) -> reqwest::Result<Client> {
+    transport::builder()
+        .user_agent("native-inherited")
+        .resolve(
+            "service.native.invalid",
+            std::net::SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
+        )
+        .pool_idle_timeout(ttl)
+        .build()
+}
+
+#[tokio::test]
+async fn only_native_launch_binds_the_inherited_factory() {
+    let (dir, core) = isolated();
+    assert!(core.network.1.is_none());
+    let run = crate::runtime::Runtime::launch(
+        dir.path().join("home"),
+        dir.path().join("runtime"),
+        dir.path().join("resources"),
+        0,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(run.core.network.1.is_some());
+    run.stop().await;
+    close(&core).await;
+}
+
+#[tokio::test]
+async fn inherited_traffic_shares_one_generation_per_origin_and_rotates_on_changes() {
+    let (_dir, mut core) = isolated();
+    core.network.bind_inherited(synthetic_inherited);
+    let first = Server::listen().await;
+    let other = Server::listen().await;
+    core.base_url = first.url();
+    let short = format!("{}/v1/short-idle", first.url());
+    let ordinary = format!("{}/v1/ordinary", other.url());
+    post(&core, "manage").await.unwrap();
+    send(&core, &short).await;
+    send(&core, &ordinary).await;
+    tokio::time::sleep(Duration::from_millis(95)).await;
+    post(&core, "manage").await.unwrap();
+    send(&core, &short).await;
+    send(&core, &ordinary).await;
+    assert_eq!(first.calls.connections.load(Ordering::Relaxed), 2);
+    assert_eq!(other.calls.connections.load(Ordering::Relaxed), 1);
+    assert!(
+        first
+            .calls
+            .records
+            .lock()
+            .iter()
+            .all(|(_, _, headers)| headers.contains("user-agent: native-inherited"))
+    );
+    // 不改变主服务的出口，单改系统例外，再改回。已退役的池不能重新启用。
+    let fixture = &core.network.0.environment.fixture;
+    for value in ["unused.invalid", ""] {
+        fixture.lock().0.no_proxy = value.into();
+        send(&core, &ordinary).await;
+    }
+    fixture.lock().1.fingerprint = Some([6; 32]);
+    send(&core, &ordinary).await;
+    assert_eq!(other.calls.connections.load(Ordering::Relaxed), 4);
+    close(&core).await;
+}
+
+#[tokio::test]
+async fn inherited_fallback_yields_to_the_preheated_path_and_resumes_only_after_expiry() {
+    let (_dir, mut core) = isolated();
+    let service = Server::listen().await;
+    core.base_url = service.url();
+    core.network.bind_inherited(synthetic_inherited);
+    core.network.0.environment.fixture.lock().1.fingerprint = Some([8; 32]);
+    let policy = Policy::read(&core, &policy::target(&core).unwrap(), true).unwrap();
+    assert!(policy.can_preselect(Lane::Direct));
+    let short = format!("{}/v1/short-idle", service.url());
+    send(&core, &short).await;
+    tokio::time::sleep(Duration::from_millis(95)).await;
+    post(&core, "manage").await.unwrap();
+    assert_eq!(service.calls.connections.load(Ordering::Relaxed), 2);
+    // 预选只使用既有合成解析夹具；成功后必须复用实际预热的连接。
+    let info = dns::Evidence::classify(vec!["1.1.1.1".parse().unwrap()], false);
+    let selected = paths::preselect(
+        &core,
+        &policy,
+        &Route::Direct,
+        Some(&info),
+        Instant::now() + Duration::from_secs(4),
+    )
+    .await;
+    assert!(selected.ready.is_some());
+    store(&core, &policy, &Route::Direct, selected);
+    send(&core, &short).await;
+    tokio::time::sleep(Duration::from_millis(95)).await;
+    send(&core, &short).await;
+    core.network.0.state.lock().paths[0].expires = Some(Instant::now());
+    post(&core, "after").await.unwrap();
+    {
+        let records = service.calls.records.lock();
+        let warm = records
+            .iter()
+            .rev()
+            .find(|(_, r, _)| r.contains("/v1/models"))
+            .unwrap()
+            .0;
+        let posts: Vec<_> = records
+            .iter()
+            .filter(|(_, r, _)| r.starts_with("POST"))
+            .collect();
+        assert_eq!(posts.len(), 5);
+        assert_eq!(warm, posts[2].0);
+        assert_ne!(posts[2].0, posts[3].0);
+        for (i, entry) in posts.iter().enumerate() {
+            assert_eq!(
+                entry.2.contains("user-agent: native-inherited"),
+                matches!(i, 0 | 1 | 4)
+            );
+        }
+    }
+    close(&core).await;
+}
+
+#[tokio::test]
+async fn inherited_checkout_never_downgrades_a_required_or_changed_proxy() {
+    let (_dir, mut core) = isolated();
+    let direct = Server::listen().await;
+    let proxy = Server::listen().await;
+    core.base_url = direct.url();
+    core.network.bind_inherited(synthetic_inherited);
+    let url = Url::parse(&format!("{}/v1/ordinary", direct.url())).unwrap();
+    let cold = dispatch(&core, &url).unwrap();
+    let other = Url::parse("http://service.native.invalid:31000/").unwrap();
+    let warm = dispatch(&core, &other).unwrap();
+    // 只预先取得客户端，不向额外地址发包。
+    assert!(warm.checkout(&core).await.is_some());
+    env(&core, &proxy, true);
+    post(&core, "manage").await.unwrap();
+    send(&core, url.as_str()).await;
+    assert!(cold.checkout(&core).await.is_none());
+    assert!(warm.checkout(&core).await.is_none());
+    assert_eq!(proxy.count("POST "), 2);
+    core.network.0.environment.fixture.lock().0.env_http = "http://127.0.0.1:15722".into();
+    assert!(dispatch(&core, &url).is_err());
+    assert!(post(&core, "blocked").await.is_err());
+    assert_eq!(proxy.count("POST "), 2);
+    assert_eq!(direct.calls.connections.load(Ordering::Relaxed), 0);
+    close(&core).await;
+}
+
+#[tokio::test]
+async fn failed_inherited_rotation_cannot_use_the_original_or_startup_client() {
+    let (_dir, mut core) = isolated();
+    let service = Server::listen().await;
+    core.base_url = service.url();
+    core.client = synthetic_inherited(DEFAULT_IDLE).unwrap();
+    core.network.bind_inherited(|ttl| {
+        if ttl == DEFAULT_IDLE {
+            return synthetic_inherited(ttl);
+        }
+        // 非法请求头只用于让构造器明确失败，不发送请求。
+        Client::builder().user_agent("\n").build()
+    });
+    send(&core, &format!("{}/v1/short-idle", service.url())).await;
+    tokio::time::sleep(Duration::from_millis(95)).await;
+    assert!(post(&core, "manage").await.is_err());
+    assert_eq!(service.count("POST "), 1);
+    close(&core).await;
+}
+
+#[tokio::test]
+async fn idle_pool_eviction_does_not_revoke_an_already_selected_legal_exit() {
+    let (_dir, mut core) = isolated();
+    core.network.bind_inherited(synthetic_inherited);
+    let url = Url::parse("http://service.native.invalid:31000/").unwrap();
+    let first = dispatch(&core, &url).unwrap();
+    // 只选路，不对这些端口发起连接。
+    for port in 31001..31041 {
+        let mut next = url.clone();
+        next.set_port(Some(port)).unwrap();
+        dispatch(&core, &next).unwrap();
+    }
+    assert_eq!(core.network.0.state.lock().pool.len(), 32);
+    assert!(first.checkout(&core).await.is_some());
+    close(&core).await;
+}

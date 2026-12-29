@@ -157,7 +157,9 @@ impl Runtime {
         let lock = Arc::new(instance_lock(&data)?);
         // 端口与独占锁成功后才允许接触已有配置。快照失败须原样保留数据库。
         backup_first_open(&data)?;
-        let core = Core::new(home, data, resources)?;
+        let mut core = Core::new(home, data, resources)?;
+        // 仅此入口确认未替换默认客户端；普通 Core 的解析、代理和证书可能由调用方注入。
+        core.network.bind_inherited(crate::inherited_client);
         if core.db.get("nativeDbFormat").ok() != Some(serde_json::json!(1)) {
             core.db.set("nativeDbFormat", &serde_json::json!(1))?;
         }

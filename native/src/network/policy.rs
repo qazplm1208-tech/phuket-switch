@@ -350,6 +350,29 @@ impl Default for Exit {
     }
 }
 impl Settings {
+    // 第三方源的系统代理与例外清单可能独立于主服务变化。只在进程内比较，不输出配置。
+    pub fn inherited_scope(&self, port: u16) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        for value in [
+            &self.env_http,
+            &self.env_https,
+            &self.env_all,
+            &self.snapshot,
+            &self.no_proxy,
+            &self.bypass,
+        ] {
+            hash.update(value.len().to_le_bytes());
+            hash.update(value.as_bytes());
+        }
+        hash.update(port.to_le_bytes());
+        hash.update(self.management_port.unwrap_or_default().to_le_bytes());
+        if let Some(server) = &self.server {
+            hash.update([1]);
+            hash.update(server.as_bytes());
+        }
+        hash.finalize().into()
+    }
+
     pub fn discover(&self, target: &Url, port: u16) -> Exit {
         let mut found = Exit::default();
         if bypasses(target, &self.no_proxy) {

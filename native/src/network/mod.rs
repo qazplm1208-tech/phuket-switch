@@ -28,10 +28,11 @@ use paths::{Selection, View};
 use policy::{Bypass, BypassMode, Config, History, Lane, Mode, Policy, loopback, origin, web_url};
 use reqwest::Client;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -41,8 +42,17 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use transport::{Pool, Route};
 use url::Url;
 
+pub(super) const DEFAULT_IDLE: Duration = idle::DEFAULT;
+type InheritedFactory = fn(Duration) -> reqwest::Result<Client>;
+
 #[derive(Clone, Default)]
-pub struct Network(Arc<Inner>);
+pub struct Network(Arc<Inner>, Option<InheritedFactory>);
+
+impl Network {
+    pub(crate) fn bind_inherited(&mut self, factory: InheritedFactory) {
+        self.1 = Some(factory);
+    }
+}
 
 #[derive(Default)]
 struct Inner {
@@ -55,9 +65,14 @@ struct Inner {
     background: AtomicBool,
     counter: AtomicU64,
 }
+#[derive(PartialEq, Eq)]
+enum PoolKey {
+    Routed([u8; 32]),
+    Inherited([u8; 32]),
+}
 struct Cached {
     id: u64,
-    key: [u8; 32],
+    key: PoolKey,
     clients: idle::Clients,
 }
 #[derive(Default)]
@@ -131,6 +146,7 @@ struct State {
     scope: Option<Scope>,
     history: History,
     pool: VecDeque<Cached>,
+    inherited_scope: Option<Arc<[u8; 32]>>,
     paths: [PathSlot; 2],
     check: Check,
 }
@@ -139,6 +155,7 @@ impl State {
         if self.scope.as_ref() != Some(&scope) {
             self.history = History::default();
             self.pool.clear();
+            self.inherited_scope = None;
             for path in &mut self.paths {
                 path.reset("changed");
             }
@@ -158,6 +175,7 @@ impl State {
     fn invalidate(&mut self) {
         self.scope = None;
         self.pool.clear();
+        self.inherited_scope = None;
         self.history = History::default();
         for path in &mut self.paths {
             path.reset("changed");
@@ -171,12 +189,38 @@ impl State {
             [self.paths[0].view.as_ref(), self.paths[1].view.as_ref()],
         )
     }
-    fn cached(&mut self, key: [u8; 32]) -> Option<idle::Clients> {
-        let i = self.pool.iter().position(|item| item.key == key)?;
+    fn cached(&mut self, key: &PoolKey) -> Option<idle::Clients> {
+        let i = self.pool.iter().position(|item| &item.key == key)?;
         let cached = self.pool.remove(i)?;
         let clients = cached.clients.clone();
         self.pool.push_back(cached);
         Some(clients)
+    }
+    fn remember(&mut self, cached: Cached) -> idle::Clients {
+        let clients = cached.clients.clone();
+        if self.pool.len() >= 32 {
+            self.pool.pop_front();
+        }
+        self.pool.push_back(cached);
+        clients
+    }
+    fn inherited(&mut self, core: &Core, url: &Url) -> Result<ClientSource> {
+        let Some(factory) = core.network.1 else {
+            return Ok(ClientSource::Fixed);
+        };
+        // 继承与显式选路分池；只保留源的指纹，不含路径、查询串或账号。
+        let key = PoolKey::Inherited(Sha256::digest(origin(url)).into());
+        let scope = Arc::downgrade(self.inherited_scope.as_ref().ok_or_else(unavailable)?);
+        let clients = if let Some(c) = self.cached(&key) {
+            c
+        } else {
+            let id = core.network.0.counter.fetch_add(1, Ordering::Relaxed);
+            // 仅登记工厂，首用和换代都在选路锁外构造。
+            let clients =
+                idle::Clients::new(move |ttl| factory(ttl).ok(), false).ok_or_else(unavailable)?;
+            self.remember(Cached { id, key, clients })
+        };
+        Ok(ClientSource::Inherited(clients, scope))
     }
 }
 impl Inner {
@@ -197,7 +241,7 @@ impl Inner {
         }
         Cached {
             id,
-            key,
+            key: PoolKey::Routed(key),
             clients: pool.clients,
         }
     }
@@ -232,17 +276,27 @@ fn unavailable() -> Error {
     )
 }
 
+enum ClientSource {
+    Fixed,
+    Routed(idle::Clients),
+    Inherited(idle::Clients, Weak<[u8; 32]>),
+}
 struct Dispatch {
-    clients: Option<idle::Clients>,
+    clients: ClientSource,
     bypass: bool,
     route: Option<bridge::Adapter>,
 }
 impl Dispatch {
     async fn checkout(&self, core: &Core) -> Option<idle::Lease> {
         match &self.clients {
-            Some(clients) => clients.checkout().await,
+            ClientSource::Routed(clients) => clients.checkout().await,
             // 默认客户端可能继承系统或调用方的特定策略，不能用直连构造器替代。
-            None => Some(idle::Lease::fixed(core.client.clone())),
+            ClientSource::Fixed => Some(idle::Lease::fixed(core.client.clone())),
+            ClientSource::Inherited(clients, scope) => {
+                let lease = clients.checkout().await?;
+                // 选路后可能异步建池。只有当前出口持有强引用；换网、策略失效或关闭时拒绝旧租约。
+                (scope.strong_count() != 0 && !stopped(core)).then_some(lease)
+            }
         }
     }
 }
@@ -255,9 +309,19 @@ fn dispatch(core: &Core, url: &Url) -> Result<Dispatch> {
     let same = target.origin() == url.origin() && !loopback(url);
     let policy = Policy::read(core, &target, false)?;
     let scope = Scope::new(&policy);
+    let inherited_scope = core
+        .network
+        .1
+        .map(|_| policy.settings.inherited_scope(policy.local_port));
     let mut refresh = None;
     let mut state = inner.state.lock();
     state.sync(scope);
+    if state.inherited_scope.as_deref() != inherited_scope.as_ref() {
+        state
+            .pool
+            .retain(|item| matches!(item.key, PoolKey::Routed(_)));
+        state.inherited_scope = inherited_scope.map(Arc::new);
+    }
     let mut bypass = false;
     let mut observe = false;
     let lane = if loopback(url) {
@@ -332,7 +396,7 @@ fn dispatch(core: &Core, url: &Url) -> Result<Dispatch> {
         }
         None => {
             return Ok(Dispatch {
-                clients: None,
+                clients: state.inherited(core, url)?,
                 bypass: false,
                 route: None,
             });
@@ -344,7 +408,7 @@ fn dispatch(core: &Core, url: &Url) -> Result<Dispatch> {
     let preferred = if same && policy.can_preselect(lane) {
         path.ready
             .as_ref()
-            .filter(|p| p.key == key)
+            .filter(|p| p.key == PoolKey::Routed(key))
             .map(|p| p.clients.clone())
     } else {
         None
@@ -356,21 +420,16 @@ fn dispatch(core: &Core, url: &Url) -> Result<Dispatch> {
         && policy.config.mode == Mode::Inherit;
     let clients = if let Some(c) = preferred {
         bypass |= lane == Lane::Direct;
-        Some(c)
+        ClientSource::Routed(c)
     } else if fallback {
-        None
-    } else if let Some(c) = state.cached(key) {
-        Some(c)
+        state.inherited(core, url)?
+    } else if let Some(c) = state.cached(&PoolKey::Routed(key)) {
+        ClientSource::Routed(c)
     } else {
         let pool =
             Pool::build(core, url, &route, &Endpoint::Default, false).ok_or_else(unavailable)?;
         let cached = inner.cache(core, pool, key, lane, observe);
-        let clients = cached.clients.clone();
-        if state.pool.len() >= 32 {
-            state.pool.pop_front();
-        }
-        state.pool.push_back(cached);
-        Some(clients)
+        ClientSource::Routed(state.remember(cached))
     };
     drop(state);
     if let Some(job) = refresh {
