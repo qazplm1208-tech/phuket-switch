@@ -231,9 +231,12 @@ fn decimal(value: f64, precision: usize) -> String {
 }
 
 fn credits(v: &Value) -> String {
-    number(v)
-        .map(|n| format!("{} 点", decimal(n, 4)))
-        .unwrap_or_else(|| "—".to_owned())
+    let value = usage::web::account_value(v);
+    if value == "—" {
+        value
+    } else {
+        format!("{value} 点")
+    }
 }
 
 fn metric(ui: &mut Ui, title: &str, value: impl Into<String>) {
@@ -306,10 +309,21 @@ pub(super) fn group_supports(group: &Value, app: &str) -> bool {
 fn tab_bar(app: &mut Studio, ui: &mut Ui, auth: &Value) -> bool {
     let logged = auth["authenticated"] == true;
     let balance = app.data("account");
-    let amount = if balance["balance"].is_number() {
+    let amount = if balance.is_object() {
         &balance["balance"]
     } else {
         &auth["account"]["balance"]
+    };
+    let recharge = format!("{} · 充值", credits(amount));
+    let actions_width = if logged {
+        let label = ui.painter().layout_no_wrap(
+            recharge.clone(),
+            FontId::proportional(12.8),
+            palette(ui).text,
+        );
+        (label.size().x + 82.).max(182.)
+    } else {
+        54.
     };
     let mut clicked = false;
     let names = ["分组广场", "我的密钥", "账户与用量", "余额充值"];
@@ -331,13 +345,13 @@ fn tab_bar(app: &mut Studio, ui: &mut Ui, auth: &Value) -> bool {
             );
             app.reload("auth", AUTH);
         }
-        if logged && button(ui, format!("{} · 充值", credits(amount))).clicked() {
+        if logged && button(ui, recharge).clicked() {
             app.go_tab(Page::Groups, 3);
         }
     };
-    if ui.available_width() >= 600. {
+    if ui.available_width() >= (386. + actions_width).max(600.) {
         ui.horizontal_top(|ui| {
-            let tabs_width = (ui.available_width() - if logged { 182. } else { 54. }).max(386.);
+            let tabs_width = ui.available_width() - actions_width;
             ui.allocate_ui_with_layout(vec2(tabs_width, 42.), Layout::top_down(Align::Min), |ui| {
                 clicked = tabs(ui, &mut app.tab, &names);
             });

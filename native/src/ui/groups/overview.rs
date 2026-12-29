@@ -85,12 +85,13 @@ fn reading(row: &Value, field: &str) -> Option<f64> {
 fn series(
     ui: &Ui,
     rect: Rect,
-    points: &[&Value],
+    timeline: &web::Timeline<'_>,
     field: &str,
     max: f64,
     style: (Color32, bool),
     hover: Option<usize>,
 ) {
+    let points = &timeline.rows;
     let (colour, area) = style;
     let width = rect.width() / points.len().saturating_sub(1).max(1) as f32;
     let at = |i: usize, n: f64| {
@@ -151,17 +152,21 @@ fn series(
         if hover == Some(i) || points.len() == 1 || before.is_none() {
             painter.circle_filled(current, if hover == Some(i) { 4. } else { 2.4 }, colour);
         }
-        before = Some(current);
+        before = timeline.first.map(|_| current);
     }
 }
 
-fn chart(ui: &mut Ui, points: &[&Value]) {
+fn chart(ui: &mut Ui, timeline: &web::Timeline<'_>) {
+    let points = &timeline.rows;
     let p = palette(ui);
     ui.horizontal(|ui| {
         for (text, color) in [("消耗", p.accent), ("请求", p.muted)] {
             let (r, _) = ui.allocate_exact_size(vec2(9., 12.), Sense::hover());
             ui.painter().circle_filled(r.center(), 3.5, color);
             hint(ui, text);
+        }
+        if let Some(note) = timeline.note() {
+            hint(ui, &note);
         }
     });
     let (bounds, response) =
@@ -221,15 +226,17 @@ fn chart(ui: &mut Ui, points: &[&Value]) {
             );
         }
     }
-    for (i, point) in points.iter().enumerate() {
+    for i in 0..points.len() {
         if dx < 38. && i % 2 == 1 && i + 1 != points.len() {
             continue;
         }
-        let date = s(point, "date");
+        let date = timeline
+            .date(i)
+            .map_or_else(|| format!("#{}", i + 1), |d| d.format("%m-%d").to_string());
         painter.text(
             pos2(x(i), plot.bottom() + 8.),
             Align2::CENTER_TOP,
-            date.get(5..10).unwrap_or(date),
+            date,
             font.clone(),
             p.muted,
         );
@@ -243,7 +250,7 @@ fn chart(ui: &mut Ui, points: &[&Value]) {
     series(
         ui,
         plot,
-        points,
+        timeline,
         "actual_cost",
         cost,
         (p.accent, true),
@@ -252,7 +259,7 @@ fn chart(ui: &mut Ui, points: &[&Value]) {
     series(
         ui,
         plot,
-        points,
+        timeline,
         "requests",
         requests,
         (p.muted, false),
@@ -260,6 +267,12 @@ fn chart(ui: &mut Ui, points: &[&Value]) {
     );
     if let Some(index) = hovered {
         let v = points[index];
+        if v.is_null()
+            && let Some(day) = timeline.date(index)
+        {
+            response.on_hover_text(format!("{day}　当日未返回数据"));
+            return;
+        }
         response.on_hover_text(format!(
             "{}\n消耗：{}\n请求：{} 次",
             s(v, "date"),
@@ -275,10 +288,11 @@ fn trend(ui: &mut Ui, points: &[Value]) {
         empty(ui, "暂无趋势数据", "网站未返回每日明细。");
         return;
     }
-    let mut recent = points.iter().collect::<Vec<_>>();
-    recent.sort_by(|a, b| s(a, "date").cmp(s(b, "date")));
-    let range = &recent[recent.len().saturating_sub(7)..];
-    card(ui, |ui| chart(ui, range));
+    let mut timeline = web::Timeline::new(points, 7);
+    if timeline.rows.len() > 7 {
+        timeline.rows.drain(..timeline.rows.len() - 7);
+    }
+    card(ui, |ui| chart(ui, &timeline));
 }
 
 fn model_list(ui: &mut Ui, models: &[Value]) {

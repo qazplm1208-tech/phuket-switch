@@ -161,3 +161,58 @@ async fn zero_missing_values_and_tiny_rows_are_distinct_even_without_trend_data(
     assert_eq!(epoch, w.state.data_epoch);
     w.state.core.close().await;
 }
+
+#[tokio::test]
+async fn microbalance_quota_and_an_absent_day_survive_the_small_window_roundtrip() {
+    let mut w = super::usage_log::small_window().await;
+    let mut data = sample();
+    data["dashboard"]["trend"] = json!([
+        {"date":"2026-12-24","requests":2,"actual_cost":1},
+        {"date":"2026-12-25","requests":1,"actual_cost":0},
+        {"date":"2026-12-27","requests":3,"actual_cost":0.5},
+        {"date":"2026-12-28","requests":1}
+    ]);
+    seed(&mut w, &data);
+    w.state.put(
+        "account",
+        json!({"id":42,"balance":"4e-5","total_recharged":0.00004}),
+    );
+    w.state.put("分组.密钥列表",json!({"items":[{"id":1,"name":"小额","quota":2.5,"quota_used":"0.00004","today_actual_cost":0,"total_actual_cost":0}],"total":1}));
+    let epoch = w.state.data_epoch;
+    w.state.go_tab(Page::Groups, 2);
+    let labels = screen(&mut w);
+    assert!(labels.iter().any(|(s, _)| s == "0.00004 点 · 充值"));
+    assert_eq!(labels.iter().filter(|(s, _)| s == "0.00004 点").count(), 2);
+    assert!(labels.iter().any(|(s, _)| s == "缺 1 天"));
+    let x = |day: &str| labels.iter().find(|(s, _)| s == day).unwrap().1.center().x;
+    assert!((x("12-26") - (x("12-25") + x("12-27")) / 2.).abs() < 1.5);
+    assert!((x("12-27") - x("12-25")) > 1.9 * (x("12-28") - x("12-27")));
+    w.state.go_tab(Page::Usage, 0);
+    let labels = screen(&mut w);
+    for expected in [
+        "0.00004",
+        "累计充值 0.00004",
+        "缺 1 天",
+        "缺",
+        "— 未上报",
+        "0 实扣为零",
+    ] {
+        assert!(
+            labels.iter().any(|(s, _)| s == expected),
+            "用量首屏未见：{expected}。可见项：{labels:?}"
+        );
+    }
+    for width in [920., 1440.] {
+        w.size.x = width;
+        w.state.go_tab(Page::Groups, 1);
+        let labels = screen(&mut w);
+        assert!(
+            labels.iter().any(|(s, _)| s.contains("0.00004 / 2.5")),
+            "额度读数不全：{labels:?}"
+        );
+    }
+    assert_eq!(w.state.data_epoch, epoch);
+    assert_eq!(*w.state.data("usage"), data);
+    assert!(w.state.core.db.snapshot().unwrap().is_empty());
+    w.state.core.close().await;
+}

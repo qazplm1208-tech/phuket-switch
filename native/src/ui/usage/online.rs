@@ -16,19 +16,29 @@ fn summary(ui: &mut Ui, account: &Value, dashboard: &Value, costs: &data::Accoun
     });
     let lifetime = costs.total_note.clone().unwrap_or_else(|| {
         if costs.total.is_some() {
-            format!("累计充值 {}", money(&account["total_recharged"]))
+            format!(
+                "累计充值 {}",
+                web::account_value(&account["total_recharged"])
+            )
         } else {
             "实扣未上报".into()
         }
     });
     // 累计一栏需说明缺项或部分来源时，把原有充值信息放回余额旁。
     let balance_note = if costs.total_note.is_some() || costs.total.is_none() {
-        format!("累计充值 {} 点", money(&account["total_recharged"]))
+        format!(
+            "累计充值 {} 点",
+            web::account_value(&account["total_recharged"])
+        )
     } else {
         "点数".to_owned()
     };
     let metrics = [
-        ("账户余额", money(&account["balance"]), balance_note),
+        (
+            "账户余额",
+            web::account_value(&account["balance"]),
+            balance_note,
+        ),
         ("今日消耗", amount(costs.today), today),
         ("累计消耗", amount(costs.total), lifetime),
         (
@@ -80,6 +90,8 @@ fn trend(
         return;
     }
     let p = palette(ui);
+    let timeline = web::Timeline::new(points, period.days());
+    let points = &timeline.rows;
     card(ui, |ui| {
         let charges = points
             .iter()
@@ -90,8 +102,11 @@ fn trend(
             if charges.iter().flatten().any(|v| v.points() == 0.) {
                 hint(ui, "0 实扣为零");
             }
-            if charges.iter().any(Option::is_none) {
+            if charges.iter().filter(|c| c.is_none()).count() > timeline.gaps {
                 hint(ui, "— 未上报");
+            }
+            if let Some(note) = timeline.note() {
+                hint(ui, &note);
             }
             if let Some(total) = costs.total {
                 let name = if costs.total_note.is_some() {
@@ -136,6 +151,19 @@ fn trend(
                 .unwrap_or("本时段");
             let target = Rect::from_min_size(pos2(x - span / 2., r.top()), vec2(span, r.height()));
             let response = ui.interact(target, ui.id().with(("网站消耗", i)), Sense::hover());
+            if entry.is_null()
+                && let Some(day) = timeline.date(i)
+            {
+                ui.painter().text(
+                    pos2(x, r.bottom() - 3.),
+                    Align2::CENTER_BOTTOM,
+                    "缺",
+                    FontId::proportional(11.5),
+                    p.muted,
+                );
+                response.on_hover_text(format!("{day}　当日未返回数据"));
+                continue;
+            }
             match value.map(web::Cost::points) {
                 Some(v) if v > 0. => {
                     let h = (r.height() * (v / max) as f32).max(2.);
@@ -163,8 +191,14 @@ fn trend(
             ));
         }
         ui.horizontal(|ui| {
-            hint(ui, &start.to_string());
-            right(ui, |ui| hint(ui, &end.to_string()));
+            if let (Some(from), Some(to)) = (timeline.first, timeline.date(points.len() - 1)) {
+                hint(ui, &from.to_string());
+                if from != to {
+                    right(ui, |ui| hint(ui, &to.to_string()));
+                }
+            } else {
+                hint(ui, &format!("查询范围：{start} 至 {end}"));
+            }
         });
     });
 }

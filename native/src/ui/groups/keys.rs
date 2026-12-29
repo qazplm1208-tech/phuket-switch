@@ -397,6 +397,22 @@ fn actions(
     });
 }
 
+// 卡片和宽表共用同一份读数；只在两项都可核实且有正上限时显示进度。
+fn quota_display(item: &Value) -> (String, Option<f32>) {
+    use crate::ui::usage::web::{account_number, compact_amount};
+    let used = account_number(&item["quota_used"]).filter(|n| *n >= 0.);
+    let limit = account_number(&item["quota"]).filter(|n| *n >= 0.);
+    let text = |n: Option<f64>| n.map_or_else(|| "—".to_owned(), compact_amount);
+    let upper = match limit {
+        Some(0.) => "不限".to_owned(),
+        other => text(other),
+    };
+    let share = used
+        .zip(limit.filter(|n| *n > 0.))
+        .map(|(n, max)| (n / max).min(1.) as f32);
+    (format!("{} / {upper}", text(used)), share)
+}
+
 fn key_card(
     app: &mut Studio,
     ui: &mut Ui,
@@ -416,8 +432,7 @@ fn key_card(
     let active = item["status"] == "active";
     let status = s(item, "status");
     let p = palette(ui);
-    let quota = number(&item["quota"]).unwrap_or_default();
-    let used = number(&item["quota_used"]).unwrap_or_default();
+    let (quota, share) = quota_display(item);
     let summary = app.data(SUMMARY);
     let backup = arr(&summary["dashboard"]["keyUsageFallback"])
         .iter()
@@ -452,11 +467,8 @@ fn key_card(
         )
         .on_hover_text(detail);
         ui.label(short(group_name, 11)).on_hover_text(group_name);
-        ui.label(if quota > 0. {
-            format!("{} / {}", decimal(used, 2), decimal(quota, 2))
-        } else {
-            "不限".to_owned()
-        });
+        ui.add(egui::Label::new(&quota).truncate())
+            .on_hover_text(format!("已用 / 上限（点）\n{quota}"));
         ui.label(format!(
             "{}\n{}",
             cost("today_actual_cost"),
@@ -483,18 +495,18 @@ fn key_card(
                 hint(ui, &format!("#{id}  ·  {group_name}"));
             });
             ui.horizontal_wrapped(|ui| {
-                if quota > 0. {
-                    hint(
-                        ui,
-                        &format!("额度  {} / {} 点", decimal(used, 4), decimal(quota, 4)),
-                    );
+                hint(ui, &format!("额度（已用 / 上限，点）  {quota}"));
+                if let Some(share) = share {
                     ui.add(
-                        egui::ProgressBar::new((used / quota).clamp(0., 1.) as f32)
+                        egui::ProgressBar::new(share)
+                            .fill(if share == 0. {
+                                Color32::TRANSPARENT
+                            } else {
+                                p.accent
+                            })
                             .desired_width(80.)
                             .desired_height(7.),
                     );
-                } else {
-                    hint(ui, "额度不限");
                 }
                 hint(
                     ui,
@@ -609,7 +621,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
                     for col in [
                         "名称 / 密钥",
                         "分组",
-                        "额度",
+                        "已用 / 上限（点）",
                         "今日 / 累计消耗",
                         "状态",
                         "操作",
@@ -636,6 +648,35 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_confirmed_usage_and_positive_limits_have_a_progress_bar() {
+        for (item, expected, fraction) in [
+            (json!({"quota":2.5}), "— / 2.5", None),
+            (json!({"quota":2.5,"quota_used":"0"}), "0 / 2.5", Some(0.)),
+            (
+                json!({"quota":"2.50","quota_used":"4e-5"}),
+                "0.00004 / 2.5",
+                Some(0.000016),
+            ),
+            (
+                json!({"quota":"4e-5","quota_used":"8e-5"}),
+                "0.00008 / 0.00004",
+                Some(1.),
+            ),
+            (json!({"quota":0,"quota_used":0}), "0 / 不限", None),
+            (json!({"quota":"0e0"}), "— / 不限", None),
+            (json!({"quota_used":0.5}), "0.5 / —", None),
+            (json!({"quota":-2,"quota_used":-1}), "— / —", None),
+            (
+                json!({"quota":"1e-800","quota_used":"1e-900"}),
+                "— / —",
+                None,
+            ),
+        ] {
+            assert_eq!(quota_display(&item), (expected.into(), fraction));
+        }
+    }
 
     #[test]
     fn editor_does_not_rewrite_an_unchanged_expiry_and_can_clear_it() {
