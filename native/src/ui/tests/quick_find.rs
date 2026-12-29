@@ -1,0 +1,512 @@
+//! 用原生按键和鼠标事件驱动隔离窗口，不接入用户配置或网络。
+use super::*;
+
+fn batch(n: usize, models: usize) -> Value {
+    Value::Array(
+        (0..n)
+            .map(|i| {
+                let extra = (0..models)
+                    .map(|m| format!("variant-{m:02}-{i:04}"))
+                    .collect::<Vec<_>>();
+                json!({
+                    "id":format!("source-{i}"),"appType":"codex",
+                    "name":format!("样本来源-{i:04}"),"phuketGroupName":format!("区域-{}",i%4),
+                    "protocol":"openai-responses","model":format!("default-{i:04}"),
+                    "availableModels":extra,"isCurrent":i==1
+                })
+            })
+            .collect(),
+    )
+}
+
+fn press(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[tokio::test]
+async fn batch_measurements() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    w.state.goto(Page::Monitor);
+    let data = batch(600, 24);
+    w.state.put("providers", data.clone());
+    w.idle();
+    w.key(Key::K, Modifiers::COMMAND);
+    let begin = Instant::now();
+    let out = w.run(vec![Event::Text("样本来源".into())]);
+    let first = begin.elapsed();
+    let labels = texts(&out).len();
+    w.idle();
+    let mut timings = Vec::new();
+    for i in 0..51 {
+        let start = Instant::now();
+        let _ = w.run(vec![press(if i % 3 == 2 {
+            Key::ArrowUp
+        } else {
+            Key::ArrowDown
+        })]);
+        timings.push(start.elapsed().as_micros());
+    }
+    timings.sort_unstable();
+    println!(
+        "920×620，600 家 × 24 个非默认模型；首帧 {} μs，文本图元 {}；51 帧方向键中位数 {} μs，P95 {} μs。",
+        first.as_micros(),
+        labels,
+        timings[25],
+        timings[48]
+    );
+    w.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(w.state.page, Page::Monitor);
+    assert_eq!(*w.state.data("providers"), data);
+    assert!(!w.state.core.home.join(".codex/config.toml").exists());
+    w.state.core.close().await;
+}
+
+fn find_text(w: &mut Window, part: &str) -> Rect {
+    let labels = texts(&w.idle());
+    let result = labels
+        .iter()
+        .rev()
+        .find(|(s, _)| s == part)
+        .or_else(|| labels.iter().rev().find(|(s, _)| s.contains(part)))
+        .unwrap_or_else(|| panic!("没有绘制目标：{part}"))
+        .1;
+    assert!(
+        Rect::from_min_size(Pos2::ZERO, w.size).contains_rect(result),
+        "目标不在视口中：{part} {result:?}"
+    );
+    result
+}
+
+fn click_text(w: &mut Window, part: &str) {
+    let at = find_text(w, part).center();
+    w.click(at.x, at.y);
+}
+
+fn search(w: &mut Window, text: &str) {
+    w.key(Key::K, Modifiers::COMMAND);
+    w.run(vec![Event::Text(text.into())]);
+    w.idle();
+    assert_eq!(
+        w.state.ctx.memory(|m| m.focused()),
+        Some(Id::new("快速切换输入"))
+    );
+}
+
+fn unchanged(w: &Window, providers: &Value) {
+    assert_eq!(w.state.data("providers").as_ref(), providers);
+    assert!(w.state.modal.is_none() && !w.state.connection.open());
+    assert!(w.state.core.db.providers(None).unwrap().is_empty());
+    assert!(w.state.core.db.snapshot().unwrap().is_empty());
+    assert_eq!(w.state.core.proxy_status().unwrap()["running"], false);
+    assert!(!w.state.core.home.join(".codex/config.toml").exists());
+    for action in [
+        "启用服务",
+        "保存供应商",
+        "切换默认模型",
+        "调整备用",
+        "应用连接模式",
+        "探测供应商",
+        "刷新模型",
+    ] {
+        assert!(
+            !w.state.cache.contains_key(action),
+            "查找时不应发起：{action}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn focus_clear_cancel_and_filter_two_providers_without_touching_routes() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    let before = w.state.data("providers");
+    click_text(&mut w, "筛选名称、模型或分组");
+    w.run(vec![Event::Text("gpt-6-astra".into())]);
+    find_text(&mut w, "可用模型 · gpt-6-astra");
+    let local = w.state.ctx.memory(|m| m.focused());
+    assert!(local.is_some());
+
+    // 原输入框仍在底层；组合键同一批次到达的文本只能落入快速切换。
+    w.run(vec![
+        Event::Key {
+            key: Key::K,
+            physical_key: Some(Key::K),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        },
+        Event::Text("没有这种虚构服务".into()),
+    ]);
+    find_text(&mut w, "没有找到匹配项");
+    assert_ne!(w.state.ctx.memory(|m| m.focused()), local);
+    w.key(Key::Enter, Modifiers::NONE);
+    assert!(w.state.search.is_some());
+    click_text(&mut w, "清空");
+    find_text(&mut w, "搜索页面、客户端");
+    w.run(vec![Event::Text("仅 Astra".into())]);
+    find_text(&mut w, "分组 · 仅 Astra");
+    w.key(Key::Escape, Modifiers::NONE);
+    assert!(w.state.search.is_none());
+    find_text(&mut w, "可用模型 · gpt-6-astra");
+    search(&mut w, "gpt-6.3-astra");
+    find_text(&mut w, "1 / 2");
+    w.key(Key::ArrowDown, Modifiers::NONE);
+    find_text(&mut w, "2 / 2");
+    w.key(Key::ArrowUp, Modifiers::NONE);
+    find_text(&mut w, "1 / 2");
+    w.key(Key::ArrowDown, Modifiers::NONE);
+    w.key(Key::Enter, Modifiers::NONE);
+    assert!(w.state.search.is_none());
+    let alt = find_text(&mut w, "可用模型 · gpt-6.3-astra");
+    let mark = find_text(&mut w, "退出定位");
+    assert!(mark.top() >= alt.bottom() && mark.center().y - alt.center().y < 60.);
+    click_text(&mut w, "退出定位");
+    find_text(&mut w, "筛选名称、模型或分组");
+    search(&mut w, "Claude");
+    click_text(&mut w, "取消");
+    assert_eq!(w.state.client, "codex");
+    assert!(w.state.search.is_none());
+    unchanged(&w, &before);
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn many_pages_arrows_scroll_and_reveal_the_right_available_model_after_resize() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    w.state.goto(Page::Monitor);
+    let data = batch(150, 24);
+    w.state.put("providers", data.clone());
+    search(&mut w, "VARIANT-23-");
+    w.run((0..88).map(|_| press(Key::ArrowDown)).collect());
+    let selected = find_text(&mut w, "可用模型 · variant-23-0088");
+    let end = find_text(&mut w, "89 / 150");
+    assert!(selected.bottom() <= end.top());
+    let rows = texts(&w.idle())
+        .into_iter()
+        .filter(|(s, _)| s.starts_with("样本来源"))
+        .count();
+    assert!((4..=10).contains(&rows), "滚动时不应布局全部 {rows} 行");
+    w.key(Key::ArrowUp, Modifiers::NONE);
+    find_text(&mut w, "88 / 150");
+    w.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(w.state.page, Page::Providers);
+    assert_eq!(w.state.client, "codex");
+    for size in [vec2(920., 620.), vec2(1280., 820.)] {
+        w.size = size;
+        w.idle();
+        let model = find_text(&mut w, "可用模型 · variant-23-0087");
+        let button = find_text(&mut w, "退出定位");
+        assert!(button.top() >= model.bottom() && button.center().y - model.center().y < 60.);
+        assert_eq!(
+            texts(&w.idle())
+                .iter()
+                .filter(|(s, _)| s == "退出定位")
+                .count(),
+            1
+        );
+    }
+    w.key(Key::Escape, Modifiers::NONE);
+    assert!(!texts(&w.idle()).iter().any(|(s, _)| s == "退出定位"));
+    unchanged(&w, &data);
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn changed_rows_never_retarget_enter_or_a_pointer_release() {
+    let mut w = Window::open();
+    w.state.goto(Page::Monitor);
+    let mut data = batch(3, 1);
+    data[0]["name"] = json!("相同名称");
+    data[1]["name"] = json!("相同名称");
+    w.state.put("providers", data.clone());
+    search(&mut w, "相同名称");
+    let visible = texts(&w.idle())
+        .into_iter()
+        .filter(|(s, _)| s.starts_with("相同名称 [#"))
+        .collect::<Vec<_>>();
+    assert_eq!(visible.len(), 2);
+    assert_ne!(visible[0].0, visible[1].0);
+    w.key(Key::ArrowDown, Modifiers::NONE);
+    let pos = visible[1].1.center();
+    let pointer = |pressed| {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    };
+    w.run(pointer(true));
+    data[0]["id"] = json!("替换后的来源");
+    w.state.put("providers", data.clone());
+    w.run(pointer(false));
+    w.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(w.state.page, Page::Monitor);
+    find_text(&mut w, "结果已变化");
+    w.key(Key::ArrowDown, Modifiers::NONE);
+    find_text(&mut w, "1 / 2");
+    w.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(w.state.page, Page::Providers);
+    find_text(&mut w, "退出定位");
+    data[1]["model"] = json!("改名后的模型");
+    w.state.put("providers", data.clone());
+    assert!(!texts(&w.idle()).iter().any(|(s, _)| s == "退出定位"));
+    assert!(
+        w.state
+            .message
+            .as_ref()
+            .is_some_and(|(msg, _, _)| msg.contains("已取消定位"))
+    );
+    unchanged(&w, &data);
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn long_names_shared_codes_model_fragments_and_reopening_keep_their_space() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    let material = std::env::var("PHUKET_QA_GLASS").unwrap_or_default();
+    if matches!(material.as_str(), "mist" | "dragon") {
+        w.state.appearance = glass::Appearance::new(&w.state.ctx, w._profile.path(), true);
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while !w.state.appearance.ready_to_capture() {
+                w.idle();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("磨砂演示预览加载超时");
+    }
+    w.state.goto(Page::Monitor);
+    let title = format!(
+        "海风 · {}联合评审{} · 南岸",
+        "多来源".repeat(18),
+        "长名称".repeat(18)
+    );
+    let model = format!("{}experimental-south", "text-next-".repeat(16));
+    let data = json!([
+        {"id":"a","appType":"codex","name":title,"model":model,"phuketGroupName":"南岸","phuketGroupId":155},
+        {"id":"b","appType":"codex","name":title,"model":model,"phuketGroupName":"北岸","phuketGroupId":156}
+    ]);
+    w.state.put("providers", data.clone());
+    w.state.put(
+        "连接模式.codex",
+        json!({
+            "mode":"direct", "version":"test", "running":false, "official":false,"appType":"codex",
+            "providers":[{"id":"a","appType":"codex","name":title,"sourceTag":"abc00123"},
+                         {"id":"b","appType":"codex","name":title,"sourceTag":"abc00456"}]
+        }),
+    );
+    for theme in ["light", "dark"] {
+        w.state.apply_theme(theme);
+        search(&mut w, "");
+        let before = find_text(&mut w, "Enter 前往");
+        let head = find_text(&mut w, "搜索页面、客户端");
+        assert!(before.top() - head.bottom() > 300.);
+        w.run(vec![Event::Text("abc00123".into())]);
+        find_text(&mut w, "1 / 1");
+        w.key(Key::Escape, Modifiers::NONE);
+        search(&mut w, "");
+        let after = find_text(&mut w, "Enter 前往");
+        assert!((before.top() - after.top()).abs() < 2.);
+        w.run(vec![Event::Text("不存在的分组名".into())]);
+        find_text(&mut w, "没有找到匹配项");
+        click_text(&mut w, "清空");
+        assert!((before.top() - find_text(&mut w, "Enter 前往").top()).abs() < 2.);
+        w.run(vec![Event::Text("experimental-south".into())]);
+        let result = texts(&w.idle());
+        let names = result
+            .iter()
+            .filter(|(s, _)| s.starts_with("海风") && s.contains('…'))
+            .collect::<Vec<_>>();
+        assert_eq!(names.len(), 2);
+        assert!(names[0].0.ends_with("[abc00123]") && names[1].0.ends_with("[abc00456]"));
+        assert_eq!(
+            result
+                .iter()
+                .filter(|(s, _)| s.contains("默认模型") && s.contains("experimental-south"))
+                .count(),
+            2
+        );
+        for (_, rect) in names {
+            let category = result
+                .iter()
+                .find(|(s, r)| s.contains("Codex") && (r.center().y - rect.center().y).abs() < 16.)
+                .unwrap()
+                .1;
+            assert!(rect.right() + 2. < category.left());
+        }
+        w.key(Key::Escape, Modifiers::NONE);
+        search(&mut w, "联合评审");
+        assert_eq!(
+            texts(&w.idle())
+                .iter()
+                .filter(|(s, _)| s.contains("联合评审") && s.contains("[abc00"))
+                .count(),
+            2
+        );
+        click_text(&mut w, "[abc00456]");
+        let marked = find_text(&mut w, "退出定位");
+        let title = find_text(&mut w, "[abc00456]");
+        assert!(marked.top() > title.bottom() && marked.center().y - title.center().y < 80.);
+        w.state.goto(Page::Monitor);
+    }
+    println!(
+        "小窗浅深色、长名、同名、重开与单击复验，磨砂：{}",
+        glass::skin(&w.state.ctx).is_some()
+    );
+    unchanged(&w, &data);
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn private_fields_malformed_ids_and_unsafe_labels_never_become_targets() {
+    let mut w = Window::open();
+    // 监控页本来就绘制端点名称。改用无端点列表的匿名页面，检查整帧而非仅截取弹层。
+    w.state.goto(Page::Lab);
+    let data = json!([
+        {"id":"secret-id-0001","appType":"codex","name":"公开名称甲","model":"text-demo",
+            "baseUrl":"https://endpoint.invalid","apiKey":"demo-hidden-value","maskedKey":"demo...mask",
+            "notes":"only-note","account":"not-indexed","phuketGroupName":"someone@example.invalid",
+            "availableModels":["text-demo","text-demo","sk-fake-private","C:\\users\\path","/Users/path",
+               "opaque-token-value","vendor/normal-model","https://model.invalid","Bearer synthetic"]},
+        {"id":"secret-id-0002","appType":"claude","name":"https://host.invalid","model":"text-demo",
+            "phuketGroupName":"邮件账号数据"},
+        {"id":"duplicate","appType":"codex","name":"重复编号1","model":"text-demo"},
+        {"id":"duplicate","appType":"codex","name":"重复编号2","model":"text-demo"},
+        {"id":"","appType":"codex","name":"编号缺失","model":"text-demo"},
+        {"id":"unknown","appType":"其他","name":"未知客户端","model":"text-demo"}
+    ]);
+    w.state.put("providers", data.clone());
+    search(&mut w, "text-demo");
+    find_text(&mut w, "1 / 2");
+    let printed = texts(&w.idle());
+    let mut matches = providers::find::Matches::default();
+    for q in [
+        "secret-id",
+        "endpoint",
+        "hidden-value",
+        "mask",
+        "only-note",
+        "not-indexed",
+        "someone",
+        "private",
+        "path",
+        "token-value",
+        "model.invalid",
+        "synthetic",
+        "host.invalid",
+        "账号数据",
+        "重复编号",
+        "编号缺失",
+        "未知客户端",
+    ] {
+        matches.update(&w.state, q);
+        assert!(matches.rows.is_empty(), "非展示字段不能被反查");
+        assert!(
+            !printed.iter().any(|(s, _)| s.to_lowercase().contains(q)),
+            "不应画出非展示字段"
+        );
+    }
+    matches.update(&w.state, "vendor/normal-model");
+    assert_eq!(matches.rows.len(), 1);
+    assert!(!matches.update(&w.state, "vendor/normal-model"));
+    assert!(matches.rows[0].detail.contains("可用模型"));
+    w.key(Key::Escape, Modifiers::NONE);
+    unchanged(&w, &data);
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn exact_model_group_numbers_and_client_take_priority_without_replaying_an_entry() {
+    let mut w = Window::open();
+    w.state.goto(Page::Lab);
+    let mut data = (*w.state.data("providers")).clone();
+    data[0]["availableModels"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("gpt-6.3-astra"));
+    data[2]["availableModels"] = json!(["gpt-6.3-astra-plus", "gpt-6.3-astra-plus"]);
+    w.state.put("providers", data.clone());
+    for term in ["#155", "155", "仅 Astra"] {
+        search(&mut w, term);
+        find_text(&mut w, "1 / 1");
+        find_text(&mut w, "分组 · 仅 Astra #155");
+        w.key(Key::Escape, Modifiers::NONE);
+    }
+    search(&mut w, "gpt-6.3-astra");
+    find_text(&mut w, "1 / 3");
+    let primary = find_text(&mut w, "默认模型 · gpt-6.3-astra");
+    let alt = find_text(&mut w, "可用模型 · gpt-6.3-astra   ·");
+    let later = find_text(&mut w, "可用模型 · gpt-6.3-astra-plus");
+    assert!(primary.bottom() < alt.top() && alt.bottom() < later.top());
+    w.run(vec![
+        egui::Event::Ime(egui::ImeEvent::Commit(String::new())),
+        press(Key::Enter),
+    ]);
+    assert!(w.state.search.is_some(), "输入法确认不应跳转");
+    click_text(&mut w, "可用模型 · gpt-6.3-astra-plus");
+    assert_eq!(
+        (w.state.page, w.state.client.as_str()),
+        (Page::Providers, "claude")
+    );
+    find_text(&mut w, "退出定位");
+    click_text(&mut w, "清空筛选");
+    find_text(&mut w, "筛选名称、模型或分组");
+    search(&mut w, "codex");
+    w.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(w.state.client, "codex");
+    unchanged(&w, &data);
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn wheel_changes_the_visible_cursor_and_query_resets_it_to_the_top() {
+    let mut w = Window::open();
+    let data = batch(120, 2);
+    w.state.goto(Page::Lab);
+    w.state.put("providers", data.clone());
+    search(&mut w, "样本来源");
+    let pos = find_text(&mut w, "样本来源-0003").center();
+    w.run(vec![
+        Event::PointerMoved(pos),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -760.),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..32 {
+        w.idle();
+    }
+    let labels = texts(&w.idle());
+    let current = labels
+        .iter()
+        .find_map(|(s, _)| s.strip_suffix(" / 120"))
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert!(current > 1, "滚动后不应仍选中屏幕外的第一行");
+    let mark = find_text(&mut w, &format!("样本来源-{:04}", current - 1));
+    let header = find_text(&mut w, "清空");
+    assert!(mark.top() > header.bottom());
+    w.run(vec![Event::Text("-0119".into())]);
+    let only = find_text(&mut w, "样本来源-0119");
+    find_text(&mut w, "1 / 1");
+    assert!(only.top() >= header.bottom());
+    w.key(Key::Enter, Modifiers::NONE);
+    find_text(&mut w, "退出定位");
+    unchanged(&w, &data);
+    w.state.core.close().await;
+}

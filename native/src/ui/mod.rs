@@ -192,7 +192,7 @@ struct Studio {
     message: Option<(String, bool, Instant)>,
     tutorial: bool,
     guide: usize,
-    search: Option<String>,
+    search: Option<shell::QuickFind>,
     exit_confirm: bool,
     connection: connection::State,
     providers: providers::State,
@@ -337,7 +337,7 @@ impl Studio {
                 }
                 "feedback" => result.feedback_box.open("other"),
                 "editor" => result.edit_provider(None),
-                "search" => result.search = Some(String::new()),
+                "search" => result.search = Some(shell::QuickFind::default()),
                 "edit-existing" => {
                     let examples = result.data("providers");
                     result.edit_provider(arr(&examples).first());
@@ -1062,8 +1062,10 @@ impl eframe::App for Studio {
             {
                 self.appearance.open();
             }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
-                self.search = Some(String::new());
+            if !self.appearance.is_open()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
+            {
+                self.open_search(ctx);
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::R)) {
                 self.refresh();
@@ -1154,6 +1156,8 @@ impl eframe::App for Studio {
         if let Some(corners) = &mut self.corners {
             corners.sync(glass::skin(ctx).map(|s| s.radius()));
         }
+        // 弹窗先接收键盘，避免同帧输入也落到原页面的筛选框。
+        self.focus_search(ctx);
         self.sidebar(ctx);
         self.header(ctx);
         self.content(ctx);

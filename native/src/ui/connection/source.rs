@@ -11,6 +11,10 @@ impl<'a> Source<'a> {
         Self { name, tag: "" }
     }
 
+    pub(in crate::ui) fn tagged(name: &'a str, tag: &'a str) -> Self {
+        Self { name, tag }
+    }
+
     pub(super) fn row(row: &'a Value) -> Self {
         Self {
             name: row["name"]
@@ -22,19 +26,21 @@ impl<'a> Source<'a> {
     }
 
     // 只核对该客户端已读取的本机目录，避免从别的客户端借用同名来源的短码。
-    pub(in crate::ui) fn provider(app: &'a Studio, client: &str, row: &'a Value) -> Self {
-        let entry = app
-            .cache
+    pub(in crate::ui) fn catalog(app: &'a Studio, client: &str) -> Option<&'a Arc<Value>> {
+        app.cache
             .get(&key(client))
-            .and_then(|cache| cache.value.as_deref())
+            .and_then(|cache| cache.value.as_ref())
             .filter(|data| valid(data, client))
-            .and_then(|data| {
-                arr(&data["providers"]).iter().find(|p| {
-                    p["id"] == row["id"]
-                        && p["appType"] == row["appType"]
-                        && s(p, "name") == s(row, "name").trim()
-                })
-            });
+    }
+
+    pub(in crate::ui) fn provider(app: &'a Studio, client: &str, row: &'a Value) -> Self {
+        let entry = Self::catalog(app, client).and_then(|data| {
+            arr(&data["providers"]).iter().find(|p| {
+                p["id"] == row["id"]
+                    && p["appType"] == row["appType"]
+                    && s(p, "name") == s(row, "name").trim()
+            })
+        });
         Self::row(entry.unwrap_or(row))
     }
 
@@ -44,6 +50,40 @@ impl<'a> Source<'a> {
         } else {
             format!("{} [{}]", self.name, self.tag)
         }
+    }
+
+    // 长名称通常保留首尾；如果省略处恰好是命中词，优先保留它、开头的身份和末尾的短码。
+    pub(in crate::ui) fn matched_layout(
+        &self,
+        ui: &Ui,
+        width: f32,
+        font: FontId,
+        ink: Color32,
+        term: &str,
+    ) -> Arc<egui::Galley> {
+        let normal = self.layout(ui, width, font.clone(), ink);
+        if term.is_empty() || normal.text().to_lowercase().contains(term) {
+            return normal;
+        }
+        let Some(start) = self.name.to_lowercase().find(term) else {
+            return normal;
+        };
+        // 大小写转换可能改变非 ASCII 字节数，边界不一致时沿用安全的首尾排版。
+        let Some(matched) = self.name.get(start..start + term.len()) else {
+            return normal;
+        };
+        if matched.to_lowercase() != term {
+            return normal;
+        }
+        let head: String = self.name[..start].chars().take(8).collect();
+        let gap = if head.len() < start { "…" } else { "" };
+        let tail = if start + term.len() < self.name.len() {
+            "…"
+        } else {
+            ""
+        };
+        let snippet = format!("{head}{gap}{matched}{tail}");
+        Source::tagged(&snippet, self.tag).layout(ui, width, font, ink)
     }
 
     pub(in crate::ui) fn layout(

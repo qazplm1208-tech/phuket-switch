@@ -1,4 +1,7 @@
 use super::*;
+mod quick_find;
+pub(super) use quick_find::QuickFind;
+
 impl Page {
     pub(super) fn info(self) -> (&'static str, Icon) {
         let row = PAGES[self as usize];
@@ -1005,7 +1008,7 @@ impl Studio {
                             .on_hover_text("快速跳转")
                             .clicked()
                         {
-                            self.search = Some(String::new());
+                            self.open_search(ctx);
                         }
                         drag_area(
                             ui,
@@ -1127,97 +1130,7 @@ impl Studio {
     }
     pub(super) fn overlay(&mut self, ctx: &egui::Context) {
         let p = colors_for(ctx, self.dark);
-        if let Some(mut search) = self.search.take() {
-            let mut keep = true;
-            let modal = egui::Modal::new(Id::new("快速切换")).show(ctx, |ui| {
-                ui.set_width((ctx.content_rect().width() - 68.).clamp(200., 440.));
-                let field = input(ui, &mut search, "搜索页面、客户端、模型或通道");
-                field.request_focus();
-                let q = search.trim().to_lowercase();
-                let mut targets = vec![];
-                if !q.is_empty() {
-                    for &(label, aliases, where_to) in SHORTCUTS {
-                        if label.to_lowercase().contains(&q) || aliases.contains(&q) {
-                            targets.push((
-                                where_to,
-                                label.to_owned(),
-                                where_to.page.info().1,
-                                None,
-                            ));
-                        }
-                    }
-                }
-                for (page, title, id, ico) in PAGES {
-                    if title.to_lowercase().contains(&q) || id.contains(&q) {
-                        targets.push((
-                            if page == Page::Settings {
-                                Destination::extension(0)
-                            } else {
-                                Destination::tab(page, 0)
-                            },
-                            title.to_owned(),
-                            ico,
-                            None,
-                        ))
-                    }
-                }
-                for client in APPS {
-                    if app_name(client).to_lowercase().contains(&q) {
-                        targets.push((
-                            Destination::tab(Page::Providers, 0),
-                            app_name(client).to_owned(),
-                            Icon::Stack,
-                            Some(client.to_owned()),
-                        ))
-                    }
-                }
-                let rows = self.data("providers");
-                for pr in arr(&rows) {
-                    if !q.is_empty()
-                        && [s(pr, "name"), s(pr, "model")]
-                            .iter()
-                            .any(|v| v.to_lowercase().contains(&q))
-                    {
-                        targets.push((
-                            Destination::tab(Page::Providers, 0),
-                            format!("{} · {}", s(pr, "name"), s(pr, "model")),
-                            Icon::Link,
-                            Some(s(pr, "appType").into()),
-                        ));
-                    }
-                }
-                if targets.is_empty() {
-                    hint(ui, "没有找到匹配项。可搜索「备份」「日志」或客户端名称。");
-                }
-                ScrollArea::vertical()
-                    .max_height(360_f32.min((ctx.content_rect().height() - 154.).max(105.)))
-                    .show(ui, |ui| {
-                        for (i, (target, label, icon, client)) in targets.into_iter().enumerate() {
-                            if nav(ui, icon, &short(&label, 40), i == 0, "")
-                                || i == 0 && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                            {
-                                if let Some(client) = client {
-                                    self.client = client;
-                                    self.providers.select_client();
-                                }
-                                if target.page == Page::Providers {
-                                    self.connection.reveal = true;
-                                    if label == "供应商连接模式" && self.client == "gpt-native"
-                                    {
-                                        self.client = "codex".into();
-                                        self.providers.select_client();
-                                    }
-                                }
-                                target.open(self);
-                                keep = false;
-                            }
-                        }
-                    });
-            });
-            if keep && !modal.should_close() {
-                self.search = Some(search);
-            }
-        }
+        self.quick_find(ctx);
         if self.tutorial {
             self.tutorial_window(ctx);
         }

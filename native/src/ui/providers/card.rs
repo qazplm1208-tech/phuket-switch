@@ -1,7 +1,14 @@
 //! 供应商以名称、模型和操作为主；地址、分组与延迟使用次一级文字。
 use super::*;
 
-fn identity(app: &Studio, ui: &mut Ui, row: &Value, activated: bool, official: bool) {
+fn identity(
+    ui: &mut Ui,
+    row: &Value,
+    title: connection::Source<'_>,
+    term: &str,
+    activated: bool,
+    official: bool,
+) {
     let p = palette(ui);
     let retained = official && row["isCurrent"] == true;
     let (timing, ink) = if row["lastTestOk"] == false {
@@ -22,12 +29,12 @@ fn identity(app: &Studio, ui: &mut Ui, row: &Value, activated: bool, official: b
     let timer = lag.left_center() - vec2(11., 0.);
     draw_icon(ui, timer, 13., Icon::Timer, ink);
     let reserve = if activated || retained { 53. } else { 0. };
-    let title = connection::Source::provider(app, &app.client, row);
-    let line = title.layout(
+    let line = title.matched_layout(
         ui,
         (timer.x - rect.left() - reserve - 15.).max(24.),
         heading(15.),
         p.text,
+        term,
     );
     let name = Rect::from_min_size(rect.min, vec2(line.size().x, 22.));
     centered_line(ui, rect.left_center(), line, p.text);
@@ -122,21 +129,54 @@ fn details(app: &Studio, ui: &mut Ui, row: &Value) {
     });
 }
 
-pub(super) fn provider_card(app: &mut Studio, ui: &mut Ui, row: &Value, official: bool) {
+pub(super) fn provider_card(
+    app: &mut Studio,
+    ui: &mut Ui,
+    row: &Value,
+    official: bool,
+    hit: Option<&find::Hit>,
+) {
     let p = palette(ui);
     let id = s(row, "id");
     let activated = row["isCurrent"] == true && !official;
     let root = format!("/api/providers/{id}");
     let mut queuing = row["inFailoverQueue"] == true;
     let writable = app.client != "gpt-native";
-    sheet(ui, Margin::symmetric(14, if compact(ui) { 8 } else { 11 })).show(ui, |ui| {
+    let located = hit.is_some_and(|h| app.providers.pinned.as_ref().is_some_and(|p| h.same(p)));
+    let mut frame = sheet(ui, Margin::symmetric(14, if compact(ui) { 8 } else { 11 }));
+    if located {
+        frame = frame.stroke(Stroke::new(1.5_f32, accent(ui)));
+    }
+    let card = frame.show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.spacing_mut().item_spacing = vec2(6., 4.);
         ui.spacing_mut().interact_size.y = 22.;
-        identity(app, ui, row, activated, official);
-        ui.add(Label::new(RichText::new(s(row, "baseUrl")).size(11.8).color(p.muted)).truncate());
-        details(app, ui, row);
-        if let Some(map) = row["claudeModelMap"].as_object() {
+        let title = hit.map_or_else(
+            || connection::Source::provider(app, &app.client, row),
+            find::Hit::title,
+        );
+        let term = app.providers.search.trim().to_lowercase();
+        identity(ui, row, title, &term, activated, official);
+        if let Some(hit) = hit {
+            let line = connection::Source::plain(&hit.detail).matched_layout(
+                ui,
+                ui.available_width(),
+                FontId::proportional(12.5),
+                p.text,
+                &term,
+            );
+            let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 20.), Sense::hover());
+            centered_line(ui, rect.left_center(), line, p.text);
+            r.on_hover_text(&hit.detail);
+        } else {
+            ui.add(
+                Label::new(RichText::new(s(row, "baseUrl")).size(11.8).color(p.muted)).truncate(),
+            );
+            details(app, ui, row);
+        }
+        if hit.is_none()
+            && let Some(map) = row["claudeModelMap"].as_object()
+        {
             ui.horizontal_wrapped(|ui| {
                 for (key, value) in map {
                     if value.as_str().is_some_and(|s| !s.is_empty()) {
@@ -152,7 +192,9 @@ pub(super) fn provider_card(app: &mut Studio, ui: &mut Ui, row: &Value, official
                 }
             });
         }
-        if let Some(t) = app.providers.tests.get(id) {
+        if hit.is_none()
+            && let Some(t) = app.providers.tests.get(id)
+        {
             if t["ok"] == true {
                 ui.colored_label(
                     p.good,
@@ -167,23 +209,35 @@ pub(super) fn provider_card(app: &mut Studio, ui: &mut Ui, row: &Value, official
             }
         }
         let summary = s(row, "notes");
-        if !summary.is_empty() {
+        if hit.is_none() && !summary.is_empty() {
             hint(ui, &short(summary, 144));
         }
         ui.horizontal(|ui| {
-            let key = s(row, "maskedKey");
-            let (icon, _) = ui.allocate_exact_size(Vec2::splat(13.), Sense::hover());
-            draw_icon(ui, icon.center(), 13., Icon::Key, p.muted);
-            ui.label(
-                RichText::new(if key.is_empty() {
-                    "••••••••".to_owned()
-                } else {
-                    short(key, 19)
-                })
-                .monospace()
-                .size(11.8)
-                .color(p.muted),
-            );
+            if located {
+                if action(ui, None, "退出定位", Tone::Soft)
+                    .on_hover_text("清空筛选，返回全部供应商")
+                    .clicked()
+                {
+                    app.providers.clear_filter();
+                    app.connection.reveal = true;
+                }
+            } else if hit.is_some() {
+                hint(ui, protocol_name(s(row, "protocol")));
+            } else {
+                let key = s(row, "maskedKey");
+                let (icon, _) = ui.allocate_exact_size(Vec2::splat(13.), Sense::hover());
+                draw_icon(ui, icon.center(), 13., Icon::Key, p.muted);
+                ui.label(
+                    RichText::new(if key.is_empty() {
+                        "••••••••".to_owned()
+                    } else {
+                        short(key, 19)
+                    })
+                    .monospace()
+                    .size(11.8)
+                    .color(p.muted),
+                );
+            }
             right(ui, |ui| {
                 if toggle(ui, &mut queuing, "") {
                     app.action(
@@ -322,4 +376,11 @@ pub(super) fn provider_card(app: &mut Studio, ui: &mut Ui, row: &Value, official
             confirm_switch(app, row, activated, apply);
         }
     });
+    if located && std::mem::take(&mut app.providers.reveal_match) {
+        ui.scroll_to_rect_animation(
+            card.response.rect,
+            Some(Align::Center),
+            egui::style::ScrollAnimation::none(),
+        );
+    }
 }

@@ -528,3 +528,63 @@ async fn group_bulk_add_reports_completion_and_keeps_refresh_stationary() {
     hit(&mut w, "取消");
     w.app.core.close().await;
 }
+
+#[tokio::test]
+async fn quick_find_never_discards_new_or_edited_provider_drafts() {
+    fn send(w: &mut Panel, key: egui::Key) {
+        for pressed in [true, false] {
+            w.render(vec![Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }]);
+        }
+    }
+    fn try_shortcut(w: &mut Panel) {
+        send(w, egui::Key::K);
+        w.render(vec![Event::Text("分组".into())]);
+        key(w, egui::Key::Enter);
+        assert!(w.app.search.is_none());
+        assert!(w.app.providers.editing());
+        assert_eq!(w.app.page, Page::Providers);
+    }
+    let mut w = Panel::new();
+    w.size = vec2(1140., 760.);
+    let key_name = if cfg!(target_os = "macos") {
+        "⌘+K"
+    } else {
+        "Ctrl+K"
+    };
+    let icon = visible(&w.idle(), key_name).center();
+    w.app.edit_provider(None);
+    hit(&mut w, "自定义供应商");
+    hit(&mut w, "Only Astra · 0.08×");
+    try_shortcut(&mut w);
+    w.press_at(icon);
+    let draft = w.app.providers.editor.as_ref().unwrap();
+    assert_eq!(draft.group, Some(155));
+    assert_eq!(draft.model, "gpt-6.3-astra");
+    hit(&mut w, "浏览分组广场");
+    try_shortcut(&mut w);
+    assert!(w.app.providers.editor.as_ref().unwrap().confirm_browse);
+    hit(&mut w, "继续填写");
+    assert_eq!(w.app.providers.editor.as_ref().unwrap().group, Some(155));
+    hit(&mut w, "取消");
+
+    w.click("编辑");
+    hit(&mut w, "Only Astra");
+    send(&mut w, egui::Key::A);
+    w.render(vec![Event::Text("审阅草稿".into())]);
+    assert_eq!(w.app.providers.editor.as_ref().unwrap().name, "审阅草稿");
+    try_shortcut(&mut w);
+    w.press_at(icon);
+    assert_eq!(w.app.providers.editor.as_ref().unwrap().name, "审阅草稿");
+    hit(&mut w, "取消");
+    w.press_at(icon);
+    assert!(w.app.search.is_some());
+    assert!(!w.app.cache.contains_key("保存供应商"));
+    assert!(w.app.core.db.snapshot().unwrap().is_empty());
+    w.app.core.close().await;
+}

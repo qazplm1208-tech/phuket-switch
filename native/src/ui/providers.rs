@@ -3,6 +3,7 @@ use super::*;
 mod card;
 mod context;
 mod editor;
+pub(super) mod find;
 #[cfg(test)]
 mod layout_tests;
 mod overview;
@@ -16,6 +17,9 @@ use surface::*;
 pub(super) struct State {
     editor: Option<Editor>,
     search: String,
+    matches: find::Matches,
+    pinned: Option<find::Hit>,
+    reveal_match: bool,
     page: usize,
     preview: Option<String>,
     tests: HashMap<String, Value>,
@@ -26,10 +30,24 @@ pub(super) struct State {
     reveal_saved: bool,
 }
 impl State {
+    fn clear_filter(&mut self) {
+        self.search.clear();
+        self.matches = find::Matches::default();
+        self.pinned = None;
+        self.reveal_match = false;
+        self.page = 0;
+    }
+
+    pub(super) fn locate(&mut self, hit: find::Hit, term: &str) {
+        self.select_client();
+        self.search = term.to_owned();
+        self.pinned = Some(hit);
+        self.reveal_match = true;
+    }
+
     pub(super) fn select_client(&mut self) {
         self.clear_sensitive();
-        self.search.clear();
-        self.page = 0;
+        self.clear_filter();
         self.options = None;
         self.saved_id = None;
         self.reveal_saved = false;
@@ -40,14 +58,17 @@ impl State {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         self.reveal_saved = true;
-        self.search.clear();
-        self.page = 0;
+        self.clear_filter();
         self.options = None;
     }
     pub(super) fn reset_context(&mut self) {
         self.context = None;
         self.context_expanded = None;
     }
+    pub(super) fn editing(&self) -> bool {
+        self.editor.is_some()
+    }
+
     pub(super) fn clear_sensitive(&mut self) {
         self.editor = None;
         self.preview = None;
@@ -250,6 +271,32 @@ fn client_hint(parent: &Ui, response: &Response, item: ClientHint<'_>) -> bool {
     true
 }
 
+fn provider_filter(app: &mut Studio, ui: &mut Ui) {
+    let filled = !app.providers.search.is_empty();
+    let width = ui.available_width() - if filled { 107. } else { 20. };
+    let field = ui
+        .add(
+            TextEdit::singleline(&mut app.providers.search)
+                .id(Id::new("供应商页筛选"))
+                .hint_text("筛选名称、模型或分组")
+                .margin(Margin::symmetric(9, 6))
+                .desired_width(width.clamp(54., 250.)),
+        )
+        .on_hover_text("按供应商名称、分组、默认模型或可用模型筛选");
+    if field.changed() {
+        app.providers.pinned = None;
+        app.providers.page = 0;
+    }
+    let escape = app.search.is_none()
+        && ui.memory(|m| m.top_modal_layer().is_none())
+        && (field.has_focus() || field.lost_focus() || app.providers.pinned.is_some())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    if filled && (escape || button(ui, "清空筛选").clicked()) {
+        app.providers.clear_filter();
+        field.request_focus();
+    }
+}
+
 pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
     if compact(ui) {
         ui.spacing_mut().item_spacing.y = 5.;
@@ -383,10 +430,21 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
             ui.add_space(3.);
         }
     }
+    let mut inline = false;
     if !empty_start {
         ui.horizontal_wrapped(|ui| {
             section(ui, &format!("{name} 供应商"));
             ui.label(RichText::new(count.to_string()).size(13.).color(p.muted));
+            // 少量来源也能直接筛选；优先使用标题行的空位，不挤走首张卡片上的操作。
+            let room = ui.available_size_before_wrap().x - 286.;
+            if count > 0 && room >= 164. {
+                inline = true;
+                ui.allocate_ui_with_layout(
+                    vec2(room.min(340.), 30.),
+                    Layout::left_to_right(Align::Center),
+                    |ui| provider_filter(app, ui),
+                );
+            }
             right(ui, |ui| {
                 if primary(ui, "＋  添加配置").clicked() {
                     app.edit_provider(None)
@@ -436,22 +494,34 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
     app.feedback(ui, "providers");
     app.feedback(ui, "刷新模型");
     app.feedback(ui, "探测供应商");
-    if count > 4 && filter(ui, &mut app.providers.search, "筛选名称或模型").changed() {
-        app.providers.page = 0;
+    if !inline && (count > 0 || !app.providers.search.is_empty()) {
+        ui.horizontal(|ui| provider_filter(app, ui));
     }
-    let keyword = app.providers.search.to_lowercase();
-    let mut list = arr(&providers)
-        .iter()
-        .filter(|r| r["appType"] == app.client)
-        .filter(|r| {
-            keyword.is_empty()
-                || count <= 4
-                || [s(r, "name"), s(r, "model"), s(r, "phuketGroupName")]
-                    .iter()
-                    .any(|t| t.to_lowercase().contains(&keyword))
-        })
-        .collect::<Vec<_>>();
-    list.sort_by_key(|v| v["isCurrent"] != true);
+    let keyword = app.providers.search.trim().to_lowercase();
+    let matches = if keyword.is_empty() {
+        app.providers.matches = find::Matches::default();
+        None
+    } else {
+        let mut matches = std::mem::take(&mut app.providers.matches);
+        matches.update(app, &keyword);
+        let rows = matches.rows.clone();
+        app.providers.matches = matches;
+        Some(rows)
+    };
+    let list = if let Some(ref hits) = matches {
+        hits.iter()
+            .filter(|hit| hit.client == app.client)
+            .map(|hit| (&providers[hit.index], Some(hit)))
+            .collect::<Vec<_>>()
+    } else {
+        let mut rows = arr(&providers)
+            .iter()
+            .filter(|r| r["appType"] == app.client)
+            .map(|r| (r, None))
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|(r, _)| r["isCurrent"] != true);
+        rows
+    };
     if list.is_empty() && !app.busy("providers") && app.error("providers").is_none() {
         if count == 0 {
             card(ui, |ui| {
@@ -494,6 +564,20 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
     let cols = if ui.available_width() < 655. { 1 } else { 2 };
     let per_page = cols * 6;
     let pages = list.len().div_ceil(per_page).max(1);
+    // 跨页进入时原缓存可能正在重读。只在拿到新快照后按来源定位，不借用之前的页码。
+    if let Some(pinned) = &app.providers.pinned {
+        let found = list
+            .iter()
+            .position(|(_, hit)| hit.is_some_and(|hit| hit.same(pinned)));
+        if let Some(index) = found {
+            let page = index / per_page;
+            app.providers.reveal_match |= app.providers.page != page;
+            app.providers.page = page;
+        } else if !providers.is_null() || app.error("providers").is_some() {
+            app.providers.pinned = None;
+            app.warn("供应商或模型已变化，已取消定位。请重新查找。");
+        }
+    }
     app.providers.page = app.providers.page.min(pages - 1);
     if pages > 1 {
         ui.horizontal(|ui| {
@@ -512,6 +596,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
                     .inner
                     .clicked()
                 {
+                    app.providers.pinned = None;
                     app.providers.page += 1;
                 }
                 if ui
@@ -519,6 +604,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
                     .inner
                     .clicked()
                 {
+                    app.providers.pinned = None;
                     app.providers.page -= 1;
                 }
             });
@@ -529,8 +615,10 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.x = 12.;
             ui.columns(cols, |columns| {
-                for (column, row) in columns.iter_mut().zip(pair) {
-                    column.push_id(s(row, "id"), |ui| provider_card(app, ui, row, official));
+                for (column, &(row, hit)) in columns.iter_mut().zip(pair) {
+                    column.push_id(s(row, "id"), |ui| {
+                        provider_card(app, ui, row, official, hit)
+                    });
                 }
             });
         });

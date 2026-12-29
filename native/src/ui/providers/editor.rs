@@ -943,7 +943,11 @@ impl Studio {
                     });
                 });
             });
-        if keep && !modal.should_close() {
+        // 标题栏的查找按钮在遮罩下，点击它也会被 egui 识别为点到弹窗外。
+        // 有草稿时只能通过表单自己的退出控件或键盘取消，不能由遮罩代为放弃。
+        let backdrop = modal.backdrop_response.clicked()
+            && (!state.id.is_empty() || state.has_new_draft(&self.client));
+        if keep && (backdrop || !modal.should_close()) {
             self.providers.editor = Some(state);
         }
     }
