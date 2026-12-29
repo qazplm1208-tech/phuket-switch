@@ -204,6 +204,8 @@ impl Preview {
             || body.contains("://")
             || body.contains(['@', '\0'])
             || crate::redact(&body) != body
+            || matches!(self.scope, Scope::Single | Scope::Filtered | Scope::Recent)
+                && !inspection::valid_selection(&body, self.matched.min(LIMIT))
         {
             return None;
         }

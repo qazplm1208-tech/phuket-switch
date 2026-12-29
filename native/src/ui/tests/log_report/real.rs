@@ -50,6 +50,51 @@ fn failure() -> Value {
 }
 
 #[tokio::test]
+async fn local_502_shows_one_reason_and_rejects_forged_result_cells() {
+    let mut row = sample("local-502");
+    row["statusCode"] = json!(502);
+    row["outcome"] = json!("failed");
+    row["upstreamStatus"] = json!(200);
+    row["error"] = json!("合成私文：上游返回 HTTP 502");
+    let mut t = Check::new(vec![row]).await;
+    let frame = t.draw();
+    visible_ink(&frame, t.w.size, "本机 502：上游 HTTP 200，响应异常。");
+    visible_ink(&frame, t.w.size, "重发前请核对已有回复和实扣明细。");
+    assert!(!texts(&frame).iter().any(|(s, _)| s.contains("合成私文")));
+    for invalid in [
+        "503 失败 上游 HTTP 200，响应异常",
+        "502 失败 上游 HTTP 200，响应异常\n附注",
+    ] {
+        t.click("预览单条报告");
+        let job = t.job("single", 1);
+        let mut reply =
+            t.w.state
+                .core
+                .call("GET", PATH, job.params.clone())
+                .await
+                .unwrap();
+        let body = s(&reply, "report");
+        let cell = body.lines().last().unwrap().split(" | ").nth(5).unwrap();
+        // 旧内核只有笼统的结果格；新旧回执共用相同的校验入口。
+        assert!(matches!(
+            cell,
+            "502 失败 网关或响应异常" | "502 失败 上游 HTTP 200，响应异常"
+        ));
+        reply["report"] = json!(body.replace(cell, invalid));
+        t.send(&job, Ok(reply));
+        t.visible("返回的报告与预览范围不符或无效，未复制任何内容。");
+        t.click("复制这 1 条");
+        t.unchanged();
+        t.escape();
+    }
+    let body = open(&mut t, "预览单条报告").await;
+    assert!(!body.contains("合成私文") && !body.contains("上游返回 HTTP 502"));
+    t.click("复制这 1 条");
+    assert!(t.copies == [body]);
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
 async fn approved_body_is_the_exact_reply_and_all_nine_fields_are_readable() {
     let mut t = Check::new(vec![failure(), sample("other")]).await;
     t.click("失败或断流");

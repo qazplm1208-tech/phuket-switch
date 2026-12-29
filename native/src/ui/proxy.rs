@@ -1,5 +1,7 @@
 use super::*;
 
+mod gateway;
+
 const LOG_PAGE_SIZE: usize = 18;
 const UNKNOWN: usize = 6;
 
@@ -1134,12 +1136,27 @@ pub(super) fn log_item(
     });
     let retry = usage::counter(&row["retryAfterMs"])
         .map(|_| format!("上游建议等待 {}", elapsed(&row["retryAfterMs"])));
-    let reason = log_reason(row);
+    // 请求日志和用量明细共用这一行。502 只展示一次固定诊断，不再拼接错误原文。
+    let diagnosis = gateway::message(row);
+    let reason = match diagnosis {
+        Some(text) if row["attempts"].as_u64().is_some_and(|n| n > 1) => {
+            format!("末次尝试 · {text}")
+        }
+        Some(text) => text.to_owned(),
+        None => log_reason(row),
+    };
     if !reason.is_empty() || !ok && retry.is_some() {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().interact_size.y = 20.;
             if !reason.is_empty() {
                 ui.colored_label(p.bad, reason);
+            }
+            if diagnosis.is_some() {
+                ui.label(
+                    RichText::new("重发前请核对已有回复和实扣明细。")
+                        .size(13.)
+                        .color(p.muted),
+                );
             }
             if !ok && let Some(wait) = &retry {
                 ui.add(Label::new(RichText::new(wait).size(13.).color(p.muted)).extend());

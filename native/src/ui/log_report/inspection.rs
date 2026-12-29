@@ -38,18 +38,46 @@ fn checked_rows(body: &str, count: usize) -> Option<Vec<[&str; 9]>> {
     for _ in 0..count {
         let line = lines.next()?.strip_prefix("| ")?.strip_suffix(" |")?;
         let fields: [&str; 9] = line.split(" | ").collect::<Vec<_>>().try_into().ok()?;
-        for (i, part) in fields.iter().enumerate() {
-            if !part
-                .split(if i == 7 { " → " } else { "\0" })
-                .flat_map(|s| s.split(if i == 7 { '、' } else { '\0' }))
-                .all(|s| RULES[i].is_match(s))
-            {
+        for (i, &part) in fields.iter().enumerate() {
+            let valid = match i {
+                // 新诊断只认完整结果格，不能与旧状态码、终态或任意后缀组合。
+                5 => {
+                    matches!(
+                        part,
+                        "502 失败 未取到响应头，送达未知"
+                            | "502 失败 上游返回 HTTP 502"
+                            | "502 流中断 部分输出后中断"
+                            | "502 失败 上游 HTTP 200，响应异常"
+                            | "502 流中断 上游 HTTP 200，响应异常"
+                    ) || RULES[i].is_match(part)
+                }
+                7 => part
+                    .split(" → ")
+                    .flat_map(|s| s.split('、'))
+                    .all(|s| RULES[i].is_match(s)),
+                _ => RULES[i].is_match(part),
+            };
+            if !valid {
                 return None;
             }
         }
         rows.push(fields);
     }
     lines.next().is_none().then_some(rows)
+}
+
+// 单条、当前匹配和最近记录的正式九列表也核对结果格，不能把伪造行降级为可复制原文。
+// 无此表头的旧摘要、表格之后的独立扩展章节仍由原有纯文本预览处理。
+pub(super) fn valid_selection(body: &str, count: usize) -> bool {
+    let Some(start) = body.find("## 请求记录\n\n") else {
+        return true;
+    };
+    let table = &body[start..];
+    if table.lines().nth(2) != Some(readable::COLUMNS) {
+        return true;
+    }
+    let table = table.split_once("\n\n## ").map_or(table, |(rows, _)| rows);
+    !table.contains('\r') && checked_rows(table, count).is_some()
 }
 
 fn receipt(value: Value, scope: Scope, n: usize, generated: &str) -> Option<Option<String>> {
@@ -305,6 +333,53 @@ pub(in crate::ui) fn receive(app: &mut Studio, reply: Reply) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_cells_require_the_exact_code_outcome_and_whole_phrase() {
+        let accepted = |cell: &str| {
+            let table = format!(
+                "## 请求记录\n\n{}\n{}\n| 未记录 | Codex — — | — / — | HTTP → HTTP | 未记录 | {cell} | 1 | — | — / — |\n",
+                readable::COLUMNS,
+                readable::RULE
+            );
+            let ok = checked_rows(&table, 1).is_some();
+            assert_eq!(ok, valid_selection(&table, 1));
+            ok
+        };
+        for cell in [
+            "502 失败 未取到响应头，送达未知",
+            "502 失败 上游返回 HTTP 502",
+            "502 流中断 部分输出后中断",
+            "502 失败 上游 HTTP 200，响应异常",
+            "502 流中断 上游 HTTP 200，响应异常",
+        ] {
+            assert!(accepted(cell));
+            for forged in [
+                cell.replacen("502", "503", 1),
+                cell.replacen("502", "200", 1),
+                cell.replacen(' ', "  ", 1),
+                format!("{cell}。"),
+                format!("{cell}\n附注"),
+                format!("{cell}\0502 失败"),
+                format!("{cell} | 原文"),
+            ] {
+                assert!(!accepted(&forged));
+            }
+        }
+        for invalid in [
+            "502 失败 部分输出后中断",
+            "502 流中断 上游返回 HTTP 502",
+            "502 流中断 未取到响应头，送达未知",
+            "502 失败 上游返回 HTTP 503",
+            "502 失败 上游 HTTP 204，响应异常",
+            "502 失败 上游 HTTP 200,响应异常",
+        ] {
+            assert!(!accepted(invalid));
+        }
+        assert!(accepted("502 失败 网关或响应异常"));
+        assert!(accepted("502 流中断 网关或响应异常"));
+        assert!(accepted("429 失败 限流"));
+    }
 
     #[test]
     fn cached_paths_and_network_failures_use_the_exact_renderer_vocabulary() {
