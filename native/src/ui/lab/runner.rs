@@ -1,8 +1,8 @@
+use super::speed::KEY as COMPARE;
 use super::*;
 use std::{collections::HashSet, sync::Weak};
 
 const CHAT: &str = "测速.聊天";
-const COMPARE: &str = "测速.对比";
 const PROBE_KEY: &str = "测速.模型探测";
 const CHAT_PROMPT: &str = "用一句话介绍自己。";
 const SPEED_PROMPT: &str = "请用编号列出 8 条优化 HTTP API 延迟与吞吐量的工程实践，每条 1 句、约 25 字，总计约 200 字，直接输出列表，不要额外开场白或总结。";
@@ -12,6 +12,7 @@ pub(super) struct Form {
     provider: String,
     model: String,
     prompt: String,
+    editor: Option<Id>,
     runs: u32,
     limit: u32,
     fast: bool,
@@ -50,7 +51,7 @@ fn models(provider: &Value, catalog: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-fn tier(raw: &str) -> &'static str {
+pub(super) fn tier(raw: &str) -> &'static str {
     match raw {
         "default" | "standard" => "标准",
         "priority" | "fast" => "Fast",
@@ -62,6 +63,14 @@ fn tier(raw: &str) -> &'static str {
 }
 
 impl Form {
+    pub(super) fn clear_input(&mut self, ctx: &egui::Context) {
+        if let Some(id) = self.editor.take() {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+            ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
+            self.prompt = SPEED_PROMPT.into();
+        }
+    }
+
     fn payload(&self, p: &Value, global: &Value, chat: bool) -> Value {
         let mut params = json!({"providerId":self.provider,"prompt":self.prompt.trim(),"maxOutputTokens":self.limit});
         if !self.model.trim().is_empty() {
@@ -145,18 +154,24 @@ impl Form {
         let mut panel_height = 320.0f32;
         lab_grid(ui, |ui, right_side| {
             if right_side {
-                self.results(app, ui, chat, panel_height);
+                if chat {
+                    self.chat_results(app, ui, panel_height);
+                } else {
+                    speed::results(app, ui, panel_height);
+                }
                 return;
             }
             card(ui, |ui| {
+                if !chat {
+                    ui.spacing_mut().item_spacing.y = 4.5;
+                }
                 section(ui, "测试参数");
                 ui.add_enabled_ui(!busy, |ui| {
                     ui.label("供应商");
                     if select(ui,(key,"供应商"),&mut self.provider,&names,"选择供应商") {
                         self.model=choices.iter().find(|p|p["id"]==self.provider).map(|p|s(p,"model")).unwrap_or_default().into();
                         self.fast=false;
-                        app.invalidate(key);
-                        if chat{app.invalidate(PROBE_KEY);}
+                        if chat{app.invalidate(key);app.invalidate(PROBE_KEY);}
                     }
                     let current=choices.iter().find(|p|p["id"]==self.provider).copied().unwrap_or(default);
                     // 目录可能包含几千个型号，仅更换供应商或更新快照时重排。
@@ -167,23 +182,26 @@ impl Form {
                         self.last_providers=Arc::downgrade(&providers);
                         self.last_groups=Arc::downgrade(&groups);
                     }
-                    ui.add_space(6.0);
+                    if chat {ui.add_space(6.0);}
                     ui.label(format!("模型 · {}",protocol_name(s(current,"protocol"))));
-                    if select(ui,(key,"模型"),&mut self.model,&self.options,"使用默认模型"){app.invalidate(key);}
+                    if select(ui,(key,"模型"),&mut self.model,&self.options,"使用默认模型") && chat {app.invalidate(key);}
                     if app.error("groups").is_some(){
                         hint(ui,"分组目录暂不可用，当前仅列出本地供应商的模型。");
                         if button(ui,"刷新分组目录").clicked(){app.reload("groups",GROUPS);}
                     }
-                    ui.add_space(6.0);
+                    if chat {ui.add_space(6.0);}
                     ui.label(if chat{"消息"}else{"测试提示词"});
-                    ScrollArea::vertical().max_height(170.0).id_salt((key,"输入区")).show(ui,|ui|{
-                        ui.add(TextEdit::multiline(&mut self.prompt).id_salt((key,"输入")).desired_width(f32::INFINITY)
+                    let editor=ScrollArea::vertical().id_salt((key,"输入区"));
+                    let editor=if chat{editor.max_height(170.0)}else{editor.min_scrolled_height(110.).max_height(110.)};
+                    editor.show(ui,|ui|{
+                        let input=ui.add(TextEdit::multiline(&mut self.prompt).id_salt((key,"输入")).desired_width(f32::INFINITY)
                             .desired_rows(3).char_limit(128000).hint_text("输入本次测试内容"));
+                        if !chat {self.editor=Some(input.id);}
                     });
                     let openai=current["protocol"]=="openai-responses";
-                    let needs_fast=chat && openai && !current["codexFastConfig"].is_object();
+                    let needs_fast=openai && !current["codexFastConfig"].is_object();
                     if needs_fast{feedback(app,ui,"fast");}
-                    ui.add_space(4.0);
+                    if chat {ui.add_space(4.0);}
                     if !chat {
                         ui.horizontal(|ui|{
                             ui.label("测试轮数");
@@ -208,30 +226,28 @@ impl Form {
                     let units=self.prompt.encode_utf16().count();
                     if units>128000 {hint(ui,"测试内容超过 128000 个字符，请缩短。");}
                     let valid=!self.prompt.trim().is_empty() && units<=128000 && (!needs_fast || fast.is_object());
+                    if !chat {
+                        let plan=speed::Plan::new(current,&fast,&self.model,self.runs,self.limit,&self.prompt);
+                        speed::controls(app,ui,plan,valid,||self.payload(current,&fast,false));
+                        return;
+                    }
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui|{
-                        if chat {
-                            if button(ui,"探测模型列表").clicked(){
-                                app.confirm("探测模型列表","使用当前供应商的凭据查询模型列表，不提交对话或修改设置。",
-                                    PROBE_KEY,"POST",PROBE,json!({"providerId":self.provider}),"探测已结束。",&[]);
-                            }
-                        } else {
-                            hint(ui,&format!("共 {} 次请求",self.runs*2));
+                        if button(ui,"探测模型列表").clicked(){
+                            app.confirm("探测模型列表","使用当前供应商的凭据查询模型列表，不提交对话或修改设置。",
+                                PROBE_KEY,"POST",PROBE,json!({"providerId":self.provider}),"探测已结束。",&[]);
                         }
-                        let label=if chat{"发送"}else{"开始对比（标准 vs Fast）"};
-                        if ui.add_enabled_ui(valid,|ui|primary(ui,label)).inner.clicked(){
-                            let count=if chat{1}else{self.runs*2};
+                        if ui.add_enabled_ui(valid,|ui|primary(ui,"发送")).inner.clicked(){
                             let model=if self.model.is_empty(){"默认模型"}else{&self.model};
-                            let fallback=if !chat || (openai && self.fast) {
+                            let fallback=if openai && self.fast {
                                 "混合策略下，每轮 Fast 遇到网关拒绝时可能再提交一次基础型号。"
                             }else{""};
                             let description=format!(
-                                "将向「{}」的 {model} 提交 {count} 次测试，每次最多输出 {} 个词元。{fallback}测试可能计费。",
+                                "将向「{}」的 {model} 提交 1 次测试，每次最多输出 {} 个词元。{fallback}测试可能计费。",
                                 short(s(current,"name"),48),self.limit
                             );
-                            app.confirm(if chat{"发送测试消息"}else{"开始速度对比"},&description,key,"POST",
-                                if chat{"/api/lab/chat-test"}else{"/api/lab/speed-compare"},
-                                self.payload(current,&fast,chat),"测试已结束。",&[]);
+                            app.confirm("发送测试消息",&description,key,"POST","/api/lab/chat-test",
+                                self.payload(current,&fast,true),"测试已结束。",&[]);
                         }
                     });
                 });
@@ -240,8 +256,8 @@ impl Form {
         });
     }
 
-    fn results(&self, app: &mut Studio, ui: &mut Ui, chat: bool, height: f32) {
-        let key = if chat { CHAT } else { COMPARE };
+    fn chat_results(&self, app: &mut Studio, ui: &mut Ui, height: f32) {
+        let key = CHAT;
         let result = app.data(key);
         card(ui, |ui| {
             ui.set_min_height(if ui.available_width() < 640.0 {
@@ -249,7 +265,7 @@ impl Form {
             } else {
                 240.0
             });
-            section(ui, if chat { "对话响应" } else { "对比结果" });
+            section(ui, "对话响应");
             ui.add_space(10.0);
             if app.busy(key) {
                 ui.horizontal_wrapped(|ui| {
@@ -264,26 +280,11 @@ impl Form {
                     let p = palette(ui);
                     let (rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
                     ui.painter().circle_filled(rect.center(), 20.0, p.soft);
-                    draw_icon(
-                        ui,
-                        rect.center(),
-                        18.0,
-                        if chat { Icon::Wand } else { Icon::Chart },
-                        p.accent,
-                    );
-                    hint(
-                        ui,
-                        if chat {
-                            "暂无对话响应"
-                        } else {
-                            "尚未开始测试"
-                        },
-                    );
+                    draw_icon(ui, rect.center(), 18.0, Icon::Wand, p.accent);
+                    hint(ui, "暂无对话响应");
                 });
-            } else if chat {
-                chat_result(app, ui, &result);
             } else {
-                comparison(ui, &result);
+                chat_result(app, ui, &result);
             }
         });
     }
@@ -379,191 +380,4 @@ fn chat_result(app: &mut Studio, ui: &mut Ui, result: &Value) {
             app.invalidate(CHAT);
         }
     });
-}
-
-fn median(samples: &[Value], key: &str, mode: &str) -> Option<f64> {
-    let mut values = samples
-        .iter()
-        .filter(|v| v["ok"] == true && v["mode"] == mode)
-        .filter_map(|v| v[key].as_f64())
-        .collect::<Vec<_>>();
-    if values.is_empty() {
-        return None;
-    }
-    values.sort_unstable_by(f64::total_cmp);
-    Some((values[(values.len() - 1) / 2] + values[values.len() / 2]) / 2.0)
-}
-
-fn latency_chart(ui: &mut Ui, samples: &[Value]) {
-    let p = palette(ui);
-    let colors = [p.accent, p.muted.gamma_multiply(0.66)];
-    ui.horizontal(|ui| {
-        for (i, label) in ["标准", "Fast"].iter().enumerate() {
-            let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-            ui.painter().circle_filled(r.center(), 4.0, colors[i]);
-            hint(ui, label);
-        }
-    });
-    let series = ["firstTokenMs", "latencyMs"]
-        .map(|field| ["standard", "fast"].map(|mode| median(samples, field, mode)));
-    let max = series
-        .iter()
-        .flatten()
-        .filter_map(|v| *v)
-        .fold(1.0, f64::max);
-    let scale = 10f64.powf(max.log10().floor() - 1.0);
-    let top = (max / (4.0 * scale)).ceil() * 4.0 * scale;
-    let (area, hover) = ui.allocate_exact_size(vec2(ui.available_width(), 195.0), Sense::hover());
-    let bounds = Rect::from_min_max(area.min + vec2(49.0, 11.0), area.max - vec2(8.0, 25.0));
-    let painter = ui.painter_at(area);
-    for i in 0..=4 {
-        let y = bounds.bottom() - bounds.height() * i as f32 / 4.0;
-        let mut x = bounds.left();
-        while x < bounds.right() {
-            painter.line_segment(
-                [pos2(x, y), pos2((x + 2.0).min(bounds.right()), y)],
-                Stroke::new(1.0_f32, p.border),
-            );
-            x += 6.0;
-        }
-        painter.text(
-            pos2(bounds.left() - 6.0, y),
-            Align2::RIGHT_CENTER,
-            format!("{:.0}", top * i as f64 / 4.0),
-            FontId::proportional(11.0),
-            p.muted,
-        );
-    }
-    let mut tip = None;
-    for (i, label) in ["首字延迟", "总耗时"].into_iter().enumerate() {
-        let center = bounds.left() + bounds.width() * (i as f32 + 0.5) * 0.5;
-        let bar_width = (bounds.width() * 0.16).min(38.0);
-        painter.text(
-            pos2(center, area.bottom() - 10.0),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(12.0),
-            p.muted,
-        );
-        for (j, value) in series[i].iter().enumerate() {
-            let Some(value) = value else { continue };
-            let x = center + if j == 0 { -bar_width - 2.0 } else { 2.0 };
-            let height = (bounds.height() * (*value / top) as f32).max(1.0);
-            let bar =
-                Rect::from_min_size(pos2(x, bounds.bottom() - height), vec2(bar_width, height));
-            painter.rect_filled(
-                bar,
-                CornerRadius {
-                    nw: 3,
-                    ne: 3,
-                    sw: 0,
-                    se: 0,
-                },
-                colors[j],
-            );
-        }
-        if hover
-            .hover_pos()
-            .is_some_and(|point| (point.x - center).abs() < bounds.width() * 0.25)
-        {
-            tip = Some(format!(
-                "{label}\n标准：{}\nFast：{}",
-                ms(&json!(series[i][0])),
-                ms(&json!(series[i][1]))
-            ));
-        }
-    }
-    if let Some(tip) = tip {
-        hover.on_hover_text(tip);
-    }
-}
-
-fn comparison(ui: &mut Ui, result: &Value) {
-    let p = palette(ui);
-    let samples = arr(&result["samples"]);
-    ui.horizontal_wrapped(|ui| {
-        ui.strong(short(s(result, "providerName"), 40));
-        hint(ui, &time_label(s(result, "finishedAt")));
-    });
-    compact_metrics(
-        ui,
-        &[
-            ("标准中位耗时", ms(&result["standardMedianMs"])),
-            ("Fast 中位耗时", ms(&result["fastMedianMs"])),
-            ("耗时比（标准 / Fast）", timed(&result["speedup"], "×")),
-        ],
-    );
-    if samples
-        .iter()
-        .any(|v| v["ok"] == true && v["mode"] == "fast" && v["actualServiceTier"] == "default")
-    {
-        ui.colored_label(
-            p.warn,
-            "上游将部分 Fast 请求按标准档返回。本次耗时比不能证明 Fast 加速生效。",
-        );
-    }
-    hint(
-        ui,
-        "HTTP 直测 · 解码速度按可见文本流的首末时间估算，单批返回时不估算。缓存比例取自上游用量。",
-    );
-    if samples.iter().any(|s| s["ok"] == true) {
-        latency_chart(ui, samples);
-    }
-    ui.collapsing(format!("请求明细 · {} 次", samples.len()), |ui| {
-        let weights = [1.2, 3.5, 1.35, 1.35, 0.95];
-        table_header(
-            ui,
-            &weights,
-            &["轮次", "实际模型", "首字延迟", "总耗时", "状态"],
-        );
-        for sample in samples {
-            ui.separator();
-            table_row(ui, &weights, |ui, i| match i {
-                0 => cell(
-                    ui,
-                    &format!(
-                        "{} · {}",
-                        display(&sample["run"]),
-                        if sample["mode"] == "fast" {
-                            "Fast"
-                        } else {
-                            "标准"
-                        }
-                    ),
-                ),
-                1 => {
-                    cell(ui, s(sample, "effectiveModel"));
-                    hint(
-                        ui,
-                        &format!(
-                            "全程 {} · 解码 {} tok/s",
-                            timed(&sample["tokensPerSec"], ""),
-                            timed(&sample["decodeTokensPerSec"], "")
-                        ),
-                    );
-                    hint(
-                        ui,
-                        &format!(
-                            "上游 {} · 缓存 {}",
-                            tier(s(sample, "actualServiceTier")),
-                            percent(&sample["cacheHitRatePct"])
-                        ),
-                    );
-                }
-                2 => cell(ui, &ms(&sample["firstTokenMs"])),
-                3 => cell(ui, &ms(&sample["latencyMs"])),
-                _ => chip(
-                    ui,
-                    &display(&sample["statusCode"]),
-                    if sample["ok"] == true { p.good } else { p.bad },
-                ),
-            });
-            if !s(sample, "error").is_empty() {
-                ui.colored_label(p.bad, s(sample, "error"));
-            }
-        }
-    });
-    if let Some(failure) = samples.iter().find(|v| v["ok"] != true) {
-        ui.colored_label(p.bad, s(failure, "error"));
-    }
 }

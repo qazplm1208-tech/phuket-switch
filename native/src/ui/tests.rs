@@ -10,6 +10,7 @@ mod group_find;
 mod log_report;
 mod log_view;
 mod quick_find;
+mod speed;
 mod thread_focus;
 mod thread_status;
 #[cfg(windows)]

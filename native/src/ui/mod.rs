@@ -599,7 +599,9 @@ impl Studio {
         }
         self.data_epoch += 1;
         job.generation = self.data_epoch;
-        if !thread_activity::begin(self, &job) {
+        if !thread_activity::begin(self, &job)
+            || (job.key == lab::speed::KEY && !lab::speed::begin(self, &job))
+        {
             return;
         }
         let cache = self.cache.entry(job.key.clone()).or_default();
@@ -607,6 +609,15 @@ impl Studio {
         cache.failure = None;
         cache.busy = true;
         cache.received = false;
+        #[cfg(test)]
+        if job.key == lab::speed::KEY
+            && let Some(sink) = &self.lab.speed_requests
+        {
+            if sink.send(job).is_err() {
+                cache.busy = false;
+            }
+            return;
+        }
         #[cfg(test)]
         if job.key == log_report::KEY
             && let Some(sink) = &self.proxy.report_requests
@@ -667,6 +678,11 @@ impl Studio {
                 core.call(&method, &path, params).await
             };
             let result = tokio::select! {_=core.shutdown.cancelled()=>return,r=task=>r};
+            let result = if key == lab::speed::KEY {
+                lab::speed::metrics_only(result)
+            } else {
+                result
+            };
             let _ = tx.send(Reply {
                 key,
                 path,
@@ -686,6 +702,10 @@ impl Studio {
         let replies = self.rx.try_iter().take(REPLY_BATCH).collect::<Vec<_>>();
         let count = replies.len();
         for result in replies {
+            if result.key == lab::speed::KEY {
+                lab::speed::receive(self, result);
+                continue;
+            }
             // 范围报告只进入当前预览，不走普通结果缓存、成功通知或自动复制。
             if result.key == log_report::KEY {
                 log_report::receive(self, result);
@@ -1034,6 +1054,7 @@ impl eframe::App for Studio {
             self.quit = true;
         }
         if self.quit {
+            lab::speed::guard(self);
             log_report::cancel(self);
             usage::clear_context(self);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1052,6 +1073,7 @@ impl eframe::App for Studio {
         groups::privacy_tick(self);
         proxy::observe_logs(self);
         log_report::guard(self);
+        lab::speed::guard(self);
         if self.hidden || self.quit {
             usage::clear_context(self);
         }

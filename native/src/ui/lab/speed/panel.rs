@@ -1,0 +1,353 @@
+use super::*;
+use receipt::Sample;
+
+fn short_field(ui: &mut Ui, text: &str, font: FontId, ink: Color32) {
+    let line = connection::Source::plain(text).layout(ui, ui.available_width(), font, ink);
+    ui.add(Label::new(line).selectable(false))
+        .on_hover_text(text);
+}
+
+const WEIGHTS: [f32; 3] = [0.88, 1., 1.];
+
+fn row(ui: &mut Ui, label: &str, pair: &[Sample; 2], value: impl Fn(&Sample) -> String) {
+    table_row(ui, &WEIGHTS, |ui, i| {
+        if i == 0 {
+            hint(ui, label);
+        } else {
+            let text = value(&pair[i - 1]);
+            short_field(ui, &text, FontId::proportional(13.), palette(ui).text);
+        }
+    });
+}
+
+fn observation(pair: &[Sample; 2]) -> String {
+    let [a, b] = pair;
+    if !a.ok || !b.ok {
+        return "本轮未同时成功，不比较耗时。".into();
+    }
+    let mut issues = vec![];
+    if b.actual == "标准" {
+        issues.push("Fast 按标准档返回");
+    } else if b.actual == "未上报" || a.actual == "未上报" {
+        issues.push("档位未上报");
+    } else if b.actual != "Fast" || a.actual != "标准" {
+        issues.push("上游档位与请求不符");
+    }
+    if b.fallback.is_some() {
+        issues.push("耗时含回退");
+    }
+    if a.output.is_none() || b.output.is_none() {
+        issues.push("输出量未知");
+    } else if a.output != b.output {
+        issues.push("输出量不同");
+    }
+    if a.pair().is_none() || b.pair().is_none() {
+        issues.push("缓存证据不足");
+    } else if a.pair() != b.pair() {
+        issues.push(if a.input == b.input {
+            "缓存不同"
+        } else {
+            "输入量不同"
+        });
+    }
+    if a.reported.is_none() || b.reported.is_none() {
+        issues.push("型号未报告");
+    } else if a.reported != b.reported || a.reported != a.model || b.reported != b.model {
+        issues.push("型号有差异");
+    }
+    if !issues.is_empty() {
+        return issues.join(" · ");
+    }
+    if let Some((x, y)) = a.total.zip(b.total).filter(|&(x, y)| x > 0 && y > 0) {
+        let ratio = x as f64 / y as f64;
+        let display = if ratio < 0.01 {
+            "<0.01".into()
+        } else {
+            format!("{ratio:.2}")
+        };
+        return format!("本轮耗时比（标准 / Fast）{display}× · 仅为同轮读数");
+    }
+    "总耗时不足以计算比值。".into()
+}
+
+fn detail(ui: &mut Ui, r: &Receipt) {
+    let pair = &r.rounds[r.round];
+    let plan = &r.plan;
+    let selected = if plan.default_model {
+        "默认型号"
+    } else {
+        "选择型号"
+    };
+    hint(
+        ui,
+        &format!(
+            "第 {} 轮 · {} · 每次上限 {} 词元",
+            r.round + 1,
+            plan.strategy,
+            plan.limit
+        ),
+    );
+    ui.label(format!(
+        "{selected}：{}\n基础型号：{}",
+        plan.model,
+        r.base.as_deref().unwrap_or("未记录")
+    ));
+    table_row(ui, &WEIGHTS, |ui, i| {
+        ui.strong(["请求", "标准", "Fast"][i]);
+    });
+    row(ui, "最终发出", pair, |s| {
+        s.model.as_deref().unwrap_or("—").into()
+    });
+    row(ui, "上游报告", pair, |s| {
+        s.reported.as_deref().unwrap_or("未报告").into()
+    });
+    row(ui, "请求档位", pair, |s| s.requested.into());
+    row(ui, "上游档位", pair, |s| s.actual.into());
+    row(ui, "实际发起", pair, |s| {
+        s.attempts
+            .map_or_else(|| "未记录".into(), |n| format!("{n} 次"))
+    });
+    if pair.iter().any(|s| s.fallback.is_some()) {
+        row(ui, "回退原因", pair, |s| {
+            s.fallback
+                .map_or_else(|| "—".into(), |n| format!("首发 {n}"))
+        });
+    }
+    row(ui, "最近 HTTP", pair, |s| {
+        s.status.map_or_else(|| "—".into(), |n| n.to_string())
+    });
+    row(ui, "结果", pair, Sample::state);
+    let number = |value: Option<u64>| value.map_or_else(|| "—".into(), |n| n.to_string());
+    row(ui, "读取 / 输入", pair, |s| {
+        format!("{} / {}", number(s.read), number(s.input))
+    });
+    let speed = |n: Option<f64>| n.map_or_else(|| "—".into(), |v| format!("{v:.1} 词元/秒"));
+    row(ui, "全程速度", pair, |s| speed(s.speed));
+    row(ui, "解码估计", pair, |s| speed(s.decode));
+    hint(
+        ui,
+        "实际发起包含超时和回退，不是扣费笔数。上游报告不代表型号验证；解码速度按文本流首末时间估算。",
+    );
+}
+
+fn rounds(ui: &mut Ui, r: &mut Receipt) {
+    let p = palette(ui);
+    table_row(ui, &WEIGHTS, |ui, i| {
+        if i == 0 {
+            hint(ui, "成功轮次");
+        } else {
+            let success = r.successes(i - 1);
+            let n = r.rounds.len();
+            let text = format!("{}   {success}/{n}", ["标准", "Fast"][i - 1]);
+            ui.label(
+                RichText::new(text)
+                    .font(heading(14.))
+                    .color(if success < n { p.warn } else { p.text }),
+            );
+        }
+    });
+    table_row(ui, &WEIGHTS, |ui, i| {
+        if i == 0 {
+            if r.rounds.len() == 1 {
+                hint(ui, "第 1 轮");
+            } else {
+                ComboBox::from_id_salt("测速.查看轮次")
+                    .icon(combo_indicator)
+                    .width(ui.available_width().min(102.))
+                    .selected_text(format!("第 {} 轮", r.round + 1))
+                    .show_ui(ui, |ui| {
+                        for (n, [a, b]) in r.rounds.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut r.round, n, format!("第 {} 轮", n + 1));
+                                hint(ui, &format!("标准 {} · Fast {}", a.state(), b.state()));
+                            });
+                        }
+                    });
+            }
+        } else {
+            let s = &r.rounds[r.round][i - 1];
+            if r.rounds.len() > 1 {
+                ui.add_space(5.);
+            }
+            ui.label(
+                RichText::new(s.state())
+                    .size(12.5)
+                    .color(if s.ok { p.muted } else { p.bad }),
+            );
+        }
+    });
+    let pair = &r.rounds[r.round];
+    for (name, first) in [("首字延迟", true), ("总耗时", false)] {
+        let measured = |s: &Sample| if first { s.first } else { s.total };
+        let scale = measured(&pair[0])
+            .zip(measured(&pair[1]))
+            .filter(|_| pair.iter().all(|s| s.ok))
+            .map(|(a, b)| a.max(b))
+            .filter(|&n| n > 0);
+        table_row(ui, &WEIGHTS, |ui, i| {
+            if i == 0 {
+                hint(ui, name);
+            } else {
+                let s = &pair[i - 1];
+                let time = measured(s);
+                let text = time.map_or_else(|| "—".into(), |n| format!("{n} ms"));
+                short_field(ui, &text, heading(15.), if s.ok { p.text } else { p.muted });
+                // 仅在同轮均有读数时绘等比例短线。同一行共用刻度和颜色，不用颜色暗示胜负。
+                if let Some((v, max)) = time.zip(scale) {
+                    let (bar, response) =
+                        ui.allocate_exact_size(vec2(ui.available_width() - 6., 2.), Sense::hover());
+                    ui.painter().rect_filled(bar, 1., p.strong_border());
+                    let used = bar.width() * (v as f32 / max as f32);
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(bar.min, vec2(used, bar.height())),
+                        1.,
+                        p.accent.gamma_multiply(0.7),
+                    );
+                    response.on_hover_text("同一行按耗时比例显示，越短等待越少。");
+                }
+            }
+        });
+    }
+    row(ui, "上游档位", pair, |s| s.actual.into());
+    row(ui, "输出词元", pair, |s| {
+        s.output.map_or_else(|| "—".into(), |n| n.to_string())
+    });
+    row(ui, "缓存命中", pair, Sample::cache);
+    let note = observation(pair);
+    ui.label(
+        RichText::new(note)
+            .size(12.5)
+            .color(if pair[1].ok && pair[1].actual == "标准" {
+                p.warn
+            } else {
+                p.secondary()
+            }),
+    );
+    if pair.iter().any(|s| s.legacy.is_some()) {
+        hint(ui, "旧版仅有百分比，精度不足以判断是否全中或为零。");
+    }
+    ui.collapsing("请求明细", |ui| detail(ui, r));
+}
+
+fn summary(ui: &mut Ui, r: &mut Receipt) {
+    let p = palette(ui);
+    let plan = &r.plan;
+    let tip = format!(
+        "{} · {} · {} 轮 · 每次上限 {} 词元",
+        plan.provider, plan.model, plan.runs, plan.limit
+    );
+    ui.horizontal(|ui| {
+        let time = format!("{} 轮 · {}", plan.runs, r.finished);
+        let width = ui
+            .painter()
+            .layout_no_wrap(time.clone(), FontId::proportional(12.), p.muted)
+            .size()
+            .x;
+        let room = (ui.available_width() - width - ui.spacing().item_spacing.x * 2.).max(50.);
+        let font = heading(13.5);
+        let supplier = connection::Source::plain(&plan.provider).layout(
+            ui,
+            room * 0.43,
+            FontId::proportional(12.5),
+            p.secondary(),
+        );
+        let model = connection::Source::plain(&plan.model).layout(
+            ui,
+            room - supplier.size().x,
+            font,
+            p.text,
+        );
+        ui.add(Label::new(model).selectable(false))
+            .on_hover_text(&tip);
+        ui.add(Label::new(supplier).selectable(false))
+            .on_hover_text(&tip);
+        right(ui, |ui| {
+            ui.label(RichText::new(time).size(12.).color(p.muted));
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(r.attempts_label())
+                .size(12.5)
+                .color(p.secondary()),
+        )
+        .on_hover_text("实际发起包括超时和回退，不表示计费笔数。");
+        if plan.runs > 1 {
+            chip(
+                ui,
+                &format!("同轮成功 {}/{}", r.paired(), plan.runs),
+                p.muted,
+            );
+        }
+    });
+    if let Some(message) = r.problem() {
+        ui.label(RichText::new(message).size(12.5).color(p.warn));
+    }
+    if let Some(tiers) = r.mixed_tiers() {
+        ui.label(RichText::new(tiers).size(12.5).color(p.warn));
+    }
+    ui.separator();
+    rounds(ui, r);
+}
+
+pub(super) fn show(history: &mut History, ui: &mut Ui, height: f32, busy: bool) {
+    card(ui, |ui| {
+        let p = palette(ui);
+        ui.set_min_height(height.min(406.));
+        ui.spacing_mut().item_spacing.y = 5.;
+        ui.horizontal_wrapped(|ui| {
+            section(ui, "对比结果");
+            if history.receipts.len() == 2 {
+                for (i, label) in ["最新", "上一份"].iter().enumerate() {
+                    let r = &history.receipts[i];
+                    ui.selectable_value(&mut history.selected, i, *label)
+                        .on_hover_text(format!(
+                            "{} · {}\n{} 轮 · {}",
+                            r.plan.model, r.plan.provider, r.plan.runs, r.finished
+                        ));
+                }
+            }
+            if !busy && (!history.receipts.is_empty() || history.failure.is_some()) {
+                right(ui, |ui| {
+                    if ui
+                        .add(
+                            Button::new(RichText::new("清空结果").size(12.5).color(p.muted))
+                                .frame(false),
+                        )
+                        .on_hover_text("清空这个窗口的测速结果，不改变测试参数。")
+                        .clicked()
+                    {
+                        history.clear_results();
+                    }
+                });
+            }
+        });
+        if busy {
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                hint(ui, "正在等待测速结果，不会重复提交。");
+            });
+        } else if let Some(message) = history.failure {
+            ui.colored_label(p.warn, message);
+        }
+        if let Some(r) = history.receipts.get_mut(history.selected) {
+            if history.current != Some(Id::new(&r.plan)) {
+                chip(ui, "参数已改 · 以下为上次结果", p.warn);
+            } else if history.failure.is_some() || busy {
+                chip(ui, "上次结果", p.muted);
+            }
+            summary(ui, r);
+        } else if !busy && history.failure.is_none() {
+            ui.add_space((height * 0.26).max(54.));
+            ui.vertical_centered(|ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(40., 40.), Sense::hover());
+                ui.painter().circle_filled(rect.center(), 20., p.soft);
+                draw_icon(ui, rect.center(), 18., Icon::Chart, p.accent);
+                ui.add_space(6.);
+                ui.strong("尚未开始测试");
+                hint(ui, "每轮先标准、再 Fast，确认后才会发出请求。");
+                hint(ui, "窗口内可切换最近两份结果，不保存提示词和回答。");
+            });
+        }
+    });
+}

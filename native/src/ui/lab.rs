@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 mod channels;
 mod check;
 mod runner;
+pub(super) mod speed;
 
 const AUTH: &str = "/api/phuket/status";
 const PROVIDERS: &str = "/api/providers";
@@ -15,6 +16,9 @@ pub(super) struct State {
     owner: Option<i64>,
     connection: check::Form,
     compare: runner::Form,
+    speed: speed::History,
+    #[cfg(test)]
+    pub(super) speed_requests: Option<mpsc::Sender<Query>>,
     chat: runner::Form,
     monitor: channels::Monitor,
 }
@@ -148,7 +152,6 @@ fn owner(app: &mut Studio, ui: &mut Ui) -> bool {
             "测速.连接",
             "测速.新建",
             "测速.导入",
-            "测速.对比",
             "测速.聊天",
             "测速.模型探测",
         ] {
