@@ -1739,6 +1739,50 @@ async fn cache_affinity_external_context_and_compaction() {
 }
 
 #[tokio::test]
+async fn ws_http_snapshot_keeps_cancelled_and_pending_distinct_from_success() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    t.main(&mock.start().await);
+    let root = t.start(true).await;
+    let mut client = ws_client(&root, ROUTE).await;
+    for (i, status) in ["cancelled", "in_progress", "queued"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut snapshot = json!({"id":"resp_pending","status":status});
+        if status == "in_progress" {
+            snapshot["output_text"] = json!("片段");
+        }
+        mock.push(Reply::json(200, snapshot.clone()));
+        let events = ws_turn(
+            &mut client,
+            json!({"model":MODEL,"input":"仅合成","store":false}),
+        )
+        .await;
+        assert_eq!(events[0]["response"], snapshot);
+        assert_eq!(events[0]["type"], format!("response.{status}"));
+        assert!(!events.iter().any(|e| e["type"] == "response.completed"));
+        let rows = t.wait_logs(i + 1).await;
+        assert_eq!(rows[0]["upstreamStatus"], 200);
+        assert_eq!(rows[0]["attempts"], 1);
+        if status == "cancelled" {
+            assert_eq!(events.len(), 1);
+            assert_eq!(rows[0]["outcome"], "cancelled");
+            assert_eq!(rows[0]["statusCode"], 200);
+        } else {
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[1]["error"]["code"], "TRUNCATED");
+            assert_eq!(rows[0]["outcome"], "truncated");
+            assert_eq!(rows[0]["statusCode"], 502);
+            assert!(rows[0]["failureStage"] != "upstream_status");
+        }
+    }
+    assert_eq!(mock.seen.lock().len(), 3);
+    drop(client);
+    t.core.close().await;
+}
+
+#[tokio::test]
 async fn cache_affinity_ws_pending_snapshot() {
     let t = Sandbox::new();
     let mock = Mock::default();
@@ -1755,7 +1799,15 @@ async fn cache_affinity_ws_pending_snapshot() {
             json!({"model":MODEL,"input":"测试","client_metadata":{"session_id":"snap"}}),
         )
         .await;
-        assert_eq!(events.last().unwrap()["response"]["id"], status);
+        if status == "in_progress" {
+            // 仍校验原始编号；进行中快照不能合成为完成并写入续接历史。
+            assert_eq!(events[0]["response"]["id"], status);
+            assert_eq!(events[0]["type"], "response.in_progress");
+            assert_eq!(events.last().unwrap()["error"]["code"], "TRUNCATED");
+        } else {
+            assert_eq!(events.last().unwrap()["response"]["id"], status);
+            assert_eq!(events.last().unwrap()["type"], "response.completed");
+        }
     }
     {
         let seen = mock.seen.lock();

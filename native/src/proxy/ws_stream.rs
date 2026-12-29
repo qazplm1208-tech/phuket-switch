@@ -225,6 +225,16 @@ impl HttpEvents {
                     json!({"type":"response.failed","response":value}),
                     synthetic,
                 ));
+            } else if direction.is_none()
+                && matches!(s(&value, "status"), "queued" | "in_progress" | "cancelled")
+            {
+                // 只有快照，无后续事件。保留状态和已有输出；未完成时交给现有流尾检查。
+                trace.metrics.note_snapshot(&value);
+                let kind = format!("response.{}", s(&value, "status"));
+                queue.push_back(Packet::new(
+                    json!({"type":kind,"sequence_number":0,"response":value}),
+                    synthetic,
+                ));
             } else {
                 if !value["output"].is_array() && !value["output_text"].is_string() {
                     return Err(Error::new(
