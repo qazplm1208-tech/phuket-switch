@@ -313,14 +313,70 @@ fn prepare(
     }
 }
 
-fn result(measured: &Measurement, model: &str, sent: Option<&Value>) -> Value {
-    let mut row = json!({"model":model,"effectiveModel":measured.effective,"ok":measured.stats.failure.is_none(),
-        "latencyMs":measured.latency,"statusCode":measured.status});
-    if let Some(tier) = sent {
-        row["serviceTier"] = tier.clone();
+// 上游的型号是展示证据，不是任意消息、网址或本地目录。拿不准时宁可不展示。
+fn reported_model<'a>(raw: &'a str, key: &str, prompt: &str) -> Option<&'a str> {
+    static ID: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i-u)^[a-z][a-z0-9]{0,30}(?:[-_][a-z0-9]{1,31}|\.[0-9]{1,8})*$")
+            .expect("上游型号格式规则")
+    });
+    static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i-u)(?:^|[._-])(?:sk|api[_-]?key|key|auth|authorization|token|bearer|basic|",
+            r"cookie|session|secret|password|passwd|credential|login|email|account|private|",
+            r"user(?:name)?|github[_-]?pat|gh[pousr]|https?|file|prompt|url|uri)(?:$|[._-])|",
+            r"^(?:unknown|none|null|default|undefined|unavailable|true|false)$|[0-9]{11,}|",
+            r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}"
+        ))
+        .expect("上游型号隐私规则")
+    });
+    let prompt = prompt.trim();
+    (raw.len() <= 128
+        && ID.is_match(raw)
+        && !PRIVATE.is_match(raw)
+        && !crate::aggregation::is_alias(raw)
+        && !raw.eq_ignore_ascii_case(prompt)
+        && (prompt.len() < 4 || !raw.contains(prompt))
+        && measure::scrub(raw, &[key]) == raw)
+        .then_some(raw)
+}
+
+fn result(
+    measured: &Measurement,
+    model: &str,
+    sent: Option<&Value>,
+    key: &str,
+    prompt: &str,
+) -> Value {
+    let stats = &measured.stats;
+    let ok = measured.ok();
+    let rate = if ok { stats.cache_pct() } else { None };
+    let mut row = json!({"model":model,"ok":ok,"attempts":measured.attempts,
+        "latencyMs":measured.latency,"statusCode":measured.status,
+        "cacheHitRatePct":rate});
+    if measured.attempts > 0 {
+        row["effectiveModel"] = json!(measured.effective);
+        if let Some(tier) = sent {
+            row["serviceTier"] = tier.clone();
+        }
     }
-    if let Some(tier) = &measured.stats.tier {
+    if let Some(status) = measured.fallback_status {
+        row["fallbackStatus"] = json!(status);
+    }
+    if let Some(name) = stats
+        .reported_model
+        .as_deref()
+        .and_then(|v| reported_model(v, key, prompt))
+    {
+        row["reportedModel"] = json!(name);
+    }
+    if let Some(tier) = &stats.tier {
         row["actualServiceTier"] = json!(tier);
+    }
+    if let Some(input) = stats.input() {
+        row["inputTokens"] = json!(input);
+    }
+    if let Some(read) = stats.cached() {
+        row["cachedTokens"] = json!(read);
     }
     if let Some(error) = measured.lab_error() {
         row["error"] = json!(error);
@@ -336,20 +392,18 @@ async fn execute(
     timeout: Duration,
 ) -> Result<Value> {
     let started = now();
+    let key = s(p, "apiKey");
     let selected = selected_model(p, opts.model);
     let selected = selected.as_str();
     if !opts.compare {
         let post = prepare(p, selected, opts, cfg, chat_mode(cfg))?;
         let sent = post.body.get("service_tier").cloned();
         let measurement = measure::run(transport, post, Job::Chat, timeout).await;
-        let mut row = result(&measurement, selected, sent.as_ref());
+        let mut row = result(&measurement, selected, sent.as_ref(), key, opts.prompt);
         row["testedAt"] = json!(started);
         row["providerId"] = p["id"].clone();
         row["protocol"] = p["protocol"].clone();
-        row["text"] = Value::String(measure::scrub(&measurement.stats.text, &[s(p, "apiKey")]));
-        if let Some(input) = measurement.stats.input() {
-            row["inputTokens"] = json!(input);
-        }
+        row["text"] = Value::String(measure::scrub(&measurement.stats.text, &[key]));
         if let Some(output) = measurement.stats.output {
             row["outputTokens"] = json!(output);
         }
@@ -360,6 +414,7 @@ async fn execute(
     }
     let model = reverse(cfg, selected).unwrap_or(selected);
     let mut samples = Vec::new();
+    let mut attempts = 0u64;
     let mut timings = [Vec::new(), Vec::new()];
     // 每轮先标准、后 Fast。即使全局选择了标准或 UltraFast，对照的两档也不能改变。
     for run in 1..=opts.runs {
@@ -367,16 +422,16 @@ async fn execute(
             let post = prepare(p, model, opts, cfg, mode)?;
             let tier = post.body["service_tier"].clone();
             let measurement = measure::run(transport, post, Job::Compare, timeout).await;
-            let mut row = result(&measurement, model, Some(&tier));
+            attempts += u64::from(measurement.attempts);
+            let mut row = result(&measurement, model, Some(&tier), key, opts.prompt);
             let stats = &measurement.stats;
             let ms = measurement.latency;
-            if stats.failure.is_none() {
+            if measurement.ok() {
                 timings[index].push(ms);
             }
             row["run"] = json!(run);
             row["mode"] = json!(mode);
             row["firstTokenMs"] = json!(stats.first);
-            row["cacheHitRatePct"] = json!(stats.cache_pct());
             row["decodeTokensPerSec"] = json!(stats.decode_rate());
             row["outputTokens"] = json!(stats.output);
             row["tokensPerSec"] = json!(
@@ -385,7 +440,7 @@ async fn execute(
                     .filter(|_| ms > 0)
                     .map(|n| 1000.0 * n as f64 / ms as f64)
             );
-            row["previewText"] = Value::String(measure::scrub(&stats.text, &[s(p, "apiKey")]));
+            row["previewText"] = Value::String(measure::scrub(&stats.text, &[key]));
             samples.push(row);
         }
     }
@@ -395,7 +450,7 @@ async fn execute(
         .filter(|&(_, b)| b > 0.0)
         .map(|(a, b)| a / b);
     let mut result = json!({"startedAt":started,"finishedAt":now(),"providerId":p["id"],"providerName":p["name"],
-        "model":model,"standardMedianMs":standard,"fastMedianMs":fast,"speedup":speedup});
+        "model":model,"attempts":attempts,"standardMedianMs":standard,"fastMedianMs":fast,"speedup":speedup});
     result["samples"] = Value::Array(samples);
     Ok(result)
 }
@@ -424,16 +479,20 @@ pub(super) async fn run(core: &Core, params: &Value, compare: bool) -> Result<Va
 }
 
 #[cfg(test)]
+#[path = "receipt_tests.rs"]
+mod receipt_tests;
+
+#[cfg(test)]
 mod tests {
     use super::super::tests::{Memory, body, mock, patch, stream};
     use super::*;
 
-    fn provider() -> Value {
+    pub(super) fn provider() -> Value {
         json!({"id":"p","name":"测试","appType":"codex","protocol":"openai-responses",
             "model":"gpt-6-astra","apiKey":"fixture-provider","baseUrl":"https://ai.pukitcore.com/v1"})
     }
 
-    fn cfg() -> Value {
+    pub(super) fn cfg() -> Value {
         patch(
             crate::db::fast_defaults(),
             json!({"strategy":"hybrid","speedMode":"standard","respectClientServiceTier":true,"enabled":false}),

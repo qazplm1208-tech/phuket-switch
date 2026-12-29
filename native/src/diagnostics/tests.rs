@@ -244,7 +244,7 @@ fn observer_separates_first_text_decode_cache_and_finish() {
     assert_eq!(metrics.text, "首🙂ab");
     assert_eq!(metrics.first, Some(10));
     assert_eq!(metrics.decode_rate(), Some(100.0));
-    assert_eq!(metrics.cache_pct(), Some(66.7));
+    assert_eq!(metrics.cache_pct(), Some(200.0 / 3.0));
     assert!(metrics.terminal);
     let mut stats = metrics::Metrics::new(32);
     stats.observe(&json!({"type":"message_start","message":{"usage":{"input_tokens":3,"cache_read_input_tokens":5,"cache_creation_input_tokens":2}}}),"",1);

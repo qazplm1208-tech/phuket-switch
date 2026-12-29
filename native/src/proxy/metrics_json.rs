@@ -426,7 +426,8 @@ impl Projection {
             let diagnosis = self.preview.is_some()
                 && matches!(
                     (parent.scope.as_str(), text.as_str()),
-                    ("choices", "finish_reason")
+                    ("$", "modelVersion" | "model_version")
+                        | ("choices", "finish_reason")
                         | ("candidates", "finishReason")
                         | (
                             "$" | "response" | "message",

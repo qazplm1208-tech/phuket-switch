@@ -117,6 +117,7 @@ pub(super) struct Metrics {
     pub output: Option<u64>,
     reasoning: u64,
     pub tier: Option<String>,
+    pub reported_model: Option<String>,
     pub terminal: bool,
     needs_terminal: bool,
     pub failure: Option<Value>,
@@ -134,8 +135,48 @@ impl Metrics {
         self.counts.input()
     }
 
+    pub fn cached(&self) -> Option<u64> {
+        self.input().filter(|&n| n > 0)?;
+        self.counts.cached()
+    }
+
     pub fn cache_pct(&self) -> Option<f64> {
-        self.counts.cache_pct()
+        if self.failure.is_some() {
+            return None;
+        }
+        let read = self.cached()?;
+        let input = self.input()?;
+        // 实验室回执提供未按显示位数取整的比例；极端边界仍以同一收据的两个整数为准。
+        Some(if read == input {
+            100.0
+        } else {
+            (100.0 * read as f64 / input as f64).min(100.0_f64.next_down())
+        })
+    }
+
+    fn observe_model(&mut self, v: &Value, kind: &str) {
+        // 只读取协议定义的业务字段，不从错误、工具参数、文本或元数据猜测。
+        let model = match kind {
+            "message_start" => v["message"].get("model"),
+            "response.created"
+            | "response.completed"
+            | "response.failed"
+            | "response.incomplete" => v["response"].get("model").or_else(|| v.get("model")),
+            "" | "response" | "message" => v
+                .get("model")
+                .or_else(|| v["response"].get("model"))
+                .or_else(|| v.get("modelVersion"))
+                .or_else(|| v.get("model_version")),
+            _ => None,
+        };
+        if let Some(value) = model {
+            let name = value
+                .as_str()
+                .filter(|s| s.len() <= 128 && crate::api::model_slug(s));
+            if self.reported_model.as_deref() != name {
+                self.reported_model = name.map(str::to_owned);
+            }
+        }
     }
 
     pub fn decode_rate(&self) -> Option<f64> {
@@ -176,6 +217,7 @@ impl Metrics {
             .as_str()
             .filter(|v| !v.is_empty())
             .unwrap_or(event);
+        self.observe_model(v, kind);
         let response = if v["response"].is_object() {
             &v["response"]
         } else {

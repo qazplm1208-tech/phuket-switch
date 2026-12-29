@@ -163,6 +163,8 @@ pub(super) struct Measurement {
     pub status: Option<u16>,
     pub latency: u64,
     pub effective: String,
+    pub attempts: u8,
+    pub fallback_status: Option<u16>,
 }
 
 fn connection_error(reason: Option<&reqwest::Error>) -> Value {
@@ -217,6 +219,19 @@ fn elapsed(start: Instant) -> u64 {
 }
 
 impl Measurement {
+    pub fn ok(&self) -> bool {
+        self.attempts > 0 && matches!(self.status, Some(200..=299)) && self.stats.failure.is_none()
+    }
+
+    // 只计进入传输层的尝试，含超时；不代表已到达上游，更不代表扣费。
+    async fn send(&mut self, transport: &impl Sender, request: Request) -> NetworkResult<Response> {
+        self.attempts += 1;
+        let response = transport.send(request).await?;
+        // 下一次若未取得响应头，最后真实收到的 HTTP 状态仍是本次的状态。
+        self.status = Some(response.status().as_u16());
+        Ok(response)
+    }
+
     async fn execute(
         &mut self,
         transport: &impl Sender,
@@ -224,19 +239,19 @@ impl Measurement {
         job: Job,
         start: Instant,
     ) -> NetworkResult<()> {
-        let mut response = transport.send(post.request()).await?;
+        let mut response = self.send(transport, post.request()).await?;
         // 只在 Fast 混合策略明确返回网关拒绝时切回基础型号；不重试超时、断流或 HTTP 200 内的失败。
         if matches!(response.status().as_u16(), 502 | 503)
             && let Some(base) = post.fallback.take()
             && base != self.effective
         {
+            self.fallback_status = self.status;
             drop(response);
             post.body["model"] = json!(base);
             self.effective = base;
-            response = transport.send(post.request()).await?;
+            response = self.send(transport, post.request()).await?;
         }
         let status = response.status().as_u16();
-        self.status = Some(status);
         let check = job == Job::Connection;
         if !response.status().is_success() {
             let data = if check {
@@ -303,6 +318,8 @@ pub(super) async fn run(
         status: None,
         latency: 0,
         effective: post.model.clone(),
+        attempts: 0,
+        fallback_status: None,
     };
     let start = Instant::now();
     match tokio::time::timeout(timeout, result.execute(transport, post, job, start)).await {
