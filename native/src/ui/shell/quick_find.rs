@@ -449,7 +449,12 @@ impl Studio {
                     m.surrender_focus(id);
                 }
             });
-            self.notice("当前表单仍在编辑或确认中，请先完成或关闭。");
+            if self.providers.editing() {
+                // 编辑器在底栏留有独立说明位；右下角全局通知会挡住小窗的保存和取消。
+                self.providers.explain_search_block();
+            } else {
+                self.notice("当前表单仍在编辑或确认中，请先完成或关闭。");
+            }
             return;
         }
         if self.search.is_some() || ctx.memory(|m| m.top_modal_layer().is_none()) {

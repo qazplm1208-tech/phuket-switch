@@ -131,7 +131,7 @@ async fn add_form_aligns_fits_and_keeps_manual_credentials_private() {
     assert_eq!(body["notes"], "临时备注");
     assert_eq!(body["inFailoverQueue"], true);
     assert_eq!(body["codexFastConfig"]["speedMode"], "ultrafast");
-    hit(&mut w, "取消");
+    hit(&mut w, "放弃修改");
     assert!(w.app.providers.editor.is_none());
     w.app.core.close().await;
 }
@@ -325,7 +325,7 @@ async fn long_model_list_scrolls_without_hiding_actions_or_reopening_at_bottom()
     assert!(visible(&after, "备注").bottom() < footer.top());
     type_in(&mut w, "可选", "末尾可输入");
     assert_eq!(w.app.providers.editor.as_ref().unwrap().notes, "末尾可输入");
-    hit(&mut w, "取消");
+    hit(&mut w, "放弃修改");
     w.app.edit_provider(None);
     let rows = w.idle();
     assert!(visible(&rows, "配置来源").top() > visible(&rows, "关闭").bottom());
@@ -418,7 +418,7 @@ async fn group_menu_rebinds_only_active_credentials_and_manual_entry_is_cleared(
             .unwrap()
             .save_enabled(Some(&group), true)
     );
-    hit(&mut w, "取消");
+    hit(&mut w, "放弃修改");
     assert!(w.app.providers.editor.is_none());
     w.app.core.close().await;
 }
@@ -451,7 +451,7 @@ async fn catalog_navigation_protects_drafts_and_cancel_never_copies_the_secret()
     assert_eq!(w.app.page, Page::Providers);
     hit(&mut w, "浏览分组广场");
     key(&mut w, egui::Key::Escape);
-    assert!(!w.app.providers.editor.as_ref().unwrap().confirm_browse);
+    assert_eq!(w.app.providers.editor.as_ref().unwrap().leaving, None);
     hit(&mut w, "浏览分组广场");
     hit(&mut w, "放弃并前往");
     assert!(w.app.providers.editor.is_none());
@@ -481,7 +481,7 @@ async fn choosing_a_group_is_a_draft_and_unchanged_editor_keeps_local_binding() 
     assert_eq!(draft.group, Some(155));
     assert_eq!(draft.model, "gpt-6.3-astra");
     assert_eq!(draft.save_issue(None, false), Some("请重新选择可用分组"));
-    hit(&mut w, "取消");
+    hit(&mut w, "放弃修改");
     w.click("编辑");
     let state = w.app.providers.editor.as_ref().unwrap();
     assert_eq!(state.save_issue(None, false), None);
@@ -525,25 +525,26 @@ async fn group_bulk_add_reports_completion_and_keeps_refresh_stationary() {
     hit(&mut w, "加入分组全部模型");
     visible(&w.idle(), "已全部加入");
     assert_eq!(w.app.providers.editor.as_ref().unwrap().models, models);
-    hit(&mut w, "取消");
+    hit(&mut w, "放弃修改");
     w.app.core.close().await;
+}
+
+fn command_key(w: &mut Panel, key: egui::Key) {
+    for pressed in [true, false] {
+        w.render(vec![Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }]);
+    }
 }
 
 #[tokio::test]
 async fn quick_find_never_discards_new_or_edited_provider_drafts() {
-    fn send(w: &mut Panel, key: egui::Key) {
-        for pressed in [true, false] {
-            w.render(vec![Event::Key {
-                key,
-                physical_key: Some(key),
-                pressed,
-                repeat: false,
-                modifiers: Modifiers::COMMAND,
-            }]);
-        }
-    }
     fn try_shortcut(w: &mut Panel) {
-        send(w, egui::Key::K);
+        command_key(w, egui::Key::K);
         w.render(vec![Event::Text("分组".into())]);
         key(w, egui::Key::Enter);
         assert!(w.app.search.is_none());
@@ -563,28 +564,229 @@ async fn quick_find_never_discards_new_or_edited_provider_drafts() {
     hit(&mut w, "Only Astra · 0.08×");
     try_shortcut(&mut w);
     w.press_at(icon);
+    visible(&w.idle(), "要放弃未保存的修改吗？");
+    key(&mut w, egui::Key::Escape);
     let draft = w.app.providers.editor.as_ref().unwrap();
     assert_eq!(draft.group, Some(155));
     assert_eq!(draft.model, "gpt-6.3-astra");
     hit(&mut w, "浏览分组广场");
     try_shortcut(&mut w);
-    assert!(w.app.providers.editor.as_ref().unwrap().confirm_browse);
+    assert_eq!(
+        w.app.providers.editor.as_ref().unwrap().leaving,
+        Some(Leave::Browse)
+    );
     hit(&mut w, "继续填写");
     assert_eq!(w.app.providers.editor.as_ref().unwrap().group, Some(155));
-    hit(&mut w, "取消");
+    hit(&mut w, "放弃修改");
 
     w.click("编辑");
     hit(&mut w, "Only Astra");
-    send(&mut w, egui::Key::A);
+    command_key(&mut w, egui::Key::A);
     w.render(vec![Event::Text("审阅草稿".into())]);
+    assert_eq!(w.app.providers.editor.as_ref().unwrap().name, "审阅草稿");
+    command_key(&mut w, egui::Key::K);
+    key(&mut w, egui::Key::Escape);
+    visible(&w.idle(), DISCARD);
+    key(&mut w, egui::Key::Escape);
     assert_eq!(w.app.providers.editor.as_ref().unwrap().name, "审阅草稿");
     try_shortcut(&mut w);
     w.press_at(icon);
+    visible(&w.idle(), "要放弃未保存的修改吗？");
+    hit(&mut w, "继续填写");
     assert_eq!(w.app.providers.editor.as_ref().unwrap().name, "审阅草稿");
-    hit(&mut w, "取消");
+    hit(&mut w, "放弃修改");
     w.press_at(icon);
     assert!(w.app.search.is_some());
     assert!(!w.app.cache.contains_key("保存供应商"));
     assert!(w.app.core.db.snapshot().unwrap().is_empty());
+    w.app.core.close().await;
+}
+
+const DISCARD: &str = "要放弃未保存的修改吗？";
+const SEARCH_TIP: &str = "请先保存或关闭表单，再使用快速查找";
+
+fn assert_editor_did_not_write(w: &Panel) {
+    assert!(w.app.core.db.snapshot().unwrap().is_empty());
+    assert!(w.app.core.db.providers(None).unwrap().is_empty());
+    assert!(!w.app.core.home.join(".codex/config.toml").exists());
+    assert!(!w.app.cache.contains_key("保存供应商") && !w.app.cache.contains_key("启用服务"));
+    assert!(w.app.search.is_none() && w.app.modal.is_none());
+}
+
+#[tokio::test]
+async fn blocked_search_then_escape_keeps_typed_inputs_and_the_footer_unobstructed() {
+    let mut w = Panel::new();
+    let fixture = "仅用于验证遮罩的合成内容";
+    for (size, theme) in [
+        (vec2(920., 620.), "light"),
+        (vec2(920., 620.), "dark"),
+        (vec2(1140., 760.), "light"),
+    ] {
+        w.size = size;
+        w.app.apply_theme(theme);
+        w.app.edit_provider(None);
+        type_in(&mut w, "例如：日常开发", "待填草稿");
+        type_in(&mut w, "https://example.com/v1", "https://draft.invalid/v1");
+        type_in(&mut w, "请输入与服务地址匹配的密钥", fixture);
+        let before = w.idle();
+        command_key(&mut w, egui::Key::K);
+        w.render(vec![Event::Text("分组".to_owned())]);
+        key(&mut w, egui::Key::Enter);
+        let after = w.idle();
+        let tip = visible(&after, SEARCH_TIP);
+        println!(
+            "尺寸 {size:?}，深色={}，提示 {tip:?}，放弃 {:?}，保存 {:?}",
+            w.app.dark,
+            visible(&after, "放弃修改"),
+            visible(&after, "保存配置")
+        );
+        for action in ["保存配置", "放弃修改"] {
+            let rect = visible(&after, action);
+            assert!(
+                !rect.intersects(tip) && tip.right() < rect.left(),
+                "查找提示遮挡了{action}"
+            );
+            assert!(rect.center().distance(visible(&before, action).center()) < 1.);
+            assert!(Rect::from_min_size(Pos2::ZERO, size).contains_rect(rect));
+        }
+        assert!(w.app.message.is_none(), "不应再产生遮挡表单的全局提示");
+        assert!(w.app.providers.editor.as_ref().unwrap().key == fixture);
+        key(&mut w, egui::Key::Escape);
+        let confirmation = w.idle();
+        visible(&confirmation, DISCARD);
+        assert!(!confirmation.iter().any(|(s, _)| s.contains(fixture)
+            || s.contains("待填草稿")
+            || s.contains("draft.invalid")
+            || s.contains(SEARCH_TIP)));
+        key(&mut w, egui::Key::Escape);
+        let form = w.app.providers.editor.as_ref().unwrap();
+        assert_eq!(form.leaving, None);
+        assert_eq!(form.name, "待填草稿");
+        assert_eq!(form.base, "https://draft.invalid/v1");
+        assert!(form.key == fixture);
+        assert!(
+            !w.idle()
+                .iter()
+                .any(|(s, _)| s.contains(fixture) || s == SEARCH_TIP)
+        );
+        w.press_at(pos2(12., 72.));
+        visible(&w.idle(), DISCARD);
+        hit(&mut w, "继续填写");
+        assert!(w.app.providers.editor.as_ref().unwrap().key == fixture);
+        hit(&mut w, "放弃修改");
+        assert!(!w.app.providers.editing(), "明确放弃仍然只需一次点击");
+        assert_editor_did_not_write(&w);
+    }
+    w.app.core.close().await;
+}
+
+#[tokio::test]
+async fn escape_distinguishes_unchanged_form_and_nested_menus_from_a_modified_model() {
+    let mut w = Panel::new();
+    w.app.edit_provider(None);
+    visible(&w.idle(), "取消");
+    key(&mut w, egui::Key::Escape);
+    assert!(!w.app.providers.editing());
+    w.app.edit_provider(None);
+    hit(&mut w, "取消");
+    assert!(!w.app.providers.editing());
+    w.click("编辑");
+    hit(&mut w, "可用模型 · 3");
+    key(&mut w, egui::Key::Escape);
+    assert!(!w.app.providers.editing(), "只展开列表不是修改");
+    w.click("编辑");
+    hit(&mut w, "选择模型");
+    hit(&mut w, "gpt-6.2-astra");
+    hit(&mut w, "选择模型");
+    assert!(egui::Popup::is_any_open(&w.app.ctx));
+    key(&mut w, egui::Key::Escape);
+    assert!(!egui::Popup::is_any_open(&w.app.ctx));
+    assert_eq!(
+        w.app.providers.editor.as_ref().unwrap().leaving,
+        None,
+        "第一次 Esc 只关菜单"
+    );
+    key(&mut w, egui::Key::Escape);
+    visible(&w.idle(), DISCARD);
+    w.press_at(pos2(12., 72.));
+    let draft = w.app.providers.editor.as_ref().unwrap();
+    assert_eq!(draft.model, "gpt-6.2-astra");
+    assert_eq!(draft.leaving, None);
+    hit(&mut w, "选择模型");
+    hit(&mut w, "gpt-6.3-astra");
+    visible(&w.idle(), "取消");
+    key(&mut w, egui::Key::Escape);
+    assert!(!w.app.providers.editing(), "已还原到初值后不再询问");
+    assert_editor_did_not_write(&w);
+    w.app.core.close().await;
+}
+
+#[tokio::test]
+async fn editing_just_a_credential_or_group_survives_escape_and_explicit_discard_never_saves() {
+    let mut w = Panel::new();
+    w.click("编辑");
+    let fixture = "仅供测试的占位内容";
+    type_in(&mut w, "留空保留已保存的密钥", fixture);
+    key(&mut w, egui::Key::Escape);
+    let confirm = w.idle();
+    visible(&confirm, DISCARD);
+    assert!(!confirm.iter().any(|(s, _)| s.contains(fixture)));
+    hit(&mut w, "继续填写");
+    assert!(w.app.providers.editor.as_ref().unwrap().key == fixture);
+    key(&mut w, egui::Key::Escape);
+    hit(&mut w, "放弃并关闭");
+    assert_eq!(w.app.page, Page::Providers);
+    assert!(!w.app.providers.editing());
+    w.click("编辑");
+    assert!(w.app.providers.editor.as_ref().unwrap().key.is_empty());
+    hit(&mut w, "Only Astra · 0.08×");
+    hit(&mut w, "Pro 500 · 0.18×");
+    key(&mut w, egui::Key::Escape);
+    visible(&w.idle(), DISCARD);
+    key(&mut w, egui::Key::Escape);
+    let draft = w.app.providers.editor.as_ref().unwrap();
+    assert_eq!(draft.group, Some(49));
+    assert_eq!(draft.model, "gpt-6.2-sol");
+    hit(&mut w, "放弃修改");
+    assert!(!w.app.providers.editing());
+    assert_editor_did_not_write(&w);
+    w.app.core.close().await;
+}
+
+#[tokio::test]
+async fn first_provider_keeps_name_after_blocked_search_and_can_explicitly_discard() {
+    let mut w = Panel::new();
+    w.app.put("providers", json!([]));
+    w.click("自定义服务地址");
+    type_in(&mut w, "例如：日常开发", "第一份未保存输入");
+    command_key(&mut w, egui::Key::K);
+    key(&mut w, egui::Key::Escape);
+    let confirmation = w.idle();
+    visible(&confirmation, DISCARD);
+    assert!(
+        !confirmation
+            .iter()
+            .any(|(s, _)| s == "第一份未保存输入" || s == SEARCH_TIP)
+    );
+    key(&mut w, egui::Key::Escape);
+    assert_eq!(
+        w.app.providers.editor.as_ref().unwrap().name,
+        "第一份未保存输入"
+    );
+    hit(&mut w, "浏览分组广场");
+    visible(&w.idle(), "放弃并前往");
+    key(&mut w, egui::Key::Escape);
+    assert_eq!(
+        w.app.providers.editor.as_ref().unwrap().name,
+        "第一份未保存输入"
+    );
+    w.press_at(pos2(12., 72.));
+    hit(&mut w, "放弃并关闭");
+    assert!(!w.app.providers.editing());
+    w.click("自定义服务地址");
+    assert!(w.app.providers.editor.as_ref().unwrap().name.is_empty());
+    key(&mut w, egui::Key::Escape);
+    assert!(!w.app.providers.editing());
+    assert_editor_did_not_write(&w);
     w.app.core.close().await;
 }

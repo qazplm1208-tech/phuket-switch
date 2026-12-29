@@ -69,11 +69,25 @@ impl State {
         self.editor.is_some()
     }
 
+    pub(super) fn explain_search_block(&mut self) {
+        if let Some(editor) = &mut self.editor
+            && editor.leaving.is_none()
+        {
+            editor.search_hint = Some(Instant::now());
+        }
+    }
+
     pub(super) fn clear_sensitive(&mut self) {
         self.editor = None;
         self.preview = None;
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leave {
+    Browse,
+    Dismiss,
+}
+
 #[derive(Default)]
 struct Editor {
     id: String,
@@ -88,7 +102,9 @@ struct Editor {
     models: Vec<String>,
     models_open: bool,
     newly_opened: bool,
-    confirm_browse: bool,
+    leaving: Option<Leave>,
+    initial_mark: u64,
+    search_hint: Option<Instant>,
     notes: String,
     backup: bool,
     priority: i64,
@@ -844,23 +860,31 @@ impl Editor {
         }
         params
     }
-    // 只判断新建表单是否仍为空白，既不复制密钥，也不另存一份草稿。
-    fn has_new_draft(&self, client: &str) -> bool {
-        self.id.is_empty()
-            && (self.app != client
-                || self.protocol != protocol_for(client)
-                || self.group.is_some()
-                || !self.binding.is_empty()
-                || !self.name.is_empty()
-                || !self.base.is_empty()
-                || !self.key.is_empty()
-                || !self.notes.is_empty()
-                || !self.model.is_empty()
-                || !self.models.is_empty()
-                || self.backup
-                || self.priority != 100
-                || self.fast.is_some()
-                || self.claude.as_object().is_some_and(|m| !m.is_empty()))
+    // 只记打开时的可编辑字段标记，不复制表单，也不依赖随时会刷新的供应商目录。
+    // 折叠、滚动和焦点不算修改；密钥及绑定不参与计算，输入框初始一律留空。
+    fn draft_mark(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut mark = DefaultHasher::new();
+        (
+            &self.app,
+            &self.name,
+            &self.protocol,
+            &self.base,
+            &self.model,
+            &self.models,
+            &self.notes,
+            self.backup,
+            self.priority,
+            self.group,
+            &self.claude,
+            &self.fast,
+        )
+            .hash(&mut mark);
+        mark.finish()
+    }
+
+    fn has_draft(&self) -> bool {
+        !self.key.is_empty() || !self.binding.is_empty() || self.initial_mark != self.draft_mark()
     }
 
     // 底栏提示和保存的可用性共用一套判断，编辑时留空仍表示沿用原密钥。
@@ -913,7 +937,7 @@ impl Studio {
         } else {
             String::new()
         };
-        self.providers.editor = Some(Editor {
+        let mut editor = Editor {
             app: app.clone(),
             newly_opened: true,
             id: s(row, "id").into(),
@@ -946,7 +970,9 @@ impl Studio {
                 .cloned(),
             previous_fast: row["codexFastConfig"].is_object(),
             ..Default::default()
-        });
+        };
+        editor.initial_mark = editor.draft_mark();
+        self.providers.editor = Some(editor);
         self.invalidate("保存供应商");
         self.invalidate("编辑器.刷新模型");
         self.invalidate("编辑器.刷新分组");

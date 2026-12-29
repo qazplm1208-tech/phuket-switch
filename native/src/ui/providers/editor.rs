@@ -752,35 +752,49 @@ impl Studio {
         self.behavior(ui, state);
     }
 
-    fn confirm_catalog(&mut self, ctx: &egui::Context, mut state: Editor) {
+    fn confirm_leave(&mut self, ctx: &egui::Context, mut state: Editor, reason: Leave) {
+        let (title, body, discard) = match reason {
+            Leave::Browse => (
+                "要离开这份配置吗？",
+                "前往分组广场会丢弃尚未保存的内容。只想更换分组，可以返回表单，在「配置来源」中选择。",
+                "放弃并前往",
+            ),
+            Leave::Dismiss => (
+                "要放弃未保存的修改吗？",
+                "继续填写会保留当前输入。放弃后无法恢复本次修改。",
+                "放弃并关闭",
+            ),
+        };
         let mut leave = false;
         let mut stay = false;
-        let modal = egui::Modal::new(Id::new("浏览分组前确认")).show(ctx, |ui| {
+        // 只移动原编辑状态。确认页不绘制表单、字段值或密钥，也不创建可提交的副本。
+        let modal = egui::Modal::new(Id::new(title)).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 80.).clamp(230., 355.));
-            ui.label(RichText::new("要离开这份配置吗？").font(heading(16.)));
-            hint(ui, "前往分组广场会丢弃尚未保存的内容。只想更换分组，可以返回表单，在「配置来源」中选择。");
+            ui.label(RichText::new(title).font(heading(16.)));
+            hint(ui, body);
             ui.add_space(6.);
             right(ui, |ui| {
                 stay = primary(ui, "继续填写").clicked();
-                leave = danger(ui, "放弃并前往").clicked();
+                leave = danger(ui, discard).clicked();
             });
         });
-        if leave {
-            self.goto(Page::Groups);
-        } else {
-            if stay || modal.should_close() {
-                state.confirm_browse = false;
+        if stay || modal.should_close() {
+            state.leaving = None;
+        } else if leave {
+            if reason == Leave::Browse {
+                self.goto(Page::Groups);
             }
-            self.providers.editor = Some(state);
+            return;
         }
+        self.providers.editor = Some(state);
     }
 
     pub(super) fn show_editor(&mut self, ctx: &egui::Context) {
         let Some(mut state) = self.providers.editor.take() else {
             return;
         };
-        if state.confirm_browse {
-            self.confirm_catalog(ctx, state);
+        if let Some(reason) = state.leaving {
+            self.confirm_leave(ctx, state, reason);
             return;
         }
         let mut keep = true;
@@ -821,7 +835,10 @@ impl Studio {
                         );
                     }
                     right(ui, |ui| {
-                        if action(ui, None, "关闭", Tone::Plain).clicked() {
+                        if action(ui, None, "关闭", Tone::Plain)
+                            .on_hover_text("关闭表单，不保存本次修改")
+                            .clicked()
+                        {
                             keep = false;
                         }
                         if new
@@ -835,8 +852,9 @@ impl Studio {
                                 )
                                 .clicked()
                         {
-                            if state.has_new_draft(&self.client) {
-                                state.confirm_browse = true;
+                            if state.has_draft() {
+                                state.leaving = Some(Leave::Browse);
+                                state.search_hint = None;
                             } else {
                                 keep = false;
                                 self.goto(Page::Groups);
@@ -877,6 +895,12 @@ impl Studio {
                     } else {
                         state.save_issue(group, logged)
                     };
+                    let search_tip = state
+                        .search_hint
+                        .and_then(|when| Duration::from_secs(3).checked_sub(when.elapsed()));
+                    if let Some(remaining) = search_tip {
+                        ui.ctx().request_repaint_after(remaining);
+                    }
                     if self.busy("保存供应商") {
                         self.feedback(ui, "保存供应商");
                     } else if let Some(err) = self.error("保存供应商") {
@@ -885,11 +909,12 @@ impl Studio {
                             Label::new(RichText::new(&err).color(p.bad)).truncate(),
                         )
                         .on_hover_text(err);
-                    } else if more || issue.is_some() {
-                        let message = match (more, issue) {
-                            (true, Some(reason)) => format!("{reason}  ·  下方还有选项"),
-                            (true, None) => "向下滚动查看更多选项".into(),
-                            (_, Some(reason)) => reason.to_owned(),
+                    } else if search_tip.is_some() || more || issue.is_some() {
+                        let message = match (search_tip, more, issue) {
+                            (Some(_), _, _) => "请先保存或关闭表单，再使用快速查找".into(),
+                            (_, true, Some(reason)) => format!("{reason}  ·  下方还有选项"),
+                            (_, true, None) => "向下滚动查看更多选项".into(),
+                            (_, _, Some(reason)) => reason.to_owned(),
                             _ => String::new(),
                         };
                         let room = (ui.available_width() - 215.).max(32.);
@@ -937,18 +962,28 @@ impl Studio {
                             state.key.clear();
                         }
 
-                        if action(ui, None, "取消", Tone::Neutral).clicked() {
+                        let cancel = if state.has_draft() {
+                            "放弃修改"
+                        } else {
+                            "取消"
+                        };
+                        if action(ui, None, cancel, Tone::Neutral).clicked() {
                             keep = false;
                         }
                     });
                 });
             });
-        // 标题栏的查找按钮在遮罩下，点击它也会被 egui 识别为点到弹窗外。
-        // 有草稿时只能通过表单自己的退出控件或键盘取消，不能由遮罩代为放弃。
-        let backdrop = modal.backdrop_response.clicked()
-            && (!state.id.is_empty() || state.has_new_draft(&self.client));
-        if keep && (backdrop || !modal.should_close()) {
-            self.providers.editor = Some(state);
+        if !keep {
+            return;
         }
+        // 下拉菜单先处理自己的 Esc 和外部点击。只有编辑器本身的非显式退出需要确认。
+        if state.leaving.is_none() && !modal.any_popup_open && modal.should_close() {
+            if !state.has_draft() {
+                return;
+            }
+            state.leaving = Some(Leave::Dismiss);
+            state.search_hint = None;
+        }
+        self.providers.editor = Some(state);
     }
 }
