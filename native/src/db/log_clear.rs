@@ -10,6 +10,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
+#[cfg(test)]
+mod retry_tests;
 mod review;
 
 // 单一槽位，沿用暂存文件的最大字节数和日志条数。不把文件原文、其他设置写入库。
@@ -200,15 +202,15 @@ pub(super) fn advance(
         return Err(review());
     }
     if let Some(hold) = expected {
-        if hold.batch.is_some() && file.is_some_and(|f| f.stamp != hold.source) {
+        // 空批次是旧版已经清空的决定，不是空槽。不同代先核查，不能用后来文件替换这个决定。
+        if file.is_some_and(|f| f.stamp != hold.source) {
             return Err(review());
         }
+        // 同一原件只在最终事务撤标：删除或提交失败时原决定随事务回滚，不能再提交一批可恢复内容。
         remove(tx)?;
-        if hold.batch.is_some() {
-            #[cfg(test)]
-            super::clear_tests::cut("隔离已撤待删库行");
-            return Ok(None);
-        }
+        #[cfg(test)]
+        super::clear_tests::cut("隔离已撤待删库行");
+        return Ok(None);
     }
     let Some(file) = file else { return Ok(None) };
     if state(tx, "proxySettings")?["logRequests"] == false {
@@ -238,19 +240,25 @@ pub(super) fn advance(
 // 仅非原位撤销需要重绑。新身份取自刚刚独占发布的描述符，不能根据同名路径认领一个后来者。
 fn rebind(c: &Connection, hold: Option<&Hold>, stamp: [u8; 32]) -> Result<()> {
     let Some(hold) = hold else { return Ok(()) };
-    let Some(data) = &hold.batch else {
-        return Ok(());
-    };
     let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
     if read(&tx)?.as_ref() != Some(hold) {
         return Err(review());
     }
-    let checksum = seal(&stamp, hold.witnessed, data);
+    // 非原位撤销会换文件身份。已清空时只重绑身份，保留原标记，不从文件重新生成批次。
+    let checksum = hold
+        .batch
+        .as_deref()
+        .map_or(hold.seal, |data| seal(&stamp, hold.witnessed, data));
     if tx.execute(
         "UPDATE native_log_clear_v1 SET source=?,seal=? WHERE slot=1",
         params![stamp, checksum],
     )? != 1
-        || read(&tx)?.is_none_or(|row| row.seal != checksum || row.batch.is_none())
+        || read(&tx)?.is_none_or(|row| {
+            row.source != stamp
+                || row.seal != checksum
+                || row.witnessed != hold.witnessed
+                || row.batch != hold.batch
+        })
     {
         return Err(review());
     }
