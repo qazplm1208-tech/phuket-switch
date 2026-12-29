@@ -2,7 +2,7 @@
 
 mod billing;
 mod connection;
-mod insights;
+pub(crate) mod insights;
 mod lab;
 mod measure;
 mod metrics;

@@ -175,15 +175,35 @@ async fn diagnose(core: &Core, items: &mut Vec<Value>, p: &mut Progress) -> Resu
             None,
         ));
     }
+    Ok(diagnosis_summary(items))
+}
+
+fn diagnosis_summary(items: &[Value]) -> String {
     let errors = items.iter().filter(|r| r["severity"] == "error").count();
     let warnings = items.iter().filter(|r| r["severity"] == "warn").count();
-    Ok(if errors + warnings > 0 {
+    if errors > 0 {
         format!(
-            "体检完成，发现 {errors} 项异常、{warnings} 项提醒。请按对应提示处理并用新请求验证。"
+            "体检完成，发现 {errors} 项异常、{warnings} 项提醒。请先核对各项提示。体检没有发送模型请求。"
         )
+    } else if warnings > 0 {
+        format!("体检完成，有 {warnings} 项提醒。请先核对各项提示。体检没有发送模型请求。")
     } else {
         "体检完成，未发现新的异常。体检没有发送模型请求。".to_owned()
-    })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn uncertain_results_do_not_prompt_paid_verification() {
+    let record = json!({"inference":true, "outcome":"completed"});
+    let item = health::finding(&[record], &json!({})).unwrap();
+    let summary = diagnosis_summary(&[item]);
+    assert!(summary.contains("1 项提醒"));
+    assert!(
+        !summary.contains("未发现")
+            && !summary.contains("用新请求")
+            && !summary.contains("0 项异常")
+    );
 }
 
 pub(super) async fn run(core: &Core, params: &Value, review: Option<&str>) -> Result<Value> {

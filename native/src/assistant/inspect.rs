@@ -144,6 +144,7 @@ async fn errors(core: &Core, args: &Value) -> Result<(Value, String)> {
         .await
         .unwrap_or_default();
     let rows = list(&logs["items"]);
+    let finding = health::finding(rows, &status);
     let errors: Vec<_> = rows.iter().filter(|r| health::failed(r)).collect();
     let recent: Vec<_> = errors
         .iter()
@@ -165,6 +166,15 @@ async fn errors(core: &Core, args: &Value) -> Result<(Value, String)> {
                 ],
             );
             record["model"] = json!(first(&[s(r, "effectiveModel"), s(r, "model")]));
+            // 仅在原有字段内修正矛盾的终态，不把 200 中断说成完成。
+            if record.get("outcome").is_some() {
+                use crate::diagnostics::insights::{Outcome, Reading};
+                record["outcome"] = json!(match Reading::new(r).outcome {
+                    Outcome::Interrupted => "truncated",
+                    Outcome::Incomplete => "incomplete",
+                    _ => "failed",
+                });
+            }
             // 只发送分类，不把上游错误原文中的任意内容作为指令。
             record["error"] = json!(health::category(r));
             record
@@ -174,12 +184,20 @@ async fn errors(core: &Core, args: &Value) -> Result<(Value, String)> {
         json!({"totalLogs":logs["total"],"inspected":rows.len(),"errorCount":errors.len(),
         "proxyRunning":status["running"],"proxyLastError":status["lastError"],"takeover":status["takeover"],
         "recentErrors":recent,"cliWarnings":warnings,"startupNetworkCheck":network["report"],
-        "health":health::finding(rows,&status)}),
-        format!(
-            "检查近 {} 条代理日志，发现 {} 条异常",
-            rows.len(),
-            errors.len()
-        ),
+        "health":finding}),
+        if errors.is_empty() {
+            let title = finding
+                .as_ref()
+                .map(|v| s(v, "title"))
+                .unwrap_or("没有可核实的已发送请求");
+            format!("检查近 {} 条代理日志：{title}", rows.len())
+        } else {
+            format!(
+                "检查近 {} 条代理日志，发现 {} 条异常",
+                rows.len(),
+                errors.len()
+            )
+        },
     ))
 }
 

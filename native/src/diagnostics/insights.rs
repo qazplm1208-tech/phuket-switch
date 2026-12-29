@@ -7,13 +7,13 @@ use std::collections::{HashMap, HashSet};
 mod health_tests;
 
 /// 旧版日志可能把整数保存为浮点数。文本、负数、小数和不安全的整数都不是读数。
-pub(super) fn counter(value: &Value) -> Option<u64> {
+pub(crate) fn counter(value: &Value) -> Option<u64> {
     let n = value.as_f64()?;
     (n.fract() == 0.0 && (0.0..=super::MAX_ID as f64).contains(&n)).then_some(n as u64)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Model,
     File,
     Other,
@@ -42,7 +42,7 @@ fn kind(row: &Value) -> Kind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Outcome {
+pub(crate) enum Outcome {
     Unsent,
     Cancelled,
     Interrupted,
@@ -58,7 +58,7 @@ fn unsent(row: &Value, attempts: Option<u64>) -> bool {
 
 /// 状态列、整份报告与通道统计共享同一判定；文件虽有终态，但不是模型用量。
 #[derive(Clone, Copy)]
-pub(super) struct Reading<'a> {
+pub(crate) struct Reading<'a> {
     pub row: &'a Value,
     pub kind: Kind,
     pub outcome: Outcome,
