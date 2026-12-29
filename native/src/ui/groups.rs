@@ -34,6 +34,8 @@ pub(super) struct State {
     identity: Option<u64>,
     rechecked_auth: bool,
     previous_tab: usize,
+    // 概览可由密钥页先加载，跨过午夜后仍按原请求的截止日读取同一份快照。
+    summary_end: Option<chrono::NaiveDate>,
     login: account::Login,
     catalog: catalog::Catalog,
     keys: keys::Keys,

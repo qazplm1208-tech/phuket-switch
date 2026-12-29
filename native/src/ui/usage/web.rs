@@ -167,56 +167,116 @@ pub(in crate::ui) fn credits(amount: Option<Cost>) -> String {
     }
 }
 
-/// 只在已返回的两个日历日期之间补空位。绝不把所选时段边缘、小时或未知时区推算成缺日。
+/// 只把能核实的日历日期与本次查询比对，不截取时间戳的前十位，也不换算时区。
 pub(in crate::ui) struct Timeline<'a> {
     pub rows: Vec<&'a Value>,
     pub first: Option<chrono::NaiveDate>,
     pub gaps: usize,
+    detail: String,
+    outside: usize,
+}
+
+fn day(row: &Value) -> Option<chrono::NaiveDate> {
+    let text = row["date"].as_str()?;
+    if text.len() != 10
+        || ["hour", "time", "timestamp"]
+            .iter()
+            .any(|key| !row[*key].is_null())
+    {
+        return None;
+    }
+    let date = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
+    (date.to_string() == text).then_some(date)
 }
 
 impl<'a> Timeline<'a> {
-    pub fn new(rows: &'a [Value], days: u64) -> Self {
-        Self::daily(rows, days).unwrap_or_else(|| Self {
-            rows: rows.iter().collect(),
+    pub fn new(rows: &'a [Value], days: u64, end: Option<chrono::NaiveDate>) -> Self {
+        let range = end.and_then(|to| {
+            Some((
+                to.checked_sub_days(chrono::Days::new(days.checked_sub(1)?))?,
+                to,
+            ))
+        });
+        let mut dates = std::collections::BTreeMap::new();
+        let mut kept = Vec::with_capacity(rows.len());
+        let mut bounds: Option<(chrono::NaiveDate, chrono::NaiveDate)> = None;
+        let mut duplicate = false;
+        let mut mixed = false;
+        for row in rows {
+            if let Some(d) = day(row) {
+                let (lo, hi) = bounds.get_or_insert((d, d));
+                *lo = (*lo).min(d);
+                *hi = (*hi).max(d);
+                if range.is_some_and(|(a, b)| d < a || d > b) {
+                    continue;
+                }
+                duplicate |= dates.insert(d, row).is_some();
+            } else {
+                mixed = true;
+            }
+            kept.push(row);
+        }
+        let outside = rows.len() - kept.len();
+        let mut detail = String::new();
+        if let (Some((start, end)), Some((lo, hi))) = (range, bounds) {
+            use chrono::Datelike;
+            let show = |date: chrono::NaiveDate| {
+                if date.year() == end.year() {
+                    date.format("%m-%d").to_string()
+                } else {
+                    date.to_string()
+                }
+            };
+            if outside > 0 {
+                let returned = if mixed { "可核日期" } else { "返回" };
+                detail = format!(
+                    "查询 {}～{} · {returned} {}～{}",
+                    show(start),
+                    show(end),
+                    show(lo),
+                    show(hi)
+                );
+            } else if !mixed && (lo > start || hi < end) {
+                detail = format!(
+                    "查询 {}～{} · 实际返回 {} 天",
+                    show(start),
+                    show(end),
+                    dates.len()
+                );
+            }
+        }
+        if duplicate {
+            if !detail.is_empty() {
+                detail.push_str(" · ");
+            }
+            let label = if mixed { "显示" } else { "范围内" };
+            detail.push_str(&format!("{label} {} 条 · 同日多条未合并", kept.len()));
+        }
+        let mut result = Self {
+            rows: kept,
             first: None,
             gaps: 0,
-        })
-    }
-
-    fn daily(rows: &'a [Value], days: u64) -> Option<Self> {
-        if days > 30 || rows.len() as u64 > days {
-            return None;
-        }
-        let mut dates = std::collections::BTreeMap::new();
-        for row in rows {
-            let text = row["date"].as_str()?;
-            if text.len() != 10
-                || ["hour", "time", "timestamp"]
-                    .iter()
-                    .any(|key| !row[*key].is_null())
-            {
-                return None;
-            }
-            let date = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
-            if date.to_string() != text || dates.insert(date, row).is_some() {
-                return None;
+            detail,
+            outside,
+        };
+        // 出现重日或非日条目时原序逐条保留，不将其合并为一天，也不按天数裁掉开头。
+        if !mixed
+            && !duplicate
+            && days <= 30
+            && let (Some((&first, _)), Some((&last, _))) =
+                (dates.first_key_value(), dates.last_key_value())
+        {
+            let span = (last - first).num_days() as u64 + 1;
+            if span <= days {
+                result.first = Some(first);
+                result.gaps = span as usize - dates.len();
+                result.rows = vec![&Value::Null; span as usize];
+                for (d, row) in dates {
+                    result.rows[(d - first).num_days() as usize] = row;
+                }
             }
         }
-        let first = *dates.first_key_value()?.0;
-        let last = *dates.last_key_value()?.0;
-        let span = (last - first).num_days() as u64 + 1;
-        if span > days {
-            return None;
-        }
-        let mut slots = vec![&Value::Null; span as usize];
-        for (date, row) in dates {
-            slots[(date - first).num_days() as usize] = row;
-        }
-        Some(Self {
-            gaps: slots.len() - rows.len(),
-            rows: slots,
-            first: Some(first),
-        })
+        result
     }
 
     pub fn date(&self, index: usize) -> Option<chrono::NaiveDate> {
@@ -225,13 +285,45 @@ impl<'a> Timeline<'a> {
     }
 
     pub fn note(&self) -> Option<String> {
-        if self.first.is_none() {
+        if self.rows.is_empty() {
+            None
+        } else if self.first.is_none() {
             Some("按返回顺序".into())
         } else if self.gaps > 0 {
             Some(format!("缺 {} 天", self.gaps))
         } else {
             None
         }
+    }
+
+    // 提示固定在图上方，悬停首项时仍能核对查询边界；占用的是原图表的高度。
+    pub fn show_range(&self, ui: &mut egui::Ui) -> f32 {
+        if self.detail.is_empty() {
+            return 0.;
+        }
+        let top = ui.cursor().top();
+        let p = super::palette(ui);
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = 16.;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(&self.detail)
+                        .size(12.)
+                        .color(p.secondary()),
+                );
+                if self.outside > 0 {
+                    ui.label(
+                        egui::RichText::new(format!("范围外 {} 条未绘制", self.outside))
+                            .size(12.)
+                            .color(p.warn),
+                    );
+                }
+            });
+        });
+        if self.rows.is_empty() {
+            super::hint(ui, "没有可绘制的范围内记录。");
+        }
+        ui.cursor().top() - top
     }
 }
 
@@ -346,13 +438,13 @@ mod tests {
             json!({"date":"2024-03-01","actual_cost":0}),
             json!({"date":"2024-02-28","requests":1}),
         ];
-        let chart = Timeline::new(&rows, 7);
+        let chart = Timeline::new(&rows, 7, None);
         assert_eq!(chart.note().as_deref(), Some("缺 1 天"));
         assert_eq!(chart.date(1).unwrap().to_string(), "2024-02-29");
         assert_eq!(chart.rows, [&rows[1], &Value::Null, &rows[0]]);
         assert!(price(&chart.rows[0]["actual_cost"]).is_none());
         assert_eq!(price(&chart.rows[2]["actual_cost"]).unwrap().points(), 0.);
-        assert_eq!(Timeline::new(&rows[..1], 7).rows.len(), 1);
+        assert_eq!(Timeline::new(&rows[..1], 7, None).rows.len(), 1);
         for other in [
             json!({"date":"2024-03-01"}),
             json!({"date":"2024-02-30"}),
@@ -364,10 +456,47 @@ mod tests {
             Value::Null,
         ] {
             let source = [rows[0].clone(), other];
-            let chart = Timeline::new(&source, 7);
+            let chart = Timeline::new(&source, 7, None);
             assert_eq!(chart.rows, [&source[0], &source[1]]);
             assert!(chart.first.is_none());
             assert_eq!(chart.gaps, 0);
+        }
+    }
+
+    #[test]
+    fn trend_range_excludes_only_proven_outliers_before_spacing_or_duplicate_checks() {
+        let end = chrono::NaiveDate::from_ymd_opt(2027, 1, 3).unwrap();
+        let rows = [
+            json!({"date":"2026-12-27","actual_cost":999}),
+            json!({"date":"2026-12-28","actual_cost":0.23}),
+            json!({"date":"2026-12-29","actual_cost":0.70}),
+            json!({"date":"2027-01-03","requests":2}),
+            json!({"date":"2027-01-04","actual_cost":888}),
+        ];
+        let band = Timeline::new(&rows, 7, Some(end));
+        assert_eq!((band.outside, band.rows.len(), band.gaps), (2, 7, 4));
+        assert_eq!(band.rows[0], &rows[1]);
+        assert_eq!(band.rows[6], &rows[3]);
+        assert_eq!(band.date(4).unwrap().to_string(), "2027-01-01");
+        assert!(band.detail.contains("2026-12-27") && band.detail.contains("01-04"));
+        let none = Timeline::new(&rows[..1], 7, Some(end));
+        assert!(none.rows.is_empty() && none.outside == 1);
+        let mut repeated = rows.to_vec();
+        repeated.insert(3, json!({"date":"2026-12-29","actual_cost":0.30}));
+        let band = Timeline::new(&repeated, 7, Some(end));
+        assert_eq!(band.rows, repeated[1..5].iter().collect::<Vec<_>>());
+        assert!(band.first.is_none() && band.detail.contains("同日多条未合并"));
+        for extra in [
+            json!({"date":"2026-12-27T23:59:59Z"}),
+            json!({"date":"2026-12-27","hour":2}),
+            json!({"date":"无日期"}),
+            Value::Null,
+        ] {
+            let raw = [rows[0].clone(), extra, rows[2].clone()];
+            let band = Timeline::new(&raw, 7, Some(end));
+            assert_eq!(band.rows, [&raw[1], &raw[2]]);
+            assert_eq!(band.outside, 1);
+            assert!(band.first.is_none() && band.gaps == 0);
         }
     }
 

@@ -90,7 +90,7 @@ fn trend(
         return;
     }
     let p = palette(ui);
-    let timeline = web::Timeline::new(points, period.days());
+    let timeline = web::Timeline::new(points, period.days(), Some(end));
     let points = &timeline.rows;
     card(ui, |ui| {
         let charges = points
@@ -121,6 +121,10 @@ fn trend(
                 right(ui, |ui| hint(ui, "累计实扣未上报"));
             }
         });
+        let extra = timeline.show_range(ui);
+        if points.is_empty() {
+            return;
+        }
         let max = charges
             .iter()
             .flatten()
@@ -131,7 +135,10 @@ fn trend(
         } else {
             128.
         };
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(
+            vec2(ui.available_width(), (height - extra).max(44.)),
+            Sense::hover(),
+        );
         let span = r.width() / points.len() as f32;
         for y in 0..=3 {
             ui.painter().hline(

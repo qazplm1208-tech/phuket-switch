@@ -2,14 +2,19 @@
 
 use super::*;
 
+// 与界面共用本地查询日，合成日历不依赖某次验收时间或系统时区。
+fn days_ago(n: u64) -> chrono::NaiveDate {
+    chrono::Local::now().date_naive() - chrono::Days::new(n)
+}
+
 fn sample() -> Value {
     json!({"dashboard":{"stats":{
         "total_actual_cost":"8e-1","today_cost":100,"today_requests":"3e0","total_requests":-1,
         "today_tokens":"2141","total_tokens":"1.5","total_cache_read_tokens":"9e2",
         "total_input_tokens":75,"total_cache_creation_tokens":"25.00"
     },"keyUsageFallback":[{"api_key_id":1,"today_actual_cost":"0.25"},{"api_key_id":2,"today_actual_cost":null}],
-    "trend":[{"date":"2026-12-27","requests":"0","actual_cost":"0"},{"date":"2026-12-28","requests":"3","cost":3},
-        {"date":"2026-12-29","requests":"1e0","actual_cost":"1e-12"},{"date":"2026-12-30","requests":"2.2","actual_cost":"2.50e-1"}],
+    "trend":[{"date":days_ago(3).to_string(),"requests":"0","actual_cost":"0"},{"date":days_ago(2).to_string(),"requests":"3","cost":3},
+        {"date":days_ago(1).to_string(),"requests":"1e0","actual_cost":"1e-12"},{"date":days_ago(0).to_string(),"requests":"2.2","actual_cost":"2.50e-1"}],
     "models":[{"model":"missing","cost":10},{"model":"zero","actual_cost":"0"},{"model":"tiny","actual_cost":"1e-12"}],
     "recentLogs":[{"model":"tiny","actual_cost":"1e-12"}]}})
 }
@@ -167,10 +172,10 @@ async fn microbalance_quota_and_an_absent_day_survive_the_small_window_roundtrip
     let mut w = super::usage_log::small_window().await;
     let mut data = sample();
     data["dashboard"]["trend"] = json!([
-        {"date":"2026-12-24","requests":2,"actual_cost":1},
-        {"date":"2026-12-25","requests":1,"actual_cost":0},
-        {"date":"2026-12-27","requests":3,"actual_cost":0.5},
-        {"date":"2026-12-28","requests":1}
+        {"date":days_ago(6).to_string(),"requests":2,"actual_cost":1},
+        {"date":days_ago(5).to_string(),"requests":1,"actual_cost":0},
+        {"date":days_ago(3).to_string(),"requests":3,"actual_cost":0.5},
+        {"date":days_ago(2).to_string(),"requests":1}
     ]);
     seed(&mut w, &data);
     w.state.put(
@@ -184,9 +189,12 @@ async fn microbalance_quota_and_an_absent_day_survive_the_small_window_roundtrip
     assert!(labels.iter().any(|(s, _)| s == "0.00004 点 · 充值"));
     assert_eq!(labels.iter().filter(|(s, _)| s == "0.00004 点").count(), 2);
     assert!(labels.iter().any(|(s, _)| s == "缺 1 天"));
-    let x = |day: &str| labels.iter().find(|(s, _)| s == day).unwrap().1.center().x;
-    assert!((x("12-26") - (x("12-25") + x("12-27")) / 2.).abs() < 1.5);
-    assert!((x("12-27") - x("12-25")) > 1.9 * (x("12-28") - x("12-27")));
+    let x = |ago| {
+        let day = days_ago(ago).format("%m-%d").to_string();
+        labels.iter().find(|(s, _)| s == &day).unwrap().1.center().x
+    };
+    assert!((x(4) - (x(5) + x(3)) / 2.).abs() < 1.5);
+    assert!((x(3) - x(5)) > 1.9 * (x(2) - x(3)));
     w.state.go_tab(Page::Usage, 0);
     let labels = screen(&mut w);
     for expected in [
@@ -213,6 +221,53 @@ async fn microbalance_quota_and_an_absent_day_survive_the_small_window_roundtrip
     }
     assert_eq!(w.state.data_epoch, epoch);
     assert_eq!(*w.state.data("usage"), data);
+    assert!(w.state.core.db.snapshot().unwrap().is_empty());
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn both_trends_explain_outside_rows_repeated_days_and_partial_coverage() {
+    let mut w = super::usage_log::small_window().await;
+    let mut data = sample();
+    let row = |n, value| json!({"date":days_ago(n).to_string(),"requests":1,"actual_cost":value});
+    let week: Vec<Value> = (0..7).rev().map(|n| row(n, 0.23)).collect();
+    let mut outside = week.clone();
+    outside[0] = row(7, 999.);
+    let mut duplicate = week.clone();
+    duplicate.insert(2, row(5, 0.30));
+    for (rows, expected) in [
+        (outside, "范围外 1 条未绘制"),
+        (duplicate, "范围内 8 条 · 同日多条未合并"),
+        (week[1..6].to_vec(), "实际返回 5 天"),
+        (vec![row(8, 999.)], "没有可绘制的范围内记录。"),
+    ] {
+        data["dashboard"]["trend"] = json!(rows);
+        seed(&mut w, &data);
+        let before = w.state.data_epoch;
+        for (page, tab) in [(Page::Groups, 2), (Page::Usage, 0)] {
+            w.state.go_tab(page, tab);
+            let labels = screen(&mut w);
+            assert!(
+                labels.iter().any(|(s, _)| s.contains(expected)),
+                "趋势说明不完整：{expected} {labels:?}"
+            );
+            if rows.len() == 8 && page == Page::Groups {
+                assert!(
+                    labels.iter().any(|(s, _)| s == "#1") && labels.iter().any(|(s, _)| s == "#8")
+                );
+            }
+            if rows.len() == 7 {
+                assert!(
+                    labels
+                        .iter()
+                        .any(|(s, _)| s.starts_with("查询 ") && s.contains("返回 "))
+                );
+            }
+        }
+        assert_eq!(w.state.data_epoch, before);
+        assert_eq!(*w.state.data("usage"), data);
+        assert_eq!(*w.state.data("分组.用量概览"), data);
+    }
     assert!(w.state.core.db.snapshot().unwrap().is_empty());
     w.state.core.close().await;
 }

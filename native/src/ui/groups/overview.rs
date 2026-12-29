@@ -1,14 +1,31 @@
 use super::*;
 use crate::ui::usage::web;
 
-pub(super) fn load(app: &mut Studio) {
-    let today = chrono::Local::now().date_naive();
-    let start = today - chrono::Days::new(6);
+fn summary_day(
+    saved: &mut Option<chrono::NaiveDate>,
+    cached: bool,
+    today: chrono::NaiveDate,
+) -> chrono::NaiveDate {
+    if !cached {
+        *saved = Some(today);
+    }
+    *saved.get_or_insert(today)
+}
+
+pub(super) fn load(app: &mut Studio) -> chrono::NaiveDate {
+    let cached = app.cache.contains_key(SUMMARY);
+    let end = summary_day(
+        &mut app.groups.summary_end,
+        cached,
+        chrono::Local::now().date_naive(),
+    );
+    let start = end - chrono::Days::new(6);
     app.load_with(
         SUMMARY,
         "/api/phuket/usage",
-        json!({"from":start.to_string(),"to":today.to_string()}),
+        json!({"from":start.to_string(),"to":end.to_string()}),
     );
+    end
 }
 
 fn daily(dashboard: &Value) -> web::AccountCosts {
@@ -169,8 +186,14 @@ fn chart(ui: &mut Ui, timeline: &web::Timeline<'_>) {
             hint(ui, &note);
         }
     });
-    let (bounds, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 160.), Sense::hover());
+    let extra = timeline.show_range(ui);
+    if points.is_empty() {
+        return;
+    }
+    let (bounds, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), (160. - extra).max(94.)),
+        Sense::hover(),
+    );
     if !ui.is_rect_visible(bounds) {
         return;
     }
@@ -226,8 +249,10 @@ fn chart(ui: &mut Ui, timeline: &web::Timeline<'_>) {
             );
         }
     }
+    // 只稀疏刻度，所有点仍按原位置绘制，悬停可逐个核对。
+    let step = (38. / dx).ceil().max(1.) as usize;
     for i in 0..points.len() {
-        if dx < 38. && i % 2 == 1 && i + 1 != points.len() {
+        if i != 0 && i + 1 != points.len() && (i % step != 0 || points.len() - 1 - i < step) {
             continue;
         }
         let date = timeline
@@ -282,16 +307,17 @@ fn chart(ui: &mut Ui, timeline: &web::Timeline<'_>) {
     }
 }
 
-fn trend(ui: &mut Ui, points: &[Value]) {
-    section(ui, "近 7 天趋势");
+fn trend(ui: &mut Ui, points: &[Value], end: chrono::NaiveDate) {
+    if end == chrono::Local::now().date_naive() {
+        section(ui, "近 7 天趋势");
+    } else {
+        section(ui, &format!("7 天趋势 · 截至 {end}"));
+    }
     if points.is_empty() {
         empty(ui, "暂无趋势数据", "网站未返回每日明细。");
         return;
     }
-    let mut timeline = web::Timeline::new(points, 7);
-    if timeline.rows.len() > 7 {
-        timeline.rows.drain(..timeline.rows.len() - 7);
-    }
+    let timeline = web::Timeline::new(points, 7, Some(end));
     card(ui, |ui| chart(ui, &timeline));
 }
 
@@ -351,7 +377,7 @@ fn model_list(ui: &mut Ui, models: &[Value]) {
 }
 
 pub(super) fn show(app: &mut Studio, ui: &mut Ui, account: &Value) {
-    load(app);
+    let end = load(app);
     let data = app.data(SUMMARY);
     let dashboard = &data["dashboard"];
     feedback(app, ui, SUMMARY);
@@ -368,7 +394,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, account: &Value) {
             ui.spacing_mut().item_spacing.x = 16.;
             ui.allocate_ui_with_layout(vec2(left, 0.), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(left);
-                trend(ui, points);
+                trend(ui, points, end);
             });
             let right = (width - left - 16.).max(150.);
             ui.allocate_ui_with_layout(vec2(right, 0.), Layout::top_down(Align::Min), |ui| {
@@ -377,7 +403,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, account: &Value) {
             });
         });
     } else {
-        trend(ui, points);
+        trend(ui, points, end);
         model_list(ui, models);
     }
 }
@@ -385,6 +411,16 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, account: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cached_summary_keeps_its_request_day_across_midnight() {
+        let mut end = None;
+        let old = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let next = old.succ_opt().unwrap();
+        assert_eq!(summary_day(&mut end, false, old), old);
+        assert_eq!(summary_day(&mut end, true, next), old);
+        assert_eq!(summary_day(&mut end, false, next), next);
+        assert_eq!(summary_day(&mut end, true, next), next);
+    }
     #[test]
     fn daily_spending_prefers_stats_and_never_invents_usage() {
         let daily = |v: &Value| super::daily(v).today.map(web::Cost::points);
