@@ -116,6 +116,37 @@ fn model_labels(ui: &Ui, models: &[String], width: f32, font: FontId) -> Vec<Arc
         .collect()
 }
 
+// 两种文案留出同样的空间，合并后不让鼠标落在别的按钮上。
+fn bulk_add(ui: &mut Ui, models: &[String], sources: &[String]) -> bool {
+    let known: HashSet<_> = models.iter().map(|model| model.trim()).collect();
+    let missing = sources.iter().any(|model| !known.contains(model.trim()));
+    let label = "加入分组全部模型";
+    let slot = ui
+        .painter()
+        .layout_no_wrap(label.into(), FontId::proportional(12.5), palette(ui).text)
+        .size()
+        .x
+        + 12.;
+    ui.allocate_ui_with_layout(
+        vec2(slot, 28.),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            ui.set_min_width(slot);
+            if missing {
+                action(ui, None, label, Tone::Plain).clicked()
+            } else {
+                ui.add_enabled_ui(false, |ui| {
+                    action(ui, Some(Icon::Check), "已全部加入", Tone::Plain)
+                })
+                .inner
+                .on_disabled_hover_text("此分组的可用模型都已在列表中。");
+                false
+            }
+        },
+    )
+    .inner
+}
+
 fn model_menu(ui: &mut Ui, state: &mut Editor) {
     ComboBox::from_id_salt("已发现模型")
         .width(108.)
@@ -573,8 +604,7 @@ impl Studio {
                 }
                 if saved || state.group.is_some() {
                     right(ui, |ui| {
-                        if !source_models.is_empty()
-                            && action(ui, None, "加入分组全部模型", Tone::Plain).clicked()
+                        if !source_models.is_empty() && bulk_add(ui, &state.models, &source_models)
                         {
                             state.merge_models(source_models);
                         }

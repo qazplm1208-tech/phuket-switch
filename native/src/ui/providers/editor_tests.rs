@@ -149,7 +149,7 @@ async fn edit_uses_a_single_default_model_and_preserves_the_saved_key() {
     for label in [
         "配置来源",
         "备注",
-        "加入分组全部模型",
+        "已全部加入",
         "刷新模型",
         "留空保留已保存的密钥",
         "优先级",
@@ -487,5 +487,44 @@ async fn choosing_a_group_is_a_draft_and_unchanged_editor_keeps_local_binding() 
     assert_eq!(state.save_issue(None, false), None);
     assert!(state.key.is_empty());
     assert!(state.form(None).get("apiKey").is_none());
+    w.app.core.close().await;
+}
+
+#[tokio::test]
+async fn group_bulk_add_reports_completion_and_keeps_refresh_stationary() {
+    let mut w = Panel::new();
+    w.app.put(
+        "groups",
+        json!({"groups":[{
+        "id":155,"name":"测试来源","protocol":"openai-responses","platform":"openai",
+        "supportedAppTypes":["codex"],"status":"active",
+        "models":[{"name":"gpt-6.3-astra"},{"name":"extra-one"},{"name":"extra-two"}]}]}),
+    );
+    w.click("编辑");
+    let before = w.idle();
+    let refresh = visible(&before, "刷新模型");
+    let default_before = w.app.providers.editor.as_ref().unwrap().model.clone();
+    hit(&mut w, "加入分组全部模型");
+    let after = w.idle();
+    let now = visible(&after, "刷新模型");
+    assert!(
+        now.center().distance(refresh.center()) < 1.0,
+        "合并后刷新按钮移动：{refresh:?} → {now:?}"
+    );
+    assert!(visible(&after, "已全部加入").left() > now.right());
+    let draft = w.app.providers.editor.as_ref().unwrap();
+    assert_eq!(draft.models.len(), 5);
+    assert_eq!(draft.model, default_before);
+    let models = draft.models.clone();
+    hit(&mut w, "已全部加入");
+    assert_eq!(w.app.providers.editor.as_ref().unwrap().models, models);
+    hit(&mut w, "可用模型 · 5");
+    let remove = remove_mark(&w.idle(), "extra-two").unwrap().center();
+    w.press_at(remove);
+    visible(&w.idle(), "加入分组全部模型");
+    hit(&mut w, "加入分组全部模型");
+    visible(&w.idle(), "已全部加入");
+    assert_eq!(w.app.providers.editor.as_ref().unwrap().models, models);
+    hit(&mut w, "取消");
     w.app.core.close().await;
 }
