@@ -55,6 +55,7 @@ pub(in crate::ui::lab) struct Plan {
     pub(super) retry: bool,
     pub(super) strategy: &'static str,
     provider_id: Id,
+    setup: Id,
     conditions: Id,
 }
 
@@ -105,6 +106,8 @@ impl Plan {
             _ => "策略未记录",
         };
         let name = s(p, "name");
+        // 先区分非提示词条件，避免把映射、分组或隐去的真实型号变化误说成「仅提示词不同」。
+        let setup = Id::new((model, selected, cfg, &p["phuketGroupId"], &p["updatedAt"]));
         Self {
             provider: visible(name, false)
                 .filter(|v| v != s(p, "id"))
@@ -117,15 +120,55 @@ impl Plan {
             strategy,
             provider_id: Id::new(s(p, "id")),
             // 仅用于本窗口的相等比较，不留正文、原始供应商标识或配置副本。
-            conditions: Id::new((
-                input.trim(),
-                model,
-                selected,
-                cfg,
-                &p["phuketGroupId"],
-                &p["updatedAt"],
-            )),
+            setup,
+            conditions: Id::new((input.trim(), setup)),
         }
+    }
+
+    // 优先与同一份条件比较；否则选择差异最少的同来源、同型号方案。平手取最新。
+    // 只影响确认文字，不能用相似度决定替换哪一份。
+    pub(super) fn distance(&self, prior: &Self) -> u8 {
+        if self.provider_id != prior.provider_id
+            || self.setup != prior.setup
+            || self.provider != prior.provider
+        {
+            return 4;
+        }
+        u8::from(self.runs != prior.runs)
+            + u8::from(self.limit != prior.limit)
+            + u8::from(self.conditions != prior.conditions)
+    }
+
+    // 仅比较内存条件，不保留单独的提示词摘要，文字永远由固定选项组成。
+    pub(super) fn difference(&self, prior: &Self) -> Option<&'static str> {
+        if self == prior {
+            return None;
+        }
+        Some(
+            if self.provider_id != prior.provider_id || self.provider != prior.provider {
+                "供应商不同"
+            } else if self.model != prior.model {
+                "型号不同"
+            } else if self.default_model != prior.default_model {
+                "型号选择方式不同"
+            } else if self.strategy != prior.strategy || self.retry != prior.retry {
+                "Fast 策略不同"
+            } else if self.setup != prior.setup {
+                "型号或配置不同"
+            } else {
+                match (
+                    self.runs != prior.runs,
+                    self.limit != prior.limit,
+                    self.conditions != prior.conditions,
+                ) {
+                    (false, false, true) => "仅提示词不同",
+                    (true, false, false) => "仅轮数不同",
+                    (false, true, false) => "仅输出上限不同",
+                    (true, true, false) => "轮数和输出上限不同",
+                    _ => "多项条件不同",
+                }
+            },
+        )
     }
 
     pub(super) fn matches(&self, app: &Studio, job: &Query) -> bool {

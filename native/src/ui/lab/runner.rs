@@ -194,6 +194,13 @@ impl Form {
                     let editor=ScrollArea::vertical().id_salt((key,"输入区"));
                     let editor=if chat{editor.max_height(170.0)}else{editor.min_scrolled_height(110.).max_height(110.)};
                     editor.show(ui,|ui|{
+                        // 确认时不把输入原文绘在弹窗背后；取消不清空编辑状态。
+                        if !chat && app.modal.as_ref().is_some_and(|d|d.query.key==COMPARE) {
+                            let mut hidden="确认期间隐藏测试内容";
+                            ui.add(TextEdit::multiline(&mut hidden).interactive(false)
+                                .id_salt("测速.隐藏输入").desired_width(f32::INFINITY).desired_rows(3));
+                            return;
+                        }
                         let input=ui.add(TextEdit::multiline(&mut self.prompt).id_salt((key,"输入")).desired_width(f32::INFINITY)
                             .desired_rows(3).char_limit(128000).hint_text("输入本次测试内容"));
                         if !chat {self.editor=Some(input.id);}

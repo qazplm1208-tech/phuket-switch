@@ -193,7 +193,11 @@ async fn changed_prompt_and_policy_neither_resubmit_nor_silently_change_a_confir
     t.w.press_text(START);
     let body = &t.w.state.modal.as_ref().unwrap().body;
     assert!(
-        body.contains("基础 2 次") && body.contains("最多再发 1 次") && body.contains("可能计费")
+        body.contains("基础 2 次")
+            && body.contains("最多再发 1 次")
+            && body.contains("可能计费")
+            && body.contains("最多另加 1 次")
+            && body.contains("上限 3 次")
     );
     t.w.press_text("取消");
     t.w.state.go_tab(Page::Lab, 2);
@@ -544,5 +548,125 @@ async fn difference_requires_a_successful_comparable_positive_pair() {
         assert_eq!(text.contains("耗时比"), test == "相同");
         assert!(!text.contains("多用") && !text.contains("少用"));
     }
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn prompt_only_change_warns_without_showing_either_input_and_preserves_the_draft() {
+    let mut t = Check::new().await;
+    t.w.press_text(START);
+    let intro = &t.w.state.modal.as_ref().unwrap().body;
+    assert!(
+        intro.contains("基础 2 次")
+            && intro.contains("不是连接数或扣费笔数")
+            && intro.contains("最多保留两份")
+    );
+    assert!(!intro.contains("将替换"));
+    t.w.key(Key::Escape, Modifiers::NONE);
+    t.idle_calls();
+    let first = t.confirm();
+    t.deliver(&first, Ok(stamped(&first, 1, 1200)));
+    for i in [2, 3] {
+        let editor = texts(&t.w.idle())
+            .into_iter()
+            .find(|(s, _)| {
+                s.contains("优化 HTTP")
+                    || s.contains("不要额外")
+                    || s.chars().any(|c| (0x3400..=0x3403).contains(&(c as u32)))
+            })
+            .expect("没有找到原生测试输入区")
+            .1;
+        t.w.click(editor.left() + 4., editor.top() + 4.);
+        let mark = char::from_u32(0x3400 + i).unwrap();
+        t.w.run(vec![Event::Text(mark.to_string())]);
+        assert!(t.visible().contains("仅提示词不同"));
+        t.w.press_text(START);
+        t.idle_calls();
+        let body = &t.w.state.modal.as_ref().unwrap().body;
+        assert!(body.contains("与「最新」相比，仅提示词不同"));
+        assert_eq!(body.contains("第三种条件"), i == 3);
+        if i == 3 {
+            assert!(
+                body.contains("替换「上一份」")
+                    && body.contains(&time_label("2026-12-29T13:27:01Z"))
+            );
+            assert!(
+                body.contains("即使全部请求失败")
+                    && body.contains("有效回执也会占一份并替换")
+                    && body.contains("原有两份都保留")
+            );
+        }
+        assert!(
+            !texts(&t.w.idle())
+                .iter()
+                .any(|(s, _)| s.contains("优化 HTTP")
+                    || s.contains("不要额外")
+                    || s.chars().any(|c| (0x3400..=0x3403).contains(&(c as u32))))
+        );
+        t.w.press_text("取消");
+        t.idle_calls();
+        assert!(texts(&t.w.idle()).iter().any(|(s, _)| s.contains(mark)));
+        let q = t.confirm();
+        assert!(s(&q.params, "prompt").contains(mark));
+        let mut v = stamped(&q, i as u8, 1234);
+        if i == 3 {
+            for row in v["samples"].as_array_mut().unwrap() {
+                row["statusCode"] = json!(429);
+                row["ok"] = json!(false);
+            }
+        }
+        t.deliver(&q, Ok(v));
+    }
+    assert!(displayed_time(&mut t, 3) && t.visible().contains("全部请求失败，回执已保留"));
+    t.w.press_text("上一份");
+    assert!(displayed_time(&mut t, 2) && t.visible().contains("仅提示词不同"));
+    t.w.press_text(START);
+    let repeat = &t.w.state.modal.as_ref().unwrap().body;
+    assert!(
+        repeat.contains("与「最新」条件一致")
+            && repeat.contains("替换「最新」")
+            && !repeat.contains("第三种条件")
+    );
+    t.w.key(Key::Escape, Modifiers::NONE);
+    t.idle_calls();
+    assert!(displayed_time(&mut t, 2));
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn a_third_plan_without_a_receipt_preserves_both_even_after_viewing_the_older_one() {
+    let mut t = Check::new().await;
+    let first = t.confirm();
+    t.deliver(&first, Ok(stamped(&first, 1, 1000)));
+    t.w.press_text("gpt-6.3-astra");
+    t.w.press_text("gpt-6.2-astra");
+    let second = t.confirm();
+    t.deliver(&second, Ok(stamped(&second, 2, 1100)));
+    t.w.press_text("1");
+    t.w.press_text("3");
+    t.w.press_text("上一份");
+    t.w.press_text(START);
+    let body = &t.w.state.modal.as_ref().unwrap().body;
+    assert!(
+        body.contains("仅轮数不同")
+            && body.contains("3 轮")
+            && body.contains("基础 6 次")
+            && body.contains("替换「上一份」")
+            && body.contains("原有两份都保留")
+    );
+    t.w.key(Key::Escape, Modifiers::NONE);
+    t.idle_calls();
+    assert!(displayed_time(&mut t, 1));
+    let last = t.confirm();
+    t.deliver(&last, Err(crate::Error::bad("合成整单未获回执")));
+    assert!(displayed_time(&mut t, 1) && t.visible().contains("已有结果不变"));
+    t.w.press_text("最新");
+    assert!(displayed_time(&mut t, 2));
+    t.w.press_text(START);
+    t.w.state
+        .put("auth", json!({"authenticated":true,"account":{"id":125}}));
+    t.w.idle();
+    assert!(t.w.state.modal.is_none() && t.visible().contains("尚未开始测试"));
+    t.idle_calls();
     t.w.state.core.close().await;
 }

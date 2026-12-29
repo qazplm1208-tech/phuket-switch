@@ -1155,7 +1155,11 @@ impl Studio {
                 ScrollArea::vertical()
                     .max_height((ctx.content_rect().height() - 204.).max(96.))
                     .show(ui, |ui| {
-                        ui.label(&confirm.body);
+                        if confirm.query.key == lab::speed::KEY {
+                            lab::speed::confirmation_text(ui, &confirm.body);
+                        } else {
+                            ui.label(&confirm.body);
+                        }
                     });
                 if let Some(approved) = &mut confirm.api_consent {
                     ui.checkbox(approved, "我确认从官方订阅切到 API");

@@ -17,12 +17,16 @@ pub(super) struct History {
     receipts: Vec<Receipt>,
     selected: usize,
     current: Option<Id>,
+    differences: [Option<&'static str>; 2],
     failure: Option<&'static str>,
     confirm_clear: bool,
 }
 
 impl History {
     fn observe(&mut self, plan: &Plan) {
+        for (delta, result) in self.differences.iter_mut().zip(&self.receipts) {
+            *delta = plan.difference(&result.plan);
+        }
         let id = Id::new(plan);
         if self.current.replace(id) != Some(id) {
             self.confirm_clear = false;
@@ -54,12 +58,122 @@ impl History {
         self.confirm_clear = false;
     }
 
+    fn confirmation(&self, ui: &Ui, plan: &Plan) -> String {
+        // 名称复用控件的首尾省略。只缩短可见文字，提交与替换仍核对完整条件。
+        let caption = |p: &Plan| {
+            let text = |name: &str, space| {
+                connection::Source::plain(name)
+                    .layout(ui, space, FontId::proportional(14.), palette(ui).text)
+                    .text()
+                    .to_owned()
+            };
+            let default = if p.default_model {
+                "默认模型 · "
+            } else {
+                ""
+            };
+            format!(
+                "{} · {default}{}",
+                text(&p.provider, 128.),
+                text(&p.model, if p.default_model { 155. } else { 226. })
+            )
+        };
+        let count = plan.runs * 2;
+        let mut body = format!(
+            "本次：{}\n{} 轮 · 每轮标准 → Fast · {} · 每次上限 {} 词元\n基础 {count} 次",
+            caption(plan),
+            plan.runs,
+            plan.strategy,
+            plan.limit
+        );
+        if plan.retry {
+            body.push_str(&format!(
+                "，最多另加 {} 次（上限 {} 次）",
+                plan.runs,
+                count + plan.runs
+            ));
+        }
+        body.push_str("，测试可能计费。\n");
+        if plan.retry {
+            body.push_str("Fast 遇到 502 或 503，每轮最多再发 1 次。\n");
+        }
+        body.push_str("以上为请求尝试次数，不是连接数或扣费笔数。\n\n");
+        if let Some((reference, baseline)) = self
+            .receipts
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, r)| plan.distance(&r.plan))
+        {
+            let position = if reference == 0 {
+                "最新"
+            } else {
+                "上一份"
+            };
+            if baseline.plan != *plan
+                && matches!(self.receipts.as_slice(), [a, b] if a.plan != b.plan)
+            {
+                body.push_str("第三种条件 · ");
+            }
+            if let Some(change) = plan.difference(&baseline.plan) {
+                body.push_str(&format!("与「{position}」相比，{change}。\n"));
+            } else {
+                body.push_str(&format!("与「{position}」条件一致。\n"));
+            }
+        }
+        if let Some(index) = self.replacement(plan) {
+            let prior = &self.receipts[index];
+            let position = if index == 0 { "最新" } else { "上一份" };
+            let old = &prior.plan;
+            body.push_str(&format!(
+                "收到新结果后，将替换「{position}」 · {}\n原有：{}\n{} 轮 · 上限 {} 词元 · {}\n\n",
+                prior.finished,
+                caption(old),
+                old.runs,
+                old.limit,
+                old.strategy
+            ));
+            body.push_str(
+                "即使全部请求失败，有效回执也会占一份并替换。\n没有有效回执，原有两份都保留。",
+            );
+        } else {
+            body.push_str(
+                "最多保留两份，未收到有效回执不新增结果。\n即使全部请求失败，有效回执也会占一份。",
+            );
+        }
+        body
+    }
+
     fn clear_results(&mut self) {
         self.confirm_clear = false;
         self.receipts.clear();
+        self.differences = [None; 2];
         self.selected = 0;
         self.failure = None;
     }
+}
+
+// 沿用原生确认框及其取消、确认行为。逐行只改变字重和色彩，不丢弃任何确认文字。
+pub(in crate::ui) fn confirmation_text(ui: &mut Ui, text: &str) {
+    let p = palette(ui);
+    let mut job = egui::text::LayoutJob::default();
+    for line in text.split_inclusive('\n') {
+        let (font, color) = if line.starts_with("收到新结果后") {
+            (heading(13.8), p.warn)
+        } else if line.starts_with("本次：")
+            || line.starts_with("第三种条件")
+            || line.starts_with("即使全部请求失败")
+        {
+            (heading(13.8), p.text)
+        } else if line.starts_with("以上为") || line.starts_with("没有有效回执") {
+            (FontId::proportional(12.5), p.secondary())
+        } else {
+            (FontId::proportional(13.5), p.text)
+        };
+        let mut style = egui::TextFormat::simple(font, color);
+        style.line_height = Some(if line == "\n" { 10. } else { 20. });
+        job.append(line, 0., style);
+    }
+    ui.add(Label::new(job).wrap().selectable(false));
 }
 
 pub(super) fn controls(
@@ -92,34 +206,9 @@ pub(super) fn controls(
         .inner
         .clicked()
     {
-        let model = if plan.default_model {
-            "默认模型 · "
-        } else {
-            ""
-        };
-        let mut description = format!(
-            "「{}」 · {model}{}\n{} 轮，每轮先标准、再 Fast，基础 {count} 次，每次最多输出 {} 个词元。{fallback}测试可能计费。",
-            short(&plan.provider, 48),
-            plan.model,
-            plan.runs,
-            plan.limit
-        );
         let history = &mut app.lab.speed;
         history.confirm_clear = false;
-        if let Some(index) = history.replacement(&plan) {
-            let prior = &history.receipts[index];
-            let position = if index == 0 { "最新" } else { "上一份" };
-            let old = &prior.plan;
-            let default = if old.default_model {
-                "默认模型 · "
-            } else {
-                ""
-            };
-            description.push_str(&format!(
-                "\n\n收到新结果后，将替换「{position}」：{} · {default}{}\n{} 轮 · 上限 {} 词元 · {} · {}",
-                short(&old.provider,48),old.model,old.runs,old.limit,old.strategy,prior.finished
-            ));
-        }
+        let description = history.confirmation(ui, &plan);
         history.draft = Some(plan);
         app.confirm(
             "开始速度对比",
@@ -131,6 +220,7 @@ pub(super) fn controls(
             "",
             &[],
         );
+        ui.ctx().request_discard("确认前隐藏测速输入区");
     }
 }
 
@@ -235,7 +325,11 @@ pub(in crate::ui) fn receive(app: &mut Studio, reply: Reply) {
     match reply.done.ok().and_then(|body| Receipt::read(plan, &body)) {
         Some(receipt) => history.save(receipt),
         None => {
-            history.failure = Some("本次没有可核对的收据，实际次数未记录。请先检查供应商配置。")
+            history.failure = Some(if history.receipts.is_empty() {
+                "本次没有可核对的回执，实际次数未记录。请先检查供应商配置。"
+            } else {
+                "本次没有可核对的回执，实际次数未记录。已有结果不变。"
+            });
         }
     }
 }
@@ -328,6 +422,24 @@ mod tests {
         ] {
             assert_eq!(h.replacement(&different), Some(1));
         }
+        let prompt_only = new(&provider, "gpt-sample", 1, 384, "另一个短题", &cfg);
+        assert_eq!(latest.difference(&prompt_only), Some("仅提示词不同"));
+        assert_eq!(latest.distance(&prompt_only), 1);
+        assert_eq!(
+            latest.difference(&new(&provider, "gpt-sample", 1, 384, " 短题 ", &cfg)),
+            None
+        );
+        assert_eq!(
+            latest.difference(&new(&provider, "gpt-sample", 1, 420, "短题", &cfg)),
+            Some("仅输出上限不同")
+        );
+        let two_edits = new(&provider, "gpt-sample", 3, 384, "另一个短题", &cfg);
+        assert_eq!(latest.distance(&two_edits), 2);
+        assert_ne!(latest.difference(&two_edits), Some("仅提示词不同"));
+        assert_ne!(
+            latest.difference(&new(&provider, "gpt-sample", 1, 384, "短题", &mapped)),
+            Some("仅提示词不同")
+        );
         let mut custom = provider.clone();
         custom["codexFastConfig"] = strategy;
         assert!(

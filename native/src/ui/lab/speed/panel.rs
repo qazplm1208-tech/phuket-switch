@@ -137,7 +137,7 @@ fn detail(ui: &mut Ui, r: &Receipt) {
     row(ui, "解码估计", pair, |s| speed(s.decode));
     hint(
         ui,
-        "实际发起包含超时和回退，不是扣费笔数。上游报告不代表型号验证；解码速度按文本流首末时间估算。",
+        "实际发起包含超时和回退，不是连接数或扣费笔数。上游报告不代表型号验证；解码速度按文本流首末时间估算。",
     );
 }
 
@@ -224,7 +224,14 @@ fn rounds(ui: &mut Ui, r: &mut Receipt) {
         s.output.map_or_else(|| "—".into(), |n| n.to_string())
     });
     row(ui, "缓存命中", pair, Sample::cache);
-    let note = observation(pair);
+    let mut note = observation(pair);
+    if r.rounds
+        .iter()
+        .flatten()
+        .all(|s| !s.ok && s.attempts.is_some_and(|n| n > 0))
+    {
+        note.push_str("全部请求失败，回执已保留。");
+    }
     ui.label(
         RichText::new(note)
             .size(12.5)
@@ -282,7 +289,7 @@ fn summary(ui: &mut Ui, r: &mut Receipt) {
                 .size(12.5)
                 .color(p.secondary()),
         )
-        .on_hover_text("实际发起包括超时和回退，不表示计费笔数。");
+        .on_hover_text("实际发起包括超时和回退，不代表连接数或扣费笔数。");
         if plan.runs > 1 {
             chip(
                 ui,
@@ -376,8 +383,8 @@ pub(super) fn show(history: &mut History, ui: &mut Ui, height: f32, busy: bool) 
             ui.colored_label(p.warn, message);
         }
         if let Some(r) = history.receipts.get_mut(history.selected) {
-            if history.current != Some(Id::new(&r.plan)) {
-                chip(ui, "参数已改 · 以下为上次结果", p.warn);
+            if let Some(change) = history.differences[history.selected] {
+                chip(ui, &format!("参数已改 · {change} · 以下为上次结果"), p.warn);
             } else if history.failure.is_some() || busy {
                 chip(ui, "上次结果", p.muted);
             }
