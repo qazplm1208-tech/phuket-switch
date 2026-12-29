@@ -158,7 +158,7 @@ pub(super) fn provider_card(
         let term = app.providers.search.trim().to_lowercase();
         identity(ui, row, title, &term, activated, official);
         if let Some(hit) = hit {
-            let line = connection::Source::plain(&hit.detail).matched_layout(
+            let line = hit.detail_layout(
                 ui,
                 ui.available_width(),
                 FontId::proportional(12.5),

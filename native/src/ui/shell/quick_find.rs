@@ -259,13 +259,13 @@ impl QuickFind {
         let left = rect.left() + 38.;
         let width = (right.left() - left - 10.).max(10.);
         let title = name.matched_layout(ui, width, heading(14.), p.text, &self.term);
-        let note = Source::plain(detail).matched_layout(
-            ui,
-            width,
-            FontId::proportional(12.),
-            p.secondary(),
-            &self.term,
-        );
+        let font = FontId::proportional(12.);
+        let note = match self.targets[index] {
+            Target::Provider(i) => {
+                self.results.rows[i].detail_layout(ui, width, font, p.secondary(), &self.term)
+            }
+            _ => Source::plain(detail).matched_layout(ui, width, font, p.secondary(), &self.term),
+        };
         let center = rect.center().y;
         let y = center - (title.size().y + note.size().y + 1.) * 0.5;
         painter.galley(pos2(left, y + title.size().y + 1.), note, p.secondary());

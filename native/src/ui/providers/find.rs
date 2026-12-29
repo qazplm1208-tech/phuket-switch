@@ -129,11 +129,55 @@ pub(in crate::ui) struct Hit {
     name: String,
     tag: String,
     pub detail: String,
+    values: [std::ops::Range<usize>; 2],
 }
 
 impl Hit {
     pub(in crate::ui) fn title(&self) -> Source<'_> {
         Source::tagged(&self.name, &self.tag)
+    }
+
+    // 类型、分隔符和组号固定占位。只在两个值的内部省略，短字段用不完的宽度给长字段。
+    pub(in crate::ui) fn detail_layout(
+        &self,
+        ui: &Ui,
+        width: f32,
+        font: FontId,
+        ink: Color32,
+        term: &str,
+    ) -> Arc<egui::Galley> {
+        let layout = |s: &str| ui.painter().layout_no_wrap(s.to_owned(), font.clone(), ink);
+        let full = layout(&self.detail);
+        if full.size().x <= width {
+            return full;
+        }
+        let [a, b] = &self.values;
+        let left = &self.detail[a.clone()];
+        let right = &self.detail[b.clone()];
+        let compose = |first: &str, second: &str| {
+            layout(&format!(
+                "{}{first}{}{second}{}",
+                &self.detail[..a.start],
+                &self.detail[a.end..b.start],
+                &self.detail[b.end..]
+            ))
+        };
+        let free = (width - compose("", "").size().x - 2.).max(0.);
+        let left_width = layout(left)
+            .size()
+            .x
+            .min((free * 0.5).max(free - layout(right).size().x));
+        let fit =
+            |s: &str, budget| Source::plain(s).matched_layout(ui, budget, font.clone(), ink, term);
+        let first = fit(left, left_width);
+        let second = fit(right, free - first.size().x);
+        let line = compose(first.text(), second.text());
+        if line.size().x <= width {
+            line
+        } else {
+            // 极窄时连固定文字也放不下，仍不能越过卡片或右侧类别的边界。
+            Source::plain(line.text()).layout(ui, width, font, ink)
+        }
     }
 
     // 刷新、调整顺序或分页时只认原来源及其命中内容，绝不按行号或同名文字回退。
@@ -415,22 +459,37 @@ fn collect(rows: &[Value], term: &str, tags: &HashMap<(&str, &str, &str), &str>)
         let Some((quality, kind, text)) = best.or(combined) else {
             continue;
         };
-        let group = match group_id {
-            Some(id) if group.is_empty() => format!("#{id}"),
-            Some(id) => format!("{group} #{id}"),
-            None => group.to_owned(),
-        };
         let default = if model.is_empty() { "未指定" } else { model };
-        let mut detail = match kind {
-            2 => format!("可用模型 · {text}"),
-            3 => format!("分组 · {group}"),
-            _ => format!("默认模型 · {default}"),
+        let model_field = if kind == 2 {
+            ("可用模型 · ", text, None)
+        } else {
+            ("默认模型 · ", default, None)
         };
+        let mut fields = [model_field, ("分组 · ", group, group_id)];
         if kind == 3 {
-            detail.push_str(&format!("   ·   默认模型 · {default}"));
-        } else if !group.is_empty() {
-            detail.push_str(&format!("   ·   分组 · {group}"));
+            fields.swap(0, 1);
         }
+        // 生成原始全文时记下值的边界，避免把名称中的分隔符误识别成字段。
+        let mut detail = String::new();
+        let values = fields.map(|(label, value, number)| {
+            if value.is_empty() && number.is_none() {
+                return detail.len()..detail.len();
+            }
+            if !detail.is_empty() {
+                detail.push_str("   ·   ");
+            }
+            detail.push_str(label);
+            let start = detail.len();
+            detail.push_str(value);
+            let span = start..detail.len();
+            if let Some(id) = number {
+                if !value.is_empty() {
+                    detail.push(' ');
+                }
+                detail.push_str(&format!("#{id}"));
+            }
+            span
+        });
         hits.push((
             (split, quality, kind, row["isCurrent"] != true),
             Hit {
@@ -442,6 +501,7 @@ fn collect(rows: &[Value], term: &str, tags: &HashMap<(&str, &str, &str), &str>)
                 name: name.to_owned(),
                 tag,
                 detail,
+                values,
             },
         ));
     }

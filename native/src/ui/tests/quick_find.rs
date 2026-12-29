@@ -276,10 +276,7 @@ async fn changed_rows_never_retarget_enter_or_a_pointer_release() {
     w.state.core.close().await;
 }
 
-#[tokio::test]
-async fn long_names_shared_codes_model_fragments_and_reopening_keep_their_space() {
-    let mut w = Window::open();
-    w.size = vec2(920., 620.);
+async fn preview_material(w: &mut Window) {
     let material = std::env::var("PHUKET_QA_GLASS").unwrap_or_default();
     if matches!(material.as_str(), "mist" | "dragon") {
         w.state.appearance = glass::Appearance::new(&w.state.ctx, w._profile.path(), true);
@@ -292,6 +289,13 @@ async fn long_names_shared_codes_model_fragments_and_reopening_keep_their_space(
         .await
         .expect("磨砂演示预览加载超时");
     }
+}
+
+#[tokio::test]
+async fn long_names_shared_codes_model_fragments_and_reopening_keep_their_space() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    preview_material(&mut w).await;
     w.state.goto(Page::Monitor);
     let title = format!(
         "海风 · {}联合评审{} · 南岸",
@@ -1056,6 +1060,120 @@ async fn whole_phrases_beat_combined_hits_even_when_the_phrase_is_an_available_m
     assert!(found.rows[0].detail.starts_with("可用模型 · 海风 南岸"));
     assert_eq!(found.rows[1].title().full(), "海风 南岸 工作室");
     assert!(found.rows[2].detail.contains("南岸 #8102"));
+    unchanged(&w, &data);
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn provider_detail_keeps_model_role_group_number_and_full_hover_in_small_window() {
+    let mut w = Window::open();
+    w.size = vec2(920., 620.);
+    w.density = Some(1.5);
+    preview_material(&mut w).await;
+    let model = "demo-long-text-completion-multilingual-draft-experimental-south";
+    let long_group = format!("海岛{}北岸", "多语种联合调度".repeat(8));
+    let data = json!([
+        {"id":"review-04","appType":"codex","name":"长线 · 多语种文案审阅与跨地区协作测试 / 华东节点 / 周末备用 · 乙",
+            "model":model,"phuketGroupName":"远洋乙","phuketGroupId":8104},
+        {"id":"review-05","appType":"codex","name":"北岭","model":"m-base","availableModels":[model],
+            "phuketGroupName":long_group,"phuketGroupId":8105},
+        {"id":"review-06","appType":"codex","name":"海湾","model":"m-small",
+            "phuketGroupName":"日常","phuketGroupId":8106}
+    ]);
+    w.state.put("providers", data.clone());
+    for theme in ["light", "dark"] {
+        w.state.apply_theme(theme);
+        for (query, role, group, id, full) in [
+            (
+                "长线 远洋乙",
+                "默认模型",
+                "远洋乙",
+                "#8104",
+                format!("分组 · 远洋乙 #8104   ·   默认模型 · {model}"),
+            ),
+            (
+                "北岭 experimental-south",
+                "可用模型",
+                "北岸",
+                "#8105",
+                format!("可用模型 · {model}   ·   分组 · {long_group} #8105"),
+            ),
+            (
+                "海湾",
+                "默认模型",
+                "日常",
+                "#8106",
+                "默认模型 · m-small   ·   分组 · 日常 #8106".into(),
+            ),
+        ] {
+            search(&mut w, query);
+            for surface in ["全局", "已定位", "页内"] {
+                let labels = texts(&w.idle());
+                let (line, rect) = labels
+                    .iter()
+                    .rev()
+                    .find(|(s, _)| s.contains(id) && s.contains("分组 · "))
+                    .unwrap_or_else(|| panic!("{surface}分组标记缺失：{query}"));
+                assert!(
+                    line.contains(role) && line.contains(group),
+                    "{surface}缺少身份：{line}"
+                );
+                if id == "#8106" {
+                    assert_eq!(line, &full, "短内容不得省略或重排");
+                } else {
+                    assert!(
+                        line.contains('…') && line.contains("south"),
+                        "{surface}应在字段内部缩短：{line}"
+                    );
+                }
+                let edge = if surface == "全局" {
+                    labels
+                        .iter()
+                        .rev()
+                        .find(|(s, _)| s == "供应商 · Codex")
+                        .unwrap()
+                        .1
+                        .left()
+                } else {
+                    labels
+                        .iter()
+                        .rev()
+                        .find(|(s, _)| s == "未测速")
+                        .unwrap()
+                        .1
+                        .right()
+                };
+                assert!(
+                    rect.right() <= edge + 1.,
+                    "{surface}越界：{rect:?}，边界 {edge}"
+                );
+                println!(
+                    "{theme} {surface} 白龙磨砂={}：{line}",
+                    glass::skin(&w.state.ctx).is_some()
+                );
+                if query == "长线 远洋乙" && surface != "已定位" {
+                    w.run(vec![Event::PointerMoved(rect.center())]);
+                    for _ in 0..25 {
+                        w.idle();
+                    }
+                    assert!(
+                        texts(&w.idle()).iter().any(|(s, _)| s.contains(&full)),
+                        "{surface}悬停未显示全文"
+                    );
+                    w.run(vec![Event::PointerGone]);
+                }
+                match surface {
+                    "全局" => w.key(Key::Enter, Modifiers::NONE),
+                    "已定位" => {
+                        click_text(&mut w, "退出定位");
+                        click_text(&mut w, "筛选名称、模型或分组");
+                        w.run(vec![Event::Text(query.into())]);
+                    }
+                    _ => click_text(&mut w, "清空筛选"),
+                }
+            }
+        }
+    }
     unchanged(&w, &data);
     w.state.core.close().await;
 }
