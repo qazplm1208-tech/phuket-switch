@@ -15,6 +15,7 @@ use url::Url;
 
 pub use insights::{conversation_costs, health};
 pub use report::report;
+pub(crate) use report::selection as report_selection;
 
 const MAX_ID: i64 = 9_007_199_254_740_991;
 
@@ -83,5 +84,7 @@ pub async fn handle(core: &Core, method: &str, path: &str, params: Value) -> Res
     }
 }
 
+#[cfg(test)]
+mod report_tests;
 #[cfg(test)]
 mod tests;

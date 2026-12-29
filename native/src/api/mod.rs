@@ -277,7 +277,11 @@ pub async fn handle(core: &Core, method: &str, path: &str, mut params: Value) ->
         })
         .await?;
     }
+    if path == "/api/desktop/report/selection" && method == "GET" {
+        return crate::diagnostics::report_selection(&params);
+    }
     if path == "/api/desktop/report" && method == "GET" {
+        only(&params, &[])?;
         return Ok(Value::String(crate::diagnostics::report(core)?));
     }
     if path == "/api/desktop/health" && method == "GET" {

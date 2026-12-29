@@ -4,15 +4,17 @@ use super::{
     insights::{cancelled, success, tier_trace},
     s, timestamp,
 };
-use crate::{Core, Result, VERSION};
+use crate::{Core, Error, Result, VERSION};
 use chrono::Utc;
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+const REPORT_LIMIT: usize = 100;
+
 /// 仅读取最近的检测快照及一百条本地日志，绝不触发复测或查询网站账单。
 pub fn report(core: &Core) -> Result<String> {
-    let logs = core.db.logs(None, 100)?;
+    let logs = core.db.logs(None, REPORT_LIMIT)?;
     let proxy = core.proxy_status().unwrap_or_default();
     // GET 分支同步返回缓存。这里不启动运行时，也不阻塞界面等网络。
     let network = crate::network::handle(core, "GET", "/api/network/startup-check", json!({}))
@@ -20,6 +22,55 @@ pub fn report(core: &Core) -> Result<String> {
         .and_then(Result::ok)
         .unwrap_or_default();
     Ok(render(array(&logs["items"]), &network, &proxy))
+}
+
+/// 只渲染桌面传来的有序快照，不按可能重复的旧编号回查，也不补取其他记录。
+pub(crate) fn selection(params: &Value) -> Result<Value> {
+    super::fields(params, &["scope", "matched", "items"])?;
+    let matched = params["matched"]
+        .as_u64()
+        .filter(|n| (1..=crate::db::LOG_CAPACITY as u64).contains(n))
+        .ok_or_else(|| Error::bad("报告命中条数无效。"))? as usize;
+    let scope = s(params, "scope");
+    let title = match scope {
+        "single" if matched == 1 => "单条请求",
+        "filtered" => "当前匹配",
+        "recent" => "最近记录",
+        _ => return Err(Error::bad("报告范围与命中条数不符。")),
+    };
+    let rows = array(&params["items"]);
+    if rows.len() != matched.min(REPORT_LIMIT)
+        || rows
+            .iter()
+            .any(|r| r.as_object().is_none_or(|m| m.is_empty()))
+    {
+        return Err(Error::bad("报告记录不完整或格式不正确。"));
+    }
+
+    let limit = if matched > REPORT_LIMIT {
+        format!("，仅含最近 {REPORT_LIMIT} 条")
+    } else {
+        String::new()
+    };
+    let mut lines = vec![
+        format!("# Phuket Switch 故障报告 · {title}\n"),
+        generated(),
+        format!("命中 {matched} 条，实际收录 {} 条{limit}。", rows.len()),
+        "所有时间为 UTC。代号只在本报告内有效。未包含账号、地址、密钥、对话正文及原始错误文本。\n"
+            .into(),
+    ];
+    log_table(&mut lines, rows);
+    Ok(json!({
+        "version":1, "scope":scope, "matched":matched, "included":rows.len(),
+        "report":lines.join("\n") + "\n"
+    }))
+}
+
+fn generated() -> String {
+    format!(
+        "生成于 {} UTC，版本 {VERSION}\n",
+        Utc::now().format("%Y-%m-%d %H:%M:%S")
+    )
 }
 
 fn numeric(value: &Value) -> String {
@@ -391,6 +442,11 @@ fn outcome(row: &Value) -> String {
 }
 
 fn log_table(lines: &mut Vec<String>, rows: &[Value]) {
+    lines.extend([
+        "## 请求记录\n".into(),
+        "| 时间 | 客户端与通道 | 会话 / 模型 | 连接 | 档位 | 结果 | 发送次数 | 重试与回退 | 总耗时 / 首字（ms） |".into(),
+        "| --- | --- | --- | --- | --- | --- | ---: | --- | ---: |".into(),
+    ]);
     let mut aliases = HashMap::<char, HashMap<String, usize>>::new();
     let mut alias = |prefix: char, v: &Value| {
         let value = match v {
@@ -449,7 +505,7 @@ fn log_table(lines: &mut Vec<String>, rows: &[Value]) {
 }
 
 pub(super) fn render(rows: &[Value], network: &Value, proxy: &Value) -> String {
-    let rows = &rows[..rows.len().min(100)];
+    let rows = &rows[..rows.len().min(REPORT_LIMIT)];
     let failed: Vec<_> = rows
         .iter()
         .filter(|r| !success(r) && !cancelled(r) && r["outcome"] != "not_sent")
@@ -483,7 +539,7 @@ pub(super) fn render(rows: &[Value], network: &Value, proxy: &Value) -> String {
     };
     let mut lines = vec![
         "# Phuket Switch 故障报告\n".into(),
-        format!("生成于 {} UTC，版本 {VERSION}\n",Utc::now().format("%Y-%m-%d %H:%M:%S")),
+        generated(),
         "仅含本机最近的请求概要，所有时间为 UTC。代号只在本报告内有效。未包含账号、地址、密钥、对话正文及原始错误文本。\n".into(),
         "## 本地代理\n".into(),status,
         format!("\n共 {} 条，成功 {}，异常或未完成 {}，取消 {}{extra}\n",rows.len(),
@@ -491,12 +547,7 @@ pub(super) fn render(rows: &[Value], network: &Value, proxy: &Value) -> String {
         "## 最近网络检测\n".into(),
     ];
     network_info(&mut lines, network);
-    lines.extend([
-        "\n入口可达不代表模型推理成功。导出期间没有执行新测试。\n".into(),
-        "## 请求记录\n".into(),
-        "| 时间 | 客户端与通道 | 会话 / 模型 | 连接 | 档位 | 结果 | 发送次数 | 重试与回退 | 总耗时 / 首字（ms） |".into(),
-        "| --- | --- | --- | --- | --- | --- | ---: | --- | ---: |".into(),
-    ]);
+    lines.push("\n入口可达不代表模型推理成功。导出期间没有执行新测试。\n".into());
     log_table(&mut lines, rows);
     lines.push("\n## 排查建议\n".into());
     let before = lines.len();
