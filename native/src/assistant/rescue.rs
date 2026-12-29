@@ -78,6 +78,27 @@ fn net_finding(core: &Core, rec: &Value, full: bool) -> Result<Value> {
     ))
 }
 
+fn cached_balance(balance: &Value) -> Option<Value> {
+    let n = balance.as_f64().filter(|n| *n <= 0.0)?;
+    // 既有账户投影会在未上报余额时补零。仅凭缓存无法区分未报和确实为零。
+    if n == 0.0 {
+        return Some(finding(
+            "low-balance",
+            "warn",
+            "本机缓存余额为 0，也可能是网站未上报余额",
+            "请刷新账户资料核对可用余额和密钥额度。仅凭缓存不能认定 403 或 402 是余额不足。",
+            None,
+        ));
+    }
+    Some(finding(
+        "low-balance",
+        "warn",
+        &format!("PhuketAI 账户缓存余额为 {n}"),
+        "余额不足可能导致分组返回 403 或 402，请核对额度或切换其他供应商。",
+        None,
+    ))
+}
+
 fn unavailable() -> Value {
     finding(
         "recent-proxy-unavailable",
@@ -188,14 +209,8 @@ async fn diagnose(
         )),
     }
     let session = core.db.get("phuketSession")?;
-    if let Some(balance) = session["account"]["balance"].as_f64().filter(|n| *n <= 0.) {
-        items.push(finding(
-            "low-balance",
-            "warn",
-            &format!("PhuketAI 账户当前余额为 {balance}"),
-            "余额不足可能导致分组返回 403 或 402，请核对额度或切换其他供应商。",
-            None,
-        ));
+    if let Some(item) = cached_balance(&session["account"]["balance"]) {
+        items.push(item);
     }
     let backups = core.db.backups(None)?;
     if let Some(latest) = backups.first() {
@@ -230,6 +245,22 @@ fn diagnosis_summary(items: &[Value]) -> String {
 }
 
 #[cfg(test)]
+#[test]
+fn zero_in_a_cached_profile_is_not_an_account_balance_confirmation() {
+    for value in [json!(0.0), json!(0)] {
+        let item = cached_balance(&value).unwrap();
+        assert_eq!(item["id"], "low-balance");
+        assert_eq!(item["severity"], "warn");
+        assert!(s(&item, "title").contains("未上报"));
+        assert!(!s(&item, "title").contains("当前余额"));
+        assert!(item.get("recommendedAction").is_none());
+    }
+    assert!(cached_balance(&Value::Null).is_none());
+    assert!(cached_balance(&json!(0.00004)).is_none());
+    let debt = cached_balance(&json!(-0.00004)).unwrap();
+    assert!(s(&debt, "title").contains("-0.00004"));
+}
+
 #[test]
 fn uncertain_results_do_not_prompt_paid_verification() {
     let record = json!({"inference":true, "outcome":"completed"});

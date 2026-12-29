@@ -297,12 +297,53 @@ async fn step(transport: &impl Sender, post: Post, secrets: &[&str]) -> Value {
     result
 }
 
-fn balance_check(item: &Value, account: Option<f64>) -> Value {
-    let quota = number(&item["quota"]);
-    let used = number(&item["quota_used"]);
-    let checked = account.is_some() && quota.is_some() && (quota == Some(0.0) || used.is_some());
-    let sufficient = account.is_some_and(|n| n > 0.0)
-        && (quota == Some(0.0) || quota.zip(used).is_some_and(|(q, u)| u < q));
+// 仅用于 403 的建议，不更改账户缓存或公开字段。文本中非零不能下溢成零，
+// 也不能把不同的限额与已用量舍入成同一数字后据此建议充值。
+fn diagnostic_amount(value: &Value) -> Option<f64> {
+    // 已通过有限数解析；比较十进制有效数字及其位置，不展开指数。符号由原数保留。
+    fn decimal(text: &str) -> Option<(u64, i64)> {
+        let (base, power) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+        let frac = base.split_once('.').map_or(0, |(_, part)| part.len());
+        let digits = base.trim_start_matches(['-', '+']).replace('.', "");
+        let significant = digits.trim_end_matches('0');
+        if significant.is_empty() {
+            return Some((0, 0));
+        }
+        let power = i64::from(power.parse::<i32>().ok()?)
+            + (digits.len() - significant.len()) as i64
+            - frac as i64;
+        Some((significant.parse().ok()?, power))
+    }
+
+    if value.as_str().is_some_and(|text| text.len() > 512) {
+        return None;
+    }
+    let n = number(value)?;
+    if value.is_f64() {
+        // 原始 JSON 浮点在解码前的位数已不可知。
+        return Some(n);
+    }
+    let raw;
+    let text = if let Some(s) = value.as_str() {
+        s.trim()
+    } else {
+        raw = value.to_string();
+        &raw
+    };
+    (decimal(text)? == decimal(&n.to_string())?).then_some(n)
+}
+
+fn balance_check(item: &Value, account: Option<f64>) -> (bool, Value) {
+    let quota = diagnostic_amount(&item["quota"]).filter(|n| *n >= 0.0);
+    let used = diagnostic_amount(&item["quota_used"]).filter(|n| *n >= 0.0);
+    // 只有明确上报的零限额表示不限；有限额度缺少已用量时不得判定充足或耗尽。
+    let available = match quota {
+        Some(0.0) => Some(true),
+        Some(limit) => used.map(|n| n < limit),
+        None => None,
+    };
+    let checked = account.is_some() && available.is_some();
+    let sufficient = account.is_some_and(|n| n > 0.0) && available == Some(true);
     let balance = account.map_or_else(|| "未能核实".into(), |v| format!("{v} credits"));
     let limit = match quota {
         None => "未知".into(),
@@ -312,9 +353,11 @@ fn balance_check(item: &Value, account: Option<f64>) -> Value {
             used.map_or_else(|| "未知".into(), |v| v.to_string())
         ),
     };
-    json!({"checked":checked,"accountBalance":account,"keyQuota":quota.unwrap_or_default(),
+    // 非空旧字段保留兼容占位。判断与摘要只使用原始可核实读数。
+    let check = json!({"checked":checked,"accountBalance":account,"keyQuota":quota.unwrap_or_default(),
         "keyQuotaUsed":used.unwrap_or_default(),"sufficient":sufficient,
-        "summary":format!("账户余额：{balance}；密钥额度：{limit}")})
+        "summary":format!("账户余额：{balance}；密钥额度：{limit}")});
+    (available == Some(false), check)
 }
 
 fn guidance(
@@ -341,10 +384,7 @@ fn guidance(
             ),
         ),
         Some(403) => {
-            let check = balance_check(&ctx.item, balance);
-            let exhausted = number(&ctx.item["quota"])
-                .zip(number(&ctx.item["quota_used"]))
-                .is_some_and(|(q, u)| q > 0.0 && u >= q);
+            let (exhausted, check) = balance_check(&ctx.item, balance);
             let (contact, mut result) = if balance.is_some_and(|v| v <= 0.0) || exhausted {
                 (
                     false,
@@ -357,7 +397,7 @@ fn guidance(
                         ],
                     ),
                 )
-            } else if check["checked"] != true {
+            } else if check["sufficient"] != true {
                 (
                     true,
                     guide(
@@ -594,7 +634,7 @@ impl Check<'_> {
                 data.and_then(|row| {
                     ["balance", "credits", "quota", "remain_quota"]
                         .iter()
-                        .find_map(|&k| number(&row[k]))
+                        .find_map(|&k| diagnostic_amount(&row[k]))
                 })
             } else {
                 None
@@ -951,6 +991,94 @@ mod tests {
                 );
             } else {
                 assert!(guide.get("balanceCheck").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn quota_requires_reported_evidence_before_advising_key_creation_or_recharge() {
+        let mut ctx = ctx();
+        for (quota, used) in [
+            (json!(null), json!(0)),
+            (json!(2.5), json!(null)),
+            (json!(-1), json!(0)),
+            (json!(2.5), json!("-0.25")),
+            (json!("1e-500"), json!(1)),
+            (json!(2.5), json!("1e-500")),
+            (json!("2.5"), json!("2.4999999999999999999")),
+            (json!("9007199254740993"), json!("9007199254740992")),
+            (
+                json!(9_007_199_254_740_993_u64),
+                json!(9_007_199_254_740_992_u64),
+            ),
+        ] {
+            ctx.item["quota"] = quota;
+            ctx.item["quota_used"] = used;
+            let (_, guide) = guidance(true, Some(403), &ctx, Some(0.25));
+            assert_eq!(guide["action"], "contact_admin");
+            assert!(guide.get("recreateGroupId").is_none());
+            let check = &guide["balanceCheck"];
+            assert_eq!(check["checked"], false);
+            assert_eq!(check["sufficient"], false);
+            assert!(check["keyQuota"].is_number() && check["keyQuotaUsed"].is_number());
+            assert!(s(check, "summary").contains("未知"));
+        }
+    }
+
+    #[test]
+    fn diagnostic_amount_distinguishes_real_zero_negative_values_and_small_decimals() {
+        for (raw, n) in [
+            (json!(0.0), 0.0),
+            (json!("0.0000E-200"), 0.0),
+            (json!("2.50e-1"), 0.25),
+            (json!("4e-5"), 0.00004),
+            (json!("000.0000400"), 0.00004),
+            (json!("1e-8"), 1e-8),
+            (json!("-4e-5"), -0.00004),
+            (json!(-2.5), -2.5),
+        ] {
+            assert_eq!(diagnostic_amount(&raw), Some(n));
+        }
+        for v in [
+            json!(null),
+            json!(false),
+            json!("1e-500"),
+            json!("-1e-500"),
+            json!("1e999"),
+            json!("3点"),
+        ] {
+            assert!(diagnostic_amount(&v).is_none());
+        }
+        let mut ctx = ctx();
+        for (quota, used, balance, want) in [
+            (
+                json!("0.0"),
+                json!(null),
+                Some(0.25),
+                "create_key_and_retest",
+            ),
+            (
+                json!("8e-5"),
+                json!("4e-5"),
+                Some(0.00004),
+                "create_key_and_retest",
+            ),
+            (json!(2.5), json!(0), Some(0.25), "create_key_and_retest"),
+            (json!("4e-5"), json!(0.00004), Some(0.25), "recharge"),
+            (json!("2.50"), json!("25e-1"), None, "recharge"),
+            (json!(null), json!(null), Some(-0.00004), "recharge"),
+            (json!(null), json!(null), Some(0.0), "recharge"),
+            (json!(2.5), json!(0), None, "contact_admin"),
+        ] {
+            ctx.item["quota"] = quota;
+            ctx.item["quota_used"] = used;
+            for online in [true, false] {
+                let (_, guide) = guidance(online, Some(403), &ctx, balance);
+                assert_eq!(guide["action"], want);
+                assert_eq!(
+                    guide["balanceCheck"]["sufficient"],
+                    want == "create_key_and_retest"
+                );
             }
         }
     }
