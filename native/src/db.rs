@@ -318,6 +318,7 @@ struct LogBuffer {
 }
 #[derive(Default)]
 struct LogQueue {
+    snapshot_key: std::sync::OnceLock<[u8; 32]>,
     buffer: Mutex<LogBuffer>,
     idle: tokio::sync::Notify,
 }
@@ -484,6 +485,59 @@ fn read_log(raw: &str) -> Result<(Option<i64>, Value)> {
         scrub_log_error(error);
     }
     Ok((owner, log))
+}
+
+// 只在一次查询期间持有合并结果。不在后端另存原文、解析树或上一次返回值。
+struct LogPage {
+    rows: Vec<String>,
+    total: usize,
+    recovery_failed: bool,
+    failed: usize,
+    waiting: usize,
+}
+
+impl LogPage {
+    // 使用实例内随机密钥，修订标记不包含可读编号，也不能跨库或重启复用。
+    fn revision(&self, key: &[u8; 32]) -> String {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).expect("快照密钥长度固定");
+        mac.update(b"logs-snapshot-v1");
+        for value in [
+            self.total,
+            self.rows.len(),
+            usize::from(self.recovery_failed),
+            self.failed,
+            self.waiting,
+        ] {
+            mac.update(&(value as u64).to_le_bytes());
+        }
+        // 逐行带长度输入，顺序和行边界均参与比较。不依赖行数、时间或本连接的写次数。
+        for raw in &self.rows {
+            mac.update(&(raw.len() as u64).to_le_bytes());
+            mac.update(raw.as_bytes());
+        }
+        hex::encode(mac.finalize().into_bytes())
+    }
+
+    fn view(self) -> Result<Value> {
+        let logs = self
+            .rows
+            .into_iter()
+            .map(|raw| read_log(&raw).map(|(_, v)| v))
+            .collect::<Result<Vec<_>>>()?;
+        let mut view = json!({"total":self.total});
+        if self.recovery_failed {
+            view["pendingRecoveryError"] = json!(true);
+        }
+        if self.failed > 0 {
+            view["logWriteFailures"] = json!(self.failed);
+        }
+        if self.waiting > 0 {
+            view["pendingLogWrites"] = json!(self.waiting);
+        }
+        view["items"] = Value::Array(logs);
+        Ok(view)
+    }
 }
 
 impl Db {
@@ -1030,24 +1084,37 @@ impl Db {
         files::replace_pending_logs(core, Some(&data), None)
     }
 
-    fn recent(&self, cursor: Option<&str>, limit: usize) -> Result<(Vec<String>, i64)> {
-        // 读者把待写记录与 SQLite 合并，不必等待后台落盘。持有连接期间，队列只能追加。
+    fn recent(&self, cursor: Option<&str>, limit: usize) -> Result<LogPage> {
+        // 锁序与写入相同。待写行和提示只取一次；复制行内容、查库时不占用入队锁。
         let db = self.0.lock();
-        let pending = self
-            .1
-            .buffer
-            .lock()
-            .pending
-            .iter()
-            .rev()
-            .cloned()
-            .collect::<Vec<_>>();
-        let count = db
-            .conn
-            .prepare_cached("SELECT COUNT(*) FROM proxy_logs")?
-            .query_row([], |row| row.get::<_, i64>(0))? as usize;
-        let total = (pending.len() + count).min(LOG_CAPACITY);
+        let (pending, recovery_failed, failed, waiting) = {
+            let q = self.1.buffer.lock();
+            let waiting = if q
+                .waiting
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(650))
+            {
+                q.pending.len()
+            } else {
+                0
+            };
+            (
+                q.pending.iter().rev().cloned().collect::<Vec<_>>(),
+                q.recovery_failed,
+                q.failed,
+                waiting,
+            )
+        };
         let limit = limit.min(LOG_CAPACITY);
+        // 全页直接从实际返回行计算总数，防止另一连接在 COUNT 与 SELECT 之间改写。
+        let total = if cursor.is_none() && limit == LOG_CAPACITY {
+            None
+        } else {
+            let count = db
+                .conn
+                .prepare_cached("SELECT COUNT(*) FROM proxy_logs")?
+                .query_row([], |row| row.get::<_, i64>(0))? as usize;
+            Some((pending.len() + count).min(LOG_CAPACITY))
+        };
         let in_queue = cursor.and_then(|id| pending.iter().position(|e| e.id == id));
         let start = match (cursor, in_queue) {
             (None, _) => 0,
@@ -1075,34 +1142,33 @@ impl Db {
                 rows.push(row?);
             }
         }
-        Ok((rows, total as i64))
+        Ok(LogPage {
+            total: total.unwrap_or(rows.len()),
+            rows,
+            recovery_failed,
+            failed,
+            waiting,
+        })
     }
+
     pub fn logs(&self, cursor: Option<&str>, limit: usize) -> Result<Value> {
-        let (rows, total) = self.recent(cursor, limit)?;
-        let logs = rows
-            .into_iter()
-            .map(|raw| read_log(&raw).map(|(_, v)| v))
-            .collect::<Result<Vec<_>>>()?;
-        let mut view = json!({"total":total});
-        let q = self.1.buffer.lock();
-        if q.recovery_failed {
-            view["pendingRecoveryError"] = json!(true);
-        }
-        if q.failed > 0 {
-            view["logWriteFailures"] = json!(q.failed);
-        }
-        if q.waiting
-            .is_some_and(|t| t.elapsed() >= Duration::from_millis(650))
-            && !q.pending.is_empty()
-        {
-            view["pendingLogWrites"] = json!(q.pending.len());
-        }
-        drop(q);
-        view["items"] = Value::Array(logs);
+        self.recent(cursor, limit)?.view()
+    }
+
+    pub(crate) fn log_snapshot(&self, prior: Option<&str>) -> Result<Value> {
+        let page = self.recent(None, LOG_CAPACITY)?;
+        // 数据库与入队锁均已释放。变更时就地解码刚刚判等的同一页，不发起第二次查询。
+        let revision = page.revision(self.1.snapshot_key.get_or_init(rand::random));
+        let unchanged = prior == Some(revision.as_str());
+        let mut view = if unchanged { json!({}) } else { page.view()? };
+        view["snapshotVersion"] = json!(1);
+        view["revision"] = Value::String(revision);
+        view["unchanged"] = Value::Bool(unchanged);
         Ok(view)
     }
+
     pub fn billing_logs(&self, account: i64) -> Result<Vec<Value>> {
-        let (rows, _) = self.recent(None, 1000)?;
+        let rows = self.recent(None, LOG_CAPACITY)?.rows;
         let mut logs = Vec::with_capacity(rows.len());
         for raw in rows {
             let (owner, log) = read_log(&raw)?;
@@ -1224,6 +1290,9 @@ impl Db {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod snapshot_tests;
 
 #[cfg(test)]
 mod tests {

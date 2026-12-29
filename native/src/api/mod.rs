@@ -277,6 +277,21 @@ pub async fn handle(core: &Core, method: &str, path: &str, mut params: Value) ->
         })
         .await?;
     }
+    if path == "/api/desktop/logs/snapshot" && method == "GET" {
+        only(&params, &["revision"])?;
+        let prior = match params.get_mut("revision") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s))
+                if !s.is_empty() && s.len() <= 160 && s.bytes().all(|b| b.is_ascii_graphic()) =>
+            {
+                Some(std::mem::take(s))
+            }
+            _ => return Err(Error::bad("日志修订标记格式无效。")),
+        };
+        // 仅桌面进程可用。等待 SQLite、比较内容和解码均不占用网络工作线程。
+        let db = core.db.clone();
+        return tokio::task::spawn_blocking(move || db.log_snapshot(prior.as_deref())).await?;
+    }
     if path == "/api/desktop/report/selection" && method == "GET" {
         return crate::diagnostics::report_selection(&params);
     }
