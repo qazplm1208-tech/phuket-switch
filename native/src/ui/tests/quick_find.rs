@@ -1071,10 +1071,12 @@ async fn provider_detail_keeps_model_role_group_number_and_full_hover_in_small_w
     w.density = Some(1.5);
     preview_material(&mut w).await;
     let model = "demo-long-text-completion-multilingual-draft-experimental-south";
+    // İ 小写后多出一个字节，命中范围仍须指向原始模型中的完整片段。
+    let variant = format!("İ-variant-{model}");
     let long_group = format!("海岛{}北岸", "多语种联合调度".repeat(8));
     let data = json!([
         {"id":"review-04","appType":"codex","name":"长线 · 多语种文案审阅与跨地区协作测试 / 华东节点 / 周末备用 · 乙",
-            "model":model,"phuketGroupName":"远洋乙","phuketGroupId":8104},
+            "model":model,"availableModels":[variant],"phuketGroupName":"远洋乙","phuketGroupId":8104},
         {"id":"review-05","appType":"codex","name":"北岭","model":"m-base","availableModels":[model],
             "phuketGroupName":long_group,"phuketGroupId":8105},
         {"id":"review-06","appType":"codex","name":"海湾","model":"m-small",
@@ -1090,6 +1092,20 @@ async fn provider_detail_keeps_model_role_group_number_and_full_hover_in_small_w
                 "远洋乙",
                 "#8104",
                 format!("分组 · 远洋乙 #8104   ·   默认模型 · {model}"),
+            ),
+            (
+                "长线 multilingual-draft",
+                "默认模型",
+                "远洋乙",
+                "#8104",
+                format!("默认模型 · {model}   ·   分组 · 远洋乙 #8104"),
+            ),
+            (
+                "长线 variant multilingual-draft",
+                "可用模型",
+                "远洋乙",
+                "#8104",
+                format!("可用模型 · {variant}   ·   分组 · 远洋乙 #8104"),
             ),
             (
                 "北岭 experimental-south",
@@ -1118,6 +1134,12 @@ async fn provider_detail_keeps_model_role_group_number_and_full_hover_in_small_w
                     line.contains(role) && line.contains(group),
                     "{surface}缺少身份：{line}"
                 );
+                if query.ends_with("multilingual-draft") {
+                    assert!(
+                        line.contains("multilingual-draft"),
+                        "{surface}丢失模型中段：{line}"
+                    );
+                }
                 if id == "#8106" {
                     assert_eq!(line, &full, "短内容不得省略或重排");
                 } else {
@@ -1151,7 +1173,7 @@ async fn provider_detail_keeps_model_role_group_number_and_full_hover_in_small_w
                     "{theme} {surface} 白龙磨砂={}：{line}",
                     glass::skin(&w.state.ctx).is_some()
                 );
-                if query == "长线 远洋乙" && surface != "已定位" {
+                if id == "#8104" && surface != "已定位" {
                     w.run(vec![Event::PointerMoved(rect.center())]);
                     for _ in 0..25 {
                         w.idle();

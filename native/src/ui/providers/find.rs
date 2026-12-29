@@ -130,6 +130,46 @@ pub(in crate::ui) struct Hit {
     tag: String,
     pub detail: String,
     values: [std::ops::Range<usize>; 2],
+    model_fragment: Option<std::ops::Range<usize>>,
+}
+
+// 只记录命中模型内部的显示范围。取自已有匹配结果，既不把供应商词当模型词，
+// 也不把查找框的原始输入、未过滤的字段或额外的模型记录带到渲染路径。
+fn model_fragment(model: &str, words: &[&str]) -> Option<std::ops::Range<usize>> {
+    let lower = model.to_lowercase();
+    let longest = words.iter().max_by_key(|w| w.chars().count())?;
+    let first = lower.find(*longest)?;
+    let mut span = first..first + longest.len();
+    // 支持「multilingual draft」和倒序输入。只合并原文中相邻的实际片段。
+    for word in words {
+        let start = lower.find(*word)?;
+        let end = start + word.len();
+        let separator = |s: &str| s.chars().all(|c| matches!(c, '-' | '_' | '.' | '/' | ' '));
+        if end <= span.start && separator(&lower[end..span.start]) {
+            span.start = start;
+        } else if start >= span.end && separator(&lower[span.end..start]) {
+            span.end = end;
+        }
+    }
+    if span.start == 0 || span.end == lower.len() {
+        return None;
+    }
+    if model.is_ascii() {
+        return Some(span);
+    }
+    // 例如 İ 变成小写会增加字节数。用原文字符边界还原范围，不能直接截取小写偏移。
+    let mut offset = 0;
+    let mut begin = None;
+    for (index, ch) in model.char_indices() {
+        if offset == span.start {
+            begin = Some(index);
+        }
+        offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if offset == span.end {
+            return Some(begin?..index + ch.len_utf8());
+        }
+    }
+    None
 }
 
 impl Hit {
@@ -171,6 +211,53 @@ impl Hit {
             |s: &str, budget| Source::plain(s).matched_layout(ui, budget, font.clone(), ink, term);
         let first = fit(left, left_width);
         let second = fit(right, free - first.size().x);
+        // 模型命中时模型在第一段。普通首尾已经足够辨认则保持原排版，不动第二段分组。
+        if let Some(span) = &self.model_fragment
+            && first.text() != left
+            && (!first.text().contains(&left[span.clone()]) || first.text().ends_with('…'))
+        {
+            let before = &left[..span.start];
+            let after = &left[span.end..];
+            let boundary = ['-', '_', '.', '/', ' '];
+            let prefix = before.split(boundary).next().unwrap_or_default();
+            let suffix = after.rsplit(boundary).next().unwrap_or_default();
+            let middle = &left[span.clone()];
+            // 优先保留首段和用于区分相似 ID 的末段；空间不足时先让出首段。
+            for (head, tail) in [(prefix, suffix), ("", suffix), ("", "")] {
+                let lead = if head.len() < before.len() { "…" } else { "" };
+                let trail = if tail.len() < after.len() { "…" } else { "" };
+                let model = format!("{head}{lead}{middle}{trail}{tail}");
+                let line = compose(&model, second.text());
+                if line.size().x <= width {
+                    return line;
+                }
+                if !tail.is_empty() {
+                    // 紧凑双列仅收窄两段之间的留白，必要时微调字距，不改变字号和控件。
+                    let bridge = self.detail[a.end..b.start].replacen("   ·   ", " · ", 1);
+                    let text = format!(
+                        "{}{model}{bridge}{}{}",
+                        &self.detail[..a.start],
+                        second.text(),
+                        &self.detail[b.end..]
+                    );
+                    let compact = layout(&text);
+                    if compact.size().x <= width {
+                        return compact;
+                    }
+                    let tighten =
+                        (compact.size().x - width + 1.) / (text.chars().count() - 1) as f32;
+                    if tighten <= 0.4 {
+                        let mut job =
+                            egui::text::LayoutJob::simple_singleline(text, font.clone(), ink);
+                        job.sections[0].format.extra_letter_spacing = -tighten;
+                        let fitted = ui.painter().layout_job(job);
+                        if fitted.size().x <= width {
+                            return fitted;
+                        }
+                    }
+                }
+            }
+        }
         let line = compose(first.text(), second.text());
         if line.size().x <= width {
             line
@@ -465,6 +552,18 @@ fn collect(rows: &[Value], term: &str, tags: &HashMap<(&str, &str, &str), &str>)
         } else {
             ("默认模型 · ", default, None)
         };
+        let model_fragment = if matches!(kind, 1 | 2) {
+            model_fragment(
+                model_field.1,
+                if split {
+                    &pending
+                } else {
+                    std::slice::from_ref(&term)
+                },
+            )
+        } else {
+            None
+        };
         let mut fields = [model_field, ("分组 · ", group, group_id)];
         if kind == 3 {
             fields.swap(0, 1);
@@ -502,6 +601,7 @@ fn collect(rows: &[Value], term: &str, tags: &HashMap<(&str, &str, &str), &str>)
                 tag,
                 detail,
                 values,
+                model_fragment,
             },
         ));
     }
