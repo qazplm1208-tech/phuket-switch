@@ -1052,6 +1052,7 @@ impl Studio {
                 let locating = match self.page {
                     Page::Providers => self.providers.locating(),
                     Page::Groups if self.tab == 0 => groups::catalog::locating(self),
+                    Page::Proxy if self.tab == 5 => self.proxy.scoped_logs(),
                     _ => false,
                 };
                 area.auto_shrink([false, false])

@@ -573,6 +573,7 @@ impl Studio {
     fn send(&mut self, mut job: Query) {
         if job.method == "DELETE" && job.path == "/api/proxy/logs" {
             log_report::cancel(self);
+            usage::clear_context(self);
         }
         if self.busy(&job.key) {
             return;
@@ -1034,6 +1035,7 @@ impl eframe::App for Studio {
         }
         if self.quit {
             log_report::cancel(self);
+            usage::clear_context(self);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
@@ -1048,6 +1050,7 @@ impl eframe::App for Studio {
             }
         }
         groups::privacy_tick(self);
+        proxy::observe_logs(self);
         log_report::guard(self);
         if self.hidden || self.quit {
             usage::clear_context(self);

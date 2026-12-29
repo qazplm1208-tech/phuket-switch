@@ -610,7 +610,7 @@ impl View {
                     );
                 }
                 ui.label(format!("配对命中率：{}", data::cache_label(row)));
-                proxy::log_item(ui, row, sources, false);
+                proxy::log_item(ui, row, sources, None);
             });
         });
         if close || modal.should_close() {

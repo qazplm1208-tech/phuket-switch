@@ -1,0 +1,287 @@
+//! 普通日志与临时范围之间的隔离。只用内存合成请求驱动原生控件。
+use super::usage_log::{sample, small_window};
+use super::*;
+
+const SEARCH: &str = "搜索模型、分组、会话、来源或状态码";
+const SINGLE: &str = "预览单条报告";
+
+fn rows() -> Vec<Value> {
+    (0..39)
+        .map(|i| {
+            let mut row = sample(&format!("row-{i}"));
+            if i < 36 {
+                row["model"] = json!("qa-cedar");
+            }
+            if [0, 3, 36].contains(&i) {
+                row["statusCode"] = json!(if i == 0 { 503 } else { 429 });
+                row["outcome"] = json!("failed");
+            }
+            row
+        })
+        .collect()
+}
+
+fn put(w: &mut Window, items: &[Value]) {
+    w.state
+        .put("logs", json!({"items":items,"total":items.len()}));
+}
+
+fn shown(w: &mut Window, key: &str) -> bool {
+    let screen = Rect::from_min_size(Pos2::ZERO, w.size);
+    texts(&w.idle())
+        .into_iter()
+        .any(|(t, r)| t == key && screen.contains_rect(r))
+}
+
+fn type_query(w: &mut Window, q: &str) {
+    w.press_text(SEARCH);
+    w.run(vec![Event::Text(q.to_string())]);
+    w.idle();
+}
+
+fn open_third(w: &mut Window) {
+    w.state.go_tab(Page::Proxy, 5);
+    w.press_text("下一页");
+    w.press_text("下一页");
+    w.press_text("用量与转发详情");
+    for _ in 0..12 {
+        w.idle();
+    }
+    assert!(shown(w, SINGLE));
+}
+
+fn from_usage(w: &mut Window) {
+    w.state.go_tab(Page::Usage, 2);
+    w.press_text("查看请求日志");
+    assert!(shown(w, "返回用量"));
+}
+
+fn ordinary(w: &mut Window) {
+    w.state.go_tab(Page::Proxy, 0);
+    w.press_text("请求日志");
+    for _ in 0..10 {
+        w.idle();
+    }
+    assert!(!shown(w, "返回用量"));
+}
+
+#[tokio::test]
+async fn temporary_scope_preserves_the_ordinary_page_and_expanded_row() {
+    let mut w = small_window().await;
+    let data = rows();
+    put(&mut w, &data);
+    open_third(&mut w);
+    from_usage(&mut w);
+    assert!(shown(&mut w, "共 39 条 · 第 1 / 3 页"));
+    w.press_text("下一页");
+    w.press_text("下一页");
+    assert!(!shown(&mut w, SINGLE));
+    w.press_text("返回用量");
+    ordinary(&mut w);
+    assert!(shown(&mut w, "共 39 条 · 第 3 / 3 页"));
+    assert!(shown(&mut w, SINGLE) && shown(&mut w, "429 · 失败"));
+    w.press_text(SINGLE);
+    assert!(w.state.proxy.report.is_some());
+    w.key(Key::Escape, Modifiers::NONE);
+    assert!(w.state.proxy.report.is_none());
+    assert!(w.state.core.db.snapshot().unwrap().is_empty());
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn ordinary_search_and_status_survive_until_the_user_requests_every_log() {
+    let mut w = small_window().await;
+    put(&mut w, &rows());
+    w.state.go_tab(Page::Proxy, 5);
+    type_query(&mut w, "qa-cedar");
+    w.press_text("失败或断流");
+    assert!(shown(&mut w, "共 2 条 · 第 1 / 1 页"));
+    from_usage(&mut w);
+    type_query(&mut w, "qa-orchid");
+    w.press_text("完成");
+    assert!(shown(&mut w, "共 2 条 · 第 1 / 1 页"));
+    w.press_text("全部");
+    assert!(shown(&mut w, "共 3 条 · 第 1 / 1 页"));
+    w.press_text("返回用量");
+    ordinary(&mut w);
+    assert!(shown(&mut w, "共 2 条 · 第 1 / 1 页"));
+    assert!(shown(&mut w, "503 · 失败") && shown(&mut w, "429 · 失败"));
+    from_usage(&mut w);
+    w.press_text("查看全部日志");
+    assert!(shown(&mut w, "共 39 条 · 第 1 / 3 页") && shown(&mut w, SEARCH));
+    w.press_text("返回用量");
+    ordinary(&mut w);
+    assert!(shown(&mut w, SEARCH) && shown(&mut w, "共 39 条 · 第 1 / 3 页"));
+    assert!(w.state.core.db.snapshot().unwrap().is_empty());
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn moved_or_removed_rows_and_stale_data_cannot_select_a_neighbor() {
+    let mut w = Window::open();
+    let initial = rows();
+    put(&mut w, &initial);
+    open_third(&mut w);
+    from_usage(&mut w);
+    // 移除前 18 条，展开目标仍在，位置变成第 2 页第一条。
+    put(&mut w, &initial[18..]);
+    w.idle();
+    w.press_text("返回用量");
+    ordinary(&mut w);
+    assert!(shown(&mut w, "共 21 条 · 第 2 / 2 页") && shown(&mut w, SINGLE));
+    from_usage(&mut w);
+    let mut changed = initial[18..].to_vec();
+    // 原行号、旧编号和时间没有变化，但内容已是另一条。
+    changed[18]["statusCode"] = json!(502);
+    put(&mut w, &changed);
+    w.idle();
+    put(&mut w, &initial[18..]);
+    w.idle();
+    w.press_text("返回用量");
+    ordinary(&mut w);
+    assert!(shown(&mut w, "429 · 失败") && !shown(&mut w, SINGLE));
+    w.press_text("用量与转发详情");
+    for _ in 0..10 {
+        w.idle();
+    }
+    assert!(shown(&mut w, SINGLE));
+    from_usage(&mut w);
+    w.state.cache.get_mut("logs").unwrap().failure = Some(crate::Error::bad("合成读取错误"));
+    w.idle();
+    w.press_text("返回用量");
+    ordinary(&mut w);
+    assert!(shown(&mut w, "合成读取错误") && !shown(&mut w, SINGLE));
+    put(&mut w, &initial[18..]);
+    assert!(!shown(&mut w, SINGLE));
+    assert!(w.state.core.db.snapshot().unwrap().is_empty());
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn hidden_owner_delete_and_global_entry_forget_the_displaced_search() {
+    let mut w = small_window().await;
+    let data = rows();
+    put(&mut w, &data);
+    w.state.put("auth", json!({"authenticated":false}));
+    for action in 0..4 {
+        w.state.go_tab(Page::Proxy, 5);
+        type_query(&mut w, "qa-cedar");
+        w.press_text("失败或断流");
+        assert!(shown(&mut w, "共 2 条 · 第 1 / 1 页"));
+        from_usage(&mut w);
+        type_query(&mut w, "qa-orchid");
+        match action {
+            0 => {
+                w.state.hidden = true;
+                w.idle();
+                w.state.hidden = false;
+            }
+            1 => {
+                w.state
+                    .put("auth", json!({"authenticated":true,"account":{"id":42}}));
+                w.state.put("billing", json!({}));
+            }
+            2 => {
+                w.press_text("清空");
+                w.press_text("确认");
+            }
+            _ => {
+                w.key(Key::K, Modifiers::COMMAND);
+                w.run(vec![Event::Text("请求日志".into())]);
+                w.key(Key::Enter, Modifiers::NONE);
+            }
+        }
+        if action < 3 {
+            assert!(
+                texts(&w.idle())
+                    .iter()
+                    .any(|(s, _)| s.contains("用量范围已失效"))
+            );
+            ordinary(&mut w);
+        }
+        assert!(shown(&mut w, SEARCH) && shown(&mut w, "共 39 条 · 第 1 / 3 页"));
+        w.press_text(SEARCH);
+        w.key(Key::Z, Modifiers::COMMAND);
+        assert!(shown(&mut w, SEARCH));
+    }
+    assert!(w.state.core.db.snapshot().unwrap().is_empty());
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn both_visible_source_names_and_colliding_codes_are_searchable() {
+    let mut w = small_window().await;
+    let mut a = sample("west");
+    a["providerName"] = json!("演示同名渠道");
+    a["phuketGroupName"] = json!("西岸甲");
+    let mut b = sample("east");
+    b["providerId"] = json!("原始供应商编号乙");
+    b["providerName"] = json!("演示同名渠道");
+    b["phuketGroupName"] = json!("东岸乙");
+    b["cachedTokens"] = json!(0);
+    put(&mut w, &[a.clone(), b.clone()]);
+    w.state.go_tab(Page::Usage, 2);
+    w.press_text("全部供应商");
+    let label = texts(&w.idle())
+        .into_iter()
+        .filter(|(s, _)| s.starts_with("演示同名渠道 ["))
+        .nth(1)
+        .unwrap()
+        .0;
+    let code = label.split_once('[').unwrap().1.trim_end_matches(']');
+    w.press_text(&label);
+    w.press_text("查看请求日志");
+    assert!(texts(&w.idle()).iter().any(|(s, _)| s.contains(&label)));
+    let group = format!("东岸乙 [{code}]");
+    assert!(shown(&mut w, &group));
+    let mut same = sample("same-code");
+    same["conversationTag"] = json!(format!("abcd{code}"));
+    put(&mut w, &[a.clone(), b.clone(), same]);
+    for q in [
+        &label,
+        &format!("供应商 {label}"),
+        &group,
+        &format!("东岸乙  {code}"),
+    ] {
+        w.state.proxy.all_logs(&w.state.ctx);
+        type_query(&mut w, q);
+        assert!(shown(&mut w, "共 1 条 · 第 1 / 1 页") && shown(&mut w, "缓存 0%"));
+    }
+    w.state.proxy.all_logs(&w.state.ctx);
+    type_query(&mut w, &code.to_uppercase());
+    assert!(shown(&mut w, "共 2 条 · 第 1 / 1 页"));
+    a["providerName"] = json!("西岸");
+    b["providerName"] = json!("东岸");
+    a["phuketGroupName"] = json!("合成同名组");
+    b["phuketGroupName"] = json!("合成同名组");
+    put(&mut w, &[a, b]);
+    w.state.proxy.all_logs(&w.state.ctx);
+    type_query(&mut w, &format!("合成同名组 [{code}]"));
+    assert!(shown(&mut w, "共 1 条 · 第 1 / 1 页") && shown(&mut w, "缓存 0%"));
+    assert!(
+        !texts(&w.idle())
+            .iter()
+            .any(|(s, _)| s.contains("原始供应商编号"))
+    );
+    w.state.core.close().await;
+}
+
+#[test]
+fn hidden_source_fields_never_become_search_terms() {
+    let mut row = sample("private");
+    row["providerId"] = json!("technical-private-id");
+    row["providerName"] = row["providerId"].clone();
+    row["phuketGroupName"] = json!("分组 technical-private-id");
+    row["model"] = json!(format!("FB1-{}x", "a-b".repeat(14)));
+    row["error"] = json!("错误原文");
+    row["body"] = json!("请求正文");
+    let logs = Arc::new(json!({"items":[row]}));
+    let mut labels = usage::labels::Sources::default();
+    let term = &labels.log_terms(&logs)[0].text;
+    assert!(
+        !["technical-private", "fb1-", "错误原文", "请求正文"]
+            .iter()
+            .any(|q| term.contains(q))
+    );
+    assert_eq!(Arc::strong_count(&logs), 1);
+}

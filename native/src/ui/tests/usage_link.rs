@@ -151,7 +151,7 @@ async fn anonymous_scope_holds_during_paging_and_search_until_explicit_release()
     );
     w.press_text("下一页");
     visible(&mut w, &["共 19 条 · 第 2 / 2 页", "model-18"]);
-    w.press_text("搜索模型、分组或状态码");
+    w.press_text("搜索模型、分组、会话、来源或状态码");
     w.run(vec![Event::Text("model-18".into())]);
     visible(&mut w, &["用量范围 19 条", "共 1 条 · 第 1 / 1 页"]);
     w.press_text("文件");
@@ -163,7 +163,7 @@ async fn anonymous_scope_holds_during_paging_and_search_until_explicit_release()
             "已解除用量范围",
             "共 21 条 · 第 1 / 2 页",
             "返回用量",
-            "搜索模型、分组或状态码",
+            "搜索模型、分组、会话、来源或状态码",
         ],
     );
     w.press_text("返回用量");
@@ -229,13 +229,13 @@ async fn stale_scope_never_broadens_or_reveals_hidden_keys() {
     w.press_text("返回用量");
     visible(&mut w, &["全部供应商"]);
     w.press_text("查看请求日志");
-    w.press_text("搜索模型、分组或状态码");
+    w.press_text("搜索模型、分组、会话、来源或状态码");
     w.run(vec![Event::Text("旧查询".into())]);
     w.state
         .put("auth", json!({"authenticated":true,"account":{"id":8}}));
     visible(&mut w, &["用量范围已失效"]);
     w.press_text("查看全部日志");
-    w.press_text("搜索模型、分组或状态码");
+    w.press_text("搜索模型、分组、会话、来源或状态码");
     w.key(Key::Z, Modifiers::COMMAND);
     absent(&mut w, &["旧查询"]);
     w.state.hidden = true;
@@ -352,7 +352,7 @@ async fn log_search_uses_only_visible_session_aliases_and_keeps_exact_ties() {
     visible(&mut w, &[&format!("会话  {alias}")]);
     let query = |w: &mut Window, q: &str| {
         w.state.proxy.all_logs(&w.state.ctx);
-        w.press_text("搜索模型、分组或状态码");
+        w.press_text("搜索模型、分组、会话、来源或状态码");
         w.run(vec![Event::Text(q.to_owned())]);
     };
     for q in [&alias, &suffix.to_uppercase(), &format!("会话  {alias}")] {

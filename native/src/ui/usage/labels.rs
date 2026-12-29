@@ -43,11 +43,38 @@ pub(in crate::ui) struct Sources {
 
 pub(in crate::ui) struct LogTerms {
     alias: String,
+    source_code: Option<String>,
     pub(in crate::ui) text: String,
 }
 
+// 只规范化可见短码的括号和标签前缀，不把不相邻的任意字段拼成一次命中。
+pub(in crate::ui) fn log_query(raw: &str) -> String {
+    let q = raw.trim().to_lowercase();
+    if let Some((name, suffix)) = q.rsplit_once(char::is_whitespace) {
+        let code = suffix
+            .strip_prefix('[')
+            .and_then(|v| v.strip_suffix(']'))
+            .unwrap_or(suffix);
+        let name = name.trim_end();
+        if code.len() == 8 && code.bytes().all(|b| b.is_ascii_hexdigit()) && name != "会话" {
+            let name = name
+                .strip_prefix("供应商 ")
+                .or_else(|| name.strip_prefix("分组 "))
+                .unwrap_or(name);
+            return format!("{} [{code}]", name.trim_start());
+        }
+    }
+    q
+}
+
 impl LogTerms {
-    pub(in crate::ui) fn exact_session(&self, query: &str) -> bool {
+    pub(in crate::ui) fn exact_label(&self, query: &str) -> bool {
+        if let Some(code) = &self.source_code
+            && (query == code
+                || query.ends_with(']') && self.text.lines().any(|line| line == query))
+        {
+            return true;
+        }
         let q = query.strip_prefix("会话 ").unwrap_or(query).trim_start();
         !q.is_empty()
             && (self.alias == q
@@ -66,7 +93,9 @@ impl Sources {
         if allowed.borrow().contains(raw) {
             return true;
         }
-        if !providers::find::safe(raw, model) {
+        if (raw.len() >= 47 && raw.to_ascii_lowercase().contains("fb1-"))
+            || !providers::find::safe(raw, model)
+        {
             return false;
         }
         if raw.len() <= 128 {
@@ -103,13 +132,17 @@ impl Sources {
         let mut result = Self::default();
         for row in rows {
             let id = s(row, "providerId");
-            if id.is_empty() || !ids.insert(id) {
+            if id.is_empty() || !ids.insert((id, s(row, "providerName"), s(row, "phuketGroupName")))
+            {
                 continue;
             }
-            let caption = short(result.name(row), 36).to_lowercase();
-            if let Some(previous) = names.insert(caption, id) {
-                for key in [previous, id] {
-                    result.codes.entry(key.into()).or_insert_with(|| code(key));
+            for caption in [short(result.name(row), 36), result.source_name(row)] {
+                if let Some(previous) = names.insert(caption.to_lowercase(), id)
+                    && previous != id
+                {
+                    for key in [previous, id] {
+                        result.codes.entry(key.into()).or_insert_with(|| code(key));
+                    }
                 }
             }
         }
@@ -146,6 +179,7 @@ impl Sources {
                         self.model(s(row, "model")),
                         self.model(s(row, "effectiveModel")),
                         self.name(row),
+                        &self.provider(row, 36),
                         &self.log_source(row),
                         app_name(s(row, "appType")),
                         &status,
@@ -153,7 +187,11 @@ impl Sources {
                     ]
                     .join("\n")
                     .to_lowercase();
-                    LogTerms { alias, text }
+                    LogTerms {
+                        alias,
+                        source_code: self.codes.get(s(row, "providerId")).cloned(),
+                        text,
+                    }
                 })
                 .collect();
         }
@@ -165,16 +203,22 @@ impl Sources {
     }
 
     pub(in crate::ui) fn log_source(&self, row: &Value) -> String {
+        self.with_code(row, self.source_name(row))
+    }
+
+    fn source_name(&self, row: &Value) -> String {
         let group = s(row, "phuketGroupName").trim();
+        let id = s(row, "providerId");
         if group.is_empty() {
-            return self.provider(row, 30);
-        }
-        let group = if group != s(row, "providerId") && self.visible(group, false) {
-            group
+            short(self.name(row), 30)
+        } else if group != id
+            && !(id.len() >= 8 && group.contains(id))
+            && self.visible(group, false)
+        {
+            short(group, 30)
         } else {
-            "分组已隐藏"
-        };
-        self.with_code(row, short(group, 30))
+            "分组已隐藏".into()
+        }
     }
 
     fn with_code(&self, row: &Value, value: String) -> String {
