@@ -172,8 +172,14 @@ impl State {
         matches!(self.log_link, Some(LogLink::Scoped { .. }))
     }
 
-    pub(super) fn health_scope(&self) -> bool {
-        matches!(&self.log_link, Some(LogLink::Scoped{scope,..}) if matches!(&**scope, LogScope::Health(_)))
+    pub(super) fn health_scope(&self) -> Option<&lab::health::Scope> {
+        match self.log_link.as_ref()? {
+            LogLink::Scoped { scope, .. } => match &**scope {
+                LogScope::Health(source) => Some(source),
+                LogScope::Usage(_) => None,
+            },
+            _ => None,
+        }
     }
 
     pub(super) fn all_logs(&mut self, ctx: &egui::Context) {
@@ -1612,7 +1618,9 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
     let data = app.data("logs");
     let items = arr(&data["items"]);
     app.proxy.log_sources.observe(&data);
-    app.proxy.log_sources.set_health(app.proxy.health_scope());
+    app.proxy
+        .log_sources
+        .set_health(app.proxy.health_scope().is_some());
     log_save_status(ui, &data);
     let selection = quiet_group(ui, |ui| {
         ui.scope(|ui| {

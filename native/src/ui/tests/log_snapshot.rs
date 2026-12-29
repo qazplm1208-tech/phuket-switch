@@ -544,7 +544,12 @@ async fn account_change_dismisses_clear_and_empty_failure_is_not_empty_loading()
     let first = t.start(None);
     t.deliver(&first, Ok(list("start")));
     t.w.press_text("清空");
-    assert!(t.w.state.modal.is_some());
+    let warning = &t.w.state.modal.as_ref().unwrap().body;
+    assert!(
+        warning.contains("当前筛选以外")
+            && !warning.contains("用量范围")
+            && !warning.contains("健康范围")
+    );
     t.w.state
         .put("auth", json!({"authenticated":true,"account":{"id":222}}));
     t.draw();
@@ -584,6 +589,20 @@ async fn confirmed_clear_explains_the_old_range_until_leaving_but_never_crosses_
         };
         assert!(t.draw().contains(origin));
         t.w.press_text("清空");
+        let warning = &t.w.state.modal.as_ref().unwrap().body;
+        assert!(warning.contains(&format!("当前筛选和{origin}以外")));
+        assert_eq!(warning.contains("用量范围"), !health);
+        for part in [
+            "永久删除全部本机请求日志",
+            "其他页",
+            "暂存",
+            "不可撤销",
+            "网站账单",
+            "聊天",
+        ] {
+            assert!(warning.contains(part));
+        }
+        assert!(deletes.try_recv().is_err());
         t.w.press_text(log_snapshot::CONFIRM);
         let job = deletes.try_recv().unwrap();
         assert_eq!(job.method, "DELETE");

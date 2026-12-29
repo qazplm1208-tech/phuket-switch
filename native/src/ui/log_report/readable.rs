@@ -117,8 +117,11 @@ impl Table {
     }
 
     pub(super) fn index_label(&self) -> Option<String> {
-        (self.rows.len() > 1 && self.position.scrollable)
-            .then(|| format!("第 {} / {} 条", self.current() + 1, self.rows.len()))
+        (self.rows.len() > 1).then(|| format!("第 {} / {} 条", self.current() + 1, self.rows.len()))
+    }
+
+    pub(super) fn separate_controls(&self, ui: &Ui) -> bool {
+        self.rows.len() > 1 && self.position.scrollable && ui.available_size_before_wrap().x < 180.
     }
 
     pub(super) fn controls(&self, ui: &mut Ui, switched: bool) -> Option<Jump> {
@@ -326,7 +329,8 @@ fn pair(ui: &Ui, name: &str, value: &str) -> egui::text::LayoutJob {
 // 先量字再分配右侧空间，窄窗放不下就换行，不按每条的剩余宽度累加边距。
 fn trailing(ui: &mut Ui, line: egui::text::LayoutJob) {
     let galley = ui.painter().layout_job(line.clone());
-    if ui.available_width() >= galley.size().x + 12. {
+    // 自动换行布局的 available_width 是整行宽度，必须量当前行才能避免盖住标题或结果。
+    if ui.available_size_before_wrap().x >= galley.size().x + 12. {
         right(ui, |ui| {
             let (r, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
             response.widget_info(|| {
@@ -334,6 +338,8 @@ fn trailing(ui: &mut Ui, line: egui::text::LayoutJob) {
             });
             ui.painter().galley(r.min, galley, palette(ui).text);
         });
+    } else if galley.size().x <= ui.max_rect().width() {
+        ui.add(Label::new(galley).selectable(false).extend());
     } else {
         ui.add(Label::new(line).selectable(false).wrap());
     }

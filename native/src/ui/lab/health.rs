@@ -56,6 +56,10 @@ pub(in crate::ui) struct Scope {
     pub(in crate::ui) caption: String,
 }
 impl Scope {
+    // 只复用健康列表的来源类型和短码，不能从同名标题或日志行内的供应商码猜测。
+    pub(in crate::ui) fn badge(&self) -> String {
+        self.source.caption()
+    }
     pub(in crate::ui) fn grouped(&self) -> bool {
         matches!(self.source, Source::Group(_))
     }

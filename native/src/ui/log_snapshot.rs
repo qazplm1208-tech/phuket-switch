@@ -316,11 +316,16 @@ pub(super) fn confirm_clear(app: &mut Studio, matched: Option<usize>) {
     if !can_confirm(app) || app.modal.is_some() {
         return;
     }
-    let scope = matched.map_or_else(String::new, |n| {
-        format!("当前匹配 {n} 条，清空不限于这些记录。\n")
-    });
+    let scope = matched.map_or_else(String::new, |n| format!("当前匹配 {n} 条。"));
+    let outside = if app.proxy.health_scope().is_some() {
+        "当前筛选和健康范围"
+    } else if app.proxy.scoped_logs() {
+        "当前筛选和用量范围"
+    } else {
+        "当前筛选"
+    };
     let body = format!(
-        "{scope}将永久删除全部本机请求日志，包括当前筛选和用量范围以外、其他页及暂存中的记录。\n\n不可撤销。不会删除网站账单或聊天记录。"
+        "{scope}清空将永久删除全部本机请求日志。\n包括{outside}以外的记录、其他页及暂存记录。\n\n不可撤销。不会删除网站账单或聊天记录。"
     );
     app.confirm(
         "清空全部本机请求日志？",

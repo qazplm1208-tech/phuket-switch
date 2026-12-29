@@ -385,3 +385,52 @@ async fn no_failure_does_not_offer_a_false_jump_and_reopening_starts_fresh() {
     t.unchanged();
     t.w.state.core.close().await;
 }
+
+#[tokio::test]
+async fn short_and_boundary_windows_keep_both_modes_index_and_confirmation_apart() {
+    let mut t = Check::new(vec![failure(); 100]).await;
+    let body = open(&mut t, OPEN).await;
+    for width in [480., 400., 360.] {
+        t.w.size = vec2(width, 500.);
+        for _ in 0..4 {
+            t.draw();
+        }
+        let frame = t.draw();
+        let ink = |s: &str| visible_ink(&frame, t.w.size, s);
+        assert!(!ink("Phuket Switch 故障报告").intersects(ink("生成于 ")));
+        assert!(
+            !ink("429 失败 限流")
+                .expand(3.)
+                .intersects(ink("总耗时 / 首字"))
+        );
+    }
+    t.w.size = vec2(920., 620.);
+    t.draw();
+    t.click("到末条");
+    for (w, h) in [
+        (666., 420.),
+        (665., 420.),
+        (614., 414.),
+        (480., 320.),
+        (400., 300.),
+    ] {
+        t.w.size = vec2(w, h);
+        for mode in ["查看复制原文", "易读预览"] {
+            for _ in 0..4 {
+                t.draw();
+            }
+            let switch = t.visible(mode);
+            let index = t.visible("第 100 / 100 条");
+            let cancel = t.visible("取消");
+            let copy = t.visible("复制最近 100 条");
+            assert!(!switch.intersects(index) && !cancel.intersects(copy));
+            assert!(switch.bottom() < copy.top() && index.bottom() < copy.top());
+            t.click(mode);
+            t.visible("第 100 / 100 条");
+            t.unchanged();
+        }
+    }
+    t.click("复制最近 100 条");
+    assert!(t.copies == [body]);
+    t.w.state.core.close().await;
+}

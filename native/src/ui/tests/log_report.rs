@@ -551,3 +551,129 @@ async fn reopening_the_same_scope_rejects_the_previous_snapshot_even_with_equal_
     t.unchanged();
     t.w.state.core.close().await;
 }
+
+// 右对齐标签的原点可能在文字右侧。用同帧真实字形和裁剪框核验，不从原点往右推宽度。
+fn visible_ink(frame: &egui::FullOutput, size: Vec2, name: &str) -> Rect {
+    frame
+        .shapes
+        .iter()
+        .find_map(|shape| {
+            let egui::Shape::Text(text) = &shape.shape else {
+                return None;
+            };
+            let area = text.visual_bounding_rect();
+            (text.galley.text().starts_with(name)
+                && !text.galley.elided
+                && shape.clip_rect.expand(1.).contains_rect(area)
+                && Rect::from_min_size(Pos2::ZERO, size).contains_rect(area))
+            .then_some(area)
+        })
+        .unwrap_or_else(|| panic!("预览文字不可见：{name}"))
+}
+
+#[tokio::test]
+async fn health_confirmation_uses_the_visible_namespace_and_never_sends_the_badge() {
+    let mut group = sample("group-row");
+    group["phuketGroupId"] = json!(9201);
+    group["phuketGroupName"] = json!("同名");
+    let mut provider = sample("provider-row");
+    provider["providerId"] = json!("9201");
+    provider["providerName"] = json!("同名");
+    let group_code = usage::labels::code("group:9201");
+    let provider_code = usage::labels::code("9201");
+    let rows = vec![group, provider];
+    for (i, tag) in [
+        format!("分组 [{group_code}]"),
+        format!("供应商 [{provider_code}]"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut t = Check::new(rows.clone()).await;
+        t.w.state.go_tab(Page::Monitor, 0);
+        t.click(&format!("{tag} · 1 条"));
+        t.click(OPEN);
+        let current = t.job("filtered", 1);
+        assert_eq!(current.params["items"][0], rows[i]);
+        t.ready(&current);
+        let frame = t.draw();
+        let ink = |name: &str| visible_ink(&frame, t.w.size, name);
+        let mark = ink(tag);
+        let copy = ink("复制当前 1 条");
+        assert!(
+            mark.right() < copy.left() && (mark.center().y - copy.center().y).abs() < 3.,
+            "来源或复制按钮错位：{mark:?}，{copy:?}"
+        );
+        t.click("最近记录 · 2 条");
+        let recent = t.job("recent", 2);
+        assert_eq!(recent.params["items"], json!(rows));
+        t.ready(&recent);
+        t.visible("所有来源 · 不受当前来源和筛选限制");
+        t.visible(&format!("不限于{tag}"));
+        t.escape();
+        t.click("文件");
+        t.click(OPEN);
+        t.visible(tag);
+        t.click("复制当前 0 条");
+        t.unchanged();
+        t.escape();
+        t.click("全部状态");
+        t.w.state.cache.get_mut("logs").unwrap().failure = Some(crate::Error::bad("合成刷新失败"));
+        t.click("预览单条报告");
+        let single = t.job("single", 1);
+        assert_eq!(single.params["items"][0], rows[i]);
+        let body = t.ready(&single);
+        t.w.state
+            .put("logs", json!({"items":[rows[1-i]],"total":1}));
+        t.visible("刷新失败 · 使用旧数据");
+        t.visible(tag);
+        assert!(!body.contains(&group_code) && !body.contains(&provider_code));
+        t.unchanged();
+        if i == 0 {
+            t.click("复制这 1 条");
+            assert!(t.copies == [body]);
+        } else {
+            t.w.state
+                .put("auth", json!({"authenticated":true,"account":{"id":222}}));
+            t.unchanged();
+            assert!(
+                t.w.state.proxy.report.is_none() && !texts(&t.draw()).iter().any(|(s, _)| s == tag)
+            );
+        }
+        t.w.state.core.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_press_on_the_previous_report_cannot_confirm_its_replacement() {
+    let mut t = Check::new(vec![sample("original")]).await;
+    t.click("预览单条报告");
+    let first = t.job("single", 1);
+    let before = t.ready(&first);
+    let pos = t.visible("复制这 1 条").center();
+    let press = |pressed| {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    };
+    t.frame(press(true));
+    let mut row = sample("replacement");
+    row["statusCode"] = json!(502);
+    t.w.state.put("logs", json!({"items":[row],"total":1}));
+    crate::ui::log_report::single(&mut t.w.state, &row);
+    let next = t.job("single", 1);
+    let after = t.ready(&next);
+    assert_ne!(before, after);
+    assert!(t.visible("复制这 1 条").contains(pos));
+    t.frame(press(false));
+    t.unchanged();
+    t.click("复制这 1 条");
+    assert!(t.copies == [after]);
+    t.w.state.core.close().await;
+}

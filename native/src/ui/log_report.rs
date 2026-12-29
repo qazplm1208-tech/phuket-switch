@@ -62,6 +62,8 @@ pub(super) struct Preview {
     scope: Scope,
     matched: usize,
     generation: u64,
+    // 与本次选区一起冻结的可见短码。只给本机确认栏使用，不参与请求、回执校验或复制。
+    local_badge: Option<String>,
     stale: Option<String>,
     phase: Phase,
 }
@@ -164,6 +166,11 @@ fn begin<'a>(app: &mut Studio, scope: Scope, rows: impl ExactSizeIterator<Item =
         scope,
         matched,
         generation: app.data_epoch,
+        local_badge: app
+            .proxy
+            .health_scope()
+            .filter(|_| app.page == Page::Proxy && app.tab == 5)
+            .map(lab::health::Scope::badge),
         stale: log_snapshot::stale_note(app),
         phase,
     });
@@ -276,26 +283,67 @@ pub(super) fn show_single(app: &mut Studio, ui: &Ui) {
     dialog(app, ui, None);
 }
 
+fn modes(ui: &mut Ui, original: &mut bool) {
+    right(ui, |ui| {
+        if choice(ui, *original, "查看复制原文") {
+            *original = true;
+        }
+        if choice(ui, !*original, "易读预览") {
+            *original = false;
+        }
+    });
+}
+
+fn source_mark(ui: &mut Ui, badge: &str, widened: bool) {
+    let p = palette(ui);
+    let text = if widened {
+        format!("不限于{badge}")
+    } else {
+        badge.to_owned()
+    };
+    ui.add(
+        Label::new(RichText::new(text).monospace().size(13.).color(if widened {
+            p.warn
+        } else {
+            p.text
+        }))
+        .selectable(false),
+    )
+    .on_hover_text("这是通道监控中所选来源的本机短码，不写入报告。");
+}
+
 fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<bool> {
-    let health = app.proxy.health_scope();
     let preview = app.proxy.report.as_mut()?;
+    let health = preview.local_badge.is_some();
     let (mut close, mut copy, mut change) = (false, false, None);
     let ready = matches!(preview.phase, Phase::Ready { .. });
     let readable = matches!(preview.phase, Phase::Ready { table: Some(_), .. });
     let screen = ui.ctx().content_rect();
-    let width = (screen.width() - 96.).clamp(250., 760.);
-    let compact = width < 570.;
+    let compact = screen.width() < 710. || screen.height() < 520.;
+    let width = (screen.width() - if compact { 40. } else { 72. }).clamp(236., 760.);
+    let height = (screen.height() - if compact { 40. } else { 72. }).max(140.);
     let frame = Frame::popup(ui.style())
-        .inner_margin(Margin::symmetric(18, 14))
+        .inner_margin(if compact {
+            Margin::symmetric(12, 10)
+        } else {
+            Margin::symmetric(18, 14)
+        })
         .corner_radius(14);
     let modal = egui::Modal::new(Id::new("请求日志.预览"))
         .frame(frame)
         .show(ui.ctx(), |ui| {
             ui.set_width(width);
-            ui.set_max_height((screen.height() - 64.).max(220.));
+            ui.set_max_height(height);
+            if compact {
+                ui.spacing_mut().interact_size.y = 24.;
+                ui.spacing_mut().item_spacing.y = 4.;
+            }
+            let start = ui.cursor().top();
             let previous = preview.original;
             let mut jump = None;
-            ui.horizontal_wrapped(|ui| {
+            // 小窗也保留 UTC 与当前位置；空间紧时让切换按钮单独成行。
+            let split = width < 458.;
+            ui.horizontal(|ui| {
                 section(ui, "脱敏报告预览");
                 if ready {
                     ui.add(
@@ -308,32 +356,36 @@ fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<b
                         .selectable(false),
                     )
                     .on_hover_text("报告中的时间都为 UTC；日志列表显示本地时间。");
-                    if !compact
-                        && let Phase::Ready {
-                            table: Some(table), ..
-                        } = &preview.phase
+                    if let Phase::Ready {
+                        table: Some(table), ..
+                    } = &preview.phase
                         && let Some(index) = table.index_label()
                     {
-                        hint(ui, &index);
+                        ui.add(
+                            Label::new(
+                                RichText::new(index)
+                                    .size(13.)
+                                    .color(palette(ui).secondary()),
+                            )
+                            .selectable(false),
+                        )
+                        .on_hover_text("当前阅读位置，不改变复制范围。");
                     }
                 }
                 if preview.scope == Scope::Single {
                     chip(ui, "单条请求 · 1 条", palette(ui).muted);
                 }
-                if readable {
-                    right(ui, |ui| {
-                        if choice(ui, preview.original, "查看复制原文") {
-                            preview.original = true;
-                        }
-                        if choice(ui, !preview.original, "易读预览") {
-                            preview.original = false;
-                        }
-                    });
-                } else if ready {
+                if readable && !split {
+                    modes(ui, &mut preview.original);
+                } else if ready && !readable && !split {
                     right(ui, |ui| hint(ui, "原文预览"));
                 }
             });
+            if readable && split {
+                ui.horizontal(|ui| modes(ui, &mut preview.original));
+            }
             if preview.scope != Scope::Single {
+                let mut separate = false;
                 ui.horizontal_wrapped(|ui| {
                     if let Some((current, recent)) = counts {
                         for (scope, count) in [(Scope::Filtered, current), (Scope::Recent, recent)]
@@ -365,12 +417,23 @@ fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<b
                         table: Some(table), ..
                     } = &preview.phase
                     {
-                        jump = table.controls(ui, previous != preview.original);
+                        separate = table.separate_controls(ui);
+                        if !separate {
+                            jump = table.controls(ui, previous != preview.original);
+                        }
                     }
                 });
+                if separate
+                    && let Phase::Ready {
+                        table: Some(table), ..
+                    } = &preview.phase
+                {
+                    jump = ui
+                        .horizontal(|ui| table.controls(ui, previous != preview.original))
+                        .inner;
+                }
             }
             // 范围和数据新旧只作本地提醒，不进入复制原文。长表让出提示实际占用的高度。
-            let top = ui.cursor().top();
             let note = match preview.scope {
                 Scope::Filtered if health => Some("仅所选来源 · 保留当前筛选"),
                 Scope::Filtered => Some("仅含当前范围内符合筛选的记录"),
@@ -378,32 +441,38 @@ fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<b
                 _ => None,
             };
             if note.is_some() || preview.stale.is_some() {
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(note) = note {
-                        let p = palette(ui);
-                        let color = if preview.scope == Scope::Recent {
-                            p.warn
-                        } else {
-                            p.secondary()
-                        };
-                        ui.label(RichText::new(note).size(12.5).color(color));
-                    }
-                    if let Some(warning) = &preview.stale {
-                        ui.label(RichText::new(warning).size(12.5).color(palette(ui).warn));
-                    }
+                ui.scope(|ui| {
+                    ui.spacing_mut().interact_size.y = 18.;
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(note) = note {
+                            let p = palette(ui);
+                            let color = if preview.scope == Scope::Recent {
+                                p.warn
+                            } else {
+                                p.secondary()
+                            };
+                            ui.label(RichText::new(note).size(12.5).color(color));
+                        }
+                        if let Some(warning) = &preview.stale {
+                            ui.label(RichText::new(warning).size(12.5).color(palette(ui).warn));
+                        }
+                    });
                 });
             }
-            let extra = ui.cursor().top() - top;
             ui.separator();
+            // 先留出取消、来源核对及确认的位置，只有正文滚动。按实测标题高度扣减，避免临界宽度换行后挤掉按钮。
+            let badge_above = health && width < 380.;
+            let spacing = ui.spacing().item_spacing.y;
+            let footer = 32. + 6. + 2. * spacing + if badge_above { 24. + spacing } else { 0. };
+            let body_height = (height - (ui.cursor().top() - start) - footer).clamp(30., 500.);
             let scroll = ScrollArea::vertical()
                 .animated(false)
                 .id_salt(("报告正文", preview.generation, preview.original))
                 .auto_shrink([false, true])
-                .max_height(
-                    (screen.height() - extra - if compact { 262. } else { 218. }).clamp(76., 500.),
-                )
+                .min_scrolled_height(30.)
+                .max_height(body_height)
                 .show_viewport(ui, |ui, viewport| {
-                    ui.set_min_height(72.);
+                    ui.set_min_height(72_f32.min(body_height));
                     match &mut preview.phase {
                         Phase::Empty if preview.scope == Scope::Global => {
                             hint(ui, "最近记录为 0 条，没有可复制的请求报告。");
@@ -460,18 +529,32 @@ fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<b
             } else {
                 "只复制本次快照的 Markdown 原文，刷新不会改变内容。"
             };
-            if ready && compact {
-                hint(ui, note);
+            let widened = preview.scope == Scope::Recent;
+            if badge_above && let Some(badge) = &preview.local_badge {
+                ui.horizontal(|ui| source_mark(ui, badge, widened));
             }
             ui.horizontal(|ui| {
                 close = button(ui, "取消").clicked();
                 right(ui, |ui| {
+                    // 换范围、换回执或切换排版时，不让上一次按下的指针确认另一份预览。
+                    let key = (preview.generation, preview.scope.key(), preview.original);
                     copy = ui
-                        .add_enabled_ui(ready, |ui| primary(ui, label))
-                        .inner
-                        .clicked();
-                    if ready && !compact {
+                        .push_id(key, |ui| {
+                            ui.add_enabled_ui(ready, |ui| primary(ui, label))
+                                .inner
+                                .on_hover_text(note)
+                                .clicked()
+                        })
+                        .inner;
+                    if !badge_above && let Some(badge) = &preview.local_badge {
+                        source_mark(ui, badge, widened);
+                    }
+                    if health && ui.available_width() > 145. {
+                        hint(ui, "短码不随报告复制");
+                    } else if ready && ui.available_width() > 344. {
                         hint(ui, note);
+                    } else if ready && ui.available_width() > 155. {
+                        hint(ui, "仅复制本次快照原文");
                     }
                 });
             });
@@ -482,8 +565,7 @@ fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<b
         return change;
     } else if copy
         && ready
-        && (preview.origin.0 != Page::Assistant
-            || ui.input(|i| i.focused && !i.key_pressed(egui::Key::Escape)))
+        && ui.input(|i| i.focused && !i.key_pressed(egui::Key::Escape))
         && let Some(Preview {
             scope,
             matched,
