@@ -231,7 +231,7 @@ fn migrate(c: &Connection, def: &Value) -> Result<()> {
 
 // 先释放只读句柄，再由原来的读写连接完成最后一次 WAL 收尾。
 struct Connections {
-    reader: Mutex<Connection>,
+    reader: Mutex<read_window::Reader>,
     main: Mutex<Inner>,
     defaults: Value,
 }
@@ -242,6 +242,7 @@ impl Connections {
 }
 
 struct Inner {
+    staging: Option<read_window::Staging>,
     conn: Connection,
     version: i64,
     cache: HashMap<String, Value>,
@@ -249,10 +250,7 @@ struct Inner {
 }
 impl Inner {
     fn refresh(&mut self) -> Result<()> {
-        let version: i64 = self
-            .conn
-            .prepare_cached("PRAGMA data_version")?
-            .query_row([], |row| row.get(0))?;
+        let version = read_window::version(&self.conn)?;
         if version != self.version {
             self.version = version;
             self.cache.clear();
@@ -576,20 +574,17 @@ impl Db {
         tx.commit()?;
         // 迁移提交后再打开同库只读连接。只看已提交数据，不开共享页缓存，不等写锁。
         guarded(dir)?;
-        let reader = Connection::open_with_flags(
-            &file,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE,
-        )?;
-        reader.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+        let reader = read_window::open(&file)?;
         let logs = LogQueue::default();
         logs.buffer.lock().disabled = state(&reader, "proxySettings")?["logRequests"] == false;
         reader.busy_timeout(Duration::ZERO)?;
+        // 额外句柄只用于后台准备。无法取得时仍可使用原来的只读查询。
+        let staging = read_window::Staging::open(&file).ok();
         Ok(Self(
             Arc::new(Connections {
-                reader: Mutex::new(reader),
+                reader: Mutex::new(read_window::Reader::new(reader)),
                 main: Mutex::new(Inner {
+                    staging,
                     conn,
                     version: -1,
                     cache: Default::default(),
@@ -603,12 +598,12 @@ impl Db {
     pub fn get(&self, key: &str) -> Result<Value> {
         // 读侧只尝试主锁，绝不持有读锁等主锁。正常缓存仍由主连接自己的
         // data_version 校验；它写日志不会冲掉缓存。竞争时直接读库，不另存一份会话。
-        let reader = self.0.reader.lock();
+        let mut reader = self.0.reader.lock();
         let value = if let Some(mut db) = self.0.main.try_lock() {
             db.refresh()?;
             db.read_state(key, &self.0.defaults)?
         } else {
-            Inner::load_state(&reader, key, &self.0.defaults)?
+            reader.read_state(key, &self.0.defaults)?
         };
         if key == "proxySettings" {
             self.update_log_switch(&value);
@@ -681,12 +676,12 @@ impl Db {
         Ok(())
     }
     pub fn snapshot(&self) -> Result<Arc<Vec<Value>>> {
-        let reader = self.0.reader.lock();
+        let mut reader = self.0.reader.lock();
         if let Some(mut db) = self.0.main.try_lock() {
             db.refresh()?;
             db.snapshot()
         } else {
-            Inner::load_providers(&reader)
+            reader.snapshot()
         }
     }
     pub fn providers(&self, app: Option<&str>) -> Result<Vec<Value>> {
@@ -941,6 +936,15 @@ impl Db {
     }
 
     fn insert_logs(conn: &mut Connection, rows: &[Arc<LogRow>], background: bool) -> Result<bool> {
+        Self::insert_batch(conn, rows, background, None)
+    }
+
+    fn insert_batch(
+        conn: &mut Connection,
+        rows: &[Arc<LogRow>],
+        background: bool,
+        mut window: Option<read_window::WriteWindow<'_>>,
+    ) -> Result<bool> {
         // 日志事务遇到外部写锁立即让出主连接。禁止在持有共享锁时等待五秒，
         // 也不能改变用户配置与凭据写入时使用的 FULL 同步级别。
         if background {
@@ -965,6 +969,11 @@ impl Db {
                 }
                 Err(e) => return Err(e.into()),
             };
+            if let Some(view) = &mut window
+                && !view.prepare(&tx)?
+            {
+                return Ok(true);
+            }
             {
                 let sql = "INSERT INTO proxy_logs(id,metadata) VALUES(?,?)";
                 let mut insert = tx.prepare_cached(sql)?;
@@ -976,6 +985,7 @@ impl Db {
             tx.commit()?;
             Ok(true)
         })();
+        drop(window);
         let sync = conn.execute_batch("PRAGMA synchronous=FULL;");
         if background {
             conn.busy_timeout(Duration::from_secs(5))?;
@@ -1047,7 +1057,7 @@ impl Db {
             };
             let written = match self.log_requests(&mut db) {
                 Ok(false) => Ok(true),
-                Ok(true) => Self::insert_logs(&mut db.conn, &batch, true),
+                Ok(true) => self.write_pending_batch(&mut db, &batch),
                 Err(e) => Err(e),
             };
             let mut q = self.1.buffer.lock();
@@ -1428,6 +1438,8 @@ mod history_tests;
 
 #[cfg(test)]
 mod read_tests;
+
+mod read_window;
 
 #[cfg(test)]
 mod snapshot_tests;
