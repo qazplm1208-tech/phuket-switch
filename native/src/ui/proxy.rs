@@ -8,6 +8,9 @@ enum LogLink {
 
 pub(super) struct State {
     pub auto_logs: bool,
+    pub(super) report: Option<log_report::Preview>,
+    #[cfg(test)]
+    pub(super) report_requests: Option<mpsc::Sender<Query>>,
     draft: Option<Value>,
     roots: String,
     fast: Option<Value>,
@@ -29,6 +32,9 @@ impl Default for State {
     fn default() -> Self {
         Self {
             auto_logs: true,
+            report: None,
+            #[cfg(test)]
+            report_requests: None,
             draft: None,
             roots: String::new(),
             fast: None,
@@ -172,9 +178,6 @@ impl Studio {
             )
         }
     }
-    pub(super) fn copy_report(&mut self) {
-        self.request("复制报告", "GET", "/api/desktop/report", json!({}));
-    }
 }
 pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
     if app.tab > 5 {
@@ -191,6 +194,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         &mut tab,
         &["代理与接管", "极速模式", "跨协议路由", "请求日志"],
     ) {
+        log_report::cancel(app);
         app.proxy.clear_sensitive();
         app.proxy.leave_usage_logs(&app.ctx);
         app.tab = [0, 1, 2, 5][tab];
@@ -821,8 +825,8 @@ pub(super) fn log_item(
     ui: &mut Ui,
     row: &Value,
     sources: &usage::labels::Sources,
-    show_badge: bool,
-) {
+    in_logs: bool,
+) -> bool {
     let p = palette(ui);
     let (label, ok) = status(row);
     let is_model = usage::model_request(row);
@@ -881,7 +885,7 @@ pub(super) fn log_item(
             } else {
                 "—".into()
             });
-            if show_badge && is_model && ok {
+            if in_logs && is_model && ok {
                 chip(
                     ui,
                     &format!("缓存 {}", usage::pair_label(pair)),
@@ -927,7 +931,15 @@ pub(super) fn log_item(
     if let Some(e) = row["error"].as_str().filter(|t| !t.is_empty()) {
         ui.colored_label(p.bad, short(&crate::redact(e), 195));
     }
+    let mut preview = false;
     ui.collapsing("用量与转发详情", |ui| {
+        if in_logs {
+            // 快照变化后，旧行上按下的鼠标不能在新行上触发预览。
+            preview = ui
+                .push_id(std::ptr::from_ref(row), |ui| ui.link("预览单条报告"))
+                .inner
+                .clicked();
+        }
         if usage::file_request(row) {
             hint(
                 ui,
@@ -998,6 +1010,7 @@ pub(super) fn log_item(
             hint(ui, &format!("{} · {reason}", log_count(&event["status"])));
         }
     });
+    preview
 }
 fn log_status_matches(v: &Value, filter: usize) -> bool {
     use usage::Outcome;
@@ -1124,6 +1137,7 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
     let items = arr(&data["items"]);
     app.proxy.log_sources.observe(&data);
     log_save_status(ui, &data);
+    let mut preview = false;
     ui.horizontal_wrapped(|ui| {
         let search = filter(ui, &mut app.proxy.search, "搜索模型、分组或状态码")
             .on_hover_text("也可输入详情中显示的会话别名或 8 位尾码。");
@@ -1132,6 +1146,15 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
             app.proxy.log_page = 0;
         }
         toggle(ui, &mut app.proxy.auto_logs, "自动刷新");
+        preview = ui
+            .add_enabled_ui(!items.is_empty() && !app.busy("清空日志"), |ui| {
+                button(ui, "预览脱敏报告")
+            })
+            .inner
+            .on_hover_text(
+                "先查看报告范围和完整正文，确认后再复制。单条报告在「用量与转发详情」中。",
+            )
+            .clicked();
         right(ui, |ui| {
             if danger(ui, "清空").clicked() {
                 app.confirm(
@@ -1144,12 +1167,6 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
                     "已清空请求日志。",
                     &["logs", "billing", "logs-health"],
                 );
-            }
-            if button(ui, "复制脱敏报告")
-                .on_hover_text("导出最近 100 条请求摘要及网络诊断，不含正文和密钥。")
-                .clicked()
-            {
-                app.copy_report()
             }
             if icon_button(ui, Icon::Refresh, "立即刷新").clicked() {
                 app.invalidate("logs");
@@ -1183,6 +1200,12 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
                 crate::db::LOG_CAPACITY
             ),
         );
+    }
+    if preview || app.proxy.report.is_some() {
+        let filtered = matches!(app.proxy.log_link, Some(LogLink::Scoped(_)))
+            || app.proxy.log_filter != 0
+            || !app.proxy.search.trim().is_empty();
+        log_report::show(app, ui, items, &rows, filtered, preview);
     }
     if app.error("logs").is_some() || (app.busy("logs") && data.is_null()) {
         app.feedback(ui, "logs");
@@ -1243,17 +1266,22 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
             if index > 0 {
                 ui.separator();
             }
-            ui.push_id(s(row, "id"), |ui| {
-                log_item(ui, row, &app.proxy.log_sources, true);
-                if log_status_matches(row, 2)
-                    && ui
-                        .link("反馈请求问题")
-                        .on_hover_text("只选择反馈类型，不带入该条请求或错误原文。")
-                        .clicked()
-                {
-                    app.feedback_box.open("network");
-                }
-            });
+            ui.push_id(
+                (s(row, "id"), s(row, "createdAt"), app.proxy.log_page, index),
+                |ui| {
+                    if log_item(ui, row, &app.proxy.log_sources, true) {
+                        log_report::single(app, row);
+                    }
+                    if log_status_matches(row, 2)
+                        && ui
+                            .link("反馈请求问题")
+                            .on_hover_text("只选择反馈类型，不带入该条请求或错误原文。")
+                            .clicked()
+                    {
+                        app.feedback_box.open("network");
+                    }
+                },
+            );
         }
     });
 }

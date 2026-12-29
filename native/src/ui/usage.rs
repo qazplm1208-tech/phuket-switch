@@ -115,10 +115,8 @@ pub(super) fn clear_context(app: &mut Studio) {
     app.proxy.expire_usage_logs(&app.ctx);
 }
 
-// 用量与它打开的日志共用同一个账号边界，不能等返回用量时才检查。
-pub(super) fn check_owner(app: &mut Studio) {
-    let auth = app.data("auth");
-    let owner = (auth["authenticated"] == true).then(|| {
+pub(super) fn owner(auth: &Value) -> Option<u64> {
+    (auth["authenticated"] == true).then(|| {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let account = &auth["account"];
         let mut h = DefaultHasher::new();
@@ -130,7 +128,12 @@ pub(super) fn check_owner(app: &mut Studio) {
         )
             .hash(&mut h);
         h.finish()
-    });
+    })
+}
+
+// 用量与它打开的日志共用同一个账号边界，不能等返回用量时才检查。
+pub(super) fn check_owner(app: &mut Studio) {
+    let owner = owner(&app.data("auth"));
     if app.usage.owner != owner {
         if app.usage.owner.is_some() {
             for key in ["usage", online::NAMES, "billing"] {

@@ -3,6 +3,7 @@ mod connection;
 mod glass;
 mod glass_store;
 mod instance;
+mod log_report;
 mod providers;
 mod proxy;
 mod settings;
@@ -395,6 +396,9 @@ impl Studio {
         })
     }
     fn invalidate(&mut self, key: &str) {
+        if matches!(key, "logs" | "auth") {
+            log_report::cancel(self);
+        }
         if matches!(key, "providers" | "overview" | "status") {
             connection::invalidate(self);
         }
@@ -431,6 +435,7 @@ impl Studio {
     }
     fn go_tab(&mut self, page: Page, tab: usize) {
         if self.page == Page::Proxy && self.tab == 5 {
+            log_report::cancel(self);
             self.proxy.leave_usage_logs(&self.ctx);
         }
         if page == Page::Usage && tab == 1 && (self.page != page || self.tab != tab) {
@@ -566,6 +571,9 @@ impl Studio {
         }
     }
     fn send(&mut self, mut job: Query) {
+        if job.method == "DELETE" && job.path == "/api/proxy/logs" {
+            log_report::cancel(self);
+        }
         if self.busy(&job.key) {
             return;
         }
@@ -598,6 +606,15 @@ impl Studio {
         cache.failure = None;
         cache.busy = true;
         cache.received = false;
+        #[cfg(test)]
+        if job.key == log_report::KEY
+            && let Some(sink) = &self.proxy.report_requests
+        {
+            if sink.send(job).is_err() {
+                cache.busy = false;
+            }
+            return;
+        }
         let core = self.core.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -668,6 +685,11 @@ impl Studio {
         let replies = self.rx.try_iter().take(REPLY_BATCH).collect::<Vec<_>>();
         let count = replies.len();
         for result in replies {
+            // 范围报告只进入当前预览，不走普通结果缓存、成功通知或自动复制。
+            if result.key == log_report::KEY {
+                log_report::receive(self, result);
+                continue;
+            }
             // 页面切走后普通缓存已失效，先收取不含会话内容的操作回执。
             thread_activity::finish(self, &result);
             let Reply {
@@ -1002,17 +1024,6 @@ impl eframe::App for Studio {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
-        if let Some(result) = self.take_result("复制报告") {
-            match result {
-                Ok(v) if v.is_string() => {
-                    ctx.copy_text(v.as_str().unwrap_or_default().into());
-                    self.notice("已复制脱敏报告。");
-                }
-                Err(e) => self.warn(e.message),
-                _ => self.warn("暂时无法生成报告。"),
-            }
-            self.invalidate("复制报告");
-        }
         if self.core.shutdown.is_cancelled()
             || self
                 .launch
@@ -1022,6 +1033,7 @@ impl eframe::App for Studio {
             self.quit = true;
         }
         if self.quit {
+            log_report::cancel(self);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
@@ -1036,6 +1048,7 @@ impl eframe::App for Studio {
             }
         }
         groups::privacy_tick(self);
+        log_report::guard(self);
         if self.hidden || self.quit {
             usage::clear_context(self);
         }
@@ -1057,6 +1070,7 @@ impl eframe::App for Studio {
         self.appearance.poll(ctx);
         if !self.tutorial
             && self.modal.is_none()
+            && self.proxy.report.is_none()
             && !self.connection.open()
             && !self.exit_confirm
             && !self.feedback_box.visible

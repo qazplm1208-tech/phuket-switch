@@ -7,6 +7,7 @@ mod appearance;
 mod classic;
 mod connection_mode;
 mod group_find;
+mod log_report;
 mod quick_find;
 mod thread_focus;
 mod thread_status;
