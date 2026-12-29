@@ -272,9 +272,23 @@ async fn run(
                 };
                 return json_response(plan.models(upstream), HeaderMap::new());
             }
-            if !wire.ok() && (plan.dsh || plan.google || plan.anthropic || a.direction.is_some()) {
+            if !wire.ok()
+                && (wire.omitted_error
+                    || plan.dsh
+                    || plan.google
+                    || plan.anthropic
+                    || a.direction.is_some())
+            {
                 let code = wire.status;
-                let err = upstream_failure(plan, code, &evidence.event);
+                let err = if wire.omitted_error {
+                    Error::new(
+                        code,
+                        "UPSTREAM_ERROR",
+                        format!("上游返回 HTTP {code}。错误正文无法完整、安全地显示，已省略。"),
+                    )
+                } else {
+                    upstream_failure(plan, code, &evidence.event)
+                };
                 let mut result = error_response(err, plan.google, plan.anthropic);
                 wire.headers.remove(header::CONTENT_TYPE);
                 wire.headers.remove("x-accel-buffering");

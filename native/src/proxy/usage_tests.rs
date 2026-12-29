@@ -401,10 +401,18 @@ async fn large_json_and_sse_are_delivered_once_and_logged() {
         let bytes = axum::body::to_bytes(response.into_body(), MAX_BODY)
             .await
             .unwrap();
-        assert!(
-            bytes.as_ref() == body.as_bytes(),
-            "第 {index} 条响应字节不一致"
-        );
+        if wire_code >= 400 {
+            // 超限拒绝只交付安全错误，原有的末尾用量、状态及禁止重放断言仍需通过。
+            assert!(bytes.len() < 1024);
+            let safe: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(s(&safe["error"], "message").contains("502"));
+            assert!(!safe.to_string().contains("合成媒体"));
+        } else {
+            assert!(
+                bytes.as_ref() == body.as_bytes(),
+                "第 {index} 条响应字节不一致"
+            );
+        }
         core.db.flush_logs().await;
         let rows = core.db.logs(None, 100).unwrap();
         let row = &rows["items"][0];

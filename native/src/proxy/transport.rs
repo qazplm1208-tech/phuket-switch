@@ -7,6 +7,9 @@ use bytes::Bytes;
 use std::collections::VecDeque;
 use tokio::time::{timeout, timeout_at};
 
+#[path = "rejection.rs"]
+mod rejection;
+
 pub(super) const MAX_DIAGNOSTIC: usize = 256 * 1024;
 const MAX_OPTION: usize = 64 * 1024;
 const RESPONSE_HEADERS: &[&str] = &[
@@ -105,6 +108,7 @@ pub(super) struct Wire {
     pending: VecDeque<Bytes>,
     failure: Option<Error>,
     eof: bool,
+    pub omitted_error: bool,
     pub status: u16,
     pub headers: HeaderMap,
     pub content_type: String,
@@ -139,6 +143,7 @@ impl Wire {
             pending: VecDeque::new(),
             failure: None,
             eof: false,
+            omitted_error: false,
             status,
             headers,
             content_type,
@@ -179,8 +184,12 @@ impl Wire {
         let bytes = self.read(limit).await?;
         serde_json::from_slice(&bytes).map_err(|_| Error::upstream("上游未返回有效的 JSON 数据。"))
     }
-    // 仅在明确需要判定重试时偷看有界前缀；原字节保存在队列内，超时或证据不足直接交付。
-    async fn peek(&mut self, option: bool) -> Evidence {
+    fn peek_deadline(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now() + self.deadline.idle().min(Duration::from_millis(1200))
+    }
+
+    // 只预读有界前缀判定重试。证据不足不重放；明确拒绝的正文还需独立检查。
+    async fn peek(&mut self, option: bool, deadline: tokio::time::Instant) -> Evidence {
         let max = if option { MAX_OPTION } else { MAX_DIAGNOSTIC };
         if !(self.sse && option)
             && self
@@ -192,8 +201,6 @@ impl Wire {
         }
         let mut decoder = Sse::new(max);
         let mut bytes = Vec::new();
-        let deadline =
-            tokio::time::Instant::now() + self.deadline.idle().min(Duration::from_millis(1200));
         loop {
             match timeout_at(deadline, self.response.chunk()).await {
                 Err(_) => return Evidence::unknown(),
@@ -239,8 +246,18 @@ impl Wire {
     }
     pub async fn inspect(&mut self, plan: &Plan, trace: &mut Trace, injected: bool) -> Evidence {
         let mut evidence = Evidence::default();
+        let mut withheld = None;
         if !plan.read_only() && !self.ok() {
-            evidence = self.peek(false).await;
+            let until = self.peek_deadline();
+            evidence = self.peek(false, until).await;
+            // 按实际入口判定，不依赖用户是否开启请求日志。
+            let protect = (400..=599).contains(&self.status)
+                && plan.route != "/v1/messages/count_tokens"
+                && trace.log["transport"] != "websocket";
+            if protect && !rejection::prepare(self, &plan.all) {
+                withheld = Some(until);
+                evidence.block.get_or_insert("uncertain");
+            }
             if self.status == 429 {
                 self.wait = self.wait.max(retry::event_after(&evidence.event));
                 if let Some(wait) = self.wait
@@ -259,8 +276,8 @@ impl Wire {
                     trace.observe(&evidence.event);
                 }
             }
-            // 长错误体不用于重试；对于有界且已收齐的错误，去掉上游可能回显的凭据。
-            if self.eof && !self.pending.is_empty() {
+            // 非推理接口和 WS 的 HTTP 回退仍沿用原有错误处理。
+            if !protect && self.eof && !self.pending.is_empty() {
                 let joined = self
                     .pending
                     .iter()
@@ -277,9 +294,12 @@ impl Wire {
             && self.status == 200
             && (self.sse || self.content_type.contains("application/json"))
         {
-            evidence = self.peek(true).await;
+            evidence = self.peek(true, self.peek_deadline()).await;
         }
         trace.metrics.wait(self.wait);
+        if let Some(until) = withheld {
+            Box::pin(rejection::withhold(self, &plan.all, trace, until)).await;
+        }
         evidence
     }
 }
