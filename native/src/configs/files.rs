@@ -371,6 +371,85 @@ pub(crate) fn replace_pending_logs(
     replace(core, &path, old, new)
 }
 
+// 快照不持有文件锁。等数据库写锁时允许其他实例正常关闭，提交前再按同一打开的文件核验。
+pub(crate) struct PendingSnapshot {
+    pub bytes: Vec<u8>,
+    pub stamp: [u8; 32],
+}
+
+fn pending_stamp(file: &fs::File, bytes: &[u8]) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // 句柄和输出结构在本次同步查询期间有效，不接收链接文件。
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+            || info.nNumberOfLinks != 1
+            || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return Err(unsafe_path());
+        }
+        for part in [
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+            info.ftCreationTime.dwHighDateTime,
+            info.ftCreationTime.dwLowDateTime,
+        ] {
+            hash.update(part.to_le_bytes());
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let info = file.metadata()?;
+        if !info.is_file() || info.nlink() != 1 {
+            return Err(unsafe_path());
+        }
+        hash.update(info.dev().to_le_bytes());
+        hash.update(info.ino().to_le_bytes());
+        if let Ok(time) = info.created()
+            && let Ok(age) = time.duration_since(std::time::UNIX_EPOCH)
+        {
+            hash.update(age.as_nanos().to_le_bytes());
+        }
+    }
+    Ok(hash.chain_update(bytes).finalize().into())
+}
+
+fn open_pending(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    opts.read(true).open(path)
+}
+
+pub(crate) fn pending_snapshot(core: &Core) -> Result<Option<PendingSnapshot>> {
+    let path = core.data.join("native-pending-logs.jsonl");
+    check_path(core, &path)?;
+    let file = match open_pending(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let bytes = read_open_file(&path, &file)?;
+    let stamp = pending_stamp(&file, &bytes)?;
+    Ok(Some(PendingSnapshot { bytes, stamp }))
+}
+
 // 固定只处理本程序的暂存文件。Windows 保持同一文件句柄直到数据库给出提交结果，
 // 提交被拒绝时撤销删除标记，保留原件、权限和文件身份，无需把日志另存一份。
 #[cfg(windows)]
@@ -396,10 +475,36 @@ fn mark_pending(file: &fs::File, delete: bool) -> std::io::Result<()> {
 }
 
 // 接受原始提交错误，先撤销删除，再进行错误转换、脱敏和提示格式化。
+#[cfg(test)]
 pub(crate) fn clear_pending_logs<E: Into<Error>>(
     core: &Core,
     before: Option<&[u8]>,
     commit: impl FnOnce() -> std::result::Result<(), E>,
+) -> Result<()> {
+    clear_pending_checked(core, before, None, commit, |_| Ok(()))
+}
+
+pub(crate) fn clear_pending_snapshot<E: Into<Error>>(
+    core: &Core,
+    before: Option<&PendingSnapshot>,
+    commit: impl FnOnce() -> std::result::Result<(), E>,
+    restored: impl FnOnce([u8; 32]) -> Result<()>,
+) -> Result<()> {
+    clear_pending_checked(
+        core,
+        before.map(|f| f.bytes.as_slice()),
+        before.map(|f| f.stamp),
+        commit,
+        restored,
+    )
+}
+
+fn clear_pending_checked<E: Into<Error>>(
+    core: &Core,
+    before: Option<&[u8]>,
+    stamp: Option<[u8; 32]>,
+    commit: impl FnOnce() -> std::result::Result<(), E>,
+    restored: impl FnOnce([u8; 32]) -> Result<()>,
 ) -> Result<()> {
     let Some(bytes) = before else {
         // 等待写锁时新出现的文件不属于本轮清空。
@@ -431,35 +536,104 @@ pub(crate) fn clear_pending_logs<E: Into<Error>>(
         if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(unsafe_path());
         }
-        if read_open_file(&path, &file)? != bytes {
+        if read_open_file(&path, &file)? != bytes
+            || stamp.is_some() && Some(pending_stamp(&file, bytes)?) != stamp
+        {
             return Err(changed());
         }
         mark_pending(&file, true)?;
         file
     };
-    #[cfg(not(windows))]
-    replace_pending_logs(core, Some(bytes), None)?;
+    #[cfg(unix)]
+    let original = {
+        use std::os::unix::fs::MetadataExt;
+        let path = core.data.join("native-pending-logs.jsonl");
+        check_path(core, &path)?;
+        let file = open_pending(&path)?;
+        if read_open_file(&path, &file)? != bytes
+            || stamp.is_some() && Some(pending_stamp(&file, bytes)?) != stamp
+        {
+            return Err(changed());
+        }
+        let opened = file.metadata()?;
+        let named = fs::symlink_metadata(&path)?;
+        if (opened.dev(), opened.ino(), 1) != (named.dev(), named.ino(), named.nlink()) {
+            return Err(changed());
+        }
+        fs::remove_file(path)?;
+        file
+    };
+    #[cfg(test)]
+    crate::db::clear_tests::cut("已标记");
 
     let Err(error) = commit() else {
+        #[cfg(test)]
+        crate::db::clear_tests::cut("清空已提交");
         return Ok(());
     };
+    #[cfg(test)]
+    crate::db::clear_tests::cut("提交被拒");
     #[cfg(windows)]
     {
+        let _ = restored;
         if mark_pending(&file, false).is_ok() {
+            #[cfg(test)]
+            crate::db::clear_tests::cut("已撤销");
             drop(file);
             return Err(error.into());
         }
         drop(file);
+        // 不能用继承目录权限的新文件冒充原件。合格记录仍由尚未提交清空的数据库保护。
+        Err(Error::conflict(
+            "未能撤销暂存日志的删除标记，未重建权限不同的文件。请重新打开并核查日志。",
+        ))
     }
     // 非 Windows 或撤销标记也失败时，只能在原位置仍为空时复原，绝不替换新文件或异物。
-    if pending_logs(core)?.as_deref() != Some(bytes) {
-        replace_pending_logs(core, None, Some(bytes)).map_err(|_| {
+    #[cfg(not(windows))]
+    {
+        let path = core.data.join("native-pending-logs.jsonl");
+        let restore = || -> Result<()> {
+            check_path(core, &path)?;
+            let mut tmp = tempfile::Builder::new()
+                .prefix(".phuket-tmp-")
+                .tempfile_in(&core.data)?;
+            tmp.write_all(bytes)?;
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::fd::AsRawFd;
+                // 两个描述符由本作用域持有。仅复制原文件的权限、归属和访问控制，不按目录默认值放宽。
+                if unsafe {
+                    libc::fcopyfile(
+                        original.as_raw_fd(),
+                        tmp.as_file().as_raw_fd(),
+                        std::ptr::null_mut(),
+                        libc::COPYFILE_SECURITY,
+                    )
+                } != 0
+                {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            tmp.as_file()
+                .set_permissions(original.metadata()?.permissions())?;
+            tmp.as_file().sync_all()?;
+            if stamp.is_some() {
+                // 先在同库重绑，再以不覆盖方式发布；中间退出时原路径仍空，可从隔离表恢复。
+                restored(pending_stamp(tmp.as_file(), bytes)?)?;
+            }
+            tmp.persist_noclobber(&path).map_err(|e| e.error)?;
+            #[cfg(test)]
+            crate::db::clear_tests::cut("已撤销");
+            Ok(())
+        };
+        restore().map_err(|_| {
             Error::conflict(
                 "数据库未能提交清空，暂存日志也未能还原。未覆盖其他文件，请核对数据目录。",
             )
         })?;
+        Err(error.into())
     }
-    Err(error.into())
 }
 
 pub(crate) struct Entry {

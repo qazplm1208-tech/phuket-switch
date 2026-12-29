@@ -949,7 +949,8 @@ impl Db {
             {
                 // 启动读取后可能等过写锁。另一实例已清空或替换暂存时，不把旧副本重新写回。
                 if let Some((core, expected)) = resume
-                    && crate::configs::files::pending_logs(core)?.as_deref() != Some(expected)
+                    && (log_clear::read(&tx)?.is_some()
+                        || crate::configs::files::pending_logs(core)?.as_deref() != Some(expected))
                 {
                     return Err(Error::conflict(
                         "暂存日志已变化，未导入旧副本。请核对数据目录。",
@@ -1111,12 +1112,22 @@ impl Db {
     pub(crate) fn recover_logs(&self, core: &crate::Core) -> Result<()> {
         use crate::configs::files;
         let mut db = self.0.lock();
+        // 标记删除后进程退出，原文件可能已经消失；先看本库是否仍有未完成的清空。
+        if let Some(hold) = log_clear::read(&db.conn)? {
+            if !self.1.buffer.lock().pending.is_empty() {
+                return Err(Error::conflict("还有请求日志等待写入，已保留待核查记录。"));
+            }
+            log_clear::recover(&db.conn, core, &hold)?;
+            self.1.buffer.lock().recovery_failed = false;
+            return Ok(());
+        }
         if !core.data.join("native-pending-logs.jsonl").try_exists()? {
             return Ok(());
         }
-        let Some(data) = files::pending_logs(core)? else {
+        let Some(snapshot) = files::pending_snapshot(core)? else {
             return Ok(());
         };
+        let data = &snapshot.bytes;
         let bad = || Error::bad("上次退出时暂存的日志格式无效，未覆盖原记录。");
         let raw = data.strip_prefix(LOG_HEADER).ok_or_else(bad)?;
         if !self.1.buffer.lock().disabled {
@@ -1139,11 +1150,13 @@ impl Db {
                 )?));
             }
             if !batch.is_empty() {
-                Self::insert_logs(&mut db.conn, &batch, false, Some((core, &data)))?;
+                Self::insert_logs(&mut db.conn, &batch, false, Some((core, data)))?;
             }
         }
         // 按编号去重，若提交后意外退出，下次读取也不会重复计算用量。
-        files::clear_pending_logs(core, Some(&data), || Ok::<(), Error>(()))?;
+        #[cfg(test)]
+        clear_tests::cut("普通导入已提交");
+        files::clear_pending_snapshot(core, Some(&snapshot), || Ok::<(), Error>(()), |_| Ok(()))?;
         self.1.buffer.lock().recovery_failed = false;
         Ok(())
     }
@@ -1254,10 +1267,10 @@ impl Db {
         use crate::configs::files;
         use rusqlite::{ErrorCode, Transaction, TransactionBehavior};
 
-        let before = core.map(files::pending_logs).transpose()?.flatten();
+        let before = core.map(files::pending_snapshot).transpose()?.flatten();
         if before
-            .as_deref()
-            .is_some_and(|data| !data.starts_with(LOG_HEADER))
+            .as_ref()
+            .is_some_and(|file| !file.bytes.starts_with(LOG_HEADER))
         {
             return Err(Error::conflict(
                 "暂存日志格式异常，保留原文件。请先核对数据目录。",
@@ -1265,11 +1278,16 @@ impl Db {
         }
 
         // 沿用连接原有等待预算，争取写事务期间让出主连接。等待期间可读日志和接收响应。
-        let millis: u32 = self
-            .0
-            .lock()
-            .conn
-            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+        let (millis, mut hold) = {
+            let db = self.0.lock();
+            let millis: u32 = db.conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+            (
+                millis,
+                core.map(|_| log_clear::read(&db.conn))
+                    .transpose()?
+                    .flatten(),
+            )
+        };
         let budget = Duration::from_millis(u64::from(millis));
         let start = Instant::now();
         let mut delay = Duration::from_millis(3);
@@ -1288,6 +1306,18 @@ impl Db {
                         ) && start.elapsed() < budget => {}
                     Err(e) => return Err(e.into()),
                     Ok(tx) => {
+                        if let Some(core) = core
+                            && let Some(next) =
+                                log_clear::advance(&tx, core, before.as_ref(), hold.as_ref())?
+                        {
+                            #[cfg(test)]
+                            clear_tests::cut("准备待提交");
+                            tx.commit()?;
+                            #[cfg(test)]
+                            clear_tests::cut("准备已提交");
+                            hold = Some(next);
+                            continue;
+                        }
                         tx.execute("DELETE FROM proxy_logs", [])?;
                         // 触发器可忽略部分删除而不报错。只要还有行就让整个事务回滚。
                         if tx.query_row("SELECT EXISTS(SELECT 1 FROM proxy_logs)", [], |r| {
@@ -1298,7 +1328,9 @@ impl Db {
                             ));
                         }
                         if let Some(core) = core {
-                            files::clear_pending_logs(core, before.as_deref(), || tx.commit())?;
+                            #[cfg(test)]
+                            clear_tests::cut("库行已删");
+                            log_clear::commit(&db.conn, tx, core, before.as_ref(), hold.as_ref())?;
                         } else {
                             tx.commit()?;
                         }
@@ -1407,6 +1439,11 @@ impl Db {
         Ok(())
     }
 }
+
+mod log_clear;
+
+#[cfg(test)]
+pub(crate) mod clear_tests;
 
 #[cfg(test)]
 mod history_tests;
