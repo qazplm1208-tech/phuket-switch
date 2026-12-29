@@ -8,6 +8,7 @@ pub(super) struct State {
     search: String,
     log_filter: usize,
     log_page: usize,
+    log_sources: usage::labels::Sources,
     map_from: String,
     map_to: String,
     show_fast_map: bool,
@@ -25,6 +26,7 @@ impl Default for State {
             search: String::new(),
             log_filter: 0,
             log_page: 0,
+            log_sources: Default::default(),
             map_from: String::new(),
             map_to: String::new(),
             show_fast_map: false,
@@ -44,6 +46,7 @@ impl State {
         self.fast = None;
     }
     pub(super) fn clear_sensitive(&mut self) {
+        self.log_sources = Default::default();
         self.bind_secret = String::new();
         self.bind_key.clear();
         self.bind_group = None;
@@ -759,47 +762,40 @@ pub(super) fn elapsed(v: &Value) -> String {
         None => "—".into(),
     }
 }
-pub(super) fn pct(v: &Value) -> String {
-    v.as_f64()
-        .map(|f| format!("{f:.1}%"))
-        .unwrap_or_else(|| "—".into())
-}
 pub(super) fn status(row: &Value) -> (&'static str, bool) {
-    match s(row, "outcome") {
-        "not_sent" => ("旧版未发送", false),
-        "incomplete" => ("未完成", false),
-        "truncated" => ("流中断", false),
-        "cancelled" => ("已取消", false),
-        "failed" => ("失败", false),
-        _ if row["statusCode"] == 499 => ("已取消", false),
-        _ if row["statusCode"]
-            .as_u64()
-            .is_some_and(|c| (200..300).contains(&c))
-            && s(row, "error").is_empty() =>
-        {
-            if row["fileAction"].is_string() || s(row, "model").starts_with("files:") {
-                ("代理已读完", true)
-            } else {
-                ("完成", true)
-            }
-        }
-        _ => ("失败", false),
+    let outcome = usage::outcome(row);
+    let ok = outcome == usage::Outcome::Completed;
+    if ok && usage::file_request(row) {
+        ("代理已读完", true)
+    } else {
+        (outcome.label(), ok)
     }
 }
-fn transport(val: &str) -> &'static str {
+
+fn log_count(value: &Value) -> String {
+    usage::counter(value).map_or_else(|| "—".into(), |v| v.to_string())
+}
+pub(super) fn transport(val: &str) -> &'static str {
     match val {
         "websocket" => "WS",
         "http" => "HTTP",
         _ => "未知",
     }
 }
-pub(super) fn log_item(ui: &mut Ui, row: &Value) {
+pub(super) fn log_item(
+    ui: &mut Ui,
+    row: &Value,
+    sources: &usage::labels::Sources,
+    show_badge: bool,
+) {
     let p = palette(ui);
     let (label, ok) = status(row);
-    let code = display(&row["statusCode"]);
+    let is_model = usage::model_request(row);
+    let pair = usage::cache_pair(row);
+    let code = log_count(&row["statusCode"]);
     let color = if ok {
         p.good
-    } else if matches!(label, "已取消" | "旧版未发送") {
+    } else if matches!(label, "已取消" | "未发送") {
         p.warn
     } else {
         p.bad
@@ -807,7 +803,7 @@ pub(super) fn log_item(ui: &mut Ui, row: &Value) {
     let route = format!(
         "{} → {}",
         transport(s(row, "transport")),
-        if row["attempts"] == 0 {
+        if label == "未发送" {
             "未发送"
         } else {
             transport(s(row, "upstreamTransport"))
@@ -819,46 +815,56 @@ pub(super) fn log_item(ui: &mut Ui, row: &Value) {
         ui.strong(app_name(s(row, "appType")));
         let (requested, actual) = (s(row, "model"), s(row, "effectiveModel"));
         let model = if !requested.is_empty() && !actual.is_empty() && requested != actual {
-            format!("{} → {}", short(requested, 24), short(actual, 24))
+            format!(
+                "{} → {}",
+                short(sources.model(requested), 24),
+                short(sources.model(actual), 24)
+            )
         } else {
-            short(if actual.is_empty() { requested } else { actual }, 38)
+            short(
+                sources.model(if actual.is_empty() { requested } else { actual }),
+                38,
+            )
         };
         ui.label(model);
-        if row["inference"] == false {
+        if !is_model {
             let kind = match s(row, "fileAction") {
                 "upload" => "文件上传",
                 "content" => "文件下载",
                 "delete" => "文件删除",
                 "list" => "文件列表",
                 "get" => "文件信息",
-                _ if s(row, "model").starts_with("files:") => "文件操作",
+                _ if usage::file_request(row) => "文件操作",
                 _ => "非推理",
             };
             chip(ui, kind, p.muted);
         }
         chip(ui, &format!("{code} · {label}"), color);
         right(ui, |ui| {
-            ui.strong(elapsed(&row["latencyMs"]));
-            if row["cacheHitRatePct"].is_number() {
+            ui.strong(if usage::counter(&row["latencyMs"]).is_some() {
+                elapsed(&row["latencyMs"])
+            } else {
+                "—".into()
+            });
+            if show_badge && is_model && ok {
                 chip(
                     ui,
-                    &format!("缓存 {}", pct(&row["cacheHitRatePct"])),
-                    p.accent,
+                    &format!("缓存 {}", usage::pair_label(pair)),
+                    if pair.is_some_and(|(read, _)| read > 0) {
+                        p.accent
+                    } else {
+                        p.muted
+                    },
                 );
             }
         });
     });
     ui.horizontal_wrapped(|ui| {
-        let name = if s(row, "phuketGroupName").is_empty() {
-            s(row, "providerName")
-        } else {
-            s(row, "phuketGroupName")
-        };
-        hint(ui, &short(name, 30));
+        hint(ui, &sources.log_source(row));
         ui.separator();
         hint(ui, &route);
         ui.separator();
-        if row["inference"] == false {
+        if !is_model {
             hint(ui, "不计入模型成功率和用量");
         } else {
             hint(
@@ -871,42 +877,40 @@ pub(super) fn log_item(ui: &mut Ui, row: &Value) {
                 ),
             );
         }
-        if row["attempts"].is_number() {
-            hint(ui, &format!("发送 {} 次", display(&row["attempts"])));
+        if let Some(attempts) = usage::counter(&row["attempts"]) {
+            hint(ui, &format!("发送 {attempts} 次"));
         }
-        if row["firstTokenMs"].is_number() {
+        if usage::counter(&row["firstTokenMs"]).is_some() {
             hint(ui, &format!("首字 {}", elapsed(&row["firstTokenMs"])));
         }
     });
     if let Some(e) = row["error"].as_str().filter(|t| !t.is_empty()) {
-        ui.colored_label(p.bad, short(e, 195));
+        ui.colored_label(p.bad, short(&crate::redact(e), 195));
     }
     ui.collapsing("用量与转发详情", |ui| {
-        if row["fileAction"].is_string() || s(row, "model").starts_with("files:") {
+        if usage::file_request(row) {
             hint(
                 ui,
                 "文件状态和耗时统计到代理读取上游结束。无法确认客户端是否收齐或已保存文件。",
             );
         }
-        if row["inference"] != false {
+        if is_model {
             ui.label(format!(
                 "请求模型  {}　实际模型  {}",
-                display(&row["model"]),
-                display(&row["effectiveModel"])
+                sources.model(s(row, "model")),
+                sources.model(s(row, "effectiveModel"))
             ));
             ui.label(format!(
                 "输入 {}　缓存读取 {}　输出 {}　总计 {} 词元",
-                display(&row["inputTokens"]),
-                display(&row["cachedTokens"]),
-                display(&row["outputTokens"]),
-                display(&row["totalTokens"])
+                log_count(&row["inputTokens"]),
+                pair.map_or_else(|| "—".into(), |(read, _)| read.to_string()),
+                log_count(&row["outputTokens"]),
+                usage::total_tokens(row).map_or_else(|| "—".into(), |v| v.to_string())
             ));
         }
-        if !s(row, "conversationTag").is_empty() {
-            hint(
-                ui,
-                &format!("会话  {}", short(s(row, "conversationTag"), 16)),
-            )
+        let tag = usage::conversation(row);
+        if !tag.is_empty() {
+            hint(ui, &format!("会话  {}", usage::labels::session(tag)))
         }
         if row["retryAfterMs"].is_number() {
             hint(
@@ -923,13 +927,25 @@ pub(super) fn log_item(ui: &mut Ui, row: &Value) {
         }
         let native = &row["nativeCache"];
         if native.is_object() {
-            let reason = &native["result"];
+            // 旧日志的诊断字段只显示已知枚举，不能拿诊断结果替代读取计数。
+            let status = |key| match s(native, key) {
+                v @ ("anonymous" | "same" | "expired" | "first" | "linked" | "branch" | "off"
+                | "client" | "sent" | "baseline" | "skipped" | "added" | "waiting"
+                | "rejected") => v,
+                _ => "—",
+            };
+            let result = match s(&native["result"], "type") {
+                "cache_hit" if pair.is_some_and(|(read, _)| read > 0) => "cache_hit",
+                "cache_miss" if pair.is_some_and(|(read, _)| read == 0) => "cache_miss",
+                v @ ("comparison_response_not_found" | "unavailable") => v,
+                _ => "—",
+            };
             ui.label(format!(
                 "缓存连续性 {} · 诊断 {} · 断点 {} · 结果 {}",
-                display(&native["continuity"]),
-                display(&native["diagnostic"]),
-                display(&native["breakpoint"]),
-                display(&reason["type"])
+                status("continuity"),
+                status("diagnostic"),
+                status("breakpoint"),
+                result
             ));
         }
         for event in arr(&row["retryEvents"]) {
@@ -942,18 +958,21 @@ pub(super) fn log_item(ui: &mut Ui, row: &Value) {
                 "ws" => "WebSocket 转 HTTP",
                 _ => "上游重试",
             };
-            hint(ui, &format!("{} · {reason}", display(&event["status"])));
+            hint(ui, &format!("{} · {reason}", log_count(&event["status"])));
         }
     });
 }
 fn log_matches(v: &Value, filter: usize, q: &str) -> bool {
-    let (state, ok) = status(v);
+    use usage::Outcome;
     let active = match filter {
-        1 => ok,
-        2 => !ok && !matches!(state, "已取消" | "旧版未发送"),
-        3 => state == "已取消",
-        4 => v["cachedTokens"].as_u64().unwrap_or(0) > 0,
-        5 => v["fileAction"].is_string() || s(v, "model").starts_with("files:"),
+        1 => usage::outcome(v) == Outcome::Completed,
+        2 => matches!(
+            usage::outcome(v),
+            Outcome::Failed | Outcome::Interrupted | Outcome::Incomplete
+        ),
+        3 => usage::outcome(v) == Outcome::Cancelled,
+        4 => usage::cache_pair(v).is_some_and(|(read, _)| read > 0),
+        5 => usage::file_request(v),
         _ => true,
     };
     active
@@ -999,6 +1018,7 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
     );
     let data = app.data("logs");
     let items = arr(&data["items"]);
+    app.proxy.log_sources.observe(&data);
     log_save_status(ui, &data);
     ui.horizontal_wrapped(|ui| {
         if filter(ui, &mut app.proxy.search, "搜索模型、分组或状态码").changed() {
@@ -1109,7 +1129,7 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
                 ui.separator();
             }
             ui.push_id(s(row, "id"), |ui| {
-                log_item(ui, row);
+                log_item(ui, row, &app.proxy.log_sources, true);
                 if log_matches(row, 2, "")
                     && ui
                         .link("反馈请求问题")

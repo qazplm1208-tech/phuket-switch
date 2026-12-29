@@ -1,0 +1,201 @@
+//! 本机记录的展示名与筛选键分离。会话沿用代理已生成的匿名短码，不显示原始 ID。
+use super::*;
+use sha2::{Digest, Sha256};
+use std::{cell::RefCell, sync::Weak};
+
+fn code(id: &str) -> String {
+    hex::encode(&Sha256::digest(id)[..4])
+}
+
+pub(in crate::ui) fn session(tag: &str) -> String {
+    if tag.is_empty() {
+        "未归属".into()
+    } else if tag.len() == 12 && tag.bytes().all(|b| b.is_ascii_hexdigit())
+        || tag.starts_with("会话")
+            && tag.chars().count() <= 12
+            && tag.chars().all(|c| matches!(c, '一'..='鿿'))
+            && providers::find::safe(tag, false)
+    {
+        tag.to_owned()
+    } else {
+        format!("会话-{}", code(tag))
+    }
+}
+
+pub(super) fn session_option(row: &Value, tag: &str) -> String {
+    let label = session(tag);
+    match chrono::DateTime::parse_from_rfc3339(s(row, "createdAt")) {
+        Ok(time) => format!(
+            "{} · {label}",
+            time.with_timezone(&chrono::Local).format("%m-%d %H:%M")
+        ),
+        Err(_) => label,
+    }
+}
+
+#[derive(Default)]
+pub(in crate::ui) struct Sources {
+    snapshot: Weak<Value>,
+    codes: HashMap<String, String>,
+    visible: [RefCell<HashSet<String>>; 2],
+}
+
+impl Sources {
+    // 只缓存本快照中通过隐私检查的短标签，不留错误正文或被拒绝的值。
+    fn visible(&self, raw: &str, model: bool) -> bool {
+        let allowed = &self.visible[usize::from(model)];
+        if allowed.borrow().contains(raw) {
+            return true;
+        }
+        if !providers::find::safe(raw, model) {
+            return false;
+        }
+        if raw.len() <= 128 {
+            allowed.borrow_mut().insert(raw.to_owned());
+        }
+        true
+    }
+
+    pub(in crate::ui) fn model<'a>(&self, raw: &'a str) -> &'a str {
+        if raw.is_empty() {
+            "—"
+        } else if self.visible(raw, true) {
+            raw
+        } else {
+            "模型已隐藏"
+        }
+    }
+
+    fn name<'a>(&self, row: &'a Value) -> &'a str {
+        let raw = s(row, "providerName").trim();
+        let id = s(row, "providerId");
+        if raw.is_empty() {
+            "未命名供应商"
+        } else if raw == id || id.len() >= 8 && raw.contains(id) || !self.visible(raw, false) {
+            "供应商已隐藏"
+        } else {
+            raw
+        }
+    }
+    // 只在日志快照变更时识别同名和截短后重名；代号不取自真实编号的首尾。
+    pub(super) fn collect(rows: &[Value]) -> Self {
+        let mut ids = HashSet::new();
+        let mut names = HashMap::new();
+        let mut result = Self::default();
+        for row in rows {
+            let id = s(row, "providerId");
+            if id.is_empty() || !ids.insert(id) {
+                continue;
+            }
+            let caption = short(result.name(row), 36).to_lowercase();
+            if let Some(previous) = names.insert(caption, id) {
+                for key in [previous, id] {
+                    result.codes.entry(key.into()).or_insert_with(|| code(key));
+                }
+            }
+        }
+        result
+    }
+    pub(in crate::ui) fn observe(&mut self, log: &Arc<Value>) {
+        let current = Arc::downgrade(log);
+        if !self.snapshot.ptr_eq(&current) {
+            *self = Self::collect(arr(&log["items"]));
+            self.snapshot = current;
+        }
+    }
+
+    pub(super) fn provider(&self, row: &Value, limit: usize) -> String {
+        self.with_code(row, short(self.name(row), limit))
+    }
+
+    pub(in crate::ui) fn log_source(&self, row: &Value) -> String {
+        let group = s(row, "phuketGroupName").trim();
+        if group.is_empty() {
+            return self.provider(row, 30);
+        }
+        let group = if group != s(row, "providerId") && self.visible(group, false) {
+            group
+        } else {
+            "分组已隐藏"
+        };
+        self.with_code(row, short(group, 30))
+    }
+
+    fn with_code(&self, row: &Value, value: String) -> String {
+        if let Some(code) = self.codes.get(s(row, "providerId")) {
+            format!("{value} [{code}]")
+        } else {
+            value
+        }
+    }
+
+    pub(super) fn filter(
+        &self,
+        ui: &mut Ui,
+        key: &str,
+        selected: &mut String,
+        items: &[(String, String)],
+        placeholder: &str,
+    ) -> bool {
+        let width = ui.available_width();
+        let label = items
+            .iter()
+            .find(|(id, _)| id == selected)
+            .map(|(_, caption)| caption.as_str())
+            .unwrap_or(if selected.is_empty() {
+                placeholder
+            } else {
+                "原选项已失效"
+            });
+        let gap = ui.spacing();
+        let room =
+            (width - 2. * gap.button_padding.x - gap.icon_width - gap.icon_spacing - 3.).max(10.);
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let fits = |caption: &str| {
+            ui.painter()
+                .layout_no_wrap(caption.into(), font.clone(), Color32::PLACEHOLDER)
+                .size()
+                .x
+                <= room
+        };
+        let mut shown = connection::Source::plain(label);
+        let compact;
+        if key == "供应商"
+            && let Some(tag) = self.codes.get(selected)
+        {
+            shown = connection::Source::tagged(
+                label.strip_suffix(&format!(" [{tag}]")).unwrap_or(label),
+                tag,
+            );
+        } else if key == "会话"
+            && let Some((date, tag)) = label.split_once(" · ")
+            && let Some(clock) = date.get(6..)
+            && !fits(label)
+        {
+            let tail = |n: usize| {
+                let start = tag.char_indices().rev().nth(n - 1).map_or(0, |(i, _)| i);
+                let dots = if start > 0 { "…" } else { "" };
+                format!("{clock} · {dots}{}", &tag[start..])
+            };
+            let six = tail(6);
+            compact = if fits(&six) { six } else { tail(4) };
+            shown = connection::Source::plain(&compact);
+        }
+        let title = shown.layout(ui, room, font, Color32::PLACEHOLDER);
+        let mut changed = false;
+        ComboBox::from_id_salt(key)
+            .width(width)
+            .truncate()
+            .selected_text(title)
+            .icon(combo_indicator)
+            .show_ui(ui, |ui| {
+                ui.set_min_width((width - 18.).max(0.));
+                for (id, caption) in items {
+                    changed |= ui.selectable_value(selected, id.clone(), caption).changed();
+                }
+            })
+            .response
+            .on_hover_text(label);
+        changed
+    }
+}

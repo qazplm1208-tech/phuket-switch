@@ -1,4 +1,5 @@
 //! 用量页的纯数据逻辑。只保留源快照的弱引用及行号，不把日志正文复制到页面状态。
+use super::labels;
 use serde_json::Value;
 use std::{
     cmp::Reverse,
@@ -192,12 +193,12 @@ pub(super) fn model(row: &Value) -> &str {
 // 1.x 与原生版使用相同的非负安全整数范围，异常读数不能被截成零。
 const MAX_COUNTER: f64 = 9_007_199_254_740_991.;
 pub(super) const UNASSIGNED: &str = "__unassigned__";
-pub(super) fn counter(value: &Value) -> Option<u64> {
+pub(in crate::ui) fn counter(value: &Value) -> Option<u64> {
     let n = value.as_f64()?;
     (n.fract() == 0. && (0.0..=MAX_COUNTER).contains(&n)).then_some(n as u64)
 }
 
-pub(super) fn total_tokens(row: &Value) -> Option<u64> {
+pub(in crate::ui) fn total_tokens(row: &Value) -> Option<u64> {
     let input = counter(&row["inputTokens"]);
     let output = counter(&row["outputTokens"]);
     let sum = input.unwrap_or_default() + output.unwrap_or_default();
@@ -208,12 +209,20 @@ pub(super) fn total_tokens(row: &Value) -> Option<u64> {
         })
 }
 
-pub(super) fn model_request(row: &Value) -> bool {
-    row["inference"] != false
-        && row["fileAction"].is_null()
-        && !text(row, "model").starts_with("files:")
+pub(in crate::ui) fn file_request(row: &Value) -> bool {
+    row["fileAction"].is_string()
+        || ["model", "effectiveModel"]
+            .iter()
+            .any(|key| text(row, key).trim_start().starts_with("files:"))
 }
-pub(super) fn conversation(row: &Value) -> &str {
+
+pub(in crate::ui) fn model_request(row: &Value) -> bool {
+    // 老日志可能还没有 inference。缺标记时至少要有模型名，明确标为非推理的记录不能回退。
+    (row["inference"] == true || row["inference"].is_null() && model(row) != "—")
+        && row["fileAction"].is_null()
+        && !file_request(row)
+}
+pub(in crate::ui) fn conversation(row: &Value) -> &str {
     // 匿名请求即便从旧共享缓存键得到过标记，也不能据此认定属于同一会话。
     if row["nativeCache"]["continuity"] == "anonymous"
         || row["nativeCache"]["diagnostic"] == "anonymous"
@@ -224,8 +233,8 @@ pub(super) fn conversation(row: &Value) -> &str {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Outcome {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum Outcome {
     Unsent,
     Cancelled,
     Completed,
@@ -233,7 +242,20 @@ pub(super) enum Outcome {
     Interrupted,
     Failed,
 }
-pub(super) fn outcome(row: &Value) -> Outcome {
+impl Outcome {
+    pub(in crate::ui) fn label(self) -> &'static str {
+        match self {
+            Self::Unsent => "未发送",
+            Self::Cancelled => "已取消",
+            Self::Completed => "完成",
+            Self::Incomplete => "未完成",
+            Self::Interrupted => "流中断",
+            Self::Failed => "失败",
+        }
+    }
+}
+
+pub(in crate::ui) fn outcome(row: &Value) -> Outcome {
     if row["outcome"] == "not_sent" || counter(&row["attempts"]) == Some(0) {
         Outcome::Unsent
     } else if row["outcome"] == "cancelled" || counter(&row["statusCode"]) == Some(499) {
@@ -244,6 +266,7 @@ pub(super) fn outcome(row: &Value) -> Outcome {
         Outcome::Incomplete
     } else if counter(&row["statusCode"]).is_some_and(|code| (200..300).contains(&code))
         && (row["error"].is_null() || row["error"] == "")
+        && (row["streamInterrupted"].is_null() || row["streamInterrupted"] == false)
         && (row["attempts"].is_null() || counter(&row["attempts"]).is_some())
         && (row["outcome"].is_null() || row["outcome"] == "completed")
     {
@@ -253,7 +276,7 @@ pub(super) fn outcome(row: &Value) -> Outcome {
     }
 }
 
-pub(super) fn cache_pair(row: &Value) -> Option<(u64, u64)> {
+pub(in crate::ui) fn cache_pair(row: &Value) -> Option<(u64, u64)> {
     if !model_request(row) || outcome(row) != Outcome::Completed {
         return None;
     }
@@ -264,17 +287,28 @@ pub(super) fn cache_pair(row: &Value) -> Option<(u64, u64)> {
 fn rounded_rate(read: u128, input: u128) -> Option<f64> {
     (input > 0 && read <= input).then(|| ((read * 10_000 + input / 2) / input) as f64 / 100.)
 }
-fn rate_label(rate: Option<f64>, read: u128) -> String {
+fn rate_label(rate: Option<f64>, read: u128, input: u128) -> String {
+    // 是否真的未读或全中以原始整数为准，不从四舍五入后的百分比反推。
     match rate {
         None => "—".into(),
         Some(0.) if read > 0 => "<0.01%".into(),
+        Some(100.) if read < input => ">99.99%".into(),
         Some(rate) => format!("{rate}%"),
     }
 }
 pub(super) fn cache_label(row: &Value) -> String {
-    cache_pair(row).map_or_else(
+    pair_label(cache_pair(row))
+}
+pub(in crate::ui) fn pair_label(pair: Option<(u64, u64)>) -> String {
+    pair.map_or_else(
         || "—".into(),
-        |(read, input)| rate_label(rounded_rate(read.into(), input.into()), read.into()),
+        |(read, input)| {
+            rate_label(
+                rounded_rate(read.into(), input.into()),
+                read.into(),
+                input.into(),
+            )
+        },
     )
 }
 
@@ -304,6 +338,7 @@ impl Filters {
 pub(super) struct Options {
     pub tags: Vec<(String, String)>,
     pub providers: Vec<(String, String)>,
+    pub sources: labels::Sources,
     pub models: Vec<(String, String)>,
 }
 impl Options {
@@ -311,6 +346,7 @@ impl Options {
         let mut options = Self {
             tags: vec![(String::new(), "全部会话".into())],
             providers: vec![(String::new(), "全部供应商".into())],
+            sources: labels::Sources::collect(rows),
             models: vec![(String::new(), "全部模型".into())],
         };
         let (mut tags, mut providers, mut models) =
@@ -322,33 +358,21 @@ impl Options {
                     .tags
                     .push((UNASSIGNED.into(), "未归属（含匿名）".into()));
             } else if !tag.is_empty() && tags.insert(tag) {
-                let time = text(row, "createdAt");
-                let when = time.get(5..16).unwrap_or(time).replace('T', " ");
-                let label = tag.chars().take(12).collect::<String>();
-                options.tags.push((
-                    tag.into(),
-                    if when.is_empty() {
-                        label
-                    } else {
-                        format!("{when} · {label}")
-                    },
-                ));
+                options
+                    .tags
+                    .push((tag.into(), labels::session_option(row, tag)));
             }
             let id = text(row, "providerId");
             if !id.is_empty() && providers.insert(id) {
-                let name = text(row, "providerName");
-                options.providers.push((
-                    id.into(),
-                    if name.is_empty() {
-                        "未命名供应商".into()
-                    } else {
-                        name.chars().take(36).collect()
-                    },
-                ));
+                options
+                    .providers
+                    .push((id.into(), options.sources.provider(row, 36)));
             }
             let label = model(row);
             if models.insert(label) {
-                options.models.push((label.into(), label.into()));
+                options
+                    .models
+                    .push((label.into(), options.sources.model(label).into()));
             }
         }
         options
@@ -401,7 +425,7 @@ impl Counters {
         rounded_rate(self.paired_read, self.paired_input)
     }
     pub fn cache_label(&self) -> String {
-        rate_label(self.cache_rate(), self.paired_read)
+        rate_label(self.cache_rate(), self.paired_read, self.paired_input)
     }
     pub fn average(&self) -> Option<f64> {
         (self.latency_samples > 0).then(|| self.latency as f64 / self.latency_samples as f64)

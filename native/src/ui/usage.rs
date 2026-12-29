@@ -1,10 +1,16 @@
 use super::*;
 
 mod data;
+pub(super) mod labels;
 mod local;
 mod online;
 mod threads;
 use data::{Period, amount, money, numeric as n};
+// 统一供本地统计、转发详情和请求日志使用，不改变后台日志或计费接口。
+pub(super) use data::{
+    Outcome, cache_pair, conversation, counter, file_request, model_request, outcome, pair_label,
+    total_tokens,
+};
 
 #[derive(Default)]
 pub(super) struct State {

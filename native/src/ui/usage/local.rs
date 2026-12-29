@@ -96,8 +96,9 @@ impl View {
                     ];
                     for (i, (name, value, choices, placeholder)) in fields.into_iter().enumerate() {
                         let col = &mut cols[i % count];
-                        let w = col.available_width();
-                        changed |= select_width(col, name, value, choices, placeholder, w);
+                        changed |= options
+                            .sources
+                            .filter(col, name, value, choices, placeholder);
                     }
                 });
                 if !has_space
@@ -222,7 +223,7 @@ impl View {
                                 if group.tag.is_empty() {
                                     ui.label(format!("未归属合计（非单一会话）\n{time}"));
                                 } else if ui
-                                    .link(format!("{}\n{time}", short(&group.tag, 12)))
+                                    .link(format!("{}\n{time}", labels::session(&group.tag)))
                                     .on_hover_text("仅查看此会话")
                                     .clicked()
                                 {
@@ -292,6 +293,8 @@ impl View {
                 }
             }
             let width = plot.width() / report.trend.len() as f32;
+            let mut tagged = 0;
+            let mut zeros = false;
             for (slot, &index) in report.trend.iter().enumerate() {
                 let row = &items[index];
                 let Some((read, input)) = data::cache_pair(row) else {
@@ -318,7 +321,8 @@ impl View {
                 } else {
                     response.on_hover_cursor(egui::CursorIcon::PointingHand)
                 };
-                let label = data::cache_label(row);
+                let label = data::pair_label(Some((read, input)));
+                tagged += usize::from(!tag.is_empty());
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         if tag.is_empty() {
@@ -330,46 +334,65 @@ impl View {
                         format!("第 {} 条，缓存命中率 {}", slot + 1, label),
                     )
                 });
-                let height = (bounds.height() * read as f32 / input as f32).max(1.);
-                let rect = Rect::from_min_size(
-                    pos2(hit.center().x - w / 2., bounds.bottom() - height),
-                    vec2(w, height),
-                );
-                chart_column(
-                    ui,
-                    rect,
-                    response.hovered() || response.has_focus(),
-                    slot + 1 == report.trend.len(),
-                );
-                response.on_hover_text(format!(
-                    "{} · {} · {} · {} · {}\n读取 {} / 输入 {} · {}",
-                    time_label(s(row, "createdAt")),
-                    display(&row["providerName"]),
-                    data::model(row),
-                    display(&row["upstreamTransport"]),
-                    label,
-                    number(read),
-                    number(input),
-                    if tag.is_empty() {
-                        "未归属，不能按会话筛选"
-                    } else {
-                        "点击筛选此会话"
+                let highlight = response.hovered() || response.has_focus();
+                if read == 0 {
+                    zeros = true;
+                    // 零值在基线上画空心点，不把最小可见高度算作命中。点击仍用上面的整列。
+                    let radius = (width * 0.18).clamp(2.5, 4.5);
+                    let center = pos2(hit.center().x, bounds.bottom() - radius);
+                    let ink = if highlight { p.accent } else { p.primary };
+                    ui.painter().circle(
+                        center,
+                        radius,
+                        p.panel,
+                        Stroke::new(if highlight { 2.5_f32 } else { 1.8_f32 }, ink),
+                    );
+                    if width >= 44. {
+                        ui.painter().text(
+                            center - vec2(0., radius + 4.),
+                            Align2::CENTER_BOTTOM,
+                            "0%",
+                            FontId::proportional(11.5),
+                            ink,
+                        );
                     }
-                ));
+                } else {
+                    let height = (bounds.height() * read as f32 / input as f32).max(1.);
+                    let rect = Rect::from_min_size(
+                        pos2(hit.center().x - w / 2., bounds.bottom() - height),
+                        vec2(w, height),
+                    );
+                    chart_column(ui, rect, highlight, slot + 1 == report.trend.len());
+                }
+                response.on_hover_ui(|ui| {
+                    let sources = &self.cache.options.sources;
+                    ui.label(format!(
+                        "{} · {} · {} · {} · {}\n读取 {} / 输入 {} · {}",
+                        time_label(s(row, "createdAt")),
+                        sources.provider(row, 36),
+                        sources.model(data::model(row)),
+                        proxy::transport(s(row, "upstreamTransport")),
+                        label,
+                        number(read),
+                        number(input),
+                        if tag.is_empty() {
+                            "未归属，不能按会话筛选"
+                        } else {
+                            "点击筛选此会话"
+                        }
+                    ));
+                });
             }
-            let tagged = report
-                .trend
-                .iter()
-                .filter(|&&idx| !data::conversation(&items[idx]).is_empty())
-                .count();
             let guide = match tagged {
                 0 => "这些请求未标记会话，悬停可查看明细。",
-                n if n == report.trend.len() => "点击柱形可筛选对应会话。",
-                _ => "点击有会话标记的柱形可筛选，未归属的只能查看明细。",
+                n if n == report.trend.len() && !zeros => "点击柱形可筛选对应会话。",
+                n if n == report.trend.len() => "点击整列可筛选对应会话。",
+                _ => "有会话标记的可点击筛选，未归属的只能查看明细。",
             };
+            let zero_note = if zeros { "空心点表示 0%。" } else { "" };
             hint(
                 ui,
-                &format!("{guide}趋势最多展示 20 条，加权值按全部有效配对计算。"),
+                &format!("{zero_note}{guide}趋势最多展示 20 条，加权值按全部有效配对计算。"),
             );
             if report.cold {
                 ui.colored_label(p.warn,"此会话最近 3 个有效配对的输入均不少于 5 万词元，命中率均低于 10%。可检查切源、上下文压缩和前缀变化。");
@@ -400,7 +423,7 @@ impl View {
         card(ui, |ui| {
             ScrollArea::horizontal().id_salt("用量.请求明细").auto_shrink([false,true]).show(ui,|ui|{
                 Grid::new("用量.逐项实扣").num_columns(10).striped(true).spacing(vec2(13.,10.)).show(ui,|ui|{
-                    for label in ["时间 · 详情","客户端","模型 · 供应商","状态","网站实扣 / 计费档位","输入","配对读取","输出","总词元","耗时"]{
+                    for label in ["时间 · 详情","客户端","模型 · 供应商","状态","网站实扣 / 计费档位","输入","配对读取 / 配对输入","输出","总词元","耗时"]{
                         hint(ui,label);
                     }
                     ui.end_row();
@@ -408,23 +431,23 @@ impl View {
                         let row=&history[idx];
                         let tag=data::conversation(row);
                         let mut when=time_label(s(row,"createdAt"));
-                        if !tag.is_empty(){when.push_str(&format!("\n{}",short(tag,12)));}else{when.push_str("\n未归属");}
+                        when.push_str(&format!("\n{}",labels::session(tag)));
                         if ui.link(when).on_hover_text("查看或收起转发详情").clicked() {
                             self.selected=if self.selected==Some(idx){None}else{Some(idx)};
                         }
                         ui.label(client(s(row,"appType")));
-                        let name=data::model(row);
-                        let provider=s(row,"providerName");
+                        let name=self.cache.options.sources.model(data::model(row));
+                        let provider=self.cache.options.sources.provider(row,36);
                         let wire=match s(row,"upstreamTransport"){"http"=>"HTTP","websocket"=>"WS",_=>"—"};
-                        ui.label(format!("{}\n{} · {wire}",short(name,22),short(provider,16)))
+                        ui.label(format!("{}\n{} · {wire}",short(name,22),self.cache.options.sources.provider(row,16)))
                             .on_hover_text(format!("{name}\n{provider}\n客户端 {} → 发出 {} → 上游 {}",
                                 proxy::tier(s(row,"clientServiceTier")),proxy::tier(s(row,"serviceTier")),proxy::tier(s(row,"actualServiceTier"))));
-                        let (status,tone)=match data::outcome(row) {
-                            Outcome::Completed=>("完成",p.good),Outcome::Cancelled=>("已取消",p.warn),
-                            Outcome::Unsent=>("未发送",p.warn),Outcome::Failed=>("失败",p.bad),
-                            Outcome::Interrupted=>("流中断",p.bad),Outcome::Incomplete=>("未完成",p.bad),
+                        let status=data::outcome(row);
+                        let tone=match status {
+                            Outcome::Completed=>p.good,Outcome::Cancelled|Outcome::Unsent=>p.warn,
+                            _=>p.bad,
                         };
-                        ui.colored_label(tone,format!("{}\n{status}",tokens(data::counter(&row["statusCode"]))));
+                        ui.colored_label(tone,format!("{}\n{}",tokens(data::counter(&row["statusCode"])),status.label()));
                         match self.cache.ledger.entry(row) {
                             Some(Entry::Matched(charge))=>{
                                 ui.label(RichText::new(format!("{} 点\n{}",charge.actual,charge.tier)).strong())
@@ -437,8 +460,8 @@ impl View {
                             }
                         }
                         ui.label(tokens(data::counter(&row["inputTokens"])));
-                        ui.label(if let Some((read,_))=data::cache_pair(row) {
-                            format!("{}\n{}",number(read),data::cache_label(row))
+                        ui.label(if let Some((read,input))=data::cache_pair(row) {
+                            format!("{} / {}\n{}",number(read),number(input),data::pair_label(Some((read,input))))
                         } else { "—".to_owned() });
                         ui.label(tokens(data::counter(&row["outputTokens"])));
                         ui.label(tokens(data::total_tokens(row)));
@@ -451,30 +474,16 @@ impl View {
                 ui.separator();
                 ui.push_id(("用量.请求展开", idx), |ui| {
                     if s(&history[idx], "effectiveModel").is_empty() {
-                        hint(ui, &format!("请求模型：{}", data::model(&history[idx])));
+                        hint(
+                            ui,
+                            &format!(
+                                "请求模型：{}",
+                                self.cache.options.sources.model(data::model(&history[idx]))
+                            ),
+                        );
                     }
-                    // 只修正当前展开项的显示，不写回日志，也不显示旧百分比或匿名共享标记。
-                    let mut detail = history[idx].clone();
-                    let pair = data::cache_pair(&detail);
-                    ui.label(format!("配对命中率：{}", data::cache_label(&detail)));
-                    if data::conversation(&detail).is_empty() {
-                        detail["conversationTag"] = Value::Null;
-                    }
-                    detail["cacheHitRatePct"] = Value::Null;
-                    detail["cachedTokens"] = json!(pair.map(|(read, _)| read));
-                    detail["outcome"] = json!(match data::outcome(&detail) {
-                        Outcome::Completed => "completed",
-                        Outcome::Cancelled => "cancelled",
-                        Outcome::Unsent => "not_sent",
-                        Outcome::Failed => "failed",
-                        Outcome::Interrupted => "truncated",
-                        Outcome::Incomplete => "incomplete",
-                    });
-                    for key in ["inputTokens", "outputTokens", "latencyMs", "firstTokenMs"] {
-                        detail[key] = json!(data::counter(&detail[key]));
-                    }
-                    detail["totalTokens"] = json!(data::total_tokens(&detail));
-                    proxy::log_item(ui, &detail);
+                    ui.label(format!("配对命中率：{}", data::cache_label(&history[idx])));
+                    proxy::log_item(ui, &history[idx], &self.cache.options.sources, false);
                 });
             }
             pages(ui, &mut self.requests, indices.len(), ROWS_PER_PAGE);
@@ -580,7 +589,7 @@ fn metrics(ui: &mut Ui, report: &Report) {
     });
 }
 
-fn model_summary(ui: &mut Ui, report: &Report, page: &mut usize) {
+fn model_summary(ui: &mut Ui, report: &Report, page: &mut usize, sources: &labels::Sources) {
     if report.groups.is_empty() {
         empty(
             ui,
@@ -633,10 +642,10 @@ fn model_summary(ui: &mut Ui, report: &Report, page: &mut usize) {
                             "请求数",
                             "成功数",
                             "成功输入",
-                            "配对读取",
+                            "配对读取 / 配对输入",
+                            "加权命中率",
                             "成功输出",
                             "总词元",
-                            "加权命中率",
                             "平均耗时",
                         ] {
                             hint(ui, title);
@@ -644,15 +653,20 @@ fn model_summary(ui: &mut Ui, report: &Report, page: &mut usize) {
                         ui.end_row();
                         for group in &report.groups[shown] {
                             let c = &group.stats;
-                            ui.monospace(short(&group.model, 24))
-                                .on_hover_text(&group.model);
+                            let model = sources.model(&group.model);
+                            ui.monospace(short(model, 24)).on_hover_text(model);
                             ui.label(client(&group.client));
                             ui.label(c.requests.to_string());
                             ui.label(c.successful.to_string());
-                            for v in [c.input, c.read, c.output, c.total] {
-                                ui.label(tokens(v));
-                            }
+                            ui.label(tokens(c.input));
+                            ui.label(if c.cache_reports > 0 {
+                                format!("{} / {}", number(c.paired_read), number(c.paired_input))
+                            } else {
+                                "—".into()
+                            });
                             ui.label(c.cache_label());
+                            ui.label(tokens(c.output));
+                            ui.label(tokens(c.total));
                             ui.label(ms(c.average()));
                             ui.end_row();
                         }
@@ -747,9 +761,9 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         let note = if no_matches {
             "筛选只影响当前统计，不删除请求日志。"
         } else if logged {
-            "加权命中率 = 配对读取总量 ÷ 配对输入总量。— 表示未上报。"
+            "加权命中率 = 配对读取总量 ÷ 配对输入总量。— 表示缺项或无效，不是 0%。"
         } else {
-            "加权命中率 = 配对读取总量 ÷ 配对输入总量。— 表示未上报。命中率不等于节省金额，实扣请登录查看。"
+            "加权命中率 = 配对读取总量 ÷ 配对输入总量。— 表示缺项或无效。命中率不是节省金额，实扣请登录查看。"
         };
         ui.label(RichText::new(note).size(12.).color(palette(ui).muted));
         view.filters(ui);
@@ -807,6 +821,11 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
             )
         });
     }
-    model_summary(ui, &view.cache.report, &mut view.models);
+    model_summary(
+        ui,
+        &view.cache.report,
+        &mut view.models,
+        &view.cache.options.sources,
+    );
     view.details(ui, history);
 }

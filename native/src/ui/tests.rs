@@ -12,6 +12,7 @@ mod thread_focus;
 mod thread_status;
 #[cfg(windows)]
 mod tray_lifecycle;
+mod usage_log;
 
 struct Window {
     state: Studio,
