@@ -1,4 +1,6 @@
 //! 原生更新只连接隔离的 127.0.0.1 模拟服务，不启动安装器。
+mod repair;
+
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha512};

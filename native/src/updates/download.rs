@@ -35,6 +35,7 @@ struct Transfer<'a> {
     network: u64,
     resumed: bool,
     differential: bool,
+    full_response: &'a mut bool,
 }
 impl Transfer<'_> {
     fn report(&mut self, force: bool) {
@@ -76,6 +77,8 @@ impl Transfer<'_> {
             res=feed.binary(&self.job.offer.version,self.job.platform,self.spec,range.as_deref())=>res?,
         };
         let complete = response.status() == 200;
+        // 忽略 Range 的 200 已经是一次整包响应，即使校验失败也不能再索取第二份整包。
+        *self.full_response |= complete;
         let limit = if complete { total } else { end };
         let expected = if complete { total } else { end - self.pos };
         if response.content_length().is_some_and(|n| n != expected) {
@@ -122,7 +125,7 @@ impl Transfer<'_> {
     }
     async fn apply(&mut self, plan: Option<&Plan>) -> Outcome<()> {
         if let Some(plan) = plan {
-            let mut old = File::from_std(storage::open(&plan.base, false, false)?);
+            let mut old = File::from_std(plan.base.try_clone()?);
             let mut buffer = vec![0; 512 * 1024];
             for op in &plan.operations {
                 if self.pos >= self.spec.size {
@@ -162,6 +165,7 @@ impl Job<'_> {
         spec: &FileSpec,
         offset: u64,
         plan: Option<&Plan>,
+        full_response: &mut bool,
     ) -> Outcome<()> {
         let mut out = File::from_std(storage::open(&cache.part, true, offset == 0)?);
         if out.metadata().await?.len() != offset {
@@ -177,6 +181,7 @@ impl Job<'_> {
             network: 0,
             resumed: offset > 0,
             differential: plan.is_some(),
+            full_response,
         };
         data.report(true);
         let result = data.apply(plan).await;
@@ -223,16 +228,27 @@ impl Job<'_> {
                 return Err(Issue::cancelled());
             }
             let plan = if pass == 0 && offset < spec.size {
+                let planned = delta::plan(
+                    &cache,
+                    self.feed,
+                    self.platform,
+                    &self.offer.version,
+                    spec,
+                    offset,
+                    self.cancel,
+                );
                 tokio::select! {
-                    _=self.cancel.cancelled()=>return Err(Issue::cancelled()),
-                    plan=delta::plan(&cache,self.feed,self.platform,&self.offer.version,spec)=>plan?,
+                    _ = self.cancel.cancelled() => return Err(Issue::cancelled()),
+                    plan = planned => plan?,
                 }
             } else {
                 None
             };
+            let mut full_response = false;
             let result = async {
                 if offset < spec.size {
-                    self.transfer(&cache, spec, offset, plan.as_ref()).await?;
+                    self.transfer(&cache, spec, offset, plan.as_ref(), &mut full_response)
+                        .await?;
                 }
                 storage::digest(&cache.part, spec, self.cancel).await?;
                 if self.cancel.is_cancelled() {
@@ -255,7 +271,7 @@ impl Job<'_> {
                 Ok(trust) => return Ok(trust),
                 Err(e) if e.status == 416 || matches!(e.kind, Kind::Integrity | Kind::Range) => {
                     storage::remove(&cache.part)?;
-                    if pass != 0 || offset == 0 && plan.is_none() {
+                    if pass != 0 || full_response || offset == 0 && plan.is_none() {
                         return Err(e);
                     }
                     offset = 0;
