@@ -52,6 +52,26 @@ pub(crate) enum Outcome {
     Failed,
 }
 
+/// 只解释最后一次尝试的 502，不参与终态、统计、恢复或重试判断。
+#[derive(Clone, Copy)]
+pub(crate) enum GatewayFailure {
+    BeforeHeaders,
+    Upstream502,
+    PartialOutput,
+    Response200,
+}
+
+impl GatewayFailure {
+    pub(crate) fn phrase(self) -> &'static str {
+        match self {
+            Self::BeforeHeaders => "未取到响应头，送达未知",
+            Self::Upstream502 => "上游返回 HTTP 502",
+            Self::PartialOutput => "部分输出后中断",
+            Self::Response200 => "上游 HTTP 200，响应异常",
+        }
+    }
+}
+
 fn unsent(row: &Value, attempts: Option<u64>) -> bool {
     row["outcome"] == "not_sent" || attempts == Some(0)
 }
@@ -103,6 +123,70 @@ impl<'a> Reading<'a> {
             outcome,
             status,
             attempts,
+        }
+    }
+
+    pub(crate) fn gateway_failure(self) -> Option<GatewayFailure> {
+        let row = self.row;
+        // 新证据只认最后一次实际尝试的精确类型，不从错误、正文或前次重试推断。
+        let attempts = row["attempts"].as_u64()?;
+        if self.kind != Kind::Model
+            || row["statusCode"].as_u64() != Some(502)
+            || !(1..1_000_000_000).contains(&attempts)
+            || ["streaming", "streamInterrupted"]
+                .iter()
+                .any(|&k| row.get(k).is_some_and(|v| !v.is_boolean()))
+            || row["streamInterrupted"] == true && row["streaming"] != true
+            || row
+                .get("retryBlocked")
+                .is_some_and(|v| !matches!(v.as_str(), Some("result" | "uncertain")))
+        {
+            return None;
+        }
+        let http = match (s(row, "transport"), s(row, "upstreamTransport")) {
+            ("http" | "websocket", "http") => true,
+            ("websocket", "websocket") => false,
+            _ => return None,
+        };
+        // 字段缺省不同于显式 null、错误类型或未知枚举。原生 WS 不能证明收到了 HTTP 状态。
+        let stage = match row.get("failureStage") {
+            Some(v) => Some(v.as_str()?),
+            None => None,
+        };
+        let status = match row.get("upstreamStatus") {
+            Some(v) if http => Some(v.as_u64()?),
+            Some(_) => return None,
+            None => None,
+        };
+        let failed = self.outcome == Outcome::Failed && row["outcome"] == "failed";
+        let interrupted = self.outcome == Outcome::Interrupted
+            && matches!(row["outcome"].as_str(), Some("truncated" | "failed"));
+        match (stage, status) {
+            (Some("before_headers"), None) if http && failed && row["retryBlocked"] != "result" => {
+                // 单次尝试尚未见头，不应已有首字或用量。多次尝试则整轮指标可能属于前次。
+                if attempts == 1
+                    && (!row["firstTokenMs"].is_null()
+                        || !row["ttftMs"].is_null()
+                        || ["inputTokens", "outputTokens", "totalTokens", "cachedTokens"]
+                            .iter()
+                            .any(|&k| !row[k].is_null() && row[k].as_u64() != Some(0)))
+                {
+                    return None;
+                }
+                Some(GatewayFailure::BeforeHeaders)
+            }
+            (Some("upstream_status"), Some(502)) if failed => Some(GatewayFailure::Upstream502),
+            // 心跳、首字节和流式参数均不能代替明确的部分输出证据。
+            (Some("stream_interrupted"), None | Some(200..=203 | 206..=299))
+                if interrupted
+                    && row["streamInterrupted"] == true
+                    && row["retryBlocked"] != "uncertain" =>
+            {
+                Some(GatewayFailure::PartialOutput)
+            }
+            // HTTP 200 也可能是错误事件、空内容或无效响应。
+            (None, Some(200)) if failed || interrupted => Some(GatewayFailure::Response200),
+            _ => None,
         }
     }
 

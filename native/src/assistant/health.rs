@@ -1,6 +1,6 @@
 //! 只解释已读到的请求。恢复需要更晚开始、同一通道且有可靠完成证据的模型请求。
 use super::*;
-use crate::diagnostics::insights::{Kind, Outcome, Reading, counter};
+use crate::diagnostics::insights::{GatewayFailure, Kind, Outcome, Reading, counter};
 use chrono::{DateTime, Utc};
 
 #[cfg(test)]
@@ -118,6 +118,10 @@ impl<'a> Record<'a> {
 }
 
 fn label(row: &Value) -> String {
+    // 阶段诊断不透出请求中的客户端字符串、模型名或其他标识。
+    if counter(&row["statusCode"]) == Some(502) {
+        return "该通道".into();
+    }
     format!(
         "{} / {}",
         s(row, "appType"),
@@ -127,6 +131,9 @@ fn label(row: &Value) -> String {
 
 pub(super) fn category(row: &Value) -> &'static str {
     let r = Reading::new(row);
+    if let Some(stage) = r.gateway_failure() {
+        return stage.phrase();
+    }
     if r.outcome == Outcome::Interrupted {
         return "流中断，回复未完整结束";
     }
@@ -136,11 +143,14 @@ pub(super) fn category(row: &Value) -> &'static str {
     if r.status == Some(429) {
         return "上游限流";
     }
-    let msg = s(row, "error").to_ascii_lowercase();
+    // 本地 502 不能被错误原文诱导成余额问题；其他状态保留原判据。
     if r.status == Some(402)
-        || ["balance", "insufficient", "余额"]
-            .iter()
-            .any(|v| msg.contains(v))
+        || r.status != Some(502) && {
+            let msg = s(row, "error").to_ascii_lowercase();
+            ["balance", "insufficient", "余额"]
+                .iter()
+                .any(|v| msg.contains(v))
+        }
     {
         return "余额或配额不足";
     }
@@ -343,6 +353,24 @@ pub(super) fn assess(rows: &[Value], status: &Value, now: DateTime<Utc>) -> Asse
         "title":format!("{scope}仍待核实的失败 {} 次（{}）",pending.len(),breakdown(&pending))});
     let r = latest.entry.row;
     let status_code = latest.entry.status;
+    if let Some(stage) = latest.entry.gateway_failure() {
+        let attempt = if latest.entry.attempts.is_some_and(|n| n > 1) {
+            "最后一次尝试："
+        } else {
+            ""
+        };
+        let hint = match stage {
+            GatewayFailure::BeforeHeaders => "这是本地代理生成的 502，不能据此判断密钥失效。",
+            GatewayFailure::Upstream502 => "可对照通道健康度与网络检测。",
+            GatewayFailure::PartialOutput => "请保留已收到的内容。",
+            GatewayFailure::Response200 => "收到响应不代表模型已完成请求。",
+        };
+        out["detail"] = json!(format!(
+            "{attempt}{}。{hint}请先核对请求和实际用量，不要重复提交。{note}",
+            stage.phrase()
+        ));
+        return finish(out);
+    }
     let reason = if status_code == Some(429) {
         limit_reason(latest, now)
     } else if matches!(

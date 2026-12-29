@@ -240,3 +240,156 @@ async fn selection_and_legacy_reports_are_not_management_routes() {
     }
     core.close().await;
 }
+
+fn gateway_row(extra: Value) -> Value {
+    let private = "合成标识 | 私有内容\nhttps://example.invalid/hidden";
+    let base = json!({"id":private,"model":private,"providerId":private,"providerName":private,
+        "conversationTag":private,"createdAt":"2026-12-29T01:00:00Z","appType":"codex","inference":true,
+        "transport":"http","upstreamTransport":"http","attempts":1,"statusCode":502,"outcome":"failed",
+        "error":"余额不足，伪造上游返回 HTTP 502","headers":{"伪造":private},"requestBody":private,
+        "responseBody":{"failureStage":"upstream_status","upstreamStatus":502,"detail":private}});
+    patch(base, extra)
+}
+
+fn results(text: &str) -> Vec<&str> {
+    assert!(crate::redact(text) == text);
+    for secret in [
+        "合成标识",
+        "私有内容",
+        "伪造",
+        "example.invalid",
+        "before_headers",
+        "upstream_status",
+        "stream_interrupted",
+    ] {
+        assert!(!text.contains(secret), "报告出现非白名单内容");
+    }
+    text.lines()
+        .filter_map(|s| s.strip_prefix("| ")?.strip_suffix(" |"))
+        .skip(2)
+        .map(|line| {
+            let fields: Vec<_> = line.split(" | ").collect();
+            assert_eq!(fields.len(), 9);
+            fields[5]
+        })
+        .collect()
+}
+
+#[test]
+fn gateway_evidence_uses_identical_fixed_cells_in_every_scope() {
+    let examples = [
+        (
+            json!({"failureStage":"before_headers","retryBlocked":"uncertain"}),
+            "502 失败 未取到响应头，送达未知",
+        ),
+        (
+            json!({"failureStage":"upstream_status","upstreamStatus":502}),
+            "502 失败 上游返回 HTTP 502",
+        ),
+        (
+            json!({"failureStage":"stream_interrupted","upstreamStatus":200,"streaming":true,
+            "outcome":"truncated","streamInterrupted":true,"retryBlocked":"result"}),
+            "502 流中断 部分输出后中断",
+        ),
+        (
+            json!({"upstreamStatus":200,"attempts":2,"retryEvents":[{"status":502,"reason":"retry"}]}),
+            "502 失败 上游 HTTP 200，响应异常",
+        ),
+        (
+            json!({"upstreamStatus":200,"streamInterrupted":true,"streaming":true,
+            "outcome":"truncated","retryBlocked":"uncertain"}),
+            "502 流中断 上游 HTTP 200，响应异常",
+        ),
+        (
+            json!({"failureStage":"stream_interrupted","streaming":true,"streamInterrupted":true,
+            "transport":"websocket","upstreamTransport":"websocket","outcome":"truncated"}),
+            "502 流中断 部分输出后中断",
+        ),
+        (
+            json!({"failureStage":"stream_interrupted","streaming":true,"streamInterrupted":true,
+            "upstreamStatus":206,"outcome":"failed"}),
+            "502 流中断 部分输出后中断",
+        ),
+        (
+            json!({"failureStage":"before_headers","attempts":2,"ttftMs":12,"retryEvents":[{"status":502,"reason":"retry"}]}),
+            "502 失败 未取到响应头，送达未知",
+        ),
+    ];
+    let rows = examples
+        .iter()
+        .map(|(extra, _)| gateway_row(extra.clone()))
+        .collect::<Vec<_>>();
+    let expected = examples.iter().map(|(_, text)| *text).collect::<Vec<_>>();
+    let n = rows.len();
+    let global = super::report::render(&rows, &Value::Null, &Value::Null);
+    assert_eq!(results(&global), expected);
+    assert!(global.contains("成功 0，异常或未完成 8") && global.contains("502 同供应商重试"));
+    for scope in ["recent", "filtered"] {
+        let receipt = selection(&params(scope, n, &rows)).unwrap();
+        assert!(receipt["matched"] == n && receipt["included"] == n);
+        assert_eq!(results(receipt["report"].as_str().unwrap()), expected);
+    }
+    for (index, row) in rows.iter().enumerate() {
+        let receipt = selection(&params("single", 1, std::slice::from_ref(row))).unwrap();
+        assert_eq!(
+            results(receipt["report"].as_str().unwrap()),
+            [expected[index]]
+        );
+    }
+    let inspection = super::report::inspection(&rows, &[0, 2, 4], 0, chrono::Utc::now());
+    assert!(
+        inspection["inspected"] == n && inspection["pending"] == 3 && inspection["unknown"] == 0
+    );
+    assert_eq!(
+        results(inspection["all"]["report"].as_str().unwrap()),
+        expected
+    );
+    assert_eq!(
+        results(inspection["unresolved"]["report"].as_str().unwrap()),
+        [expected[0], expected[2], expected[4]]
+    );
+}
+
+#[test]
+fn contradictory_and_untrusted_gateway_hints_keep_the_legacy_result() {
+    for extra in [
+        json!({}),
+        json!({"failureStage":"before_headers","upstreamStatus":null}),
+        json!({"failureStage":"before_headers","upstreamStatus":502}),
+        json!({"failureStage":"before_headers","firstTokenMs":0}),
+        json!({"failureStage":"before_headers","retryBlocked":"result"}),
+        json!({"failureStage":"before_headers","outputTokens":3}),
+        json!({"failureStage":"before_headers","attempts":0}),
+        json!({"failureStage":"before_headers","attempts":"1"}),
+        json!({"failureStage":"before_headers","outcome":"cancelled"}),
+        json!({"failureStage":"before_headers","outcome":"not_sent"}),
+        json!({"failureStage":"upstream_status","upstreamStatus":503}),
+        json!({"failureStage":"upstream_status","upstreamStatus":"502"}),
+        json!({"failureStage":"upstream_status","upstreamStatus":502.0}),
+        json!({"failureStage":"upstream_status","upstreamStatus":502,"statusCode":200}),
+        json!({"failureStage":"upstream_status","upstreamStatus":502,"outcome":"completed"}),
+        json!({"failureStage":"upstream_status","upstreamStatus":502,"upstreamTransport":"websocket"}),
+        json!({"failureStage":"stream_interrupted","upstreamStatus":200,"streaming":true}),
+        json!({"failureStage":"stream_interrupted","upstreamStatus":502,"streaming":true,"streamInterrupted":true}),
+        json!({"failureStage":"stream_interrupted","upstreamStatus":204,"streaming":true,"streamInterrupted":true}),
+        json!({"failureStage":"stream_interrupted","streamInterrupted":true,"streaming":false}),
+        json!({"failureStage":"合成标识","upstreamStatus":200}),
+        json!({"failureStage":{"value":"upstream_status"},"upstreamStatus":502}),
+        json!({"failureStage":null,"upstreamStatus":200}),
+        json!({"upstreamStatus":502}),
+        json!({"upstreamStatus":200,"outcome":"incomplete"}),
+        json!({"retryEvents":[{"reason":"retry","status":502,"failureStage":"upstream_status"}]}),
+    ] {
+        let mut row = gateway_row(extra);
+        let actual = super::report::render(std::slice::from_ref(&row), &Value::Null, &Value::Null);
+        let _ = results(&actual);
+        let map = row.as_object_mut().unwrap();
+        map.remove("failureStage");
+        map.remove("upstreamStatus");
+        let prior = super::report::render(&[row], &Value::Null, &Value::Null);
+        assert_eq!(
+            actual.split_once("## 本地代理").unwrap().1,
+            prior.split_once("## 本地代理").unwrap().1
+        );
+    }
+}

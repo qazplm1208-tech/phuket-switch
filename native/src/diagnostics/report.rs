@@ -491,7 +491,9 @@ fn outcome(entry: Reading<'_>) -> String {
         Some(429) => "限流",
         Some(499) => "客户端断开",
         Some(500) => "服务内部错误",
-        Some(502) => "网关或响应异常",
+        Some(502) => entry
+            .gateway_failure()
+            .map_or("网关或响应异常", |stage| stage.phrase()),
         Some(503) => "暂不可用",
         Some(504) => "网关超时",
         Some(529) => "服务繁忙",

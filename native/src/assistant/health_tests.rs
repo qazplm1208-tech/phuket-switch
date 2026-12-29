@@ -215,3 +215,144 @@ fn the_read_window_does_not_reach_outside_the_supplied_rows() {
     assert!(s(&window, "title").contains("429 × 25"));
     assert_eq!(review(&rows)["id"], "recent-proxy-history");
 }
+
+#[test]
+fn diagnosis_uses_last_attempt_evidence_without_free_text_or_actions() {
+    let (bad, ok) = pair();
+    let base = change(
+        &bad,
+        json!({"statusCode":502,"error":"合成私有标记：余额不足 insufficient balance",
+        "model":"合成模型标识","providerName":"合成提供者标识","headers":{"伪造":"合成头标识"},
+        "body":"合成正文标识","attempts":2,"retryEvents":[{"reason":"retry","status":502}]}),
+    );
+    for (extra, expected) in [
+        (
+            json!({"failureStage":"before_headers","retryBlocked":"uncertain"}),
+            "未取到响应头，送达未知",
+        ),
+        (
+            json!({"failureStage":"upstream_status","upstreamStatus":502}),
+            "上游返回 HTTP 502",
+        ),
+        (
+            json!({"failureStage":"stream_interrupted","streaming":true,"streamInterrupted":true,
+            "retryBlocked":"result","outcome":"truncated","upstreamStatus":200}),
+            "部分输出后中断",
+        ),
+        (json!({"upstreamStatus":200}), "上游 HTTP 200，响应异常"),
+    ] {
+        let row = change(&base, extra);
+        assert_eq!(category(&row), expected);
+        let item = review(std::slice::from_ref(&row));
+        let detail = s(&item, "detail");
+        assert!(
+            detail.starts_with("最后一次尝试：")
+                && detail.contains(expected)
+                && detail.contains("不要重复提交")
+        );
+        assert!(item["recommendedAction"].is_null() && item["id"] == "recent-proxy-errors");
+        for word in [
+            "合成",
+            "内部来源",
+            "余额",
+            "配额",
+            "before_headers",
+            "stream_interrupted",
+            "upstream_status",
+        ] {
+            assert!(
+                !item.to_string().contains(word),
+                "诊断夹带了原始字段或误报余额"
+            );
+        }
+        let resolved = change(&ok, json!({"model":"合成模型标识"}));
+        assert_eq!(review(&[row, resolved])["id"], "recent-proxy-history");
+    }
+}
+
+#[test]
+fn stale_unknown_or_nested_evidence_cannot_attribute_a_502() {
+    let (bad, _) = pair();
+    let base = change(
+        &bad,
+        json!({"statusCode":502,"model":"合成模型标识","error":"余额不足 上游返回 HTTP 502",
+        "responseBody":{"failureStage":"upstream_status","upstreamStatus":502}}),
+    );
+    for patch in [
+        json!({}),
+        json!({"failureStage":"before_headers","upstreamStatus":502}),
+        json!({"failureStage":"upstream_status","upstreamStatus":200}),
+        json!({"failureStage":"合成未知枚举","upstreamStatus":200}),
+        json!({"failureStage":"stream_interrupted","upstreamStatus":200}),
+        json!({"upstreamStatus":502}),
+    ] {
+        let row = change(&base, patch);
+        assert_eq!(category(&row), "上游或网络服务异常");
+        let item = review(&[row]);
+        assert!(item["recommendedAction"].is_null());
+        for word in [
+            "余额",
+            "合成",
+            "上游返回 HTTP 502",
+            "部分输出后中断",
+            "送达未知",
+            "上游 HTTP 200",
+        ] {
+            assert!(!item.to_string().contains(word));
+        }
+    }
+}
+
+#[test]
+fn http_evidence_on_other_statuses_keeps_the_existing_diagnosis_and_location() {
+    let (bad, ok) = pair();
+    let now = Utc::now();
+    for (code, extra) in [
+        (
+            429,
+            json!({"retryAfterMs":60000,"retryBlocked":"uncertain"}),
+        ),
+        (403, json!({})),
+        (403, json!({"error":"余额不足"})),
+        (403, json!({"error":"Insufficient balance"})),
+        (400, json!({"nativeCache":{"diagnostic":"sent"}})),
+        (503, json!({})),
+        (200, json!({})),
+        (
+            200,
+            json!({"transport":"websocket","fallbackReason":"ws_interrupted"}),
+        ),
+        (200, json!({"outcome":"incomplete"})),
+        (
+            200,
+            json!({"outcome":"truncated","streaming":true,"streamInterrupted":true}),
+        ),
+    ] {
+        let mut old = change(if code == 200 { &ok } else { &bad }, extra);
+        old["statusCode"] = json!(code);
+        let read = |row: &Value| assess(std::slice::from_ref(row), &status(), now);
+        let original = read(&old);
+        let mut current = change(&old, json!({"upstreamStatus":code}));
+        for complete in [false, true] {
+            if complete && code >= 400 {
+                current["failureStage"] = json!("upstream_status");
+            }
+            let check = read(&current);
+            assert!(
+                check.finding == original.finding
+                    && check.pending == original.pending
+                    && check.unknown == original.unknown,
+                "非 502 的状态、定位、建议和计数应完全一致：{code}"
+            );
+            assert_eq!(category(&current), category(&old));
+            if code == 403 && old["error"] != "合成私有标记" {
+                assert_eq!(category(&current), "余额或配额不足");
+            }
+            if let Some(finding) = check.finding
+                && finding["id"] != "recent-proxy-ok"
+            {
+                assert!(s(&finding, "detail").contains("codex / test-1"));
+            }
+        }
+    }
+}
