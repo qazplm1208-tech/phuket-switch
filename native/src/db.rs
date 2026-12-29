@@ -2,7 +2,7 @@
 use crate::{Error, Result, canonical, id, mask, now};
 use parking_lot::Mutex;
 use rusqlite::{
-    Connection, params, params_from_iter,
+    Connection, OpenFlags, params, params_from_iter,
     types::{Value as Sql, ValueRef},
 };
 use serde_json::{Value, json};
@@ -229,9 +229,20 @@ fn migrate(c: &Connection, def: &Value) -> Result<()> {
     Ok(())
 }
 
+// 先释放只读句柄，再由原来的读写连接完成最后一次 WAL 收尾。
+struct Connections {
+    reader: Mutex<Connection>,
+    main: Mutex<Inner>,
+    defaults: Value,
+}
+impl Connections {
+    fn lock(&self) -> parking_lot::MutexGuard<'_, Inner> {
+        self.main.lock()
+    }
+}
+
 struct Inner {
     conn: Connection,
-    defaults: Value,
     version: i64,
     cache: HashMap<String, Value>,
     providers: Option<Arc<Vec<Value>>>,
@@ -249,11 +260,16 @@ impl Inner {
         }
         Ok(())
     }
-    fn read_state(&mut self, key: &str) -> Result<Value> {
+    fn read_state(&mut self, key: &str, defaults: &Value) -> Result<Value> {
         if let Some(v) = self.cache.get(key) {
             return Ok(v.clone());
         }
-        let mut v = state(&self.conn, key)?;
+        let v = Self::load_state(&self.conn, key, defaults)?;
+        self.cache.insert(key.into(), v.clone());
+        Ok(v)
+    }
+    fn load_state(conn: &Connection, key: &str, defaults: &Value) -> Result<Value> {
+        let mut v = state(conn, key)?;
         if matches!(
             key,
             "settings"
@@ -263,7 +279,7 @@ impl Inner {
                 | "aiAssistant"
                 | "directDownload"
                 | "networkRouting"
-        ) && let Some(default) = self.defaults[key].as_object()
+        ) && let Some(default) = defaults[key].as_object()
             && let Some(o) = v.as_object_mut()
         {
             for (k, d) in default {
@@ -279,24 +295,25 @@ impl Inner {
                 }
             }
         }
-        self.cache.insert(key.into(), v.clone());
         Ok(v)
     }
     fn snapshot(&mut self) -> Result<Arc<Vec<Value>>> {
         if let Some(rows) = &self.providers {
             return Ok(rows.clone());
         }
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT * FROM providers ORDER BY priority,createdAt,rowid")?;
+        let rows = Self::load_providers(&self.conn)?;
+        self.providers = Some(rows.clone());
+        Ok(rows)
+    }
+    fn load_providers(conn: &Connection) -> Result<Arc<Vec<Value>>> {
+        let mut stmt =
+            conn.prepare_cached("SELECT * FROM providers ORDER BY priority,createdAt,rowid")?;
         let mut cursor = stmt.query([])?;
         let mut data = Vec::new();
         while let Some(r) = cursor.next()? {
             data.push(decode(r)?)
         }
-        let rows = Arc::new(data);
-        self.providers = Some(rows.clone());
-        Ok(rows)
+        Ok(Arc::new(data))
     }
 }
 // 终帧交给 HTTP 层时只排队，避免在 Tokio 网络线程上等 SQLite 写锁。
@@ -323,7 +340,7 @@ struct LogQueue {
     idle: tokio::sync::Notify,
 }
 #[derive(Clone)]
-pub struct Db(Arc<Mutex<Inner>>, Arc<LogQueue>);
+pub struct Db(Arc<Connections>, Arc<LogQueue>);
 fn decode(row: &rusqlite::Row<'_>) -> Result<Value> {
     let mut p = Value::Object(Default::default());
     for &key in FIELDS {
@@ -548,7 +565,7 @@ impl Db {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
         }
         conn.set_prepared_statement_cache_capacity(32);
         conn.execute_batch(SCHEMA)?;
@@ -556,23 +573,42 @@ impl Db {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         migrate(&tx, &defaults)?;
         tx.commit()?;
+        // 迁移提交后再打开同库只读连接。只看已提交数据，不开共享页缓存，不等写锁。
+        guarded(dir)?;
+        let reader = Connection::open_with_flags(
+            &file,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE,
+        )?;
+        reader.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
         let logs = LogQueue::default();
-        logs.buffer.lock().disabled = state(&conn, "proxySettings")?["logRequests"] == false;
+        logs.buffer.lock().disabled = state(&reader, "proxySettings")?["logRequests"] == false;
+        reader.busy_timeout(Duration::ZERO)?;
         Ok(Self(
-            Arc::new(Mutex::new(Inner {
-                conn,
+            Arc::new(Connections {
+                reader: Mutex::new(reader),
+                main: Mutex::new(Inner {
+                    conn,
+                    version: -1,
+                    cache: Default::default(),
+                    providers: None,
+                }),
                 defaults,
-                version: -1,
-                cache: Default::default(),
-                providers: None,
-            })),
+            }),
             Arc::new(logs),
         ))
     }
     pub fn get(&self, key: &str) -> Result<Value> {
-        let mut db = self.0.lock();
-        db.refresh()?;
-        let value = db.read_state(key)?;
+        // 读侧只尝试主锁，绝不持有读锁等主锁。正常缓存仍由主连接自己的
+        // data_version 校验；它写日志不会冲掉缓存。竞争时直接读库，不另存一份会话。
+        let reader = self.0.reader.lock();
+        let value = if let Some(mut db) = self.0.main.try_lock() {
+            db.refresh()?;
+            db.read_state(key, &self.0.defaults)?
+        } else {
+            Inner::load_state(&reader, key, &self.0.defaults)?
+        };
         if key == "proxySettings" {
             self.update_log_switch(&value);
         }
@@ -636,15 +672,21 @@ impl Db {
         for &(k, value) in items {
             db.cache.remove(k);
             if k == "proxySettings" {
+                // 等已经开始的只读查询发布完旧开关，避免它把新提交的禁用状态改回去。
+                let _reader = self.0.reader.lock();
                 self.update_log_switch(value);
             }
         }
         Ok(())
     }
     pub fn snapshot(&self) -> Result<Arc<Vec<Value>>> {
-        let mut db = self.0.lock();
-        db.refresh()?;
-        db.snapshot()
+        let reader = self.0.reader.lock();
+        if let Some(mut db) = self.0.main.try_lock() {
+            db.refresh()?;
+            db.snapshot()
+        } else {
+            Inner::load_providers(&reader)
+        }
     }
     pub fn providers(&self, app: Option<&str>) -> Result<Vec<Value>> {
         let all = self.snapshot()?;
@@ -969,6 +1011,18 @@ impl Db {
         handle.spawn_blocking(move || db.drain_logs());
     }
 
+    // 与前台读取串行确认日志开关；读锁只覆盖配置，不跨日志事务或磁盘提交。
+    fn log_requests(&self, db: &mut Inner) -> Result<bool> {
+        let _reader = self.0.reader.lock();
+        db.refresh()?;
+        let config = db.read_state("proxySettings", &self.0.defaults)?;
+        if config["logRequests"] == false {
+            self.update_log_switch(&config);
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn drain_logs(&self) {
         let mut delay = Duration::from_millis(3);
         loop {
@@ -984,12 +1038,9 @@ impl Db {
                 }
                 q.pending.iter().take(32).cloned().collect::<Vec<_>>()
             };
-            let written = match db.refresh().and_then(|()| db.read_state("proxySettings")) {
-                Ok(config) if config["logRequests"] == false => {
-                    self.update_log_switch(&config);
-                    Ok(true)
-                }
-                Ok(_) => Self::insert_logs(&mut db.conn, &batch, true, None),
+            let written = match self.log_requests(&mut db) {
+                Ok(false) => Ok(true),
+                Ok(true) => Self::insert_logs(&mut db.conn, &batch, true, None),
                 Err(e) => Err(e),
             };
             let mut q = self.1.buffer.lock();
@@ -1359,6 +1410,9 @@ impl Db {
 
 #[cfg(test)]
 mod history_tests;
+
+#[cfg(test)]
+mod read_tests;
 
 #[cfg(test)]
 mod snapshot_tests;
