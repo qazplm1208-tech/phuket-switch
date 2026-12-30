@@ -581,6 +581,15 @@ async fn mixed_save_notices_keep_the_first_action_clear_of_the_bottom_edge() {
 
 #[tokio::test]
 async fn paged_scope_keeps_the_first_report_visible_after_filter_and_page_changes() {
+    check_paged_scope(false).await;
+}
+
+#[tokio::test]
+async fn releasing_a_paged_scope_keeps_the_first_report_visible_and_guards_the_old_button() {
+    check_paged_scope(true).await;
+}
+
+async fn check_paged_scope(released: bool) {
     for health in [false, true] {
         let mut t = Test::new().await;
         let (tx, previews) = mpsc::channel();
@@ -603,6 +612,19 @@ async fn paged_scope_keeps_the_first_report_visible_after_filter_and_page_change
         }
         let read = t.start(None);
         t.deliver(&read, Ok(body));
+        // 小窗夹具已支持白龙，这里也用同一隔离目录覆盖无壁纸的磨砂。
+        if std::env::var("PHUKET_QA_GLASS").as_deref() == Ok("mist") {
+            let w = &mut t.w;
+            w.state.appearance = glass::Appearance::new(&w.state.ctx, w._profile.path(), true);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !w.state.appearance.ready_to_capture() {
+                    w.idle();
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("磨砂预览未就绪");
+        }
         let (source, tab, entry, title, back) = if health {
             (
                 Page::Monitor,
@@ -621,6 +643,30 @@ async fn paged_scope_keeps_the_first_report_visible_after_filter_and_page_change
         t.w.press_text(entry);
         let read = t.request(Some("paged"));
         t.deliver(&read, Ok(same("paged")));
+        let original = t.w.idle();
+        let all = label(&original, "查看全部日志");
+        let old = all.center();
+        let (title, marker) = if released {
+            t.w.press_text("下一页");
+            assert!(t.draw().contains("第 2 / 3 页"));
+            t.w.click(old.x, old.y);
+            let marker = if health {
+                "已解除健康范围"
+            } else {
+                "已解除用量范围"
+            };
+            assert!(t.draw().contains(marker));
+            // 实点原按钮中心和两端内侧，不能用提示字框代替点击区域。
+            let edge = all.width() / 2. + t.w.state.ctx.style().spacing.button_padding.x - 2.;
+            for dx in [0., -edge, edge] {
+                t.w.click(old.x + dx, old.y);
+                assert_eq!(t.w.state.page, Page::Proxy);
+                assert!(t.draw().contains("共 39 条 · 第 1 / 3 页"));
+            }
+            ("全部日志 39 条", marker)
+        } else {
+            (title, "查看全部日志")
+        };
         for (action, expected) in [
             ("", "共 39 条 · 第 1 / 3 页"),
             ("失败或断流", "共 4 条"),
@@ -628,11 +674,19 @@ async fn paged_scope_keeps_the_first_report_visible_after_filter_and_page_change
             ("下一页", "共 39 条 · 第 2 / 3 页"),
             ("上一页", "共 39 条 · 第 1 / 3 页"),
         ] {
-            if !action.is_empty() {
+            if matches!(action, "上一页" | "下一页") {
+                // 按解除、筛选前的位置操作，避免重新定位掩盖分页跳动。
+                let point = label(&original, action).center();
+                t.w.click(point.x, point.y);
+            } else if !action.is_empty() {
                 t.w.press_text(action);
             }
             let text = t.draw();
             assert!(text.contains(title) && text.contains(expected) && text.contains(back));
+            assert!(text.contains(marker));
+            if released {
+                assert!(text.contains("查找已重置") && !text.contains("查看全部日志"));
+            }
             assert!(
                 text.contains("核查暂存")
                     && text.contains("上次刷新成功")
@@ -645,17 +699,36 @@ async fn paged_scope_keeps_the_first_report_visible_after_filter_and_page_change
                 for name in [
                     "上一页",
                     "下一页",
-                    "查看全部日志",
+                    marker,
                     back,
                     "用量与转发详情",
                     "预览单条报告",
                 ] {
-                    let r = label(&frame, name);
+                    let r = if released && name == marker {
+                        // 居中文字的绘制原点不是左边缘，按实际字形和裁剪区核对。
+                        frame
+                            .shapes
+                            .iter()
+                            .find_map(|entry| {
+                                let egui::Shape::Text(t) = &entry.shape else {
+                                    return None;
+                                };
+                                let ink = t.visual_bounding_rect();
+                                (t.galley.text() == marker
+                                    && !t.galley.elided
+                                    && entry.clip_rect.contains_rect(ink)
+                                    && ink.contains(old))
+                                .then_some(ink)
+                            })
+                            .expect("解除提示未完整显示在原按钮位置")
+                    } else {
+                        label(&frame, name)
+                    };
                     assert!(view.contains_rect(r), "{title} {name} 超出窗口：{r:?}");
-                    if !health {
+                    if !health || released {
                         assert!(
                             view.bottom() - r.bottom() >= 12.,
-                            "用量范围操作贴底：{name}"
+                            "{title} 操作贴底：{name}"
                         );
                     }
                 }

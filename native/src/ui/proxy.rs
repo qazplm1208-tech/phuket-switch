@@ -1977,13 +1977,7 @@ fn log_scope_bar(
                 Some(s),
             ),
         },
-        LogLink::Released(_) => (
-            format!("全部日志{count} · 已解除{from}，原查找已重置"),
-            &[][..],
-            "",
-            false,
-            None,
-        ),
+        LogLink::Released(_) => (format!("全部日志{count}"), &[][..], "", false, None),
         LogLink::Expired { cleared, .. } => (
             if *cleared {
                 format!("本机日志已清空，原{from}不再适用。")
@@ -2001,7 +1995,9 @@ fn log_scope_bar(
     let paged = pager.is_some();
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(title).font(heading(13.)));
-        if !wire.is_empty() {
+        if !release {
+            hint(ui, "查找已重置");
+        } else if !wire.is_empty() {
             chip(ui, wire, palette(ui).accent);
         } else if labels.is_empty() && matches!(link, LogLink::Scoped { .. }) {
             hint(ui, "仅模型请求");
@@ -2016,13 +2012,27 @@ fn log_scope_bar(
                 },
             )
             .clicked();
-            all = release
-                && button(ui, "查看全部日志")
+            const ALL: &str = "查看全部日志";
+            if release {
+                all = button(ui, ALL)
                     .on_hover_text("解除范围并从第 1 页显示全部记录。也会重置原来的普通日志查找。")
                     .clicked();
-            if matches!(link, LogLink::Scoped { .. })
-                && let Some(pages) = pager.take_if(|p| p.reserve_inline(ui))
-            {
+            } else {
+                // 用原按钮的宽度展示解除提示，原位连点不会误翻页或返回来源。
+                let ink = palette(ui).muted;
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(ALL.into(), FontId::proportional(12.8), ink)
+                    .size()
+                    .x
+                    + 2. * ui.spacing().button_padding.x;
+                ui.add_sized(
+                    [width, 32.],
+                    Label::new(RichText::new(format!("已解除{from}")).size(13.).color(ink))
+                        .selectable(false),
+                );
+            }
+            if let Some(pages) = pager.take_if(|p| p.reserve_inline(ui)) {
                 pages.buttons(ui, &mut app.proxy.view.page);
                 hint(ui, &pages.caption(app.proxy.view.page));
             }
