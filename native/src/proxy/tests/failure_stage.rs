@@ -108,10 +108,13 @@ async fn missing_headers_on_final_attempt_cannot_reuse_an_old_502() {
         .await
         .unwrap();
     assert_eq!(response.status(), 502);
-    assert_eq!(
-        response.json::<Value>().await.unwrap()["error"]["code"],
-        "UPSTREAM_ERROR"
-    );
+    let reply = response.json::<Value>().await.unwrap();
+    assert_eq!(reply["error"]["code"], "UPSTREAM_ERROR");
+    let message = s(&reply["error"], "message");
+    assert!(message.contains("末次尝试未收到响应头，送达未知"));
+    assert!(message.contains("重试前请核对上一条回复或用量"));
+    assert!(message.contains("Phuket Switch → 本地代理 → 请求日志"));
+    assert!(!message.contains("未重放") && !message.contains("qa-input"));
     server.await.unwrap();
     let logs = t.wait_logs(1).await;
     fields(&logs[0], None, Some("before_headers"));

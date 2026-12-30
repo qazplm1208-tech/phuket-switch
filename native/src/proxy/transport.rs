@@ -374,16 +374,20 @@ impl Post<'_> {
         let response = match result {
             Ok(Ok(response)) => response,
             err => {
-                let (safe, timed_out) = match err {
+                let (safe, timed_out, request_error) = match err {
                     Ok(Err(e)) => {
                         if let Some(track) = lease.feedback
                             && !plan.read_only()
                         {
                             track.failed(sent, &e);
                         }
-                        (e.is_connect() || plan.read_only(), e.is_timeout())
+                        (
+                            e.is_connect() || plan.read_only(),
+                            e.is_timeout(),
+                            e.is_request(),
+                        )
                     }
-                    _ => (plan.read_only(), true),
+                    _ => (plan.read_only(), true, false),
                 };
                 if safe && !self.follow_up && !self.deadline.left().is_zero() {
                     match self.budget.decide(plan, a, trace, 0, None).await? {
@@ -398,6 +402,15 @@ impl Post<'_> {
                 trace.before_headers();
                 return Err(if timed_out {
                     timeout_error()
+                } else if a.native && !safe && request_error && !self.follow_up {
+                    // 只说明末次 HTTP 尝试；此前可能已按明确拒绝恢复过。原生 WS 断开另有提示。
+                    let mut message =
+                        "本机 502：末次尝试未收到响应头，送达未知。重试前请核对上一条回复或用量。"
+                            .to_owned();
+                    if plan.cfg["logRequests"] == true {
+                        message.push_str("见 Phuket Switch → 本地代理 → 请求日志。");
+                    }
+                    Error::upstream(message)
                 } else {
                     Error::upstream("无法连接上游供应商或连接已中断。")
                 });
