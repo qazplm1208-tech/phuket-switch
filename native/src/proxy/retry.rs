@@ -528,9 +528,14 @@ impl Evidence {
             {
                 return Self::unknown();
             }
+            // 已收到排队或执行事件，不再用后到的网关拒绝重提。无编号的创建壳仍按原规则判断。
+            let progress = gateway
+                && events[..events.len() - 1]
+                    .iter()
+                    .any(|ev| matches!(s(ev, "type"), "response.queued" | "response.in_progress"));
             return Self {
                 event: events.pop().unwrap_or_default(),
-                block: None,
+                block: progress.then_some("uncertain"),
             };
         }
         if !raw.starts_with(['{', '[']) && !content_type.contains("json") {

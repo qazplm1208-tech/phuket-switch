@@ -323,3 +323,91 @@ async fn missing_previous_with_conflicting_gateway_never_expands_history() {
         t.core.close().await;
     }
 }
+
+#[test]
+fn explicit_progress_is_not_a_creation_shell_and_does_not_hide_results() {
+    let last = rejection();
+    let inspect_stream = |prefix: &str| {
+        retry::Evidence::responses_gateway(
+            "text/event-stream",
+            format!("{prefix}{}", event(last.clone())).as_bytes(),
+        )
+    };
+    for name in ["response.queued", "response.in_progress"] {
+        for prefix in [
+            event(json!({"type":name})),
+            format!("event: {name}\ndata: {{}}\n\n"),
+            event(json!({"type":"response.created"})) + &event(json!({"type":name})),
+        ] {
+            let decision = inspect_stream(&prefix);
+            assert_eq!(decision.block, Some("uncertain"));
+            assert_eq!(decision.event, last);
+        }
+        for value in [
+            json!({"type":name,"response":{"usage":{"output_tokens":1}}}),
+            json!({"type":name,"response":{"output_text":"片段"}}),
+            json!({"type":name,"response":{"output":[{"type":"function_call"}]}}),
+        ] {
+            assert_eq!(inspect_stream(&event(value)).block, Some("result"));
+        }
+    }
+    for prefix in [
+        event(json!({"type":"response.created"})),
+        event(json!({"type":"response.created","response":{"status":"in_progress","output":[]}})),
+        ": 心跳\n\n".to_owned(),
+    ] {
+        assert_eq!(inspect_stream(&prefix).block, None);
+    }
+}
+
+#[tokio::test]
+async fn progress_before_http_gateway_is_not_replayed_on_direct_or_fallback() {
+    for fallback in [false, true] {
+        let t = Sandbox::new();
+        let mock = Mock::default();
+        t.main(&mock.start().await);
+        let root = t.start(fallback).await;
+        let input = json!({"model":MODEL,"input":"同一合成问题","stream":true});
+        for (i, kind) in [
+            "response.queued",
+            "response.in_progress",
+            "response.created",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let raw = event(json!({"type":kind})) + &event(rejection());
+            mock.push(Reply::raw(502, "text/event-stream", raw.clone()).header("retry-after", "0"));
+            let recovered = kind == "response.created";
+            if recovered {
+                mock.push(Reply::success("recovered"))
+            }
+            if fallback {
+                let mut client = ws_client(&root, ROUTE).await;
+                let last = ws_turn(&mut client, input.clone()).await.pop().unwrap();
+                if recovered {
+                    assert_eq!(last["response"]["id"], "recovered")
+                } else {
+                    assert_eq!(last["status"], 502)
+                }
+            } else {
+                let answer = t.post(&root, input.clone()).send().await.unwrap();
+                if recovered {
+                    assert_eq!(answer.status(), 200)
+                } else {
+                    assert_eq!(answer.status(), 502);
+                    assert_eq!(answer.text().await.unwrap(), raw);
+                }
+            }
+            let row = &t.wait_logs(i + 1).await[0];
+            assert_eq!(row["attempts"], if recovered { 2 } else { 1 });
+            assert_eq!(row["upstreamStatus"], if recovered { 200 } else { 502 });
+            if !recovered {
+                assert_eq!(row["retryBlocked"], "uncertain")
+            }
+            assert_eq!(mock.seen.lock().len(), i + 1 + usize::from(recovered));
+            assert!(mock.frames.lock().is_empty());
+        }
+        t.core.close().await;
+    }
+}
