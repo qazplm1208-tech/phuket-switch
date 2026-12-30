@@ -23,13 +23,20 @@ impl LogBuffer {
     // 旧批有非空原库见证，且最后一行消失触发的代次已确实改变，旧批才能退出保留区。
     // 只在需要让出位置、分开保存两代时处理；不抹去本次运行已经发生的失败计数。
     pub(super) fn retire_cleared(&mut self, current: Evidence) -> bool {
-        let Some((previous, Some(_))) = self.exit_evidence.flatten() else {
+        // 没有恢复资格的批次也可能有单向失效证据，不能把它当作自动补写授权。
+        let Some(previous) = self
+            .exit_evidence
+            .flatten()
+            .map(|p| p.0)
+            .or(self.refusal_seen)
+        else {
             return false;
         };
         if self.unsaved.is_empty() || !current.is_some_and(|(epoch, _)| epoch != previous) {
             return false;
         }
         self.unsaved.clear();
+        self.refusal_seen = None;
         self.projected = 0;
         self.parked = false;
         self.retry = false;
@@ -46,6 +53,8 @@ impl LogBuffer {
             self.exit_evidence = Some(None);
             self.parked = true;
         }
+        // 记录该批已存在的代次，只能在之后证明它已经失效，不能反向授予补写资格。
+        self.refusal_seen = current.map(|p| p.0);
         self.unsaved.push_back(row);
     }
 
@@ -81,6 +90,9 @@ impl LogBuffer {
             return;
         };
         self.unsaved.drain(..batch.len());
+        if self.unsaved.is_empty() {
+            self.refusal_seen = None;
+        }
         self.projected = self.projected.saturating_sub(batch.len());
         self.failed = self.failed.saturating_sub(batch.len());
         self.exit_evidence = (!self.unsaved.is_empty()).then_some(*proof);

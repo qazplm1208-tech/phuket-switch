@@ -321,10 +321,14 @@ struct LogRow {
     id: String,
     body: String,
     retry: Option<Box<retry_live::Ticket>>,
+    gate: Option<log_boundary::Gate>,
 }
 
 #[derive(Default)]
 struct LogBuffer {
+    boundary: log_boundary::Boundary,
+    // 只用于排除后来已清空的拒写批，不允许凭它恢复或重新背书。
+    refusal_seen: Option<[u8; 16]>,
     pending: VecDeque<Arc<LogRow>>,
     // 提交被拒的行不参与公开页和计费。与待写队列共用 1,000 行上限。
     unsaved: VecDeque<Arc<LogRow>>,
@@ -609,11 +613,13 @@ impl Db {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         migrate(&tx, &defaults)?;
         log_clear::origin::install(&tx)?;
+        let initial = log_clear::origin::capture(&tx).ok().flatten();
         tx.commit()?;
         // 迁移提交后再打开同库只读连接。只看已提交数据，不开共享页缓存，不等写锁。
         guarded(dir)?;
         let reader = read_window::open(&file)?;
         let logs = LogQueue::default();
+        logs.buffer.lock().boundary = log_boundary::Boundary::start(initial);
         logs.buffer.lock().disabled = state(&reader, "proxySettings")?["logRequests"] == false;
         reader.busy_timeout(Duration::ZERO)?;
         // 额外句柄只用于后台准备。无法取得时仍可使用原来的只读查询。
@@ -653,6 +659,8 @@ impl Db {
         q.disabled = settings["logRequests"] == false;
         if q.disabled {
             q.pending.clear();
+            q.boundary.reset();
+            q.refusal_seen = None;
             q.unsaved.clear();
             q.projected = 0;
             q.retry = false;
@@ -978,6 +986,7 @@ impl Db {
             id: uid,
             body: serde_json::to_string(&v)?,
             retry: None,
+            gate: None,
         })
     }
 
@@ -1024,6 +1033,8 @@ impl Db {
             let retry = rows.first().and_then(|r| r.retry.as_deref());
             if let Some(ticket) = retry {
                 ticket.check(&tx, rows)?;
+            } else if let Some(gate) = rows.first().and_then(|r| r.gate) {
+                gate.check(&tx)?;
             }
             {
                 let sql = "INSERT INTO proxy_logs(id,metadata) VALUES(?,?)";
@@ -1057,9 +1068,11 @@ impl Db {
         let row = Arc::new(Self::log_record(entry, owner)?);
         let mut db = self.0.lock();
         Self::insert_logs(&mut db.conn, &[row], false)?;
-        if self.1.buffer.lock().unsaved.len() == LOG_CAPACITY {
-            let current = log_clear::origin::capture(&db.conn).ok().flatten();
-            self.1.buffer.lock().retire_cleared(current);
+        let current = log_clear::origin::capture(&db.conn).ok().flatten();
+        let mut q = self.1.buffer.lock();
+        q.observe(current, None, false);
+        if q.unsaved.len() == LOG_CAPACITY {
+            q.retire_cleared(current);
         }
         Ok(())
     }
@@ -1094,7 +1107,7 @@ impl Db {
         }
         // 新业务才唤醒已有写者。满区触发的这一条没有位置，不能把它算成已保存。
         let retry = q.wake();
-        if q.pending.len() + q.unsaved.len() == LOG_CAPACITY && q.pending.pop_front().is_none() {
+        if q.pending.len() + q.unsaved.len() == LOG_CAPACITY && !q.evict_pending() {
             // 失败保留区已满，不拿一条已经承诺可重试的数据给新记录腾位置。
             q.failed = q.failed.saturating_add(1);
             if !retry {
@@ -1130,17 +1143,20 @@ impl Db {
         loop {
             // 所有同时用到两把锁的路径一律先获取数据库。写盘时不占用入队锁。
             let mut db = self.0.lock();
-            let (batch, retry, first) = {
+            let (batch, retry, first, ready, tail) = {
                 let mut q = self.1.buffer.lock();
                 if (!prefer_new || q.pending.is_empty())
                     && let Some(batch) = q.retry_batch(&self.1)
                 {
-                    (batch, true, false)
+                    (batch, true, false, true, q.pending.back().cloned())
                 } else if !q.pending.is_empty() {
+                    let (batch, ready) = q.pending_batch();
                     (
-                        q.pending.iter().take(32).cloned().collect::<Vec<_>>(),
+                        batch,
                         false,
                         q.unsaved.is_empty(),
+                        ready,
+                        q.pending.back().cloned(),
                     )
                 } else {
                     q.retry = false;
@@ -1152,11 +1168,14 @@ impl Db {
             };
             let written = match self.log_requests(&mut db) {
                 Ok(false) => Ok(true),
-                Ok(true) => self.write_pending_batch(&mut db, &batch),
+                Ok(true) if ready => self.write_pending_batch(&mut db, &batch),
+                Ok(true) => Err(Error::conflict("无法独占本批待写记录，未自动写入。")),
                 Err(e) => Err(e),
             };
             // 只在首次明确拒写时取证，且不在入队锁内读库。缺证也要固定，退出不能重新背书。
-            let current = if written.is_err() {
+            // 争取写事务以前已固定队尾，随后到来的新行不继承本次锁忙。
+            let observe = !matches!(written, Ok(true));
+            let current = if observe {
                 log_clear::origin::capture(&db.conn).ok().flatten()
             } else {
                 None
@@ -1167,6 +1186,9 @@ impl Db {
                 None
             };
             let mut q = self.1.buffer.lock();
+            if observe {
+                q.observe(current, tail.as_ref(), matches!(written, Ok(false)));
+            }
             if matches!(written, Ok(false)) {
                 // 外部写锁是暂时状态。运行中保持有界的可查询队列，解锁后自动继续；
                 // 正常退出时把仍未写入的元数据留给关机收尾，不让阻塞任务卡住运行时。
@@ -1206,9 +1228,13 @@ impl Db {
             for row in batch {
                 if q.pending.front().is_some_and(|x| Arc::ptr_eq(x, &row)) {
                     q.pending.pop_front();
+                    let uncertain = q.boundary.pop();
                     if written.is_err() {
                         q.failed = q.failed.saturating_add(1);
                         q.refuse(row, current, evidence);
+                        if uncertain || !ready {
+                            q.manual();
+                        }
                     }
                 }
             }
@@ -1259,16 +1285,16 @@ impl Db {
         // 不跨等待持锁。退出取快照与暂存发布之间，不能插入一次清空。
         let db = self.0.lock();
         // 普通待写可能在持锁中退出。不能将它们一并标记成已清空的旧批。
-        let mixed = {
+        let needs_boundary = {
             let q = self.1.buffer.lock();
-            !q.pending.is_empty() && !q.unsaved.is_empty()
+            !q.pending.is_empty() || (!q.unsaved.is_empty() && q.exit_evidence == Some(None))
         };
-        if mixed {
-            let current = log_clear::origin::capture(&db.conn).ok().flatten();
+        if needs_boundary {
+            let current = log_clear::origin::capture(&db.conn)?;
             let mut q = self.1.buffer.lock();
-            if q.retire_cleared(current) || current.is_none() {
-                q.exit_evidence = Some(None);
-            }
+            q.closing_boundary(current);
+            // 只用同一次核对的快照，避免清空恰好发生在核对和暂存取证之间。
+            q.exit_evidence.get_or_insert(current);
         }
         let (rows, failed, prior) = {
             let q = self.1.buffer.lock();
@@ -1306,7 +1332,7 @@ impl Db {
             data.push(b'\n');
         }
         if !(retry || failed) || log_clear::retry_memory(&db.conn, self, evidence, &data).is_err() {
-            if failed {
+            if failed || evidence.is_none() {
                 // 失败区可能因缺证首次转入人工核查。首次落盘前也走同一恢复过滤，不能只在读回时过滤。
                 let safe = log_clear::project(&data[LOG_HEADER.len()..])?
                     .ok_or_else(|| Error::conflict("未能安全整理拒写记录，保留内存中的原批次。"))?;
@@ -1320,6 +1346,8 @@ impl Db {
         // 本次退出已经冻结入队。只有独占发布成功才撤掉内存中这一批，重复关闭不会再次发布。
         let mut queue = self.1.buffer.lock();
         queue.pending.clear();
+        queue.boundary.reset();
+        queue.refusal_seen = None;
         queue.unsaved.clear();
         queue.projected = 0;
         queue.retry = false;
@@ -1365,6 +1393,20 @@ impl Db {
     fn recent(&self, cursor: Option<&str>, limit: usize) -> Result<LogPage> {
         // 锁序与写入相同。待写行和提示只取一次；复制行内容、查库时不占用入队锁。
         let db = self.0.lock();
+        // 写者退避中也要遮住已被另一实例清空的前缀。先取队尾再建立只读快照，
+        // 与下方的持久化页共用同一事务；不持入队锁等待数据库。
+        let tail = self.1.buffer.lock().pending.back().cloned();
+        let _snapshot = if tail.is_some() {
+            let tx = rusqlite::Transaction::new_unchecked(
+                &db.conn,
+                rusqlite::TransactionBehavior::Deferred,
+            )?;
+            let current = log_clear::origin::capture(&tx).ok().flatten();
+            self.1.buffer.lock().observe(current, tail.as_ref(), false);
+            Some(tx)
+        } else {
+            None
+        };
         let (pending, recovery_failed, failed, waiting) = {
             let q = self.1.buffer.lock();
             let waiting = if q
@@ -1534,6 +1576,7 @@ impl Db {
                                 "未能清空全部请求日志，已保留原记录。请刷新后重试。",
                             ));
                         }
+                        let cleared = log_clear::origin::capture(&tx).ok().flatten();
                         if let Some(core) = core {
                             #[cfg(test)]
                             clear_tests::cut("库行已删");
@@ -1549,6 +1592,8 @@ impl Db {
                         // 此时仍持有数据库锁，后台写入不可能把旧批次重新落盘。
                         let mut q = self.1.buffer.lock();
                         q.pending.clear();
+                        q.boundary = log_boundary::Boundary::start(cleared);
+                        q.refusal_seen = None;
                         q.unsaved.clear();
                         q.projected = 0;
                         q.retry = false;
@@ -1657,6 +1702,7 @@ impl Db {
     }
 }
 
+mod log_boundary;
 mod log_clear;
 
 #[cfg(test)]
