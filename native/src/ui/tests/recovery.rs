@@ -506,10 +506,83 @@ async fn no_inferred_permission_and_no_fallback_on_legacy_or_untrusted_receipts(
         v["fileState"] = json!("untracked");
         v["canDiscard"] = json!(false);
         t.offer(v);
-        assert!(t.draw().contains(RESTORE) && !t.draw().contains(DISCARD));
-        t.click(RESTORE);
-        t.click("取消");
+        let text = t.draw();
+        assert!(
+            text.contains("无法核实暂存状态") && !text.contains(RESTORE) && !text.contains(DISCARD)
+        );
+        t.click("关闭");
+        t.no_action();
     }
+    t.close().await;
+}
+
+#[tokio::test]
+async fn contradictory_rechecks_drop_the_old_batch_and_never_offer_a_write() {
+    let mut t = Rig::start().await;
+    let hint = json!({"slot":"extraA","otherItems":1,"days":null});
+    for (state, restore, discard) in [
+        ("damaged", true, false),
+        ("damaged", true, true),
+        ("damaged", false, true),
+        ("qa_future", false, false),
+        ("qa_future", true, false),
+        ("qa_future", false, true),
+        ("qa_future", true, true),
+    ] {
+        t.offer_display(batch(30), hint.clone());
+        let prior = t.draw();
+        assert!(prior.contains(EXTRA_A) && prior.contains(RESTORE) && prior.contains(DISCARD));
+        let mut v = batch(31);
+        v["state"] = json!(state);
+        v["fileState"] = json!("same");
+        v["canRestore"] = json!(restore);
+        v["canDiscard"] = json!(discard);
+        if !restore && !discard {
+            v["revision"] = json!("");
+        }
+        if state == "damaged" {
+            v["count"] = json!(0);
+            v["message"] = json!(
+                "隔离数据未通过校验，不能恢复。若原位置仍有文件，请先移开并保管，再确认是否仅放弃库内隔离记录。"
+            );
+        }
+        let tx = t.get("重新核查");
+        assert!(tx.send(Ok(envelope(v, hint.clone()))).is_ok());
+        let page = t.draw();
+        assert!(page.contains("无法核实暂存状态") && page.contains("重新核查"));
+        assert_no_batch_hint(&page);
+        for forbidden in [
+            RESTORE,
+            DISCARD,
+            "清理残留",
+            "确认恢复",
+            "确认放弃",
+            "确认清理",
+        ] {
+            assert!(!page.contains(forbidden), "{state} 误开 {forbidden}");
+        }
+        t.w.key(Key::Enter, Modifiers::NONE);
+        t.no_action();
+        t.click("关闭");
+        t.no_action();
+    }
+    // 只有后续重新核实通过的那批可进入二次确认。损坏原件已移开时只允许放弃。
+    let mut v = batch(32);
+    v["state"] = json!("damaged");
+    v["canRestore"] = json!(false);
+    v["count"] = json!(0);
+    t.offer(v);
+    let page = t.draw();
+    assert!(!page.contains(RESTORE) && page.contains(DISCARD));
+    t.click(DISCARD);
+    t.no_action();
+    t.click("取消");
+    t.no_action();
+    t.offer(batch(33));
+    t.click(RESTORE);
+    let post = t.post("确认恢复", "restore", 33);
+    assert!(post.send(Err(crate::Error::bad("合成回执"))).is_ok());
+    t.draw();
     t.close().await;
 }
 

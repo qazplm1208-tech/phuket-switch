@@ -240,28 +240,30 @@ impl Batch {
             "untracked" => Original::Untracked,
             _ => return None,
         };
-        // 权限必须来自这一份回执。状态只能收紧权限，不能凭状态猜测允许处理。
-        // 普通暂存也可以经内核核查；untracked 不等同于禁止操作。
-        let cleanup = matches!(state, "consumed" | "cleared");
-        if state.is_empty()
-            || state.len() > 48
-            || !state
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            || (can_restore
-                && (cleanup
-                    || matches!(state, "disabled" | "capacity" | "conflict" | "different")
-                    || file == Original::Different))
-            || (cleanup && count != 0)
-            || (state == "different" && file != Original::Different)
-        {
+        // 与内核核查结果取交集。状态不认识或任一权限矛盾，整份作废，不沿用旧批次。
+        // 普通暂存经核对后也能处理；没有同库比对凭据不等于原件不可读。
+        let readable = matches!(
+            file,
+            Original::Same | Original::Missing | Original::Untracked
+        );
+        let compatible = match state {
+            "ready" | "ambiguous" => count > 0 && readable,
+            "disabled" | "capacity" | "conflict" => !can_restore && count > 0 && readable,
+            "different" => !can_restore && count > 0 && file == Original::Different,
+            "consumed" | "cleared" => !can_restore && count == 0 && file != Original::Unavailable,
+            "damaged" => !can_restore && count == 0 && (!can_discard || file == Original::Missing),
+            "none" | "busy" | "file_only" | "unavailable" => {
+                count == 0 && !can_restore && !can_discard
+            }
+            _ => false,
+        };
+        if !compatible {
             return None;
         }
         let raw = response["message"].as_str()?;
         if raw.is_empty() || raw.len() > 768 || raw.chars().any(char::is_control) {
             return None;
         }
-        // 未知状态也只依照内核返回的两个权限位，不给新状态猜动作或原件归属。
         let message = EXPLANATIONS
             .iter()
             .find_map(|&(name, value)| (state == name && raw == value).then_some(value))
@@ -275,7 +277,7 @@ impl Batch {
             });
         Some(Self {
             count,
-            cleanup,
+            cleanup: matches!(state, "consumed" | "cleared"),
             clear_uncertain: state == "ambiguous",
             file,
             message,
@@ -1120,6 +1122,56 @@ mod tests {
             v[key] = bad;
             assert!(Batch::parse(v.clone()).is_none());
             assert!(Review::parse(json!({"version":2,"review":v,"display":null})).is_none());
+        }
+    }
+
+    #[test]
+    fn status_and_permissions_must_agree_before_a_receipt_can_authorize_writes() {
+        // 两层回执都只认本批状态，不接受跨状态的处理权限。
+        for (state, file, count, restore, discard) in [
+            ("ready", "same", 3, true, true),
+            ("ambiguous", "untracked", 1, true, true),
+            ("consumed", "different", 0, false, true),
+            ("cleared", "missing", 0, false, true),
+            ("different", "different", 1, false, true),
+            ("conflict", "same", 1, false, true),
+            ("disabled", "untracked", 1, false, true),
+            ("capacity", "missing", 1, false, true),
+            ("damaged", "missing", 0, false, true),
+            ("damaged", "same", 0, false, false),
+            ("file_only", "untracked", 0, false, false),
+            ("busy", "same", 0, false, false),
+            ("unavailable", "unavailable", 0, false, false),
+            ("none", "missing", 0, false, false),
+            ("qa_future", "same", 3, false, false),
+            ("READY", "same", 3, false, false),
+            ("ready", "unavailable", 3, false, false),
+            ("ambiguous", "missing", 0, false, false),
+        ] {
+            for (r, d) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut v = original();
+                v["state"] = json!(state);
+                v["fileState"] = json!(file);
+                v["count"] = json!(count);
+                v["canRestore"] = json!(r);
+                v["canDiscard"] = json!(d);
+                if !r && !d {
+                    v["revision"] = json!("");
+                }
+                let inner = Batch::parse(v.clone());
+                let outer = Review::parse(json!({"version":2,"review":v,"display":null}));
+                assert_eq!(inner.is_some(), outer.is_some(), "{state}");
+                if r || d {
+                    let valid = (!r || restore) && (!d || discard);
+                    assert_eq!(inner.is_some(), valid, "{state}/{file} 恢复={r} 放弃={d}");
+                }
+                if let Some(b) = inner {
+                    let cleanup = matches!(state, "consumed" | "cleared");
+                    assert_eq!(b.permits(Action::Restore), r && restore);
+                    assert_eq!(b.permits(Action::Discard), d && discard && !cleanup);
+                    assert_eq!(b.permits(Action::Cleanup), d && discard && cleanup);
+                }
+            }
         }
     }
 
