@@ -1622,6 +1622,56 @@ async fn attempt_guidance_stays_with_legacy_and_scrolled_gateway_rows() {
 }
 
 #[tokio::test]
+async fn three_cards_deduplicate_only_when_the_explanation_fits_with_them() {
+    let mut last = sample("third-gateway");
+    last["statusCode"] = json!(502);
+    last["outcome"] = json!("failed");
+    last["attempts"] = json!(2);
+    last["failureStage"] = json!("before_headers");
+    last["firstTokenMs"] = json!(88);
+    let mut t = Check::new(vec![sample("one"), sample("two"), last]).await;
+    let body = open(&mut t, OPEN).await;
+    for (width, height) in [(920., 620.), (1140., 760.), (615., 414.), (920., 620.)] {
+        t.w.size = vec2(width, height);
+        for _ in 0..8 {
+            t.draw();
+        }
+        if width < 700. {
+            t.click("到末条");
+            t.visible("第 3 / 3 条");
+            visible_ink(
+                &t.draw(),
+                t.w.size,
+                "502 仅指末次尝试，首字耗时可能来自此前的尝试。",
+            );
+        } else {
+            let screen = t.w.size;
+            let frame = t.draw();
+            let title = texts(&frame)
+                .into_iter()
+                .find(|(s, _)| s.starts_with("发送次数按尝试计"))
+                .unwrap()
+                .0;
+            visible_ink(&frame, screen, &title);
+            visible_ink(&frame, screen, "502 失败 未取到响应头，送达未知");
+            assert!(
+                !texts(&frame)
+                    .iter()
+                    .any(|(s, _)| s.starts_with("502 仅指末次"))
+            );
+        }
+        t.unchanged();
+    }
+    t.click("查看复制原文");
+    assert!(texts(&t.draw()).iter().any(|(s, _)| s == &body));
+    t.click("易读预览");
+    t.unchanged();
+    t.click("复制最近 3 条");
+    assert!(t.copies == [body]);
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
 async fn long_limit_text_scrolls_to_the_end_and_leaving_the_page_hides_it() {
     let mut row = failure();
     row["error"] = json!(format!(

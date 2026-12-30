@@ -454,9 +454,10 @@ impl Table {
         let mut spans = Vec::with_capacity(self.rows.len());
         // 单条卡片与顶部说明同屏；列表仍需在跳转到具体异常时看得见末次提示。
         // 只在无需滚动的短表中去重。长表和有网络章节的报告仍随异常行带上说明。
+        // 三条也可能整表同屏；可滚动时始终保留行内说明，不随滚动位置改变行高。
         let explained = privacy.is_some()
             && self.sections.is_none()
-            && self.rows.len() <= 2
+            && self.rows.len() <= 3
             && !self.position.scrollable;
         for (i, fields) in self.rows.iter().enumerate() {
             ui.add_space(5.);
