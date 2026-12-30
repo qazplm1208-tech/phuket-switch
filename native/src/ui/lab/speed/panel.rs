@@ -457,6 +457,22 @@ fn clear_action(history: &mut History, ui: &mut Ui) {
     }
 }
 
+// 名称来自原计划对应的本机白名单。短名与标题同排，长名独占完整行宽，不将冒号挤到行首。
+fn expected_model(ui: &mut Ui, name: &str) {
+    let title = "提交时本机预期基础型号";
+    let line = ui.painter().layout_no_wrap(
+        format!("{title}：{name}"),
+        egui::TextStyle::Body.resolve(ui.style()),
+        palette(ui).text,
+    );
+    if line.size().x.ceil() <= ui.available_width() {
+        ui.add(Label::new(line).selectable(false));
+    } else {
+        hint(ui, title);
+        ui.add(Label::new(name).wrap().selectable(false));
+    }
+}
+
 fn account_notice(ui: &mut Ui, notice: AccountNotice, busy: bool) {
     let (title, test) = match notice {
         AccountNotice::Checking(_, test) => ("账户状态待确认", test),
@@ -528,7 +544,7 @@ pub(super) fn show(
             ui.colored_label(p.warn, notice.text);
             if notice.mapping.is_some() {
                 if let Some(name) = expected {
-                    ui.label(format!("本机预期基础型号：{name}"));
+                    expected_model(ui, name);
                 }
                 if expected.is_none() {
                     hint(ui, "提交时的预期型号已隐藏或不可用。");

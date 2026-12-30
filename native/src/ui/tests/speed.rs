@@ -748,6 +748,63 @@ async fn returning_after_a_switch_never_revives_old_work_or_claims_a_first_start
 }
 
 #[tokio::test]
+async fn long_local_expected_model_wraps_without_a_stranded_colon_or_a_tooltip() {
+    let mut t = Check::new().await;
+    let name = "qa-local-reasoning-family-internal-display-version-stable-snapshot-south-2026";
+    let mut cfg = crate::db::fast_defaults();
+    cfg["strategy"] = json!("hybrid");
+    cfg["fastModelMap"] = json!({(name):"gpt-6.3-astra"});
+    t.w.state.put("fast", cfg);
+    let mut providers = (*t.w.state.data("providers")).clone();
+    providers[0]["availableModels"] = json!(["gpt-6.3-astra", name]);
+    t.w.state.put("providers", providers);
+    let job = t.confirm();
+    let mut wrong = sample(&job);
+    wrong["model"] = json!("qa-returned-foreign-name");
+    t.deliver(&job, Ok(wrong));
+    for (width, density) in [(920., 1.), (920., 1.5), (920., 2.), (1140., 1.5)] {
+        t.w.size = vec2(width, 620.);
+        t.w.density = Some(density);
+        let frame = t.w.idle();
+        let viewport = Rect::from_min_size(Pos2::ZERO, t.w.size);
+        let mut shown = 0;
+        for shape in &frame.shapes {
+            let egui::Shape::Text(label) = &shape.shape else {
+                continue;
+            };
+            let text = label.galley.text();
+            assert!(!text.contains("qa-returned-foreign-name"));
+            if !text.contains(name) && !text.contains("本机预期基础型号") {
+                continue;
+            }
+            if text.contains(name) {
+                shown += 1;
+            }
+            for row in &label.galley.rows {
+                let rect = row.rect().translate(label.pos.to_vec2());
+                assert!(
+                    viewport
+                        .intersect(shape.clip_rect)
+                        .expand(0.5)
+                        .contains_rect(rect),
+                    "本机型号行超出首屏或裁剪范围"
+                );
+                assert!(
+                    !row.text().trim_start().starts_with(['：', ':']),
+                    "型号行首不能只剩冒号"
+                );
+            }
+        }
+        assert_eq!(shown, 1, "完整名称应在首屏出现一次");
+        t.idle_calls();
+    }
+    t.w.press_text("关闭提示");
+    assert!(!t.visible().contains(name));
+    t.idle_calls();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
 async fn interrupted_confirmation_never_attributes_billing_to_an_unsubmitted_test() {
     let account = |id| json!({"authenticated":true,"account":{"id":id}});
     for has_prior in [false, true] {
