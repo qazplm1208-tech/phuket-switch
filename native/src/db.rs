@@ -1055,7 +1055,12 @@ impl Db {
             return Ok(());
         }
         let row = Arc::new(Self::log_record(entry, owner)?);
-        Self::insert_logs(&mut self.0.lock().conn, &[row], false)?;
+        let mut db = self.0.lock();
+        Self::insert_logs(&mut db.conn, &[row], false)?;
+        if self.1.buffer.lock().unsaved.len() == LOG_CAPACITY {
+            let current = log_clear::origin::capture(&db.conn).ok().flatten();
+            self.1.buffer.lock().retire_cleared(current);
+        }
         Ok(())
     }
 
@@ -1071,15 +1076,13 @@ impl Db {
                 return;
             }
             if Self::insert_logs(&mut db.conn, std::slice::from_ref(&row), false).is_err() {
-                let evidence = retry_live::capture(&db);
+                let current = log_clear::origin::capture(&db.conn).ok().flatten();
+                let evidence = retry_live::capture(&db, current);
                 let mut q = self.1.buffer.lock();
                 if !q.disabled {
                     q.failed = q.failed.saturating_add(1);
                     if q.unsaved.len() + q.pending.len() < LOG_CAPACITY {
-                        if q.unsaved.is_empty() {
-                            q.exit_evidence = Some(evidence);
-                        }
-                        q.unsaved.push_back(row);
+                        q.refuse(row, current, evidence);
                     }
                 }
             }
@@ -1153,8 +1156,13 @@ impl Db {
                 Err(e) => Err(e),
             };
             // 只在首次明确拒写时取证，且不在入队锁内读库。缺证也要固定，退出不能重新背书。
+            let current = if written.is_err() {
+                log_clear::origin::capture(&db.conn).ok().flatten()
+            } else {
+                None
+            };
             let evidence = if first && written.is_err() {
-                retry_live::capture(&db)
+                retry_live::capture(&db, current)
             } else {
                 None
             };
@@ -1183,6 +1191,9 @@ impl Db {
                 // 旧批若仍被拒，已经入队的新业务必须先得到一次写入机会，不能反复让位。
                 prefer_new = written.is_err();
                 q.settle(&batch, written.is_ok());
+                if written.is_err() && q.unsaved.len() == LOG_CAPACITY {
+                    q.retire_cleared(current);
+                }
                 delay = Duration::from_millis(3);
                 continue;
             }
@@ -1196,11 +1207,8 @@ impl Db {
                 if q.pending.front().is_some_and(|x| Arc::ptr_eq(x, &row)) {
                     q.pending.pop_front();
                     if written.is_err() {
-                        if q.unsaved.is_empty() {
-                            q.exit_evidence = Some(evidence);
-                        }
                         q.failed = q.failed.saturating_add(1);
-                        q.unsaved.push_back(row);
+                        q.refuse(row, current, evidence);
                     }
                 }
             }
@@ -1250,6 +1258,18 @@ impl Db {
         self.flush_logs().await;
         // 不跨等待持锁。退出取快照与暂存发布之间，不能插入一次清空。
         let db = self.0.lock();
+        // 普通待写可能在持锁中退出。不能将它们一并标记成已清空的旧批。
+        let mixed = {
+            let q = self.1.buffer.lock();
+            !q.pending.is_empty() && !q.unsaved.is_empty()
+        };
+        if mixed {
+            let current = log_clear::origin::capture(&db.conn).ok().flatten();
+            let mut q = self.1.buffer.lock();
+            if q.retire_cleared(current) || current.is_none() {
+                q.exit_evidence = Some(None);
+            }
+        }
         let (rows, failed, prior) = {
             let q = self.1.buffer.lock();
             if q.pending.is_empty() && q.unsaved.is_empty() {
@@ -1651,6 +1671,8 @@ mod retry_write_tests;
 #[cfg(test)]
 mod read_tests;
 
+#[cfg(test)]
+mod log_epoch_tests;
 mod read_window;
 mod retry_live;
 

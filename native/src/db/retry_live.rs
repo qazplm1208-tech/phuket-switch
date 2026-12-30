@@ -9,17 +9,46 @@ fn unavailable() -> Error {
 
 // 显式拒写后立即固定原库，而不是拿后来写入的记录追认旧批。失败回滚到取证之间
 // 若外部版本已经变化，不能把新的末行当作旧批的来源。旧内核对空表清空无可见事件。
-pub(super) fn capture(db: &Inner) -> Evidence {
+pub(super) fn capture(db: &Inner, observed: Evidence) -> Evidence {
     let c = &db.conn;
     if !c.is_autocommit() || state(c, "proxySettings").ok()?["logRequests"] != true {
         return None;
     }
-    let proof = origin::capture(c).ok()??;
+    let proof = observed?;
     proof.1?;
     (read_window::version(c).ok()? == db.version).then_some(proof)
 }
 
 impl LogBuffer {
+    // 旧批有非空原库见证，且最后一行消失触发的代次已确实改变，旧批才能退出保留区。
+    // 只在需要让出位置、分开保存两代时处理；不抹去本次运行已经发生的失败计数。
+    pub(super) fn retire_cleared(&mut self, current: Evidence) -> bool {
+        let Some((previous, Some(_))) = self.exit_evidence.flatten() else {
+            return false;
+        };
+        if self.unsaved.is_empty() || !current.is_some_and(|(epoch, _)| epoch != previous) {
+            return false;
+        }
+        self.unsaved.clear();
+        self.projected = 0;
+        self.parked = false;
+        self.retry = false;
+        self.exit_evidence = None;
+        true
+    }
+
+    pub(super) fn refuse(&mut self, row: Arc<LogRow>, current: Evidence, eligible: Evidence) {
+        // 首次看到换代时，这条记录可能在提交前后任一侧入队，不能用新末行追认。
+        let split = self.retire_cleared(current);
+        if self.unsaved.is_empty() {
+            self.exit_evidence = Some(if split { None } else { eligible });
+        } else if current.is_none() {
+            self.exit_evidence = Some(None);
+            self.parked = true;
+        }
+        self.unsaved.push_back(row);
+    }
+
     pub(super) fn wake(&mut self) -> bool {
         self.retry = !self.parked
             && !self.unsaved.is_empty()
