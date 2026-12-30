@@ -199,6 +199,7 @@ impl Original {
 struct Batch {
     count: u64,
     cleanup: bool,
+    clear_uncertain: bool,
     file: Original,
     message: &'static str,
     can_restore: bool,
@@ -275,6 +276,7 @@ impl Batch {
         Some(Self {
             count,
             cleanup,
+            clear_uncertain: state == "ambiguous",
             file,
             message,
             can_restore,
@@ -760,6 +762,9 @@ enum Intent {
     Submit,
 }
 
+// 只解释回执中的清空不确定性，不按消息、代号或日期推断哪些记录能恢复。
+const MIXED_RESTORE: &str = "整批可能含清空前记录，不能只恢复新记录。";
+
 fn details(ui: &mut Ui, batch: &Batch, action: Option<Action>, intent: &mut Intent) {
     let p = palette(ui);
     ui.horizontal_wrapped(|ui| {
@@ -774,7 +779,17 @@ fn details(ui: &mut Ui, batch: &Batch, action: Option<Action>, intent: &mut Inte
     });
     match action {
         None => {
-            ui.label(batch.message);
+            if batch.can_restore && batch.clear_uncertain {
+                // 只收紧这份摘要的行间距，给警示留一行，不挤走下方的操作。
+                ui.spacing_mut().item_spacing.y = 4.;
+                ui.label(format!(
+                    "{}若在旧版或同版另一实例中清空过，无法确认时请关闭核查。",
+                    batch.message
+                ));
+                ui.colored_label(p.warn, MIXED_RESTORE);
+            } else {
+                ui.label(batch.message);
+            }
             if batch.can_restore {
                 ui.add_space(3.);
                 if button(ui, "恢复这批暂存").clicked() {
@@ -810,7 +825,14 @@ fn details(ui: &mut Ui, batch: &Batch, action: Option<Action>, intent: &mut Inte
             };
             ui.label(scope);
             hint(ui, "不覆盖已有历史，相同记录不重复计入。");
-            ui.colored_label(p.warn, "若以前在旧版清空过，恢复可能使旧记录重新出现。");
+            if batch.clear_uncertain {
+                ui.colored_label(
+                    p.warn,
+                    format!("{MIXED_RESTORE}\n若以前在旧版清空过，或在同版另一实例中清空过，\n无法确认整批都是清空后的记录时，请取消。"),
+                );
+            } else {
+                ui.colored_label(p.warn, "若以前在旧版清空过，恢复可能使旧记录重新出现。");
+            }
         }
         Some(Action::Discard) => {
             ui.label(batch.file.discard());

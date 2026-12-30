@@ -203,6 +203,78 @@ async fn checks_are_explicit_cancel_is_final_and_clear_is_mutually_exclusive() {
 }
 
 #[tokio::test]
+async fn ambiguous_restore_warns_before_both_decisions_and_cancel_never_writes() {
+    let mut t = Rig::start().await;
+    let risk = "整批可能含清空前记录，不能只恢复新记录。";
+    for (i, message) in [
+        "清空时原库为空，无法判定是否曾在旧版清空。请核对后选择恢复或放弃这批记录。",
+        "清空时缺少可核对的原库行，无法判定是否曾在旧版清空。恢复可能让旧记录重新出现。",
+        "暂存缺少可核对的原库见证，无法判定是否曾清空。恢复可能让旧记录重新出现。",
+        "fixture-pending private.invalid",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut body = batch(69);
+        body["message"] = json!(message);
+        let hint = json!({"slot":"extraA","otherItems":5,"days":["2026-12-29","2026-12-30"]});
+        t.offer_display(body, hint);
+        for (button, stop) in [(RESTORE, "请关闭核查。"), ("确认恢复", "请取消。")] {
+            let text = t.draw();
+            assert_eq!(text.matches(risk).count(), 1);
+            assert!(
+                text.contains("同版另一实例") && text.contains("无法确认") && text.contains(stop)
+            );
+            assert!(text.contains("附加 A") && text.contains("可核对 2 条"));
+            let f = t.w.idle();
+            let screen = Rect::from_min_size(Pos2::ZERO, t.w.size);
+            let warning = texts(&f)
+                .into_iter()
+                .find(|(s, _)| s.contains(risk))
+                .unwrap()
+                .1;
+            let action = label(&f, button);
+            assert!(screen.contains_rect(warning) && screen.contains_rect(action));
+            assert!(warning.bottom() < action.top());
+            t.no_action();
+            if button == RESTORE {
+                t.click(RESTORE);
+            }
+        }
+        if i % 2 == 0 {
+            t.click("取消");
+        } else {
+            t.w.key(Key::Escape, Modifiers::NONE);
+        }
+        assert!(!t.w.state.log_snapshot.recovery.active() && !t.draw().contains(risk));
+        t.no_action();
+    }
+    // 只认状态和既有恢复权限，不因消息碰巧相同而误报或开放操作。
+    for state in ["ready", "cleared", "ambiguous"] {
+        let mut body = batch(70);
+        body["state"] = json!(state);
+        body["canRestore"] = json!(state == "ready");
+        if state == "cleared" {
+            body["count"] = json!(0);
+        }
+        t.offer(body);
+        let text = t.draw();
+        assert!(!text.contains(risk));
+        assert_eq!(text.contains(RESTORE), state == "ready");
+        if state == "ready" {
+            t.click(RESTORE);
+            let confirm = t.draw();
+            assert!(!confirm.contains(risk) && confirm.contains("若以前在旧版清空过"));
+            t.click("取消");
+        } else {
+            t.click("关闭");
+        }
+        t.no_action();
+    }
+    t.close().await;
+}
+
+#[tokio::test]
 async fn restoring_rereads_the_list_once_without_releasing_original_usage_filters() {
     let mut t = Rig::start().await;
     t.w.state.go_tab(Page::Usage, 2);
