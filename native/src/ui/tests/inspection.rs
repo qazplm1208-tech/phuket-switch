@@ -520,3 +520,222 @@ async fn cancelling_three_after_global_39_retires_only_the_previous_copy_notice(
     assert!(t.text().contains("合成无关操作失败"));
     t.close().await;
 }
+
+// 旧的全局正文包含网络段和表后建议，不能按报告最后 N 行定位请求。
+#[tokio::test]
+async fn global_readable_switches_on_the_same_request_and_copies_only_the_receipt() {
+    let mut t = Check::open().await;
+    let core = t.w.state.core.clone();
+    for n in (1..=27).rev() {
+        let mut row = super::usage_log::sample(&format!("sample-{n}"));
+        row["createdAt"] = json!(format!("2026-12-29T23:14:{n:02}Z"));
+        if matches!(n, 11 | 17 | 25) {
+            row["outcome"] = json!("failed");
+            row["statusCode"] = json!(if n == 17 { 429 } else { 502 });
+            row["attempts"] = json!(2);
+            row["latencyMs"] = json!(840);
+            if n != 25 {
+                row["firstTokenMs"] = json!(88);
+            }
+            if n != 17 {
+                row["failureStage"] = json!("before_headers");
+            }
+        }
+        core.db.add_log(&row, None).unwrap();
+    }
+    let raw = core
+        .call("GET", "/api/desktop/report", json!({}))
+        .await
+        .unwrap();
+    let body = raw.as_str().unwrap();
+    assert!(body.contains("502 失败 未取到响应头，送达未知") && !body.contains("末次尝试"));
+    let job = t.global();
+    t.reply(&job, Ok(raw.clone()));
+    t.w.size = vec2(720., 540.);
+    for _ in 0..8 {
+        t.idle();
+    }
+    let text = t.text();
+    for word in [
+        "最近记录（最多 100 条）与已有网络状态",
+        "收录 27 条",
+        "最近网络检测",
+        "导出期间没有执行新测试",
+        "模型请求：成功 24",
+        "易读预览",
+        "下一条异常",
+        "看建议",
+    ] {
+        assert!(text.contains(word), "全局摘要或操作缺少：{word}");
+    }
+    assert!(!text.contains(body));
+    t.click("下一条异常");
+    let current = t.text();
+    assert!(current.contains("第 11 / 27 条") && current.contains("840 / 88"));
+    assert_eq!(
+        current
+            .matches("502 仅指末次尝试，首字耗时可能来自此前的发送。")
+            .count(),
+        1
+    );
+    t.click("查看复制原文");
+    for _ in 0..8 {
+        t.idle();
+    }
+    let frame = t.idle();
+    assert!(
+        frame.shapes.iter().any(|s| {
+            let egui::Shape::Text(raw) = &s.shape else {
+                return false;
+            };
+            raw.galley.text() == body
+                && raw.galley.rows.iter().any(|line| {
+                    let row = line.rect().translate(raw.pos.to_vec2());
+                    line.text().contains("23:14:11")
+                        && s.clip_rect.expand(1.).contains(row.center())
+                })
+        }),
+        "全局原文中的同一请求须在视口内"
+    );
+    t.click("易读预览");
+    assert!(t.text().contains("第 11 / 27 条"));
+    t.click("下一条异常");
+    let limited = t.text();
+    assert!(limited.contains("第 17 / 27 条") && limited.contains("429 失败 限流"));
+    assert!(!limited.contains("502 仅指末次尝试"));
+    t.click("下一条异常");
+    assert!(t.text().contains("502 仅指末次尝试。"));
+    t.click("看建议");
+    assert!(t.text().contains("排查建议") && t.text().contains("等待限流窗口结束"));
+    t.click("查看复制原文");
+    assert!(t.text().contains(body));
+    t.click("易读预览");
+    assert!(t.text().contains("排查建议"));
+    t.click("回顶部");
+    assert!(t.text().contains("最近网络检测"));
+    t.silent();
+    t.click("复制最近 27 条及网络状态");
+    assert!(t.copies.len() == 1 && t.copies[0].as_bytes() == body.as_bytes());
+    t.close().await;
+}
+
+#[tokio::test]
+async fn global_unknown_sections_never_fall_back_to_raw_or_cross_cancel() {
+    let mut t = Check::open().await;
+    let core = t.w.state.core.clone();
+    core.db
+        .add_log(&super::usage_log::sample("only"), None)
+        .unwrap();
+    let reply = core
+        .call("GET", "/api/desktop/report", json!({}))
+        .await
+        .unwrap();
+    let body = reply.as_str().unwrap();
+    for bad in [
+        body.replace("版本 ", "版本 未知"),
+        body.replace("## 最近网络检测", "## 未知章节"),
+        body.replace("总耗时 / 首字", "错误列"),
+        format!("{body}追加信息\n"),
+    ] {
+        let job = t.global();
+        t.reply(&job, Ok(json!(bad)));
+        let screen = t.text();
+        assert!(
+            screen.contains("范围不符或无效")
+                && !screen.contains("查看复制原文")
+                && !screen.contains("追加信息")
+        );
+        t.click("复制最近记录");
+        t.silent();
+        t.click("取消");
+    }
+    let job = t.global();
+    t.reply(&job, Ok(reply.clone()));
+    t.click("查看复制原文");
+    assert!(t.text().contains(body));
+    t.click("取消");
+    t.silent();
+    let fresh = t.global();
+    t.reply(&fresh, Ok(reply.clone()));
+    assert!(!t.text().contains(body) && t.text().contains("最近网络检测"));
+    t.w.state
+        .put("auth", json!({"authenticated":true,"account":{"id":26}}));
+    t.idle();
+    t.silent();
+    assert!(t.w.state.proxy.report.is_none());
+    t.close().await;
+}
+
+#[tokio::test]
+async fn global_cached_network_anchor_survives_repeated_switches() {
+    let mut t = Check::open().await;
+    let core = t.w.state.core.clone();
+    for i in 0..12 {
+        core.db
+            .add_log(&super::usage_log::sample(&format!("local-{i}")), None)
+            .unwrap();
+    }
+    // 只给已生成的本机正文补上固定的缓存段，不调用检测动作。
+    let receipt = core
+        .call("GET", "/api/desktop/report", json!({}))
+        .await
+        .unwrap();
+    let net = "选路模式 自动择优，当前出口 已有代理。应用直连可能仍经过系统隧道。\n\n完成时间 2026-12-30 01:23:45，DNS 虚拟地址，存在隧道迹象\n\n- 应用直连未通过，状态 502，耗时 305 ms\n  - API 1 新连接，状态 502，建连 111，TLS 171，等待 432 ms，失败阶段 等待响应\n- 已有代理未测或未配置\n- 物理网卡已缓存 腾讯 DNSPod 的入口 1，首次响应合计 155 ms。\n  - 腾讯 DNSPod · 解析 22 ms · 入口 1 · IPv6 · API 133 ms · 合计 155 ms · 6 跳 · 已选";
+    // 未测时内核也可能提供仅有选路状态的快照，不能假定该段只有“尚未取得”一句。
+    let raw = receipt.as_str().unwrap();
+    let (_, rest) = raw.split_once("## 最近网络检测\n\n").unwrap();
+    let (old, _) = rest.split_once("\n\n入口可达不代表模型推理成功。").unwrap();
+    let body = raw.replacen(old, net, 1);
+    assert!(body.contains(net));
+    let job = t.global();
+    t.reply(&job, Ok(json!(body)));
+    t.w.size = vec2(720., 540.);
+    let settle = |t: &mut Check| {
+        for _ in 0..14 {
+            t.idle();
+        }
+        t.idle()
+    };
+    let anchor = |frame: &egui::FullOutput| {
+        frame
+            .shapes
+            .iter()
+            .find_map(|s| {
+                let egui::Shape::Text(text) = &s.shape else {
+                    return None;
+                };
+                (text.galley.text().contains("应用直连未通过") && text.galley.text().len() < 160)
+                    .then(|| text.visual_bounding_rect().top() - s.clip_rect.top())
+            })
+            .expect("缺少已核对的直连摘要")
+    };
+    let y = anchor(&settle(&mut t));
+    t.frame(vec![
+        Event::PointerMoved(pos2(350., 270.)),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -y),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    let before = anchor(&settle(&mut t));
+    for _ in 0..3 {
+        t.click("查看复制原文");
+        assert!(texts(&settle(&mut t)).iter().any(|(s, _)| s == &body));
+        t.click("易读预览");
+        let after = anchor(&settle(&mut t));
+        assert!(
+            (after - before).abs() < 5.,
+            "切换后网络段位置漂移：{before} → {after}"
+        );
+    }
+    let text = t.text();
+    assert!(text.contains("6 跳 · 已选") && text.contains("失败阶段 等待响应"));
+    assert!(
+        !text.contains("下一条异常"),
+        "网络状态码不能作为请求异常跳转"
+    );
+    t.click("取消");
+    t.silent();
+    t.close().await;
+}

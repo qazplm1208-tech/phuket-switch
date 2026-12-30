@@ -9,7 +9,36 @@ pub(super) struct Table {
     generated: String,
     note: String,
     rows: Vec<[String; 9]>,
+    sections: Option<Box<Sections>>,
     position: Position,
+}
+
+// 全局报告的网络和建议也需要在两种排版间定位。行号来自同一份已核验正文，不重算请求顺序。
+struct Sections {
+    lines: Vec<(usize, String)>,
+    first_row: usize,
+    advice: usize,
+}
+
+impl Sections {
+    fn paint(&self, ui: &mut Ui, range: std::ops::Range<usize>, marks: &mut Vec<Rect>) {
+        let p = palette(ui);
+        for (_, line) in &self.lines[range] {
+            let text = if let Some(title) = line.strip_prefix("## ") {
+                ui.add_space(5.);
+                RichText::new(title).font(heading(13.5)).color(p.text)
+            } else if let Some(detail) = line.strip_prefix("  - ") {
+                RichText::new(format!("　· {detail}"))
+                    .size(12.5)
+                    .color(p.secondary())
+            } else if let Some(item) = line.strip_prefix("- ") {
+                RichText::new(format!("• {item}")).size(13.).color(p.text)
+            } else {
+                RichText::new(line).size(13.).color(p.secondary())
+            };
+            marks.push(ui.add(Label::new(text).selectable(false).wrap()).rect);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -19,12 +48,16 @@ struct Position {
     end: bool,
     first: usize,
     selected: Option<usize>,
+    // 非表格段落按原文逻辑行及该行内偏移保持位置，避免每次切换都退到上一段。
+    section: Option<(usize, f32)>,
+    before_records: bool,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Jump {
     Top,
     Row(usize),
+    Section(usize, f32),
 }
 
 // 只解释固定的限流等待字段，不能把耗时、首字、重试次数或状态码换算为等待时间。
@@ -53,7 +86,55 @@ pub(super) fn abnormal(result: &str) -> bool {
     )
 }
 
+fn display_row(fields: [&str; 9]) -> [String; 9] {
+    let mut display = fields.map(str::to_owned);
+    if let Some(retry) = wait_seconds(fields[7]) {
+        display[7] = retry;
+    }
+    display
+}
+
 impl Table {
+    // 表格字段已在全局收据白名单中逐项核验。这里只取得行号和显示用副本，不从日志补字段。
+    pub(super) fn global(body: &str, rows: Vec<[&str; 9]>) -> Option<Self> {
+        let mut lines = body.lines().enumerate().filter(|(_, s)| !s.is_empty());
+        let title = lines.next()?.1.strip_prefix("# ")?;
+        let generated = lines.next()?.1;
+        let note = lines.next()?.1;
+        let mut sections = Vec::new();
+        for (n, line) in lines.by_ref() {
+            if line == COLUMNS {
+                break;
+            }
+            sections.push((n, line.to_owned()));
+        }
+        let (rule, value) = lines.next()?;
+        if value != RULE || sections.last()?.1 != "## 请求记录" {
+            return None;
+        }
+        let advice = sections.len();
+        sections.extend(lines.skip(rows.len()).map(|(n, line)| (n, line.to_owned())));
+        if sections.get(advice)?.1 != "## 排查建议" {
+            return None;
+        }
+        Some(Self {
+            title: title.into(),
+            generated: generated.into(),
+            note: note.into(),
+            rows: rows.into_iter().map(display_row).collect(),
+            sections: Some(Box::new(Sections {
+                lines: sections,
+                first_row: rule + 1,
+                advice,
+            })),
+            position: Position::default(),
+        })
+    }
+
+    pub(super) fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
     // 回执只解析一次。任意未识别的章节、列、行或额外字符均保留整段原文展示。
     pub(super) fn parse(body: &str, scope: Scope, matched: usize) -> Option<Self> {
         let (title, rest) = body.split_once("\n\n")?;
@@ -89,11 +170,7 @@ impl Table {
             if fields.iter().any(|s| s.is_empty() || s.contains('|')) {
                 return None;
             }
-            let mut display = fields.map(str::to_owned);
-            if let Some(retry) = wait_seconds(fields[7]) {
-                display[7] = retry;
-            }
-            rows.push(display);
+            rows.push(display_row(fields));
         }
         if lines.next().is_some() {
             return None;
@@ -103,6 +180,7 @@ impl Table {
             generated: generated.into(),
             note: note.into(),
             rows,
+            sections: None,
             position: Position::default(),
         })
     }
@@ -121,26 +199,33 @@ impl Table {
     }
 
     pub(super) fn separate_controls(&self, ui: &Ui) -> bool {
-        self.rows.len() > 1 && self.position.scrollable && ui.available_size_before_wrap().x < 180.
+        (self.rows.len() > 1 || self.sections.is_some())
+            && self.position.scrollable
+            && ui.available_size_before_wrap().x < if self.sections.is_some() { 270. } else { 180. }
     }
 
     pub(super) fn controls(&self, ui: &mut Ui, switched: bool) -> Option<Jump> {
         let pos = &self.position;
-        if self.rows.len() <= 1 {
+        if self.rows.is_empty() || (self.rows.len() == 1 && self.sections.is_none()) {
             return None;
         }
         let last = self.rows.len() - 1;
-        let mut jump = switched.then_some(match pos.selected {
-            Some(index) => Jump::Row(index),
-            None if pos.top => Jump::Top,
-            None if pos.end => Jump::Row(last),
-            None => Jump::Row(pos.first),
+        let mut jump = switched.then_some(match (pos.selected, pos.section) {
+            (Some(index), _) => Jump::Row(index),
+            _ if pos.top => Jump::Top,
+            (_, Some((section, offset))) => Jump::Section(section, offset),
+            _ if pos.end => Jump::Row(last),
+            _ => Jump::Row(pos.first),
         });
         let room = ui.available_size_before_wrap().x;
         if !pos.scrollable || room < 164. {
             return jump;
         }
-        let current = self.current();
+        let current = if pos.before_records && pos.selected.is_none() {
+            last
+        } else {
+            self.current()
+        };
         let next = (current + 1..self.rows.len())
             .chain(0..=current)
             .find(|&i| abnormal(&self.rows[i][5]));
@@ -159,6 +244,13 @@ impl Table {
                     jump = Some(destination);
                 }
             };
+            if let Some(extra) = &self.sections {
+                action(
+                    "看建议",
+                    "定位到本报告的排查建议",
+                    Jump::Section(extra.advice, 0.),
+                );
+            }
             action(
                 if small { "末条" } else { "到末条" },
                 "定位到本报告最后一条收录记录",
@@ -169,7 +261,9 @@ impl Table {
                 "返回报告开头",
                 Jump::Top,
             );
-            if let Some(i) = next {
+            if self.rows.len() > 1
+                && let Some(i) = next
+            {
                 action(
                     if small {
                         "下个异常"
@@ -197,12 +291,25 @@ impl Table {
         let start = ui.cursor().min;
         let view = viewport.translate(start.to_vec2());
         let paint = ui.painter().add(egui::Shape::Noop);
+        let mut marks = Vec::new();
         let spans = if let Some(text) = original {
-            raw_rows(ui, text, self.rows.len())
+            raw_rows(
+                ui,
+                text,
+                self.rows.len(),
+                self.sections.as_deref(),
+                &mut marks,
+            )
         } else {
-            self.cards(ui)
+            self.cards(ui, &mut marks)
         };
-        if spans.len() != self.rows.len() {
+        if spans.is_empty()
+            || spans.len() != self.rows.len()
+            || self
+                .sections
+                .as_ref()
+                .is_some_and(|s| marks.len() != s.lines.len())
+        {
             self.position = Position::default();
             return;
         }
@@ -215,11 +322,32 @@ impl Table {
         pos.first = spans
             .partition_point(|r| r.top() < view.top() - 0.5)
             .min(spans.len() - 1);
+        pos.before_records = self.sections.is_some()
+            && spans[0].top() + ui.spacing().interact_size.y > view.bottom();
+        // 首页可长于一屏，表后还有建议。分别锚定对应段落，不能把这些行当成请求。
+        pos.section = if pos.end {
+            marks.len().checked_sub(1).map(|i| (i, 0.))
+        } else if view.top() < spans[0].top() || view.top() >= spans.last().unwrap().bottom() {
+            marks
+                .iter()
+                .enumerate()
+                .find(|(_, r)| r.bottom() > view.top() + 0.5 && r.top() < view.bottom())
+                .map(|(i, r)| (i, view.top() - r.top()))
+        } else {
+            None
+        };
         if let Some(target) = jump {
             let rect = match target {
                 Jump::Top => {
                     pos.selected = None;
                     Rect::from_min_size(start, Vec2::splat(1.))
+                }
+                Jump::Section(i, offset) => {
+                    pos.selected = None;
+                    let r = marks[i];
+                    // Align::Min 会额外预留控件间距；在两种排版中都抵消它，避免多次切换逐行偏移。
+                    let shift = ui.spacing().item_spacing.y + offset.min(r.height() - 1.);
+                    r.translate(vec2(0., shift))
                 }
                 Jump::Row(i) => {
                     pos.selected = Some(i);
@@ -251,7 +379,7 @@ impl Table {
         }
     }
 
-    fn cards(&self, ui: &mut Ui) -> Vec<Rect> {
+    fn cards(&self, ui: &mut Ui, marks: &mut Vec<Rect>) -> Vec<Rect> {
         let p = palette(ui);
         ui.spacing_mut().interact_size.y = 20.;
         ui.spacing_mut().item_spacing.y = 4.;
@@ -267,6 +395,9 @@ impl Table {
             );
         });
         ui.label(RichText::new(&self.note).size(12.2).color(p.muted));
+        if let Some(extra) = &self.sections {
+            extra.paint(ui, 0..extra.advice, marks);
+        }
         let mut spans = Vec::with_capacity(self.rows.len());
         for (i, fields) in self.rows.iter().enumerate() {
             ui.add_space(5.);
@@ -276,13 +407,23 @@ impl Table {
             record(ui, i + 1, fields);
             spans.push(Rect::from_min_max(top, ui.min_rect().max));
         }
+        if let Some(extra) = &self.sections {
+            ui.separator();
+            extra.paint(ui, extra.advice..extra.lines.len(), marks);
+        }
         ui.add_space(4.);
         spans
     }
 }
 
 // 原文始终是同一整段。按排版后的真实换行聚合逻辑行，长重试链可能跨多行。
-fn raw_rows(ui: &mut Ui, body: &str, count: usize) -> Vec<Rect> {
+fn raw_rows(
+    ui: &mut Ui,
+    body: &str,
+    count: usize,
+    sections: Option<&Sections>,
+    marks: &mut Vec<Rect>,
+) -> Vec<Rect> {
     let galley = ui.painter().layout(
         body.to_owned(),
         FontId::monospace(12.8),
@@ -290,18 +431,25 @@ fn raw_rows(ui: &mut Ui, body: &str, count: usize) -> Vec<Rect> {
         ui.available_width(),
     );
     let rect = ui.add(Label::new(galley.clone()).selectable(false)).rect;
-    let skip = body.lines().count().saturating_sub(count);
+    let skip = sections.map_or_else(
+        || body.lines().count().saturating_sub(count),
+        |s| s.first_row,
+    );
     let mut spans = Vec::with_capacity(count);
     let mut top = rect.top();
     let mut line = 0;
     for (i, row) in galley.rows.iter().enumerate() {
         if row.ends_with_newline || i + 1 == galley.rows.len() {
             let bottom = rect.top() + row.rect().bottom();
+            let range = Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), bottom));
             if line >= skip && spans.len() < count {
-                spans.push(Rect::from_min_max(
-                    pos2(rect.left(), top),
-                    pos2(rect.right(), bottom),
-                ));
+                spans.push(range);
+            } else if sections.is_some_and(|s| {
+                s.lines
+                    .get(marks.len())
+                    .is_some_and(|(idx, _)| *idx == line)
+            }) {
+                marks.push(range);
             }
             top = bottom;
             line += 1;
@@ -398,6 +546,22 @@ fn record(ui: &mut Ui, number: usize, row: &[String; 9]) {
             });
         trailing(ui, pair(ui, "总耗时 / 首字（ms）", timing));
     });
+    // 多次发送时，结果是末次的状态；这条请求的首字计时未必来自同一次发送。
+    if result.starts_with("502 ") && attempts.parse::<u64>().is_ok_and(|n| n > 1) {
+        let note = if timing
+            .split_once(" / ")
+            .is_some_and(|(_, first)| first != "—")
+        {
+            "502 仅指末次尝试，首字耗时可能来自此前的发送。"
+        } else {
+            "502 仅指末次尝试。"
+        };
+        ui.add(
+            Label::new(RichText::new(note).size(12.5).color(p.secondary()))
+                .selectable(false)
+                .wrap(),
+        );
+    }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 22.;
         field(ui, "客户端与通道", channel);

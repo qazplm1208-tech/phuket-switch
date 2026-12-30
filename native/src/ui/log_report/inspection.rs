@@ -196,7 +196,7 @@ impl Batch {
     }
 }
 
-fn global_count(body: &str) -> Option<usize> {
+fn global_table(body: &str) -> Option<readable::Table> {
     if body.len() > 512 * 1024
         || body.contains(['@', '\0', '\r', '[', ']', '<', '>', '`', '\\'])
         || body.contains("://")
@@ -208,7 +208,10 @@ fn global_count(body: &str) -> Option<usize> {
     let (stamp, rest) = rest.split_once(&format!(
         " UTC，版本 {VERSION}\n\n仅含本机最近的请求概要，{NOTE}\n\n## 本地代理\n\n"
     ))?;
-    chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S").ok()?;
+    let time = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S").ok()?;
+    if time.format("%Y-%m-%d %H:%M:%S").to_string() != stamp {
+        return None;
+    }
     let (proxy, rest) = rest.split_once("\n\n共 ")?;
     let (counts, rest) = rest.split_once("\n\n## 最近网络检测\n\n")?;
     let (network, table) =
@@ -234,8 +237,13 @@ fn global_count(body: &str) -> Option<usize> {
             "- 等待限流窗口结束，检查并发请求。"|
             "- 对照通道健康度与网络检测，确认失败集中在哪个分组或连接方式。"|
             "- 当前记录未指向特定故障。请保留故障时的时间和操作步骤。")){return None;}
-    checked_rows(table, n)?;
-    Some(n)
+    // 只有整份全局报告通过核对才开放预览。表后的建议不属于请求，不能从末尾倒数行数。
+    readable::Table::global(body, checked_rows(table, n)?)
+}
+
+#[cfg(test)]
+fn global_count(body: &str) -> Option<usize> {
+    global_table(body).map(|table| table.row_count())
 }
 
 // 全局报告独有的网络章节只接受本机脱敏渲染器的静态选项、时间、序号和耗时。
@@ -284,7 +292,7 @@ pub(in crate::ui) fn global(app: &mut Studio) {
     app.proxy.report = Some(Preview {
         owner: usage::owner(&app.data("auth")),
         origin: (app.page, app.tab),
-        original: true,
+        original: false,
         scope: Scope::Global,
         matched: 0,
         generation: job.generation,
@@ -317,12 +325,15 @@ pub(in crate::ui) fn receive(app: &mut Studio, reply: Reply) {
     preview.phase = if reply.path != FULL || start.elapsed() >= TIMEOUT {
         Phase::Failed(FAILED)
     } else if let Ok(Value::String(body)) = reply.done {
-        match global_count(&body) {
+        match global_table(&body) {
             None => Phase::Failed(INVALID),
-            Some(0) => Phase::Empty,
-            Some(n) => {
-                preview.matched = n;
-                Phase::Ready { body, table: None }
+            Some(table) if table.row_count() == 0 => Phase::Empty,
+            Some(table) => {
+                preview.matched = table.row_count();
+                Phase::Ready {
+                    body,
+                    table: Some(table),
+                }
             }
         }
     } else {
@@ -333,6 +344,32 @@ pub(in crate::ui) fn receive(app: &mut Studio, reply: Reply) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_sections_require_the_current_renderer_and_the_complete_envelope() {
+        let body = format!(
+            "# Phuket Switch 故障报告\n\n生成于 2026-12-30 01:02:03 UTC，版本 {VERSION}\n\n仅含本机最近的请求概要，{NOTE}\n\n## 本地代理\n\n未取得代理状态\n\n共 1 条。模型请求：成功 0，异常或未完成 1，取消 0，未发送 0；非模型或未识别 0 条。\n\n## 最近网络检测\n\n尚未取得网络检测结果。\n\n入口可达不代表模型推理成功。导出期间没有执行新测试。\n\n## 请求记录\n\n{}\n{}\n| 未记录 | Codex — — | — / — | HTTP → HTTP | 未记录 | 502 失败 网关或响应异常 | 2 | — | 125 / 88 |\n\n## 排查建议\n\n- 对照通道健康度与网络检测，确认失败集中在哪个分组或连接方式。\n",
+            readable::COLUMNS,
+            readable::RULE
+        );
+        assert_eq!(global_count(&body), Some(1));
+        for (from, to) in [
+            ("版本 ", "版本 旧版"),
+            ("未取得代理状态", "来源不明"),
+            ("共 1 条", "共 2 条"),
+            ("尚未取得网络检测结果。", "网络检测已通过。"),
+            ("发送次数", "未知列"),
+            ("网关或响应异常", "上游返回 HTTP 599"),
+            ("## 排查建议", "## 附言"),
+            ("确认失败", "另加说明，确认失败"),
+        ] {
+            assert_eq!(
+                global_count(&body.replace(from, to)),
+                None,
+                "异常全局回执不应通过：{from}"
+            );
+        }
+    }
 
     #[test]
     fn gateway_cells_require_the_exact_code_outcome_and_whole_phrase() {
