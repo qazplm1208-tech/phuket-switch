@@ -518,6 +518,9 @@ pub(super) fn show(history: &mut History, ui: &mut Ui, height: f32, busy: bool) 
                     ui.strong("本页暂无可显示的结果");
                     hint(ui, "测速记录仅限当前窗口和账户。");
                     hint(ui, "切换账户后，旧记录不会恢复。");
+                    if busy {
+                        hint(ui, "仍在等待回执，暂时不能开始新测试。");
+                    }
                     return;
                 }
                 ui.strong("尚未开始测试");

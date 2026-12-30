@@ -473,10 +473,16 @@ async fn returning_after_a_switch_never_revives_old_work_or_claims_a_first_start
     let neutral = |t: &mut Check| {
         let text = t.visible();
         assert!(text.contains("本页暂无可显示的结果") && text.contains("仅限当前窗口和账户"));
+        assert_eq!(
+            text.matches("仍在等待回执，暂时不能开始新测试。").count(),
+            usize::from(t.w.state.busy(KEY))
+        );
+        if !t.w.state.busy(KEY) {
+            assert!(!text.contains("仍在等待"));
+        }
         for old in [
             "尚未开始测试",
             "刚才的测试",
-            "仍在等待",
             "正在等待测速结果",
             "账单",
             "扣费",
