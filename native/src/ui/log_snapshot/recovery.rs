@@ -19,6 +19,7 @@ pub(in crate::ui) type Job = (&'static str, &'static str, Value, mpsc::Sender<An
 pub(in crate::ui) struct State {
     serial: u64,
     remaining: Option<Owner>,
+    receipt: Option<Receipt>,
     panel: Option<Panel>,
     write: Option<Write>,
     #[cfg(test)]
@@ -31,8 +32,31 @@ struct Write {
     started: Instant,
     action: Action,
     checked: u64,
+    label: Option<&'static str>,
     inbox: Inbox,
     detached: bool,
+}
+
+// 代号只能来自刚刚确认的固定白名单。日期、余项和确认材料都不进入回执。
+struct Receipt {
+    owner: Owner,
+    snapshot: Weak<Value>,
+    label: &'static str,
+    expires: Instant,
+    read: Option<u64>,
+}
+
+impl Receipt {
+    fn valid(&self, app: &Studio) -> bool {
+        current(app)
+            && app.ctx.input(|i| i.focused)
+            && self.owner == identity(app)
+            && self.snapshot.ptr_eq(&Arc::downgrade(&app.data(KEY)))
+            && Instant::now() < self.expires
+            && self.read.is_none_or(|n| {
+                !app.log_snapshot.due && app.cache.get(KEY).is_some_and(|c| c.generation == n)
+            })
+    }
 }
 
 struct Panel {
@@ -353,8 +377,10 @@ impl State {
     pub(in crate::ui) fn leave(&mut self) {
         self.panel = None;
         self.remaining = None;
+        self.receipt = None;
         if let Some(write) = &mut self.write {
             write.detached = true;
+            write.label = None;
         }
     }
 }
@@ -411,6 +437,7 @@ fn check(app: &mut Studio) {
     }
     let step = Step::Checking(request(app, "GET", json!({"version":2})), Instant::now());
     app.log_snapshot.recovery.remaining = None;
+    app.log_snapshot.recovery.receipt = None;
     app.log_snapshot.recovery.serial += 1;
     app.log_snapshot.recovery.panel = Some(Panel {
         owner: identity(app),
@@ -421,7 +448,7 @@ fn check(app: &mut Studio) {
 }
 
 fn submit(app: &mut Studio, view: Panel) {
-    let Step::Offer(Review { batch, .. }, Some(action)) = view.step else {
+    let Step::Offer(Review { batch, display }, Some(action)) = view.step else {
         return;
     };
     if !current(app)
@@ -445,6 +472,7 @@ fn submit(app: &mut Studio, view: Panel) {
         started: Instant::now(),
         action,
         checked: batch.count,
+        label: display.map(|d| d.label),
         inbox: request(app, "POST", params),
         detached: false,
     });
@@ -485,6 +513,13 @@ fn finish(app: &mut Studio, job: Write, result: Option<Answer>) {
     match accepted {
         Ok(remaining) => {
             app.log_snapshot.recovery.remaining = remaining.then_some(job.owner);
+            app.log_snapshot.recovery.receipt = job.label.map(|label| Receipt {
+                owner: job.owner,
+                snapshot: job.snapshot,
+                label,
+                expires: (Instant::now() + Duration::from_secs(3)).min(job.started + REVIEW_WINDOW),
+                read: None,
+            });
             // 仍有暂存时只在核查入口提示，不把成功回执当成错误，也不遮住日志。
             if !remaining {
                 app.notice(match job.action {
@@ -515,6 +550,17 @@ pub(super) fn guard(app: &mut Studio) {
     {
         app.log_snapshot.recovery.remaining = None;
     }
+    if let Some(mut receipt) = app.log_snapshot.recovery.receipt.take()
+        && receipt.valid(app)
+    {
+        // 只认写回后原有的那次列表核对。换快照或再次刷新，立即丢弃代号。
+        if receipt.read.is_none() && app.busy(KEY) {
+            receipt.read = app.cache.get(KEY).map(|c| c.generation);
+        }
+        app.ctx
+            .request_repaint_after(receipt.expires.saturating_duration_since(Instant::now()));
+        app.log_snapshot.recovery.receipt = Some(receipt);
+    }
     if !app.log_snapshot.recovery.active() {
         return;
     }
@@ -523,6 +569,11 @@ pub(super) fn guard(app: &mut Studio) {
     if let Some(mut write) = app.log_snapshot.recovery.write.take() {
         if !visible || owner != write.owner {
             write.detached = true;
+        }
+        // 同一帧先检查资格再收回执，不能靠上一帧仍可见就带回旧代号。
+        if write.detached || !can_show_write(app, &write) {
+            write.label = None;
+            write.snapshot = Weak::new();
         }
         match write.inbox.try_recv() {
             Ok(done) => finish(app, write, Some(done)),
@@ -566,19 +617,22 @@ pub(super) fn guard(app: &mut Studio) {
     app.log_snapshot.recovery.panel = Some(view);
 }
 
+fn can_show_write(app: &Studio, job: &Write) -> bool {
+    current(app)
+        && !app.busy(KEY)
+        && !app.log_snapshot.due
+        && app.ctx.input(|i| i.focused)
+        && job.owner == identity(app)
+        && job.started.elapsed() < REVIEW_WINDOW
+        && job.snapshot.ptr_eq(&Arc::downgrade(&app.data(KEY)))
+}
+
 // 只借用提交时的同一份已核实快照。失焦、换代或等待过久后不再展示，不改变在途写入。
 pub(in crate::ui) fn waiting(app: &mut Studio, ui: &mut Ui) -> Option<(Arc<Value>, String)> {
-    let data = app.data(KEY);
-    let owner = identity(app);
-    let eligible =
-        current(app) && !app.busy(KEY) && !app.log_snapshot.due && ui.input(|i| i.focused);
+    let job = app.log_snapshot.recovery.write.as_ref()?;
+    let show = !job.detached && can_show_write(app, job);
     let job = app.log_snapshot.recovery.write.as_mut()?;
     let left = REVIEW_WINDOW.saturating_sub(job.started.elapsed());
-    let show = eligible
-        && !job.detached
-        && job.owner == owner
-        && !left.is_zero()
-        && job.snapshot.ptr_eq(&Arc::downgrade(&data));
     if show {
         ui.ctx().request_repaint_after(left);
         // 只用用户确认时的核对数，不把它当成已新增记录数。清理残留没有待导入条数。
@@ -597,8 +651,13 @@ pub(in crate::ui) fn waiting(app: &mut Studio, ui: &mut Ui) -> Option<(Arc<Value
                 }
             }
         };
-        return Some((data, progress));
+        let progress = match job.label {
+            Some(label) => format!("{label} · {progress}"),
+            None => progress,
+        };
+        return Some((app.data(KEY), progress));
     }
+    job.label = None;
     job.snapshot = Weak::new();
     ui.horizontal_wrapped(|ui| {
         ui.add(egui::Spinner::new().size(16.));
@@ -942,6 +1001,20 @@ pub(in crate::ui) fn show(app: &mut Studio, ui: &mut Ui, data: &Value) {
                     .clicked()
                 {
                     check(app);
+                }
+                // 短代号放在按钮之后，出现或到期时不移动“核查暂存”的落点。
+                if let Some(receipt) = app.log_snapshot.recovery.receipt.as_ref().filter(|r| {
+                    available
+                        && app.log_snapshot.recovery.remaining.is_some()
+                        && r.read.is_some()
+                        && r.valid(app)
+                }) {
+                    let text = format!("刚处理：{} · 核查只读", receipt.label);
+                    ui.add(
+                        Label::new(RichText::new(text).size(13.).color(p.secondary()))
+                            .selectable(false),
+                    );
+                    return;
                 }
                 hint(
                     ui,

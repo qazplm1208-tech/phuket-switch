@@ -828,7 +828,7 @@ async fn each_equal_size_batch_requires_its_own_review_hint_and_confirmation() {
         t.w.click(pick.x, pick.y);
         t.no_action();
         let hold = t.post("确认放弃", "discard", n);
-        assert_no_batch_hint(&t.draw());
+        assert_confirmed_label(&t.draw(), label);
         // 剩余提示为零也不能自行推断所有处理均已完成。
         assert!(
             hold.send(Ok(
@@ -990,7 +990,7 @@ async fn review_labels_cannot_cross_refresh_conflict_or_accounts() {
     assert!(t.draw().contains(EXTRA_A));
     assert_eq!(at, label_point(&mut t.w, "确认恢复"));
     let post = t.post("确认恢复", "restore", 61);
-    assert_no_batch_hint(&t.draw());
+    assert_confirmed_label(&t.draw(), EXTRA_A);
     assert!(
         post.send(Err(crate::Error::conflict("fixture-pending")))
             .is_ok()
@@ -1017,6 +1017,117 @@ async fn review_labels_cannot_cross_refresh_conflict_or_accounts() {
     assert_no_batch_hint(&t.draw());
     assert!(!t.w.state.log_snapshot.recovery.open());
     t.close().await;
+}
+
+fn assert_confirmed_label(text: &str, expected: &str) {
+    assert_eq!(text.matches(expected).count(), 1);
+    // 只放行本轮被确认的那一个短代号，不放行日期、余项、其他批次和内部名称。
+    assert_no_batch_hint(&text.replacen(expected, "", 1));
+}
+
+#[tokio::test]
+async fn only_the_confirmed_label_follows_the_current_snapshot() {
+    for change in ["刷新", "失焦", "切页", "换号", "新核查"] {
+        let mut t = Rig::start().await;
+        t.offer_display(
+            batch(88),
+            json!({"slot":"extraB","otherItems":1,"days":["2026-12-28","2026-12-30"]}),
+        );
+        t.click(RESTORE);
+        let held = t.post("确认恢复", "restore", 88);
+        let pending = t.draw();
+        assert_confirmed_label(&pending, EXTRA_B);
+        assert!(pending.contains("正在恢复") && !pending.contains("已生效"));
+        assert!(
+            held.send(Ok(
+                json!({"ok":true,"action":"restore","pendingRecoveryError":true})
+            ))
+            .is_ok()
+        );
+        t.draw();
+        t.reply_read(json!({"snapshotVersion":1,"revision":"start","unchanged":true}));
+        let done = t.draw();
+        assert!(done.contains("刚处理：附加 B"));
+        assert_confirmed_label(&done, EXTRA_B);
+        assert!(
+            done.contains("本次处理已生效")
+                && !done.contains("正在恢复")
+                && !done.contains("已保存")
+        );
+        match change {
+            "刷新" => {
+                log_snapshot::refresh(&mut t.w.state);
+                assert_no_batch_hint(&t.draw());
+                t.reply_read(json!({"snapshotVersion":1,"revision":"start","unchanged":true}));
+            }
+            "失焦" => {
+                let ctx = t.w.state.ctx.clone();
+                t.w.tick += 1;
+                let frame = ctx.run(
+                    egui::RawInput {
+                        time: Some(t.w.tick as f64 / 60.),
+                        focused: false,
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, t.w.size)),
+                        ..Default::default()
+                    },
+                    |ctx| t.w.state.update(ctx, &mut t.w.frame),
+                );
+                for (s, _) in texts(&frame) {
+                    assert_no_batch_hint(&s);
+                }
+            }
+            "切页" => {
+                t.w.state.go_tab(Page::Usage, 2);
+                t.draw();
+                t.w.state.go_tab(Page::Proxy, 5);
+            }
+            "换号" => {
+                t.w.state
+                    .put("auth", json!({"authenticated":true,"account":{"id":866}}))
+            }
+            _ => {
+                let late = t.get(READ);
+                t.click("取消");
+                assert!(late.send(Ok(envelope(batch(89), Value::Null))).is_err());
+            }
+        }
+        assert_no_batch_hint(&t.draw());
+        t.no_action();
+        t.close().await;
+    }
+}
+
+#[tokio::test]
+async fn arriving_after_snapshot_change_never_reveals_the_old_label() {
+    for mode in ["数据变化", "隐藏后返回", "刷新已预约", "主动切页"] {
+        let mut t = Rig::start().await;
+        t.offer_display(batch(89), json!({"slot":"main","otherItems":2,"days":null}));
+        t.click(DISCARD);
+        let post = t.post("确认放弃", "discard", 89);
+        assert_confirmed_label(&t.draw(), MAIN);
+        match mode {
+            "数据变化" => t.w.state.put(KEY, snapshot("other", false)),
+            "隐藏后返回" => {
+                t.w.state.hidden = true;
+                t.draw();
+                t.w.state.hidden = false;
+            }
+            "刷新已预约" => log_snapshot::defer(&mut t.w.state),
+            _ => {
+                t.w.state.go_tab(Page::Usage, 2);
+                t.w.state.go_tab(Page::Proxy, 5);
+            }
+        }
+        assert!(
+            post.send(Ok(
+                json!({"ok":true,"action":"discard","pendingRecoveryError":true})
+            ))
+            .is_ok()
+        );
+        assert_no_batch_hint(&t.draw());
+        t.no_action();
+        t.close().await;
+    }
 }
 
 #[tokio::test]
