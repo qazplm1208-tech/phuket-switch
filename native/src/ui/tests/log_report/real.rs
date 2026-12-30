@@ -873,6 +873,107 @@ async fn short_and_boundary_windows_keep_both_modes_index_and_confirmation_apart
 }
 
 #[tokio::test]
+async fn private_stop_reasons_require_a_click() {
+    for (outcome, attempts, code, title) in [
+        ("cancelled", 1, 499, "取消原文 · 仅本机"),
+        ("cancelled", 1, 502, "取消原文 · 仅本机"),
+        ("not_sent", 0, 502, "未发送原文 · 仅本机"),
+        ("failed", 0, 409, "未发送原文 · 仅本机"),
+    ] {
+        let mut row = sample("stop");
+        row["outcome"] = json!(outcome);
+        row["attempts"] = json!(attempts);
+        row["statusCode"] = json!(code);
+        row["retryBlocked"] = json!("result");
+        row["upstreamStatus"] = json!(502);
+        row["failureStage"] = json!("upstream_status");
+        row["error"] = json!(
+            "客户端已取消请求。\n仅合成本机普通句。Authorization: Bearer demo-f37-only\nhttps://demo.invalid/note"
+        );
+        let mut t = Check::new(vec![row.clone()]).await;
+        let has = |frame: &egui::FullOutput, word: &str| {
+            texts(frame).iter().any(|(s, _)| s.contains(word))
+        };
+        let point = t.visible("查看脱敏原文").center();
+        for _ in 0..5 {
+            assert!(!has(&t.frame(vec![Event::PointerMoved(point)]), "仅合成"));
+        }
+        if code == 502 {
+            t.visible("无法据此确认上游故障");
+            assert!(has(&t.draw(), "记录码 502"));
+            assert!(!has(&t.draw(), "上游返回 HTTP 502"));
+        }
+        t.click("用量与转发详情");
+        assert!(!has(&t.draw(), "已产生输出"));
+        t.visible("本次已阻止自动重放。");
+        t.click("查看脱敏原文");
+        assert!(t.copies.is_empty(), "点击查看不应复制");
+        let frame = t.frame(vec![Event::Copy]);
+        assert!(t.copies.is_empty(), "仅查看的正文不应响应复制");
+        assert!(has(&frame, title) && has(&frame, "仅合成本机普通句") && has(&frame, "[已隐藏]"));
+        assert!(!has(&frame, "demo-f37") && !has(&frame, "demo.invalid"));
+        t.unchanged();
+        let body = open(&mut t, "预览单条报告").await;
+        assert!(!has(&t.draw(), "仅合成"));
+        for word in [title, "仅合成", "demo.invalid", "demo-f37", "Bearer"] {
+            assert!(!body.contains(word));
+        }
+        t.click("复制这 1 条");
+        assert!(t.copies == [body] && t.w.state.data("logs")["items"][0] == row);
+        assert!(!has(&t.draw(), "仅合成"));
+        t.w.state.core.close().await;
+    }
+}
+
+#[tokio::test]
+async fn only_exact_stop_hints_remain_inline_and_other_errors_keep_their_cause() {
+    let mut t = Check::new(vec![]).await;
+    for (code, text) in [
+        (499, "客户端已取消请求。"),
+        (499, "客户端已断开连接。"),
+        (503, "当前协议没有可用的供应商。"),
+        (
+            503,
+            "未配置 UltraFast 专属供应商，请先绑定 UltraFast 分组。",
+        ),
+        (503, "未配置仅 Astra 专属供应商，请先绑定 Only astra 分组。"),
+        (400, "无法续接上轮响应，请使用完整上下文重新发送。"),
+        (400, "此聚合模型已失效，请刷新目录后重新选择。"),
+        (404, "当前线路未启用聚合压缩接口。"),
+    ] {
+        let mut row = sample("action");
+        row["attempts"] = json!(if code == 499 { 1 } else { 0 });
+        row["statusCode"] = json!(code);
+        row["error"] = json!(text);
+        t.w.state.put("logs", json!({"items":[row],"total":1}));
+        t.visible(text);
+        assert!(!texts(&t.draw()).iter().any(|(v, _)| v == "查看脱敏原文"));
+        row["error"] = json!(format!("{text}合成附句"));
+        t.w.state.put("logs", json!({"items":[row],"total":1}));
+        t.visible("查看脱敏原文");
+        assert!(!texts(&t.draw()).iter().any(|(v, _)| v.contains("合成附句")));
+    }
+    let mut row = sample("protocol");
+    row["statusCode"] = json!(400);
+    row["outcome"] = json!("failed");
+    row["error"] = json!("这个接口缺少请求上下文。");
+    t.w.state.put("logs", json!({"items":[row],"total":1}));
+    t.visible("这个接口缺少请求上下文。");
+    row["statusCode"] = json!(502);
+    row["upstreamStatus"] = json!(502);
+    row["failureStage"] = json!("upstream_status");
+    t.w.state.put("logs", json!({"items":[row],"total":1}));
+    t.visible("上游返回 HTTP 502");
+    assert!(
+        !texts(&t.draw())
+            .iter()
+            .any(|(v, _)| v == "查看脱敏原文" || v.contains("这个接口缺少"))
+    );
+    t.unchanged();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
 async fn rate_limit_free_text_needs_a_local_click_and_cannot_follow_a_report() {
     let mut row = failure();
     row["error"] = json!(format!(

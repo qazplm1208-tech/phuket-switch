@@ -1016,9 +1016,6 @@ pub(super) fn transport(val: &str) -> &'static str {
 }
 // 只去掉和结构化等待值完全相同的重试尾句，保留原因和其他时间信息。
 fn log_reason(row: &Value) -> String {
-    if custom_limit_reason(row).is_some() {
-        return "请求限流".into();
-    }
     let reason = short(&crate::redact(s(row, "error").trim()), 195);
     if let Some(ms) = usage::counter(&row["retryAfterMs"])
         && ms.is_multiple_of(1000)
@@ -1070,10 +1067,107 @@ fn custom_limit_reason(row: &Value) -> Option<&str> {
     (!standard).then_some(raw)
 }
 
-fn limit_original(ui: &mut Ui, row: &Value, raw: &str) {
+struct LocalReason<'a> {
+    summary: &'static str,
+    title: &'static str,
+    raw: &'a str,
+}
+
+// 先认整句，不因前缀相似就放行后面的普通文字。保留原生及旧版中能指导下一步操作的固定提示。
+fn public_stop_hint(text: &str) -> bool {
+    matches!(
+        text,
+        "客户端已取消请求。"
+            | "客户端已断开连接。"
+            | "等待上游响应超时。"
+            | "上游请求超时。"
+            | "读取推理请求超时。"
+            | "当前协议没有可用的供应商。"
+            | "没有供应商可以完成请求。"
+            | "供应商地址或请求路径无效。"
+            | "供应商不能指回本地代理或管理服务。"
+            | "主供应商暂不可用，备用供应商拒绝了请求。请检查备用分组和密钥。"
+            | "无法续接上轮响应，请使用完整上下文重新发送。"
+            | "当前供应商无法续接，请重新发送完整上下文。"
+            | "未配置 UltraFast 专属供应商，请先绑定 UltraFast 分组。"
+            | "未配置仅 Astra 专属供应商，请先绑定 Only astra 分组。"
+            | "未配置 UltraFast 专属供应商（Pro500 ultrafast），请先在 Phuket Switch 绑定 UltraFast 分组。"
+            | "未配置仅 Astra 专属供应商（Only astra），请先在 Phuket Switch 绑定或一键配置 Only astra 分组。"
+            | "此聚合模型已失效，请刷新目录后重新选择。"
+            | "当前线路未启用聚合压缩接口。"
+            | "聚合模式缺少当前供应商。"
+            | "聚合目录只接受完整模型标识，请勿附加速度后缀。"
+            | "请通过请求体或 Gemini 模型路径选择聚合模型。"
+            | "该模型不支持此接口，请选择同协议的聚合模型。"
+            | "请在聚合目录中明确选择 UltraFast 专属模型。"
+            | "请使用聚合目录中的 Gemini 模型和受支持的文本接口。"
+            | "Claude 专用入口仅在该客户端启用聚合时可用。"
+            | "供应商目标不能是本地聚合别名。"
+            | "映射后的模型不能是本地聚合别名。"
+            | "模型名称无效。"
+            | "无效的虚拟速度模型名称。"
+            | "模型名称编码无效。"
+            | "请求路径无效，或请求体不是包含合法模型名的 JSON 对象。"
+            | "请提交有效的 JSON 请求。"
+            | "推理请求应使用 JSON 格式。"
+            | "请求体超出 128 MiB 限制。"
+            | "请求超出 WebSocket 单帧大小限制。"
+    )
+}
+
+fn local_reason(row: &Value) -> Option<LocalReason<'_>> {
+    let code = usage::counter(&row["statusCode"]);
+    if code == Some(429) {
+        return custom_limit_reason(row).map(|raw| LocalReason {
+            summary: "请求限流",
+            title: "限流原文 · 仅本机",
+            raw,
+        });
+    }
+    let raw = s(row, "error");
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let outcome = usage::outcome(row);
+    if !matches!(outcome, usage::Outcome::Unsent | usage::Outcome::Cancelled)
+        || public_stop_hint(text)
+    {
+        return None;
+    }
+    // 终态由日志统一口径认定。旧记录里的 502 只保留为记录码，不据此反推上游故障。
+    let cancelled = outcome == usage::Outcome::Cancelled;
+    let summary = match code {
+        Some(502) => "无法据此确认上游故障",
+        _ if cancelled => "取消不代表上游已停止",
+        _ if usage::counter(&row["attempts"]).is_some_and(|n| n > 0) => {
+            "状态与尝试次数不一致，请核对记录"
+        }
+        Some(503) if text == "No active provider is available for this protocol." => {
+            "当前协议没有可用的供应商。"
+        }
+        Some(401 | 403) => "请核对授权和分组权限",
+        Some(402) => "请核对余额或额度",
+        Some(400 | 413 | 422) => "请核对请求参数和大小",
+        Some(503) => "请核对可用的供应商和分组",
+        Some(408 | 504) => "请核对请求超时设置",
+        _ => "请核对请求条件和本机配置",
+    };
+    Some(LocalReason {
+        summary,
+        title: if cancelled {
+            "取消原文 · 仅本机"
+        } else {
+            "未发送原文 · 仅本机"
+        },
+        raw,
+    })
+}
+
+fn local_original(ui: &mut Ui, row: &Value, reason: &LocalReason<'_>) {
     // 查看状态只属于这一行与本次快照。浮层不缓存原文，切换记录、离页或失焦时不跟随。
     // 时分秒只供阅读。同一秒内的多条记录仍由各自的行和入口区分。
-    let source = ("限流原文", std::ptr::from_ref(row));
+    let source = (reason.title, std::ptr::from_ref(row));
     let popup_id = ui.make_persistent_id(source).with("本机浮层");
     let label = if egui::Popup::is_id_open(ui.ctx(), popup_id) {
         "收起脱敏原文"
@@ -1081,7 +1175,11 @@ fn limit_original(ui: &mut Ui, row: &Value, raw: &str) {
         "查看脱敏原文"
     };
     let link = ui
-        .push_id(source, |ui| ui.link(RichText::new(label).size(12.5)))
+        .push_id(source, |ui| {
+            // 查看是本机操作，不把入口文字或浮层内容放进文本选区。
+            ui.style_mut().interaction.selectable_labels = false;
+            ui.link(RichText::new(label).size(12.5))
+        })
         .inner;
     let screen = ui.ctx().content_rect();
     // 右侧留出浮层边距和「预览单条报告」，日志还要给「反馈请求问题」让位。
@@ -1151,10 +1249,11 @@ fn limit_original(ui: &mut Ui, row: &Value, raw: &str) {
         return;
     }
     popup.show(|ui| {
+        ui.style_mut().interaction.selectable_labels = false;
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 4.;
         ui.horizontal(|ui| {
-            ui.strong("限流原文 · 仅本机");
+            ui.strong(reason.title);
             // 与原行使用相同的本地时间转换；解析失败时不显示原串或猜测时间。
             if let Ok(stamp) = chrono::DateTime::parse_from_rfc3339(s(row, "createdAt")) {
                 let clock = stamp
@@ -1177,7 +1276,7 @@ fn limit_original(ui: &mut Ui, row: &Value, raw: &str) {
         hint(ui, "已脱敏，普通文字仍可能含隐私。原文不加入报告。");
         ui.separator();
         // 使用与请求日志相同的严格错误脱敏。保留原有换行和安全尾句，不做列表摘要截断。
-        let mut clean = raw.to_owned();
+        let mut clean = reason.raw.to_owned();
         crate::error::redaction::message(&mut clean);
         // 只在正文溢出时为细轨留出独立宽度，静止和悬停时都不覆盖文字。
         ui.spacing_mut().scroll = egui::style::ScrollStyle {
@@ -1333,8 +1432,10 @@ pub(super) fn log_item(
             };
             chip(ui, kind, p.muted);
         }
-        if unknown {
+        if unknown || code == "—" && matches!(label, "已取消" | "未发送") {
             chip(ui, label, color);
+        } else if code == "502" && matches!(label, "已取消" | "未发送") {
+            chip(ui, &format!("记录码 {code} · {label}"), color);
         } else if diagnosis.is_some_and(gateway::Diagnosis::local) {
             chip(ui, &format!("本机 {code} · {label}"), color);
         } else {
@@ -1363,9 +1464,14 @@ pub(super) fn log_item(
     let retry = usage::counter(&row["retryAfterMs"])
         .map(|_| format!("上游建议等待 {}", elapsed(&row["retryAfterMs"])));
     // 请求日志和用量明细共用这一行。502 只展示一次固定诊断，不再拼接错误原文。
+    let local = diagnosis.is_none().then(|| local_reason(row)).flatten();
     let reason = diagnosis
         .is_none()
-        .then(|| log_reason(row))
+        .then(|| {
+            local
+                .as_ref()
+                .map_or_else(|| log_reason(row), |v| v.summary.to_owned())
+        })
         .filter(|s| !s.is_empty());
     if diagnosis.is_some() || reason.is_some() || !ok && retry.is_some() {
         ui.horizontal_wrapped(|ui| {
@@ -1378,10 +1484,8 @@ pub(super) fn log_item(
             if !ok && let Some(wait) = &retry {
                 ui.add(Label::new(RichText::new(wait).size(13.).color(p.muted)).extend());
             }
-            if code == "429"
-                && let Some(error) = custom_limit_reason(row).filter(|s| !s.trim().is_empty())
-            {
-                limit_original(ui, row, error);
+            if let Some(original) = local.as_ref().filter(|v| !v.raw.trim().is_empty()) {
+                local_original(ui, row, original);
             }
         });
     }
@@ -1506,11 +1610,18 @@ pub(super) fn log_item(
                 hint(ui, "本次已阻止自动重放。");
             }
         } else if let Some(reason) = row["retryBlocked"].as_str() {
-            ui.label(if reason == "result" {
-                "已产生输出、用量或调用，不自动重放。"
+            if matches!(label, "已取消" | "未发送") {
+                // 冲突的历史终态不能单凭防重放字段认定已产生输出或实际执行。
+                if matches!(reason, "result" | "uncertain") {
+                    hint(ui, "本次已阻止自动重放。");
+                }
             } else {
-                "执行结果不明确，不自动重放。"
-            });
+                ui.label(if reason == "result" {
+                    "已产生输出、用量或调用，不自动重放。"
+                } else {
+                    "执行结果不明确，不自动重放。"
+                });
+            }
         }
         let native = &row["nativeCache"];
         if native.is_object() {
