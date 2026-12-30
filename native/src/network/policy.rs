@@ -56,7 +56,9 @@ impl Bypass {
         self.enabled && self.mode == BypassMode::PhysicalNic
     }
     pub fn from_db(core: &Core) -> Result<Self> {
-        let data = core.db.get("directBypass")?;
+        Self::from_stored(core.db.get("directBypass")?)
+    }
+    fn from_stored(data: Value) -> Result<Self> {
         if data.is_null() {
             return Ok(Self::default());
         }
@@ -112,8 +114,7 @@ pub(super) struct Config {
     pub preselect: Option<bool>,
 }
 impl Config {
-    pub fn from_db(core: &Core) -> Result<Self> {
-        let value = core.db.get("networkRouting")?;
+    fn from_stored(value: Value) -> Result<Self> {
         if value.is_null() {
             return Ok(Self::default());
         }
@@ -478,9 +479,10 @@ impl Policy {
         target: &Url,
         (settings, net): (Settings, platform::Identity),
     ) -> Result<Self> {
-        let config = Config::from_db(core)?;
-        let bypass = Bypass::from_db(core)?;
-        let local_port = core.db.get("proxySettings")?["port"]
+        let ((config, bypass), settings_value) = core.db.policy_snapshot(|routing, direct| {
+            Ok((Config::from_stored(routing)?, Bypass::from_stored(direct)?))
+        })?;
+        let local_port = settings_value["port"]
             .as_u64()
             .and_then(|v| v.try_into().ok())
             .unwrap_or(15722);
@@ -703,5 +705,78 @@ pub(super) fn choose(d: Option<u64>, p: Option<u64>, prev: Lane, held: bool) -> 
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod policy_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn each_committed_policy_requires_the_proxy_and_invalid_inputs_remain_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::isolated(dir.path()).unwrap();
+        let url = Url::parse("http://service.native.invalid/").unwrap();
+        // 本例只检查出口决策，不建立连接。两代均应走代理；旧模式配新绕过才会误选直连。
+        let mut env = Settings {
+            server: Some("http://127.0.0.1:31023".into()),
+            ..Default::default()
+        };
+        let id = env.discover(&url, 15722).id.unwrap();
+        let load =
+            |s: &Settings| Policy::load(&core, &url, (s.clone(), platform::Identity::default()));
+        for alt in [false, true, false] {
+            let config = if alt {
+                json!({"mode":"proxy","allowProxy":true,"proxyId":id})
+            } else {
+                Value::Null
+            };
+            let bypass = if alt {
+                json!({"enabled":true,"mode":"skip-proxy"})
+            } else {
+                Value::Null
+            };
+            let settings = if alt {
+                json!({"port":31022,"logRequests":false})
+            } else {
+                json!({"port":"旧格式"})
+            };
+            core.db
+                .set_many(&[
+                    ("networkRouting", &config),
+                    ("directBypass", &bypass),
+                    ("proxySettings", &settings),
+                ])
+                .unwrap();
+            let p = load(&env).unwrap();
+            assert_eq!(p.local_port, if alt { 31022 } else { 15722 });
+            assert_eq!(p.route(&History::default()).lane, Some(Lane::Proxy));
+        }
+        env.env_http = env.server.take().unwrap();
+        core.db
+            .set(
+                "networkRouting",
+                &json!({"mode":"direct","allowDirect":true}),
+            )
+            .unwrap();
+        let forced = load(&env).unwrap();
+        assert!(forced.exit.required && !forced.direct_allowed());
+        assert_eq!(forced.route(&History::default()).active, "blocked");
+        core.db.set("networkRouting", &json!({})).unwrap();
+        core.db
+            .set("proxySettings", &json!({"port":31023}))
+            .unwrap();
+        let looped = load(&env).unwrap();
+        assert!(looped.exit.unsafe_route);
+        assert_eq!(looped.route(&History::default()).active, "blocked");
+        core.db
+            .set("networkRouting", &json!({"mode":"direct"}))
+            .unwrap();
+        assert!(load(&env).is_err());
+        core.db.set("networkRouting", &json!({})).unwrap();
+        core.db
+            .set("directBypass", &json!({"dnsServers":["错误"]}))
+            .unwrap();
+        assert!(load(&env).is_err());
     }
 }

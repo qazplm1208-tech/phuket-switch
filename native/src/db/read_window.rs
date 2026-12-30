@@ -99,6 +99,85 @@ impl Reader {
     }
 }
 
+// 三项共同决定一个出口；旧版连续三次 get 可能跨过提交，拼出未获允许的直连。
+const POLICY_KEYS: [&str; 3] = ["networkRouting", "directBypass", "proxySettings"];
+
+// 仅在有缺项时调用。用真实 SELECT 钉住读快照再核对本连接的版本，不能只看 BEGIN。
+// 如果校验到查询之间发生了提交，丢弃所有旧命中，只在当前快照内补齐，且不回填旧代。
+fn complete_policy(
+    conn: &mut Connection,
+    defaults: &Value,
+    fields: &mut [Option<Value>; 3],
+    first: usize,
+    epoch: Option<i64>,
+) -> Result<bool> {
+    let tx = conn.transaction()?;
+    let read = |i: usize| Inner::load_state(&tx, POLICY_KEYS[i], defaults);
+    fields[first] = Some(read(first)?);
+    let same = match epoch {
+        Some(old) => version(&tx)? == old,
+        None => false,
+    };
+    for (i, field) in fields.iter_mut().enumerate() {
+        if i != first && (!same || field.is_none()) {
+            *field = Some(read(i)?);
+        }
+    }
+    tx.commit()?;
+    Ok(same)
+}
+
+impl Db {
+    // 只接收无捕获的字段解析函数。解析失败时保持旧的返回与日志开关行为，不执行出口发现。
+    pub(crate) fn policy_snapshot<T>(
+        &self,
+        decode: fn(Value, Value) -> Result<T>,
+    ) -> Result<(T, Value)> {
+        let mut reader = self.0.reader.lock();
+        let mut main = self.0.main.try_lock();
+        let (conn, source) = if let Some(db) = main.as_deref_mut() {
+            db.refresh()?;
+            (&mut db.conn, Some((&db.cache, db.version)))
+        } else {
+            let valid = reader.verified().is_some();
+            let Reader { conn, view } = &mut *reader;
+            let borrowed = view.as_ref().filter(|_| valid).map(|v| (&v.cache, v.epoch));
+            (conn, borrowed)
+        };
+        if !conn.is_autocommit() {
+            return Err(Error::conflict("未能取得最新配置，请稍后重试。"));
+        }
+        // 全命中只用上面在同一连接上核过的缓存。只有主连接能回填，借窗不留新副本。
+        let mut fields = POLICY_KEYS.map(|key| source.and_then(|(map, _)| map.get(key)).cloned());
+        if let Some(first) = fields.iter().position(Option::is_none)
+            && complete_policy(
+                conn,
+                &self.0.defaults,
+                &mut fields,
+                first,
+                source.map(|(_, n)| n),
+            )?
+            && let Some(db) = main.as_deref_mut()
+        {
+            for (key, value) in POLICY_KEYS.into_iter().zip(&fields) {
+                if !db.cache.contains_key(key)
+                    && let Some(v) = value
+                {
+                    db.cache.insert(key.into(), v.clone());
+                }
+            }
+        }
+        drop(main);
+        let [Some(routing), Some(bypass), Some(settings)] = fields else {
+            return Err(Error::conflict("未能取得完整网络配置。"));
+        };
+        // 与 get 保持相同的发布顺序：仍持读许可，不持主锁，避免覆盖后提交的禁用。
+        let parsed = decode(routing, bypass)?;
+        self.update_log_switch(&settings);
+        Ok((parsed, settings))
+    }
+}
+
 pub(super) struct Staging {
     conn: Connection,
     // 只记冷读预算，不含配置值、标识或凭据；永远不用这些标记决定授权或返回值。

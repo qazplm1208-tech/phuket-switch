@@ -293,3 +293,141 @@ fn oversized_cold_data_has_a_bounded_first_pass_and_no_extra_application_copy() 
         MAX_BYTES as usize + 1
     );
 }
+
+fn policy_rows(db: &Db) -> Result<[Value; 3]> {
+    let ((route, bypass), settings) = db.policy_snapshot(|r, b| Ok((r, b)))?;
+    Ok([route, bypass, settings])
+}
+
+// 先热读，再模拟版本校验与缺项 SELECT 之间被另一个实例提交。不能把新旧三项拼成一套。
+#[test]
+fn policy_snapshot_never_splices_partial_hits_or_republishes_an_old_log_switch() {
+    let (dir, db, _, _, _) = fixture();
+    let peer = Db::open(dir.path()).unwrap();
+    let set = |alt: bool| {
+        peer.set_many(&[
+            (
+                "networkRouting",
+                &json!({"mode":if alt {"proxy"}else{"inherit"},"allowProxy":alt}),
+            ),
+            ("directBypass", &json!({"enabled":alt,"mode":"skip-proxy"})),
+            (
+                "proxySettings",
+                &json!({"port":if alt{31021}else{31022},"logRequests":!alt}),
+            ),
+        ])
+        .unwrap();
+    };
+    let check = |[r, b, s]: [Value; 3], alt: bool| {
+        assert_eq!(r["allowProxy"], alt);
+        assert_eq!(b["enabled"], alt);
+        assert_eq!(s["port"], if alt { 31021 } else { 31022 });
+        assert_eq!(s["logRequests"], !alt);
+    };
+    assert!(POLICY_KEYS.iter().all(|k| HOT.contains(k)));
+    for missing in 0..3 {
+        set(false);
+        check(policy_rows(&db).unwrap(), false);
+        let mut main = db.0.lock();
+        main.refresh().unwrap();
+        let epoch = main.version;
+        let mut fields = POLICY_KEYS.map(|key| main.cache.get(key).cloned());
+        assert!(fields.iter().all(Option::is_some));
+        fields[missing] = None;
+        set(true);
+        assert!(
+            !complete_policy(
+                &mut main.conn,
+                &db.0.defaults,
+                &mut fields,
+                missing,
+                Some(epoch)
+            )
+            .unwrap()
+        );
+        check(fields.map(Option::unwrap), true);
+        assert!(main.conn.is_autocommit());
+        drop(main);
+        check(policy_rows(&db).unwrap(), true);
+        assert!(db.1.buffer.lock().disabled);
+    }
+
+    set(false);
+    check(policy_rows(&db).unwrap(), false);
+    let mut main = db.0.lock();
+    main.cache.remove("directBypass");
+    let (window, tx) = publish(&db, &mut main);
+    check(policy_rows(&db).unwrap(), false);
+    tx.commit().unwrap();
+    db.1.buffer.lock().pending.push_back(pending("测试中"));
+    set(true);
+    check(policy_rows(&db).unwrap(), true);
+    assert!(!db.0.reader.lock().view.as_ref().unwrap().valid);
+    assert!(db.1.buffer.lock().disabled);
+    assert!(
+        !db.0
+            .reader
+            .lock()
+            .view
+            .as_ref()
+            .unwrap()
+            .cache
+            .contains_key("directBypass")
+    );
+    assert!(db.1.buffer.lock().pending.is_empty());
+    drop(window);
+    drop(main);
+    check(policy_rows(&db).unwrap(), true);
+    set(false);
+    check(policy_rows(&db).unwrap(), false);
+    assert!(!db.1.buffer.lock().disabled);
+}
+
+#[test]
+fn policy_snapshot_only_reads_committed_values_and_rejects_bad_data() {
+    let (_dir, db, other, _, _) = fixture();
+    db.set_many(&[
+        ("networkRouting", &json!({})),
+        ("directBypass", &Value::Null),
+        ("proxySettings", &json!({})),
+    ])
+    .unwrap();
+    let verify = || {
+        let [route, bypass, settings] = policy_rows(&db).unwrap();
+        assert_eq!(route["mode"], "inherit");
+        assert!(route.get("proxyId").is_some() && bypass.is_null());
+        assert_eq!(settings["port"], 15722);
+        assert_eq!(settings["logRequests"], true);
+    };
+    db.1.buffer.lock().disabled = true;
+    let invalid: Result<((), Value)> = db.policy_snapshot(|_, _| Err(Error::bad("配置无效")));
+    assert!(invalid.is_err() && db.1.buffer.lock().disabled);
+    verify();
+    let guard = db.0.lock();
+    other
+        .execute_batch(
+            "BEGIN IMMEDIATE;UPDATE kv_state SET value='null' WHERE key='proxySettings';",
+        )
+        .unwrap();
+    verify();
+    other.execute_batch("ROLLBACK").unwrap();
+    db.0.reader
+        .lock()
+        .execute_batch("BEGIN;SELECT value FROM kv_state LIMIT 1;")
+        .unwrap();
+    assert!(policy_rows(&db).is_err());
+    db.0.reader.lock().execute_batch("ROLLBACK").unwrap();
+    other
+        .execute("UPDATE kv_state SET value='{' WHERE key='directBypass'", [])
+        .unwrap();
+    assert!(policy_rows(&db).is_err());
+    assert!(db.0.reader.lock().is_autocommit());
+    drop(guard);
+    assert!(policy_rows(&db).is_err());
+    write(&other, "directBypass", &Value::Null).unwrap();
+    verify();
+    other
+        .execute("DELETE FROM kv_state WHERE key='networkRouting'", [])
+        .unwrap();
+    assert!(policy_rows(&db).is_err());
+}
