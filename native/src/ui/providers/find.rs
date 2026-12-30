@@ -232,7 +232,8 @@ impl Hit {
                     return line;
                 }
                 if !tail.is_empty() {
-                    // 紧凑双列仅收窄两段之间的留白，必要时微调字距，不改变字号和控件。
+                    // 同一卡宽下各系统的字形宽度不同。先收窄留白并微调字距；
+                    // 让出首段后才用辅助文字字号复量，仍放不下再放弃区分尾标。
                     let bridge = self.detail[a.end..b.start].replacen("   ·   ", " · ", 1);
                     let text = format!(
                         "{}{model}{bridge}{}{}",
@@ -240,19 +241,26 @@ impl Hit {
                         second.text(),
                         &self.detail[b.end..]
                     );
-                    let compact = layout(&text);
-                    if compact.size().x <= width {
-                        return compact;
-                    }
-                    let tighten =
-                        (compact.size().x - width + 1.) / (text.chars().count() - 1) as f32;
-                    if tighten <= 0.4 {
-                        let mut job =
-                            egui::text::LayoutJob::simple_singleline(text, font.clone(), ink);
-                        job.sections[0].format.extra_letter_spacing = -tighten;
-                        let fitted = ui.painter().layout_job(job);
-                        if fitted.size().x <= width {
-                            return fitted;
+                    let smaller = [12., 11.5]
+                        .into_iter()
+                        .filter(|&s| head.is_empty() && s < font.size);
+                    for size in std::iter::once(font.size).chain(smaller) {
+                        let mut face = font.clone();
+                        face.size = size;
+                        let compact = ui.painter().layout_no_wrap(text.clone(), face.clone(), ink);
+                        if compact.size().x <= width {
+                            return compact;
+                        }
+                        let tighten =
+                            (compact.size().x - width + 1.) / (text.chars().count() - 1) as f32;
+                        if tighten <= 0.4 {
+                            let mut job =
+                                egui::text::LayoutJob::simple_singleline(text.clone(), face, ink);
+                            job.sections[0].format.extra_letter_spacing = -tighten;
+                            let fitted = ui.painter().layout_job(job);
+                            if fitted.size().x <= width {
+                                return fitted;
+                            }
                         }
                     }
                 }

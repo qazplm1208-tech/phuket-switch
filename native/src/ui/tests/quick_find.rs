@@ -1065,6 +1065,59 @@ async fn whole_phrases_beat_combined_hits_even_when_the_phrase_is_an_available_m
 }
 
 #[tokio::test]
+async fn narrow_model_match_keeps_both_the_query_and_the_distinguishing_suffix() {
+    let mut w = Window::open();
+    let term = "长线 multilingual-draft";
+    w.state.put(
+        "providers",
+        json!([{"id":"coastal","appType":"codex","name":"长线",
+            "model":"demo-long-text-completion-multilingual-draft-experimental-south",
+            "phuketGroupName":"远洋乙","phuketGroupId":8104}]),
+    );
+    let mut matches = providers::find::Matches::default();
+    matches.update(&w.state, term);
+    assert_eq!(matches.rows.len(), 1);
+    let hit = &matches.rows[0];
+    for density in [1., 1.5, 2.] {
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(density);
+        let _ = w.state.ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let ink = ui.visuals().text_color();
+                // 按当前平台字形确定临界宽度，不假设西文和中文字体等宽。
+                let sample = "默认模型 · …multilingual-draft…south · 分组 · 远洋乙 #8104";
+                let limit = ui
+                    .painter()
+                    .layout_no_wrap(sample.into(), FontId::proportional(11.5), ink)
+                    .size()
+                    .x;
+                for width in [limit, limit + 4., limit + 16.] {
+                    let line = hit.detail_layout(ui, width, FontId::proportional(12.5), ink, term);
+                    assert!(line.size().x <= width && !line.elided && line.rows.len() == 1);
+                    for token in [
+                        "默认模型",
+                        "multilingual-draft",
+                        "south",
+                        "分组 · 远洋乙 #8104",
+                    ] {
+                        assert!(
+                            line.text().contains(token),
+                            "缩放 {density}、宽度 {width}：{}",
+                            line.text()
+                        );
+                    }
+                }
+            });
+        });
+    }
+    w.state.core.close().await;
+}
+
+#[tokio::test]
 async fn provider_detail_keeps_model_role_group_number_and_full_hover_in_small_window() {
     let mut w = Window::open();
     w.size = vec2(920., 620.);
