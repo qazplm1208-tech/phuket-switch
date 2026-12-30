@@ -315,12 +315,17 @@ impl Inner {
         Ok(Arc::new(data))
     }
 }
+// 两种授权不互用，只借用原有的队首分配位置，不扩大每条日志。
+enum Permission {
+    Retry(retry_live::Ticket),
+    First(log_boundary::Observation),
+}
 // 终帧交给 HTTP 层时只排队，避免在 Tokio 网络线程上等 SQLite 写锁。
 // 只暂存已脱敏的元数据，容量与持久化日志相同，按请求结束顺序提交。
 struct LogRow {
     id: String,
     body: String,
-    retry: Option<Box<retry_live::Ticket>>,
+    permit: Option<Box<Permission>>,
     gate: Option<log_boundary::Gate>,
 }
 
@@ -643,18 +648,27 @@ impl Db {
         // 读侧只尝试主锁，绝不持有读锁等主锁。正常缓存仍由主连接自己的
         // data_version 校验；它写日志不会冲掉缓存。竞争时直接读库，不另存一份会话。
         let mut reader = self.0.reader.lock();
+        let mut observed = None;
         let value = if let Some(mut db) = self.0.main.try_lock() {
+            let previous = db.version;
             db.refresh()?;
+            // 只复用原主连接已取得的新版本。累计变更来自同一连接内存，不执行额外 SQL。
+            if previous >= 0 && db.version > previous && key == "proxySettings" {
+                observed = Some((db.version, db.conn.total_changes()));
+            }
             db.read_state(key, &self.0.defaults)?
         } else {
             reader.read_state(key, &self.0.defaults)?
         };
         if key == "proxySettings" {
-            self.update_log_switch(&value);
+            self.publish_log_switch(&value, observed);
         }
         Ok(value)
     }
     fn update_log_switch(&self, settings: &Value) {
+        self.publish_log_switch(settings, None);
+    }
+    fn publish_log_switch(&self, settings: &Value, observed: Option<(i64, u64)>) {
         let mut q = self.1.buffer.lock();
         q.disabled = settings["logRequests"] == false;
         if q.disabled {
@@ -667,6 +681,10 @@ impl Db {
             q.parked = false;
             q.exit_evidence = None;
             q.waiting = None;
+        } else if let Some((version, changes)) = observed
+            && settings["logRequests"] == true
+        {
+            q.observe_empty_queue(version, changes);
         }
     }
     pub fn set(&self, key: &str, v: &Value) -> Result<()> {
@@ -985,7 +1003,7 @@ impl Db {
         Ok(LogRow {
             id: uid,
             body: serde_json::to_string(&v)?,
-            retry: None,
+            permit: None,
             gate: None,
         })
     }
@@ -1030,12 +1048,22 @@ impl Db {
                 return Ok(true);
             }
             // 与配置二次核对、插入和裁剪在同一 IMMEDIATE 内，写入前后都不信任队外旧证据。
-            let retry = rows.first().and_then(|r| r.retry.as_deref());
-            if let Some(ticket) = retry {
-                ticket.check(&tx, rows)?;
-            } else if let Some(gate) = rows.first().and_then(|r| r.gate) {
-                gate.check(&tx)?;
-            }
+            let retry = match rows.first().and_then(|r| r.permit.as_deref()) {
+                Some(Permission::Retry(ticket)) => {
+                    ticket.check(&tx, rows)?;
+                    Some(ticket)
+                }
+                Some(Permission::First(observation)) => {
+                    observation.check(&tx, rows[0].gate)?;
+                    None
+                }
+                None => {
+                    if let Some(gate) = rows.first().and_then(|r| r.gate) {
+                        gate.check(&tx)?;
+                    }
+                    None
+                }
+            };
             {
                 let sql = "INSERT INTO proxy_logs(id,metadata) VALUES(?,?)";
                 let mut insert = tx.prepare_cached(sql)?;
@@ -1721,6 +1749,8 @@ mod read_tests;
 
 #[cfg(test)]
 mod log_epoch_tests;
+#[cfg(test)]
+mod log_observation_tests;
 mod read_window;
 mod retry_live;
 

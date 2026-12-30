@@ -73,11 +73,11 @@ impl LogBuffer {
         evidence.1?;
         // 保留区从不交给公开页；无法独占队首则不复制正文、不做推断。
         let row = Arc::get_mut(self.unsaved.front_mut()?)?;
-        row.retry = Some(Box::new(Ticket {
+        row.permit = Some(Box::new(Permission::Retry(Ticket {
             queue: Arc::downgrade(owner),
             evidence: Some(evidence),
             after: OnceLock::new(),
-        }));
+        })));
         Some(self.unsaved.iter().take(32).cloned().collect())
     }
 
@@ -86,7 +86,10 @@ impl LogBuffer {
         if !committed || !self.matches(batch) {
             return;
         }
-        let Some(proof) = batch[0].retry.as_ref().and_then(|t| t.after.get()) else {
+        let Some(Permission::Retry(ticket)) = batch[0].permit.as_deref() else {
+            return;
+        };
+        let Some(proof) = ticket.after.get() else {
             return;
         };
         self.unsaved.drain(..batch.len());

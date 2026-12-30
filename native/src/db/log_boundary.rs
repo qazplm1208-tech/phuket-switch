@@ -5,12 +5,37 @@ use log_clear::origin::{self, Evidence};
 #[derive(Default)]
 pub(super) struct Boundary {
     epoch: Option<[u8; 16]>,
+    first: Option<Observation>,
     // 读到上一代时，确定已经入队且尚未落盘的前缀。
     witnessed: usize,
     // 只有争取写事务前已经在队、且该次确实锁忙的行，才属于延迟写。
     delayed: usize,
     // 清空前后都可能入队，不能直接写入，也不能当成确已清空。
     uncertain: usize,
+}
+
+// 只在上一批有非空见证而普通队列确实为空时记一次。它不是旧批补写凭据。
+pub(super) struct Observation {
+    old: [u8; 16],
+    version: i64,
+    changes: u64,
+}
+impl Observation {
+    pub(super) fn check(&self, tx: &Connection, gate: Option<Gate>) -> Result<()> {
+        // 只能在真正插入新行的同一主连接 IMMEDIATE 中使用。主库自写不改变 data_version。
+        if tx.total_changes() == self.changes
+            && read_window::version(tx)? == self.version
+            && state(tx, "proxySettings")?["logRequests"] == true
+            && let Some((current, Some(_))) = origin::capture(tx)?
+            && current != self.old
+            && gate.is_some_and(|g| g.uncertain && !g.delayed && g.expected == Some(current))
+        {
+            return Ok(());
+        }
+        Err(Error::conflict(
+            "无法确认新记录与本次清空的先后，保留待核查。",
+        ))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +87,7 @@ impl Boundary {
         disputed
     }
     pub(super) fn reset(&mut self) {
+        self.first = None;
         self.uncertain = 0;
         self.witnessed = 0;
         self.delayed = 0;
@@ -69,6 +95,26 @@ impl Boundary {
 }
 
 impl LogBuffer {
+    pub(super) fn observe_empty_queue(&mut self, version: i64, changes: u64) {
+        let Some(Some((old, Some(_)))) = self.exit_evidence else {
+            return;
+        };
+        if !self.active
+            && !self.closing
+            && !self.parked
+            && self.pending.is_empty()
+            && !self.unsaved.is_empty()
+            && self.unsaved.len() < LOG_CAPACITY
+            && self.boundary.epoch == Some(old)
+        {
+            self.boundary.first = Some(Observation {
+                old,
+                version,
+                changes,
+            });
+        }
+    }
+
     pub(super) fn visible_pending(
         &self,
     ) -> impl DoubleEndedIterator<Item = &Arc<LogRow>> + ExactSizeIterator {
@@ -77,6 +123,7 @@ impl LogBuffer {
 
     pub(super) fn evict_pending(&mut self) -> bool {
         // 待核前缀仍占实际容量。满区只淘汰最早的可见待写，全是待核行就拒收并计数。
+        self.boundary.first = None;
         let index = self.boundary.uncertain;
         if self.pending.remove(index).is_none() {
             return false;
@@ -91,7 +138,19 @@ impl LogBuffer {
             delayed: self.boundary.delayed > 0,
             uncertain: self.boundary.uncertain > 0,
         };
+        // 只借给接下来第一组新入队行，等锁或失败不能把凭据留给另一组。
+        let first = self.boundary.first.take();
         let ready = if let Some(front) = self.pending.front_mut().and_then(Arc::get_mut) {
+            front.permit = first
+                .filter(|s| {
+                    gate.uncertain
+                        && !gate.delayed
+                        && !self.closing
+                        && !self.disabled
+                        && gate.expected.is_some_and(|now| now != s.old)
+                        && matches!(self.exit_evidence, Some(Some((old,Some(_)))) if old==s.old)
+                })
+                .map(|s| Box::new(Permission::First(s)));
             front.gate = Some(gate);
             true
         } else {
@@ -110,6 +169,14 @@ impl LogBuffer {
     // 换代只撤去实际观察过的旧前缀。其后的行可能在清空提交后才来，单独保留待确认。
     // 前缀锚点在查询前取得，回读后按同一 Arc 核对，不把查询期间的新到行算作已见。
     pub(super) fn observe(&mut self, current: Evidence, tail: Option<&Arc<LogRow>>, held: bool) {
+        // 另一次观测、缺证或锁忙一律失效。只接住从原拒写代次切到非空新代的一次边界。
+        self.boundary.first = self.boundary.first.take().filter(|s| {
+            !held
+                && tail.is_some()
+                && self.boundary.epoch == Some(s.old)
+                && self.boundary.uncertain == 0
+                && matches!(current, Some((now, Some(_))) if now != s.old)
+        });
         let position = |rows: &VecDeque<Arc<LogRow>>| {
             tail.and_then(|node| rows.iter().rposition(|r| Arc::ptr_eq(r, node)))
                 .map(|n| n + 1)
