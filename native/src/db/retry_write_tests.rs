@@ -52,6 +52,8 @@ async fn refused_and_silently_ignored_rows_are_not_forgotten() {
     for statement in ["SELECT RAISE(IGNORE)", "SELECT RAISE(ABORT,'模拟拒绝')"] {
         let dir = temp();
         let c = Core::isolated(dir.path()).unwrap();
+        // 明确的原库末行才能授权自动补写；旧版清空空表的反例另测。
+        c.db.add_log(&json!({"id":"原库末行"}), Some(9)).unwrap();
         let other = Connection::open(c.data.join("phuket-switch.db")).unwrap();
         other
             .execute_batch(&format!(
@@ -63,7 +65,8 @@ async fn refused_and_silently_ignored_rows_are_not_forgotten() {
         c.db.flush_logs().await;
         let view = c.db.logs(None, 10).unwrap();
         assert_eq!(view["logWriteFailures"], 2);
-        assert_eq!(view["total"], 0);
+        assert_eq!(view["total"], 1);
+        assert_eq!(view["items"][0]["id"], "原库末行");
         assert_eq!(c.db.1.buffer.lock().unsaved.len(), 2);
         other.execute_batch("DROP TRIGGER refuse").unwrap();
         c.db.close_logs(&c).await.unwrap();
@@ -198,6 +201,8 @@ async fn explicit_clear_removes_failed_memory_and_prevents_a_late_save() {
 fn synchronous_fallback_retains_failed_rows_and_obeys_the_switch() {
     let dir = temp();
     let c = Core::isolated(dir.path()).unwrap();
+    // 原库已有同代见证，重试时仍应保留原行为。
+    c.db.add_log(&json!({"id":"原库末行"}), Some(9)).unwrap();
     let other = Connection::open(c.data.join("phuket-switch.db")).unwrap();
     other
         .execute_batch(

@@ -161,7 +161,7 @@ fn nested(row: &mut Value) {
     crate::error::redaction::value(row, &[]);
 }
 
-fn project(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+pub(super) fn project(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     let mut batch = Vec::new();
     for (pos, line) in bytes
         .split(|&b| b == b'\n')

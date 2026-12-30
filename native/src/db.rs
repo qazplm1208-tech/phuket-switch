@@ -320,6 +320,7 @@ impl Inner {
 struct LogRow {
     id: String,
     body: String,
+    retry: Option<Box<retry_live::Ticket>>,
 }
 
 #[derive(Default)]
@@ -327,6 +328,8 @@ struct LogBuffer {
     pending: VecDeque<Arc<LogRow>>,
     // 提交被拒的行不参与公开页和计费。与待写队列共用 1,000 行上限。
     unsaved: VecDeque<Arc<LogRow>>,
+    retry: bool,
+    parked: bool,
     exit_evidence: Option<log_clear::origin::Evidence>,
     active: bool,
     disabled: bool,
@@ -649,6 +652,8 @@ impl Db {
         if q.disabled {
             q.pending.clear();
             q.unsaved.clear();
+            q.retry = false;
+            q.parked = false;
             q.exit_evidence = None;
             q.waiting = None;
         }
@@ -969,6 +974,7 @@ impl Db {
         Ok(LogRow {
             id: uid,
             body: serde_json::to_string(&v)?,
+            retry: None,
         })
     }
 
@@ -1011,6 +1017,11 @@ impl Db {
             {
                 return Ok(true);
             }
+            // 与配置二次核对、插入和裁剪在同一 IMMEDIATE 内，写入前后都不信任队外旧证据。
+            let retry = rows.first().and_then(|r| r.retry.as_deref());
+            if let Some(ticket) = retry {
+                ticket.check(&tx, rows)?;
+            }
             {
                 let sql = "INSERT INTO proxy_logs(id,metadata) VALUES(?,?)";
                 let mut insert = tx.prepare_cached(sql)?;
@@ -1021,6 +1032,9 @@ impl Db {
                 }
             }
             tx.prepare_cached("DELETE FROM proxy_logs WHERE rowid < (SELECT rowid FROM proxy_logs ORDER BY rowid DESC LIMIT 1 OFFSET ?1)")?.execute([(LOG_CAPACITY - 1) as i64])?;
+            if let Some(ticket) = retry {
+                ticket.verify(&tx, rows)?;
+            }
             tx.commit()?;
             Ok(true)
         })();
@@ -1054,10 +1068,14 @@ impl Db {
                 return;
             }
             if Self::insert_logs(&mut db.conn, std::slice::from_ref(&row), false).is_err() {
+                let evidence = retry_live::capture(&db);
                 let mut q = self.1.buffer.lock();
                 if !q.disabled {
                     q.failed = q.failed.saturating_add(1);
                     if q.unsaved.len() + q.pending.len() < LOG_CAPACITY {
+                        if q.unsaved.is_empty() {
+                            q.exit_evidence = Some(evidence);
+                        }
                         q.unsaved.push_back(row);
                     }
                 }
@@ -1068,12 +1086,17 @@ impl Db {
         if q.disabled || q.closing {
             return;
         }
+        // 新业务才唤醒已有写者。满区触发的这一条没有位置，不能把它算成已保存。
+        let retry = q.wake();
         if q.pending.len() + q.unsaved.len() == LOG_CAPACITY && q.pending.pop_front().is_none() {
             // 失败保留区已满，不拿一条已经承诺可重试的数据给新记录腾位置。
             q.failed = q.failed.saturating_add(1);
-            return;
+            if !retry {
+                return;
+            }
+        } else {
+            q.pending.push_back(row);
         }
-        q.pending.push_back(row);
         if q.active {
             return;
         }
@@ -1097,30 +1120,51 @@ impl Db {
 
     fn drain_logs(&self) {
         let mut delay = Duration::from_millis(3);
+        let mut prefer_new = false;
         loop {
             // 所有同时用到两把锁的路径一律先获取数据库。写盘时不占用入队锁。
             let mut db = self.0.lock();
-            let batch = {
+            let (batch, retry, first) = {
                 let mut q = self.1.buffer.lock();
-                if q.pending.is_empty() {
+                if (!prefer_new || q.pending.is_empty())
+                    && let Some(batch) = q.retry_batch(&self.1)
+                {
+                    (batch, true, false)
+                } else if !q.pending.is_empty() {
+                    (
+                        q.pending.iter().take(32).cloned().collect::<Vec<_>>(),
+                        false,
+                        q.unsaved.is_empty(),
+                    )
+                } else {
+                    q.retry = false;
                     q.waiting = None;
                     q.active = false;
                     self.1.idle.notify_waiters();
                     return;
                 }
-                q.pending.iter().take(32).cloned().collect::<Vec<_>>()
             };
             let written = match self.log_requests(&mut db) {
                 Ok(false) => Ok(true),
                 Ok(true) => self.write_pending_batch(&mut db, &batch),
                 Err(e) => Err(e),
             };
+            // 只在首次明确拒写时取证，且不在入队锁内读库。缺证也要固定，退出不能重新背书。
+            let evidence = if first && written.is_err() {
+                retry_live::capture(&db)
+            } else {
+                None
+            };
             let mut q = self.1.buffer.lock();
             if matches!(written, Ok(false)) {
                 // 外部写锁是暂时状态。运行中保持有界的可查询队列，解锁后自动继续；
                 // 正常退出时把仍未写入的元数据留给关机收尾，不让阻塞任务卡住运行时。
                 q.waiting.get_or_insert_with(Instant::now);
-                if q.closing || Arc::strong_count(&self.1) == 1 {
+                if q.closing || Arc::strong_count(&self.1) == 1 || q.pending.is_empty() {
+                    q.retry = false;
+                    if q.pending.is_empty() {
+                        q.waiting = None;
+                    }
                     q.active = false;
                     self.1.idle.notify_waiters();
                     return;
@@ -1132,10 +1176,26 @@ impl Db {
                 continue;
             }
             q.waiting = None;
+            if retry {
+                // 旧批若仍被拒，已经入队的新业务必须先得到一次写入机会，不能反复让位。
+                prefer_new = written.is_err();
+                q.settle(&batch, written.is_ok());
+                delay = Duration::from_millis(3);
+                continue;
+            }
+            prefer_new = false;
+            if written.is_ok() && !q.unsaved.is_empty() {
+                // 新行已经先落盘，旧批不能再排到末尾，也不对每次新请求重复试写。
+                q.parked = true;
+                q.retry = false;
+            }
             for row in batch {
                 if q.pending.front().is_some_and(|x| Arc::ptr_eq(x, &row)) {
                     q.pending.pop_front();
                     if written.is_err() {
+                        if q.unsaved.is_empty() {
+                            q.exit_evidence = Some(evidence);
+                        }
                         q.failed = q.failed.saturating_add(1);
                         q.unsaved.push_back(row);
                     }
@@ -1157,7 +1217,13 @@ impl Db {
 
     // 不读取已借出的配置缓存。只有关机收尾且内存仍属本代时才允许发布。
     fn may_publish(&self, c: &Connection) -> Result<bool> {
-        let settings = Inner::load_state(c, "proxySettings", &self.0.defaults)?;
+        let rejected = !self.1.buffer.lock().unsaved.is_empty();
+        let settings = if rejected {
+            // 失败保留区没有当下明确的原始许可，不能拿默认开关作为重试授权。
+            state(c, "proxySettings")?
+        } else {
+            Inner::load_state(c, "proxySettings", &self.0.defaults)?
+        };
         if settings["logRequests"] == false {
             self.update_log_switch(&settings);
             return Ok(false);
@@ -1217,6 +1283,13 @@ impl Db {
             data.push(b'\n');
         }
         if !(retry || failed) || log_clear::retry_memory(&db.conn, self, evidence, &data).is_err() {
+            if failed {
+                // 失败区可能因缺证首次转入人工核查。首次落盘前也走同一恢复过滤，不能只在读回时过滤。
+                let safe = log_clear::project(&data[LOG_HEADER.len()..])?
+                    .ok_or_else(|| Error::conflict("未能安全整理拒写记录，保留内存中的原批次。"))?;
+                data.truncate(LOG_HEADER.len());
+                data.extend_from_slice(&safe);
+            }
             log_clear::origin::tag(evidence, &mut data)?;
             extra::publish(&db.conn, core, data, evidence)?;
         }
@@ -1225,6 +1298,8 @@ impl Db {
         let mut queue = self.1.buffer.lock();
         queue.pending.clear();
         queue.unsaved.clear();
+        queue.retry = false;
+        queue.parked = false;
         queue.exit_evidence = None;
         queue.waiting = None;
         Ok(())
@@ -1451,6 +1526,8 @@ impl Db {
                         let mut q = self.1.buffer.lock();
                         q.pending.clear();
                         q.unsaved.clear();
+                        q.retry = false;
+                        q.parked = false;
                         q.exit_evidence = None;
                         q.waiting = None;
                         q.failed = 0;
@@ -1570,6 +1647,7 @@ mod retry_write_tests;
 mod read_tests;
 
 mod read_window;
+mod retry_live;
 
 #[cfg(test)]
 mod snapshot_tests;
