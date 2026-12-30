@@ -161,3 +161,62 @@ async fn gateway_tracking_fields_and_previous_turn_are_not_new_response_ids() {
     drop(client);
     t.core.close().await;
 }
+
+#[tokio::test]
+async fn reused_socket_cools_the_interrupted_wire_model_not_the_handshake_model() {
+    for prewarm in [false, true] {
+        let t = Sandbox::new();
+        let mock = Mock::default();
+        t.main(&mock.start().await);
+        let second = "gpt-6.2-astra";
+        let mut initial = json!({"model":MODEL,"service_tier":"default","input":"合成请求"});
+        let mut switched = initial.clone();
+        if prewarm {
+            // 客户端型号相同，但预热用标准档；实际创建帧按映射使用另一型号。
+            let mut fast = t.core.db.get("fastMode").unwrap();
+            fast["strategy"] = json!("hybrid");
+            fast["respectClientServiceTier"] = json!(true);
+            fast["fastModelMap"] = json!({MODEL:second});
+            t.core.db.set("fastMode", &fast).unwrap();
+            switched["service_tier"] = json!("priority");
+        } else {
+            switched["model"] = json!(second);
+            mock.ws(WsReply::Events(vec![complete_event("first")]));
+        }
+        mock.ws(WsReply::Disconnect);
+        mock.ws(WsReply::Events(vec![complete_event("still-native")]));
+        mock.push(Reply::success("cooled"));
+        let root = t.start(true).await;
+        let mut client = ws_client(&root, ROUTE).await;
+        if prewarm {
+            initial["generate"] = json!(false);
+        }
+        let _ = ws_turn(&mut client, initial.clone()).await;
+        let sent = usize::from(!prewarm);
+        assert_eq!(mock.frames.lock().len(), sent);
+        assert_eq!(mock.upgrades.lock().len(), 1);
+        let failure = ws_turn(&mut client, switched.clone()).await;
+        assert_eq!(failure[0]["error"]["code"], "WS_UPSTREAM_INTERRUPTED");
+        assert_eq!(mock.upgrades.lock().len(), 1);
+        assert_eq!(mock.frames.lock().len(), sent + 1);
+        assert_eq!(mock.frames.lock()[sent]["model"], second);
+        assert!(mock.seen.lock().is_empty());
+
+        remove(&mut initial, "generate");
+        let unaffected = ws_turn(&mut client, initial).await;
+        assert_eq!(unaffected.last().unwrap()["response"]["id"], "still-native");
+        let cooled = ws_turn(&mut client, switched).await;
+        assert_eq!(cooled.last().unwrap()["response"]["id"], "cooled");
+        assert_eq!(mock.upgrades.lock().len(), 2);
+        assert_eq!(mock.frames.lock().len(), sent + 2);
+        assert_eq!(mock.frames.lock()[sent + 1]["model"], MODEL);
+        assert_eq!(mock.seen.lock().len(), 1);
+        assert_eq!(mock.seen.lock()[0].body["model"], second);
+        let rows = t.wait_logs(sent + 3).await;
+        assert_eq!(rows[0]["fallbackReason"], "ws_interrupted");
+        assert_eq!(rows[1]["upstreamTransport"], "websocket");
+        assert_eq!(rows[2]["attempts"], 1);
+        drop(client);
+        t.core.close().await;
+    }
+}

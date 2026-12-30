@@ -505,6 +505,8 @@ impl Session {
         }
         if let Some(mut socket) = self.socket.take() {
             if socket.key == key && socket.reusable() {
+                // 连接可跨型号复用，中断冷却只属于本次实际发送的型号。
+                socket.recovery_key = recovery_key;
                 return (Some(socket), None);
             }
             socket.close().await;
