@@ -3576,3 +3576,5 @@ async fn files_and_inference_finish_while_an_external_writer_holds_sqlite() {
         3
     );
 }
+
+mod cache_receipt;

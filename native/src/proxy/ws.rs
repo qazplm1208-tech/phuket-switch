@@ -34,7 +34,8 @@ pub(super) fn terminal(v: &Value) -> bool {
     )
 }
 pub(super) fn missing_continuation(code: u16, v: &Value) -> bool {
-    if !matches!(code, 0 | 400 | 404) {
+    // 同一拒绝也可能命中续接提示；已有本轮回执时，不能换一个恢复分支再提交。
+    if !matches!(code, 0 | 400 | 404) || retry::current_response(v) {
         return false;
     }
     let detail = retry::detail(v);

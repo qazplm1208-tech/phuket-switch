@@ -330,29 +330,42 @@ fn wrapped_nodes(v: &Value) -> impl Iterator<Item = (&Value, bool)> {
         .filter(|(n, _)| n.is_object())
 }
 
+fn execution_state(node: &Value) -> bool {
+    matches!(
+        s(node, "status"),
+        "queued" | "in_progress" | "completed" | "incomplete" | "cancelled" | "canceled"
+    ) || matches!(
+        s(node, "type"),
+        "response.queued"
+            | "response.in_progress"
+            | "response.completed"
+            | "response.incomplete"
+            | "response.cancelled"
+    )
+}
+
+// 参数拒绝只核对本轮回执和已进入执行的结构化状态。错误自己的 id、请求追踪字段、
+// 历史对照号和自由文本不是响应编号。沿用网关已有的位置和层数，不递归搜索消息正文。
+pub(super) fn current_response(v: &Value) -> bool {
+    let current = |node: &Value| {
+        populated(&node["response_id"])
+            || execution_state(node)
+            || matches!(s(node, "type"), "response.created" | "response.canceled")
+    };
+    populated(&v["id"])
+        || populated(&v["response"]["id"])
+        || gateway_nodes(v).any(current)
+        || wrapped_nodes(v)
+            .any(|(node, is_response)| current(node) || is_response && populated(&node["id"]))
+}
+
 fn wrapped_conflict(v: &Value) -> bool {
     let assigned = |node: &Value| !s(node, "response_id").trim().is_empty();
     gateway_errors(v).any(assigned)
         || wrapped_nodes(v).any(|(node, is_response)| {
             assigned(node)
                 || is_response && !s(node, "id").trim().is_empty()
-                || matches!(
-                    s(node, "status"),
-                    "queued"
-                        | "in_progress"
-                        | "completed"
-                        | "incomplete"
-                        | "cancelled"
-                        | "canceled"
-                )
-                || matches!(
-                    s(node, "type"),
-                    "response.queued"
-                        | "response.in_progress"
-                        | "response.completed"
-                        | "response.incomplete"
-                        | "response.cancelled"
-                )
+                || execution_state(node)
                 || ["status", "status_code", "code"].iter().any(|key| {
                     number(&node[*key])
                         .is_some_and(|code| (100..=599).contains(&code) && code != 502)

@@ -742,14 +742,17 @@ impl Monitor {
         self.blocked.len() == 1
     }
     pub fn reject(&mut self, core: &Core, log: &mut Value, v: &Value, stream: bool) -> bool {
-        if retry::has_result(v)
-            || !v["response"].is_null()
-            || !v["error"]["response"].is_null()
-            || (stream && v["type"] != "error" && !v["error"].is_object())
-        {
+        if retry::has_result(v) || (stream && v["type"] != "error" && !v["error"].is_object()) {
             return false;
         }
-        rejection(v, stream).is_some_and(|option| self.pause(core, log, option))
+        let Some(option) = rejection(v, stream) else {
+            return false;
+        };
+        if retry::current_response(v) {
+            log["retryBlocked"] = json!("uncertain");
+            return false;
+        }
+        v["response"].is_null() && v["error"]["response"].is_null() && self.pause(core, log, option)
     }
     pub fn finish(&mut self, core: &Core, log: &mut Value, m: &Metrics) {
         if !log["nativeCache"].is_object() {
