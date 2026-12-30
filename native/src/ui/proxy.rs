@@ -2051,8 +2051,14 @@ fn log_tools(app: &mut Studio, ui: &mut Ui, enabled: bool) -> (bool, bool) {
         } else {
             "搜索模型、分组、会话、来源或状态码"
         };
-        let search = filter(ui, &mut app.proxy.view.search, prompt)
-            .on_hover_text("支持会话别名、供应商或分组显示名及其短码。\n可搜“断流”“失败或断流”或“499 未发送”。\n输入“未知”只看结果未知的记录。");
+        let search = filter(ui, &mut app.proxy.view.search, prompt);
+        // 下方紧邻状态筛选和刷新时间，帮助只向上展开，仍用原搜索框判断悬停。
+        let mut help = egui::Tooltip::for_enabled(&search);
+        help.popup = help.popup.align(egui::RectAlign::TOP_START).align_alternatives(&[]);
+        help.show(|ui| {
+            ui.set_max_width(ui.spacing().tooltip_width);
+            ui.label("支持会话别名、供应商或分组显示名及其短码。\n可搜“断流”“失败或断流”或“499 未发送”。\n输入“未知”只看结果未知的记录。");
+        });
         app.proxy.log_editor = Some(search.id);
         // 进入空框时给出示例；输入、撤销或清空后恢复通用提示，不改变焦点或撤销栈。
         app.proxy.view.show_status_example = search.has_focus()

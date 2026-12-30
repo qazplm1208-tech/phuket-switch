@@ -159,6 +159,36 @@ async fn moved_or_removed_rows_and_stale_data_cannot_select_a_neighbor() {
 }
 
 #[tokio::test]
+async fn search_help_leaves_the_filter_clickable_and_the_editor_focused() {
+    let mut w = small_window().await;
+    put(&mut w, &rows()[..2]);
+    w.state.go_tab(Page::Proxy, 5);
+    let input = label(&w.idle(), SEARCH);
+    let hover = |w: &mut Window, point| {
+        w.run(vec![Event::PointerMoved(point)]);
+        w.tick += 72;
+        let frame = w.idle();
+        let (_, help) = texts(&frame)
+            .into_iter()
+            .find(|(t, _)| t.starts_with("支持会话别名"))
+            .expect("悬停后应看到搜索说明");
+        assert!(help.top() >= 0. && help.bottom() < input.top());
+        assert!(!help.intersects(label(&frame, "失败或断流")));
+    };
+    hover(&mut w, input.center());
+    w.press_text("失败或断流");
+    assert!(shown(&mut w, "共 1 条"));
+    type_query(&mut w, "失");
+    let focus = w.state.ctx.memory(|m| m.focused()).expect("搜索框应有焦点");
+    w.tick += 12;
+    hover(&mut w, input.left_center() + vec2(8., 0.));
+    assert_eq!(w.state.ctx.memory(|m| m.focused()), Some(focus));
+    w.run(vec![Event::Text("败".into())]);
+    assert!(shown(&mut w, "失败") && shown(&mut w, "共 1 条"));
+    w.state.core.close().await;
+}
+
+#[tokio::test]
 async fn hidden_owner_delete_and_global_entry_forget_the_displaced_search() {
     let mut w = small_window().await;
     let data = rows();
