@@ -938,3 +938,200 @@ async fn a_third_plan_without_a_receipt_preserves_both_even_after_viewing_the_ol
     t.idle_calls();
     t.w.state.core.close().await;
 }
+
+// 第三单故意错配，既不能占用任一历史槽，也不能只检查第一轮或顶层。
+#[tokio::test]
+async fn foreign_model_evidence_keeps_both_receipts_intact() {
+    let mut t = Check::new().await;
+    let first = t.confirm();
+    t.deliver(&first, Ok(stamped(&first, 1, 1200)));
+    t.w.press_text("gpt-6.3-astra");
+    t.w.press_text("gpt-6.2-astra");
+    let second = t.confirm();
+    t.deliver(&second, Ok(stamped(&second, 2, 1700)));
+    t.w.press_text("1");
+    t.w.press_text("3");
+    for (which, reason) in [
+        ("整份", "基础型号"),
+        ("顶层", "基础型号"),
+        ("逐行", "两档发出型号"),
+        ("末行基础名", "基础型号"),
+        ("末行发出名", "Fast 发出型号"),
+        ("标准发出名", "标准档发出型号"),
+        ("逐行来源", "没有可核对"),
+    ] {
+        let job = t.confirm();
+        let mut data = stamped(&job, 3, 470);
+        let other = json!("gpt-6.3-astra");
+        if matches!(which, "整份" | "顶层") {
+            data["model"] = other.clone();
+        }
+        for (index, row) in data["samples"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            row["latencyMs"] = json!(if index % 2 == 0 { 940 } else { 470 });
+            if matches!(which, "整份" | "逐行")
+                || (which == "末行发出名" && index == 5)
+                || (which == "标准发出名" && index == 2)
+            {
+                row["effectiveModel"] = other.clone();
+                row["reportedModel"] = other.clone();
+            }
+            if which == "末行基础名" && index == 5 {
+                row["model"] = other.clone();
+            }
+            if which == "逐行来源" && index == 3 {
+                row["providerId"] = json!("demo2");
+            }
+        }
+        t.deliver(&job, Ok(data));
+        let screen = t.visible();
+        assert!(
+            screen.contains(reason) && screen.contains("上次结果"),
+            "错误来源未指明：{which}"
+        );
+        assert!(displayed_time(&mut t, 2) && screen.contains("1700 ms"));
+        assert!(
+            !displayed_time(&mut t, 3) && !screen.contains("940 ms") && !screen.contains("470 ms")
+        );
+        t.w.press_text("上一份");
+        assert!(displayed_time(&mut t, 1) && t.visible().contains("1200 ms"));
+        t.w.press_text("最新");
+        t.idle_calls();
+    }
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn mapped_names_bind_at_submission_and_only_equal_evidence_gets_a_ratio() {
+    let mut t = Check::new().await;
+    for (i, strategy) in ["tier_only", "fast_suffix", "hybrid", "hybrid"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut cfg = crate::db::fast_defaults();
+        cfg["strategy"] = json!(strategy);
+        cfg["fastModelMap"] = json!({"gpt-base":"gpt-6.3-astra"});
+        t.w.state.put("fast", cfg);
+        let job = t.confirm();
+        assert_eq!(job.params["model"], "gpt-6.3-astra");
+        // 修改正在编辑的映射，不得影响已发出的这单。
+        if i == 3 {
+            t.w.state.put("fast", crate::db::fast_defaults());
+        }
+        let mut data = stamped(&job, 1 + i as u8, 1200);
+        data["model"] = json!("gpt-base");
+        for row in data["samples"].as_array_mut().unwrap() {
+            row["model"] = json!("gpt-base");
+            if i == 0 || i == 2 || row["mode"] == "standard" {
+                row["effectiveModel"] = json!("gpt-base");
+                row["reportedModel"] = json!("gpt-base");
+            }
+        }
+        if i == 2 {
+            data["attempts"] = json!(3);
+            data["samples"][1]["attempts"] = json!(2);
+            data["samples"][1]["fallbackStatus"] = json!(503);
+        }
+        t.deliver(&job, Ok(data));
+        let screen = t.visible();
+        assert!(displayed_time(&mut t, 1 + i as u8));
+        for label in ["发出型号", "gpt-base", "2400 ms", "1200 ms"] {
+            assert!(screen.contains(label), "映射回执缺少 {label}，用例 {i}");
+        }
+        assert_eq!(screen.contains("2.00×"), i == 0);
+        assert_eq!(screen.contains("映射后两档发出型号不同"), i == 1 || i == 3);
+        assert_eq!(screen.contains("耗时含回退"), i == 2);
+        assert_eq!(screen.contains("少用"), i == 0);
+        t.idle_calls();
+    }
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn upstream_aliases_and_missing_proof_are_not_a_different_order_or_a_speedup() {
+    let mut t = Check::new().await;
+    for (i, reason) in [
+        "两档上游自报型号不同",
+        "上游自报与发出型号不同",
+        "上游型号未报告",
+        "发出型号未记录",
+        "本轮未同时成功",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let job = t.confirm();
+        let mut data = stamped(&job, i as u8 + 1, 1170);
+        for row in data["samples"].as_array_mut().unwrap() {
+            match i {
+                0 if row["mode"] == "fast" => row["reportedModel"] = json!("gpt-alias"),
+                1 => row["reportedModel"] = json!("gpt-alias"),
+                2 => row["reportedModel"] = json!("private-forbidden"),
+                3 => {
+                    row.as_object_mut().unwrap().remove("effectiveModel");
+                    row.as_object_mut().unwrap().remove("model");
+                }
+                4 => {
+                    row["ok"] = json!(false);
+                    row["statusCode"] = json!(429);
+                    row.as_object_mut().unwrap().remove("reportedModel");
+                }
+                _ => {}
+            }
+        }
+        if i == 3 {
+            data.as_object_mut().unwrap().remove("model");
+        }
+        t.deliver(&job, Ok(data));
+        let screen = t.visible();
+        assert!(
+            screen.contains(reason) && displayed_time(&mut t, i as u8 + 1),
+            "缺少说明：{reason}"
+        );
+        assert!(!screen.contains("未收录") && !screen.contains("没有可核对"));
+        for wrong in [
+            "耗时比",
+            "少用",
+            "多用",
+            "耗时相同",
+            "private-forbidden",
+            "gpt-alias",
+        ] {
+            assert!(!screen.contains(wrong), "不应在摘要显示 {wrong}");
+        }
+        if i == 4 {
+            assert!(screen.contains("全部请求失败，回执已保留"));
+        }
+    }
+    t.idle_calls();
+    t.w.state.core.close().await;
+}
+
+#[test]
+fn speed_queue_keeps_base_identity_but_not_free_text_or_forged_fields() {
+    let raw = json!({"providerId":"demo1","providerName":"原始名称","model":"gpt-base","samples":[{
+        "model":"gpt-base","effectiveModel":"gpt-fast","reportedModel":"private-synthetic",
+        "prompt":"原始短句","previewText":"原始回答","error":"原始错误","account":"合成实名"
+    }]});
+    let clean = lab::speed::metrics_only(Ok(raw.clone())).unwrap();
+    assert_eq!(clean["samples"][0]["model"], "gpt-base");
+    assert_eq!(clean["samples"][0]["effectiveModel"], "gpt-fast");
+    for hidden in ["原始", "private-synthetic", "合成实名"] {
+        assert!(!clean.to_string().contains(hidden));
+    }
+    for field in ["model", "effectiveModel"] {
+        for forged in [
+            json!({"name":"原始名称"}),
+            json!("https://example.invalid/test"),
+            json!("someone@example.invalid"),
+        ] {
+            let mut wrong = raw.clone();
+            wrong["samples"][0][field] = forged;
+            assert!(lab::speed::metrics_only(Ok(wrong)).is_err());
+        }
+    }
+}

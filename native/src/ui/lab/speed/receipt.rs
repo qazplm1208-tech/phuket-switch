@@ -10,7 +10,7 @@ fn visible(raw: &str, model: bool) -> Option<String> {
     .then(|| raw.to_owned())
 }
 
-fn reported(raw: &str) -> Option<String> {
+pub(super) fn reported(raw: &str) -> Option<String> {
     if raw.len() > 128
         || !raw.starts_with(|c: char| c.is_ascii_alphabetic())
         || !raw
@@ -55,6 +55,10 @@ pub(in crate::ui::lab) struct Plan {
     pub(super) retry: bool,
     pub(super) strategy: &'static str,
     provider_id: Id,
+    // 只记录本次派发允许的型号等值标记，不保存映射表，也不拿展示占位符作凭据。
+    base_id: Id,
+    fast_id: Id,
+    fallback_id: Option<Id>,
     setup: Id,
     conditions: Id,
 }
@@ -85,6 +89,7 @@ impl Plan {
         .unwrap_or("gpt-6.2-astra");
         let mapping = &cfg["fastModelMap"];
         // 只用于估算提交上限。和检测端一样先还原基础型号；不把估算写入请求或收据。
+        // 另绑定派发时的反查与正向映射，回执到达时不再读取可能已变化的配置。
         let reverse = |name: &str| {
             mapping
                 .as_object()?
@@ -97,8 +102,20 @@ impl Plan {
             .as_str()
             .map(str::trim)
             .filter(|v| !v.is_empty());
-        let retry = cfg["strategy"] == "hybrid"
-            && mapped.map_or_else(|| reverse(base).is_some(), |v| v != base);
+        let fast = if cfg["strategy"] == "tier_only" {
+            base
+        } else {
+            mapped.unwrap_or(base)
+        };
+        let fallback = if cfg["strategy"] != "hybrid" {
+            None
+        } else if fast != base {
+            Some(base)
+        } else if mapped.is_none() {
+            reverse(base).filter(|name| *name != fast)
+        } else {
+            None
+        };
         let strategy = match s(cfg, "strategy") {
             "hybrid" => "混合策略",
             "tier_only" => "仅档位",
@@ -116,8 +133,11 @@ impl Plan {
             default_model: selected.is_empty(),
             runs,
             limit,
-            retry,
+            retry: fallback.is_some(),
             strategy,
+            base_id: Id::new(base),
+            fast_id: Id::new(fast),
+            fallback_id: fallback.map(Id::new),
             provider_id: Id::new(s(p, "id")),
             // 仅用于本窗口的相等比较，不留正文、原始供应商标识或配置副本。
             setup,
@@ -306,6 +326,15 @@ pub(super) struct Problems {
     pub(super) help: &'static str,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Rejected {
+    Invalid,
+    Base,
+    Standard,
+    Fast,
+    Both,
+}
+
 pub(super) struct Receipt {
     pub(super) plan: Plan,
     pub(super) base: Option<String>,
@@ -316,44 +345,87 @@ pub(super) struct Receipt {
 }
 
 impl Receipt {
-    pub(super) fn read(plan: Plan, result: &Value) -> Option<Self> {
-        let n = usize::try_from(plan.runs).ok()?;
+    pub(super) fn read(plan: Plan, result: &Value) -> std::result::Result<Self, Rejected> {
+        use Rejected::Invalid;
+
+        let n = plan.runs as usize;
         let samples = arr(&result["samples"]);
         if !(1..=10).contains(&n)
             || samples.len() != n * 2
-            || Id::new(result["providerId"].as_str()?) != plan.provider_id
+            || result["providerId"].as_str().map(Id::new) != Some(plan.provider_id)
         {
-            return None;
+            return Err(Invalid);
+        }
+
+        // 旧端缺项不等于错单。顶层、逐行的 model 都指基础型号，不是选择名或自报名。
+        let name = |v: &Value| match v {
+            Value::Null => Ok(None),
+            Value::String(raw) if raw.is_empty() => Ok(None),
+            Value::String(raw) => Ok(Some(Id::new(raw.as_str()))),
+            _ => Err(Invalid),
+        };
+        if name(&result["model"])?.is_some_and(|id| id != plan.base_id) {
+            return Err(Rejected::Base);
         }
         // 不按回包顺序或左右中位数拼配。重复、越界、跨供应商的收据整份拒收。
         let mut rows: Vec<[Option<Sample>; 2]> = (0..n).map(|_| [None, None]).collect();
+        let mut conflict = [false; 2];
         for row in samples {
-            let run = usize::try_from(row["run"].as_u64()?).ok()?.checked_sub(1)?;
+            let run = row["run"]
+                .as_u64()
+                .filter(|r| (1..=n as u64).contains(r))
+                .ok_or(Invalid)?;
             let side = match s(row, "mode") {
                 "standard" => 0,
                 "fast" => 1,
-                _ => return None,
+                _ => return Err(Invalid),
             };
+            if name(&row["model"])?.is_some_and(|id| id != plan.base_id) {
+                return Err(Rejected::Base);
+            }
             let sample = Sample::read_row(row);
             if sample.attempts.is_some_and(|a| a > 1 + side as u64)
-                || (row["attempts"].is_number() && sample.attempts.is_none())
-                || rows.get_mut(run)?[side].replace(sample).is_some()
+                || (!row["attempts"].is_null() && sample.attempts.is_none())
             {
-                return None;
+                return Err(Invalid);
             }
+            // effectiveModel 只描述末次发出。旧回执缺次数时允许既定的两种路径，但不计算倍数。
+            if sample.attempts != Some(0)
+                && let Some(sent) = name(&row["effectiveModel"])?
+            {
+                let matches = match (side, sample.attempts, plan.fallback_id) {
+                    (0, _, _) => sent == plan.base_id,
+                    (1, Some(2), Some(target)) => sent == target,
+                    (1, None, Some(target)) => sent == plan.fast_id || sent == target,
+                    _ => sent == plan.fast_id,
+                };
+                conflict[side] |= !matches;
+            }
+            if rows[run as usize - 1][side].replace(sample).is_some() {
+                return Err(Invalid);
+            }
+        }
+        match conflict {
+            [true, true] => return Err(Rejected::Both),
+            [true, false] => return Err(Rejected::Standard),
+            [false, true] => return Err(Rejected::Fast),
+            _ => {}
         }
         let rounds = rows
             .into_iter()
             .map(|[a, b]| Some([a?, b?]))
-            .collect::<Option<Vec<_>>>()?;
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Invalid)?;
         let sum: Option<u64> = rounds.iter().flatten().map(|s| s.attempts).sum();
         let count = counter(&result["attempts"]);
-        if count.is_some_and(|total| {
-            total > n as u64 * 3
-                || sum.is_some_and(|actual| actual != total)
-                || (total == 0 && rounds.iter().flatten().any(|r| r.ok))
-        }) {
-            return None;
+        if (!result["attempts"].is_null() && count.is_none())
+            || count.is_some_and(|total| {
+                total > n as u64 * 3
+                    || sum.is_some_and(|actual| actual != total)
+                    || (total == 0 && rounds.iter().flatten().any(|r| r.ok))
+            })
+        {
+            return Err(Invalid);
         }
         let round = rounds.iter().position(|[a, b]| a.ok && b.ok).unwrap_or(0);
         let finished = chrono::DateTime::parse_from_rfc3339(s(result, "finishedAt"))
@@ -363,7 +435,7 @@ impl Receipt {
                     .to_string()
             })
             .unwrap_or_else(|_| "时间未记录".into());
-        Some(Self {
+        Ok(Self {
             plan,
             base: visible(s(result, "model"), true),
             finished,
@@ -544,5 +616,34 @@ mod tests {
         p["codexFastConfig"]["strategy"] = json!("hybrid");
         p["codexFastConfig"]["fastModelMap"]["gpt-base"] = json!("gpt-base");
         assert!(!choose(&p, "", 384).retry);
+    }
+
+    #[test]
+    fn configured_default_and_hybrid_fallback_match_the_last_actual_send() {
+        let p = json!({"id":"demo","model":"gpt-fast","codexFastConfig":{
+            "strategy":"hybrid","fastModelMap":{"gpt-real":"gpt-fast","gpt-second":"gpt-fast"}}});
+        let global = json!({"strategy":"tier_only","fastModelMap":{"gpt-other":"gpt-fast"}});
+        let plan = || Plan::new(&p, &global, "", 1, 384, "示例");
+        let valid = json!({"providerId":"demo","model":"gpt-real","attempts":3,"samples":[
+            {"mode":"fast","run":1,"model":"gpt-real","effectiveModel":"gpt-real","attempts":2,"fallbackStatus":502,"statusCode":502,"ok":false,"error":"超时"},
+            {"mode":"standard","run":1,"model":"gpt-real","effectiveModel":"gpt-real","attempts":1,"statusCode":200,"ok":true}
+        ]});
+        let receipt = Receipt::read(plan(), &valid).unwrap();
+        assert!(receipt.plan.default_model && receipt.plan.retry);
+        assert_eq!(receipt.base.as_deref(), Some("gpt-real"));
+        assert_eq!(receipt.rounds[0][1].state(), "请求超时");
+        assert_eq!(receipt.rounds[0][1].fallback, Some(502));
+        let mut bad = valid.clone();
+        bad["samples"][0]["effectiveModel"] = json!("gpt-fast");
+        assert!(matches!(Receipt::read(plan(), &bad), Err(Rejected::Fast)));
+        let mut wrong = valid.clone();
+        wrong["samples"][0]["model"] = json!("gpt-second");
+        assert!(matches!(Receipt::read(plan(), &wrong), Err(Rejected::Base)));
+        let mut no_send = valid;
+        no_send["samples"][0] = json!({"mode":"fast","run":1,"model":"gpt-real","attempts":0,"ok":true,"statusCode":200,"effectiveModel":"gpt-discarded"});
+        no_send["attempts"] = json!(1);
+        let row = Receipt::read(plan(), &no_send).unwrap();
+        assert_eq!(row.rounds[0][1].state(), "未发送");
+        assert!(row.rounds[0][1].model.is_none());
     }
 }

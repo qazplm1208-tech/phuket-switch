@@ -20,6 +20,23 @@ fn row(ui: &mut Ui, label: &str, pair: &[Sample; 2], value: impl Fn(&Sample) -> 
     });
 }
 
+// 映射可以证明来自同一计划，不能证明两种发出名代表相同型号；自报也不能替代发出证据。
+fn model_issue([a, b]: &[Sample; 2]) -> Option<&'static str> {
+    if a.model.is_none() || b.model.is_none() {
+        Some("发出型号未记录，无法核对")
+    } else if a.model != b.model {
+        Some("映射后两档发出型号不同，仅并列展示")
+    } else if a.reported.is_none() || b.reported.is_none() {
+        Some("上游型号未报告，无法核对")
+    } else if a.reported != b.reported {
+        Some("两档上游自报型号不同，不比较快慢")
+    } else if a.reported != a.model {
+        Some("上游自报与发出型号不同，不比较快慢")
+    } else {
+        None
+    }
+}
+
 fn observation(pair: &[Sample; 2]) -> String {
     let [a, b] = pair;
     if !a.ok || !b.ok {
@@ -56,10 +73,8 @@ fn observation(pair: &[Sample; 2]) -> String {
             "输入量不同"
         });
     }
-    if a.reported.is_none() || b.reported.is_none() {
-        issues.push("型号未报告");
-    } else if a.reported != b.reported || a.reported != a.model || b.reported != b.model {
-        issues.push("型号有差异");
+    if let Some(reason) = model_issue(pair) {
+        issues.push(reason);
     }
     if !issues.is_empty() {
         return issues.join(" · ");
@@ -188,11 +203,24 @@ fn rounds(ui: &mut Ui, r: &mut Receipt) {
         }
     });
     let pair = &r.rounds[r.round];
+    let issue = model_issue(pair);
+    if pair
+        .iter()
+        .any(|s| s.model.as_ref().is_some_and(|m| *m != r.plan.model) || (s.ok && issue.is_some()))
+    {
+        row(ui, "发出型号", pair, |s| {
+            if s.attempts == Some(0) {
+                "未发送".into()
+            } else {
+                s.model.as_deref().unwrap_or("未记录").into()
+            }
+        });
+    }
     for (name, first) in [("首字延迟", true), ("总耗时", false)] {
         let measured = |s: &Sample| if first { s.first } else { s.total };
         let scale = measured(&pair[0])
             .zip(measured(&pair[1]))
-            .filter(|_| pair.iter().all(|s| s.ok))
+            .filter(|_| issue.is_none() && pair.iter().all(|s| s.ok))
             .map(|(a, b)| a.max(b))
             .filter(|&n| n > 0);
         table_row(ui, &WEIGHTS, |ui, i| {
@@ -295,6 +323,12 @@ fn problem_text(ui: &Ui, problem: receipt::Problems) -> String {
 fn summary(ui: &mut Ui, r: &mut Receipt) {
     let p = palette(ui);
     let plan = &r.plan;
+    let choice = if plan.default_model {
+        "默认"
+    } else {
+        "选择"
+    };
+    let title = format!("{choice} {}", plan.model);
     let tip = format!(
         "{} · {} · {} 轮 · 每次上限 {} 词元",
         plan.provider, plan.model, plan.runs, plan.limit
@@ -314,12 +348,8 @@ fn summary(ui: &mut Ui, r: &mut Receipt) {
             FontId::proportional(12.5),
             p.secondary(),
         );
-        let model = connection::Source::plain(&plan.model).layout(
-            ui,
-            room - supplier.size().x,
-            font,
-            p.text,
-        );
+        let model =
+            connection::Source::plain(&title).layout(ui, room - supplier.size().x, font, p.text);
         ui.add(Label::new(model).selectable(false))
             .on_hover_text(&tip);
         ui.add(Label::new(supplier).selectable(false))

@@ -316,11 +316,33 @@ pub(in crate::ui) fn metrics_only(result: crate::Result<Value>) -> crate::Result
             "providerId" | "model" | "finishedAt" | "samples" | "attempts"
         )
     });
+    // 核对型号所需的标量也要经过隐私筛选；不能把伪造的对象静默删成“旧端缺项”。
+    let valid_name = |value: &Value| {
+        value.is_null()
+            || value.as_str().is_some_and(|raw| {
+                raw.is_empty() || (raw.len() <= 1024 && providers::find::safe(raw, true))
+            })
+    };
+    let provider = body["providerId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(invalid)?
+        .to_owned();
+    if !valid_name(&body["model"]) {
+        return Err(invalid());
+    }
     let rows = body["samples"]
         .as_array_mut()
         .filter(|rows| rows.len() <= 20)
         .ok_or_else(invalid)?;
     for row in rows {
+        if !row.is_object()
+            || row.get("providerId").is_some_and(|id| id != &provider)
+            || !valid_name(&row["model"])
+            || !valid_name(&row["effectiveModel"])
+        {
+            return Err(invalid());
+        }
         let error = s(row, "error");
         if !row["error"].is_null() && row["error"] != "" {
             row["error"] = if error.contains("超时") || error.contains("timeout") {
@@ -332,6 +354,9 @@ pub(in crate::ui) fn metrics_only(result: crate::Result<Value>) -> crate::Result
         row.as_object_mut()
             .ok_or_else(invalid)?
             .retain(|field, value| {
+                if field == "reportedModel" {
+                    return value.as_str().and_then(receipt::reported).is_some();
+                }
                 !value.is_array()
                     && !value.is_object()
                     && matches!(
@@ -343,8 +368,8 @@ pub(in crate::ui) fn metrics_only(result: crate::Result<Value>) -> crate::Result
                             | "error"
                             | "attempts"
                             | "fallbackStatus"
+                            | "model"
                             | "effectiveModel"
-                            | "reportedModel"
                             | "serviceTier"
                             | "actualServiceTier"
                             | "firstTokenMs"
@@ -383,13 +408,23 @@ pub(in crate::ui) fn receive(app: &mut Studio, reply: Reply) {
     }
     let history = &mut app.lab.speed;
     // 普通缓存和成功提示都不接触整份回包，尤其是 previewText 和失败原文。
-    match reply.done.ok().and_then(|body| Receipt::read(plan, &body)) {
-        Some(receipt) => history.save(receipt),
-        None => {
-            history.failure = Some(if history.receipts.is_empty() {
-                "本次没有可核对的回执，实际次数未记录。请先检查供应商配置。"
-            } else {
-                "本次没有可核对的回执，实际次数未记录。已有结果不变。"
+    use receipt::Rejected;
+    let result = reply
+        .done
+        .map_err(|_| Rejected::Invalid)
+        .and_then(|body| Receipt::read(plan, &body));
+    match result {
+        Ok(receipt) => history.save(receipt),
+        Err(reason) => {
+            history.failure = Some(match reason {
+                Rejected::Base => "本次基础型号与提交不符，未收录。",
+                Rejected::Standard => "本次标准档发出型号与提交不符，未收录。",
+                Rejected::Fast => "本次 Fast 发出型号与提交不符，未收录。",
+                Rejected::Both => "本次两档发出型号均与提交不符，未收录。",
+                Rejected::Invalid if history.receipts.is_empty() => {
+                    "本次没有可核对的回执，实际次数未记录。请先检查供应商配置。"
+                }
+                Rejected::Invalid => "本次没有可核对的回执，实际次数未记录。已有结果不变。",
             });
         }
     }
