@@ -52,6 +52,7 @@ impl LogBuffer {
             return;
         };
         self.unsaved.drain(..batch.len());
+        self.projected = self.projected.saturating_sub(batch.len());
         self.failed = self.failed.saturating_sub(batch.len());
         self.exit_evidence = (!self.unsaved.is_empty()).then_some(*proof);
         self.wake();
@@ -76,7 +77,7 @@ pub(super) struct Ticket {
 impl Ticket {
     pub(super) fn check(&self, tx: &Connection, batch: &[Arc<LogRow>]) -> Result<()> {
         let owner = self.queue.upgrade().ok_or_else(unavailable)?;
-        {
+        let (all, projected) = {
             let q = owner.buffer.lock();
             if q.disabled
                 || q.closing
@@ -85,7 +86,8 @@ impl Ticket {
             {
                 return Err(unavailable());
             }
-        }
+            (q.unsaved.iter().cloned().collect::<Vec<_>>(), q.projected)
+        };
         if state(tx, "proxySettings")?["logRequests"] != true
             || origin::capture(tx)? != self.evidence
         {
@@ -95,8 +97,25 @@ impl Ticket {
             }
             return Err(unavailable());
         }
+        // 第一组就可能裁掉后组的同号证据。每个写事务先核对整段尚未提交的身份，
+        // 不论同号是否同文，都不自动追加或合并；交给原有核查按完整归属判定。
+        let mut ids = std::collections::HashSet::with_capacity(all.len());
+        let mut existing = tx.prepare_cached("SELECT 1 FROM proxy_logs WHERE id=?1")?;
+        for row in &all {
+            if row.id.is_empty()
+                || row.id.len() > 256
+                || !ids.insert(row.id.as_str())
+                || existing.exists([&row.id])?
+            {
+                let mut q = owner.buffer.lock();
+                if q.matches(batch) {
+                    q.parked = true;
+                }
+                return Err(unavailable());
+            }
+        }
         // 不让补写成为绕开退出恢复过滤的路径。字段或归属若会改变，交由原核查路径处理。
-        for row in batch {
+        for row in all.iter().skip(projected) {
             if row.body.len() >= 64 * 1024 * 1024 {
                 return Err(unavailable());
             }
@@ -106,6 +125,13 @@ impl Ticket {
             {
                 return Err(unavailable());
             }
+        }
+        if projected != all.len() {
+            let mut q = owner.buffer.lock();
+            if !q.matches(batch) || q.unsaved.len() != all.len() {
+                return Err(unavailable());
+            }
+            q.projected = all.len();
         }
         Ok(())
     }
@@ -144,3 +170,7 @@ impl Ticket {
 #[cfg(test)]
 #[path = "retry_live_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "retry_cohort_tests.rs"]
+mod cohort_tests;

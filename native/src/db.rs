@@ -328,6 +328,8 @@ struct LogBuffer {
     pending: VecDeque<Arc<LogRow>>,
     // 提交被拒的行不参与公开页和计费。与待写队列共用 1,000 行上限。
     unsaved: VecDeque<Arc<LogRow>>,
+    // 只缓存不可变内存行的过滤进度；库内编号和归属不能用它作背书。
+    projected: usize,
     retry: bool,
     parked: bool,
     exit_evidence: Option<log_clear::origin::Evidence>,
@@ -652,6 +654,7 @@ impl Db {
         if q.disabled {
             q.pending.clear();
             q.unsaved.clear();
+            q.projected = 0;
             q.retry = false;
             q.parked = false;
             q.exit_evidence = None;
@@ -1298,6 +1301,7 @@ impl Db {
         let mut queue = self.1.buffer.lock();
         queue.pending.clear();
         queue.unsaved.clear();
+        queue.projected = 0;
         queue.retry = false;
         queue.parked = false;
         queue.exit_evidence = None;
@@ -1526,6 +1530,7 @@ impl Db {
                         let mut q = self.1.buffer.lock();
                         q.pending.clear();
                         q.unsaved.clear();
+                        q.projected = 0;
                         q.retry = false;
                         q.parked = false;
                         q.exit_evidence = None;
