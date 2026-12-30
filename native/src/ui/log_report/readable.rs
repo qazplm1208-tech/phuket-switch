@@ -662,12 +662,12 @@ fn record(ui: &mut Ui, number: usize, row: &[String; 9], explained: bool) {
         field(ui, "连接", wire);
         field(
             ui,
-            if stop.is_some() {
-                "尝试记录"
-            } else if uncertain {
-                "尝试次数"
-            } else {
-                "发送次数"
+            // 未发送行的第七格是发出数，不能据此推断原日志记录了几次尝试。
+            match stop {
+                Some((_, "未发送")) => "发出次数",
+                Some(_) => "尝试记录",
+                None if uncertain => "尝试次数",
+                None => "发送次数",
             },
             attempts,
         );

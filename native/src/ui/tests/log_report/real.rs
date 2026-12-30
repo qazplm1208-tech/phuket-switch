@@ -1480,6 +1480,38 @@ async fn adjacent_waited_popups_leave_both_buttons_and_the_report_in_reach() {
 }
 
 #[tokio::test]
+async fn unsent_count_is_from_the_report_not_the_original_attempts() {
+    for (state, attempts, cell, label) in [
+        ("not_sent", None, "0", "发出次数0"),
+        ("not_sent", Some(0), "0", "发出次数0"),
+        ("not_sent", Some(2), "0", "发出次数0"),
+        ("cancelled", Some(0), "0", "发出次数0"),
+        ("cancelled", None, "—", "尝试记录—"),
+        ("cancelled", Some(2), "2", "尝试记录2"),
+    ] {
+        let mut row = sample("count-source");
+        row["outcome"] = json!(state);
+        row["statusCode"] = json!(if state == "cancelled" { 499 } else { 0 });
+        if let Some(n) = attempts {
+            row["attempts"] = json!(n);
+        } else {
+            row.as_object_mut().unwrap().remove("attempts");
+        }
+        let mut t = Check::new(vec![row]).await;
+        let body = open(&mut t, "预览单条报告").await;
+        let raw = body.lines().last().unwrap();
+        assert_eq!(raw.split(" | ").nth(6), Some(cell));
+        assert_eq!(raw.contains(" 未发送 |"), label.starts_with("发出次数"));
+        t.visible(label);
+        assert!(!texts(&t.draw()).iter().any(|(s, _)| s == "尝试记录0"));
+        t.unchanged();
+        t.click("复制这 1 条");
+        assert!(t.copies == [body]);
+        t.w.state.core.close().await;
+    }
+}
+
+#[tokio::test]
 async fn stopped_cards_use_the_recorded_terminal_without_inventing_an_error() {
     for (state, code, attempts, text) in [
         ("cancelled", 499, 1, "499 已取消"),
@@ -1496,7 +1528,11 @@ async fn stopped_cards_use_the_recorded_terminal_without_inventing_an_error() {
         let mut t = Check::new(vec![row]).await;
         let body = open(&mut t, "预览单条报告").await;
         t.visible(text);
-        t.visible(&format!("尝试记录{attempts}"));
+        if state == "not_sent" {
+            t.visible("发出次数0");
+        } else {
+            t.visible(&format!("尝试记录{attempts}"));
+        }
         let labels = texts(&t.draw());
         assert!(!labels.iter().any(|(v, _)| v.starts_with("发送次数")
             || v.starts_with("502 仅指末次")
