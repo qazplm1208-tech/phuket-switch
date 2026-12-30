@@ -5,6 +5,11 @@ use phuket_switch::{
 };
 use std::{path::PathBuf, time::Duration};
 
+#[cfg(feature = "desktop")]
+mod exit_prompt;
+#[cfg(feature = "desktop")]
+use exit_prompt::{LogExitChoice, log_exit_choice};
+
 #[derive(Default)]
 struct Options {
     headless: bool,
@@ -96,8 +101,56 @@ fn path_env(name: &str) -> Result<Option<PathBuf>> {
         })
         .transpose()
 }
+// 非交互、演示、自动退出与隔离验证不应弹窗，也不能把禁止显示当成同意放弃。
+fn allow_log_dialog(o: &Options) -> bool {
+    cfg!(feature = "desktop")
+        && !o.headless
+        && !o.demo
+        && o.profile.is_none()
+        && o.capture.is_none()
+        && o.ready.is_none()
+        && o.quit_after.is_none()
+}
+
+fn retry_or_report(
+    mut result: Result<()>,
+    allow: bool,
+    mut ask: impl FnMut(bool) -> bool,
+    mut save: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    while let Err(error) = result {
+        if !allow {
+            return Err(error);
+        }
+        if !ask(allow) {
+            return Err(Error::new(
+                409,
+                "LOG_SAVE_DECLINED",
+                "已确认放弃本次未保存的请求日志，未执行更新。",
+            ));
+        }
+        result = save();
+        if result.is_err() {
+            // 提示后备也无法创建时选择重试，避免无提示的忙循环。
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    Ok(())
+}
+
+fn finish_exit(
+    saved: Result<()>,
+    window: Result<()>,
+    update: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    saved?;
+    window?;
+    update()
+}
+
 fn run() -> Result<()> {
     let Some(o) = options()? else { return Ok(()) };
+    let log_dialog = allow_log_dialog(&o);
     let demo_root = if o.demo {
         Some(
             tempfile::Builder::new()
@@ -155,7 +208,7 @@ fn run() -> Result<()> {
         .max_blocking_threads(16)
         .thread_name("phuket-io")
         .build()?;
-    let service = match rt.block_on(Runtime::launch(
+    let mut service = match rt.block_on(Runtime::launch(
         home,
         data.clone(),
         runtime::resources()?,
@@ -239,13 +292,28 @@ fn run() -> Result<()> {
             Ok(())
         }
     };
-    rt.block_on(service.stop());
+    let initial = rt.block_on(service.try_stop());
     #[cfg(feature = "desktop")]
-    if !o.headless && background && exit.is_ok() {
-        rt.block_on(phuket_switch::updates::on_quit(&core))?;
-    }
+    let choose = |allowed| match log_exit_choice(allowed) {
+        LogExitChoice::Retry => true,
+        LogExitChoice::ConfirmLeave => false,
+    };
+    #[cfg(not(feature = "desktop"))]
+    let choose = |_| unreachable!("无桌面模式不能弹出退出提示");
+    let saved = retry_or_report(initial, log_dialog, choose, || {
+        rt.block_on(core.retry_log_close())
+    });
+    // 直到保存成功或已作出明确的退出决定，仍持有原实例和未完成队列。
+    drop(service);
+    let result = finish_exit(saved, exit, || {
+        #[cfg(feature = "desktop")]
+        if !o.headless && background {
+            rt.block_on(phuket_switch::updates::on_quit(&core))?;
+        }
+        Ok(())
+    });
     rt.shutdown_timeout(Duration::from_secs(3));
-    exit
+    result
 }
 #[cfg(unix)]
 async fn termination() {
@@ -265,6 +333,13 @@ async fn termination() {
 fn main() {
     if let Err(err) = run() {
         eprintln!("Phuket Switch：{err}");
+        if matches!(
+            err.code.as_str(),
+            "PENDING_LOGS_UNSAVED" | "LOG_SAVE_DECLINED"
+        ) {
+            // 不误报为启动错误，不再额外弹出提示。
+            std::process::exit(2);
+        }
         #[cfg(all(windows, not(debug_assertions)))]
         if !std::env::args_os()
             .any(|arg| arg == "--headless" || arg == "--capture" || arg == "--ready-file")
@@ -281,5 +356,98 @@ fn main() {
             }
         }
         std::process::exit(1)
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+    use std::cell::Cell;
+    fn failed() -> Result<()> {
+        Err(Error::new(409, "PENDING_LOGS_UNSAVED", "合成保存失败"))
+    }
+
+    #[test]
+    fn disabled_interaction_never_confirms_or_retries() {
+        for o in [
+            Options {
+                headless: true,
+                ..Default::default()
+            },
+            Options {
+                demo: true,
+                ..Default::default()
+            },
+            Options {
+                profile: Some("合成".into()),
+                ..Default::default()
+            },
+            Options {
+                capture: Some("合成".into()),
+                ..Default::default()
+            },
+            Options {
+                ready: Some("合成".into()),
+                ..Default::default()
+            },
+            Options {
+                quit_after: Some(1),
+                ..Default::default()
+            },
+        ] {
+            assert!(!allow_log_dialog(&o));
+            let err = retry_or_report(
+                failed(),
+                allow_log_dialog(&o),
+                |_| panic!("不得显示提示"),
+                || panic!("不得自动重试"),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "PENDING_LOGS_UNSAVED");
+        }
+        #[cfg(feature = "desktop")]
+        assert_eq!(log_exit_choice(false), LogExitChoice::Retry);
+    }
+
+    #[test]
+    fn retries_only_save_and_update_only_after_full_success() {
+        let asks = Cell::new(0);
+        let saves = Cell::new(0);
+        let updates = Cell::new(0);
+        let saved = retry_or_report(
+            failed(),
+            true,
+            |allowed| {
+                assert!(allowed);
+                asks.set(asks.get() + 1);
+                true
+            },
+            || {
+                saves.set(saves.get() + 1);
+                if saves.get() == 2 { Ok(()) } else { failed() }
+            },
+        );
+        finish_exit(saved, Ok(()), || {
+            updates.set(updates.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((asks.get(), saves.get(), updates.get()), (2, 2, 1));
+        let declined = retry_or_report(failed(), true, |_| false, || panic!("明确离开后不能重试"));
+        assert_eq!(declined.as_ref().unwrap_err().code, "LOG_SAVE_DECLINED");
+        for (saved, window) in [
+            (declined, Ok(())),
+            (failed(), Ok(())),
+            (Ok(()), Err(Error::internal("合成窗口失败"))),
+        ] {
+            assert!(finish_exit(saved, window, || panic!("失败或放弃不能触发更新")).is_err());
+        }
+        retry_or_report(
+            Ok(()),
+            true,
+            |_| panic!("已成功时不能提示"),
+            || panic!("已成功时不能重试"),
+        )
+        .unwrap();
     }
 }
