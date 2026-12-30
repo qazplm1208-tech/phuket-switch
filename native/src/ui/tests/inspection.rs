@@ -657,7 +657,7 @@ fn check_global_window(t: &mut Check, job: &Query, body: &str, gateway: &str) {
     assert_eq!(current.lines().filter(|s| *s == gateway).count(), 1);
     assert_eq!(
         current
-            .matches("502 仅指末次尝试，首字耗时可能来自此前的发送。")
+            .matches("502 仅指末次尝试，首字耗时可能来自此前的尝试。")
             .count(),
         1
     );

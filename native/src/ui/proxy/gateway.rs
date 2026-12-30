@@ -29,6 +29,21 @@ pub(super) enum Diagnosis {
 }
 
 impl Diagnosis {
+    // 尝试计数早于实际发送。仅有传输中断或证据不足时，也不能把它称为送达次数。
+    pub(super) fn uncertain_delivery(self) -> bool {
+        match self {
+            Self::Unknown | Self::ConnectFailed | Self::BeforeHeaders => true,
+            Self::Stream(s) => {
+                s.http.is_none()
+                    && s.end != End::AfterCompletion
+                    && !s.output
+                    && !s.tool
+                    && !s.usage
+            }
+            Self::Upstream | Self::Partial | Self::Response200 => false,
+        }
+    }
+
     pub(super) fn local(self) -> bool {
         !matches!(self, Self::Unknown | Self::Upstream)
     }

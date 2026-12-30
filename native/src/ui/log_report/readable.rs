@@ -86,8 +86,25 @@ pub(super) fn abnormal(result: &str) -> bool {
     )
 }
 
+// 只看已核验的结果格，不借重试链中的状态码或首字推断末次送达。
+fn uncertain_delivery(result: &str) -> bool {
+    matches!(
+        result,
+        "502 失败 未建立上游连接"
+            | "502 失败 未取到响应头，送达未知"
+            | "502 失败 网关或响应异常"
+            | "502 流中断 网关或响应异常"
+            | "502 失败"
+            | "502 流中断"
+    )
+}
+
 fn display_row(fields: [&str; 9]) -> [String; 9] {
     let mut display = fields.map(str::to_owned);
+    if uncertain_delivery(fields[5]) {
+        // 仅改易读副本，九列原文中的“发出”和计数仍按回执原样保留。
+        display[4] = fields[4].replacen("发出 ", "本机目标档位 ", 1);
+    }
     if let Some(retry) = wait_seconds(fields[7]) {
         display[7] = retry;
     }
@@ -394,17 +411,34 @@ impl Table {
                 ),
             );
         });
-        ui.label(RichText::new(&self.note).size(12.2).color(p.muted));
+        // 只为易读卡片分组排版，原文里的两段仍在同一行。不能把“扣费”拆在行尾。
+        const ATTEMPTS: &str =
+            "发送次数按尝试计，不代表送达或扣费。502 描述末次尝试，首字耗时可能来自此前的尝试。";
+        let privacy = self.note.strip_suffix(ATTEMPTS);
+        ui.label(
+            RichText::new(privacy.unwrap_or(&self.note))
+                .size(12.2)
+                .color(p.muted),
+        );
+        if privacy.is_some() {
+            ui.add(
+                Label::new(RichText::new(ATTEMPTS).size(12.5).color(p.secondary()))
+                    .selectable(false)
+                    .wrap(),
+            );
+        }
         if let Some(extra) = &self.sections {
             extra.paint(ui, 0..extra.advice, marks);
         }
         let mut spans = Vec::with_capacity(self.rows.len());
+        // 单条卡片与顶部说明同屏；列表仍需在跳转到具体异常时看得见末次提示。
+        let explained = self.rows.len() == 1 && privacy.is_some();
         for (i, fields) in self.rows.iter().enumerate() {
             ui.add_space(5.);
             ui.separator();
             ui.add_space(4.);
             let top = ui.cursor().min;
-            record(ui, i + 1, fields);
+            record(ui, i + 1, fields, explained);
             spans.push(Rect::from_min_max(top, ui.min_rect().max));
         }
         if let Some(extra) = &self.sections {
@@ -506,7 +540,7 @@ fn field(ui: &mut Ui, name: &str, value: &str) {
     });
 }
 
-fn record(ui: &mut Ui, number: usize, row: &[String; 9]) {
+fn record(ui: &mut Ui, number: usize, row: &[String; 9], explained: bool) {
     let [
         time,
         channel,
@@ -546,13 +580,18 @@ fn record(ui: &mut Ui, number: usize, row: &[String; 9]) {
             });
         trailing(ui, pair(ui, "总耗时 / 首字（ms）", timing));
     });
+    let uncertain = uncertain_delivery(result);
     // 多次发送时，结果是末次的状态；这条请求的首字计时未必来自同一次发送。
-    if result.starts_with("502 ") && attempts.parse::<u64>().is_ok_and(|n| n > 1) {
+    if !explained && result.starts_with("502 ") && attempts.parse::<u64>().is_ok_and(|n| n > 1) {
         let note = if timing
             .split_once(" / ")
             .is_some_and(|(_, first)| first != "—")
         {
-            "502 仅指末次尝试，首字耗时可能来自此前的发送。"
+            if uncertain {
+                "502 仅指末次尝试，首字耗时可能来自此前的尝试。"
+            } else {
+                "502 仅指末次尝试，首字耗时可能来自此前的发送。"
+            }
         } else {
             "502 仅指末次尝试。"
         };
@@ -567,7 +606,15 @@ fn record(ui: &mut Ui, number: usize, row: &[String; 9]) {
         field(ui, "客户端与通道", channel);
         field(ui, "会话 / 模型", model);
         field(ui, "连接", wire);
-        field(ui, "发送次数", attempts);
+        field(
+            ui,
+            if uncertain {
+                "尝试次数"
+            } else {
+                "发送次数"
+            },
+            attempts,
+        );
     });
     if ui.available_width() >= 620. && retry.chars().count() <= 20 {
         ui.horizontal_wrapped(|ui| {

@@ -242,8 +242,9 @@ async fn tier_changes_stay_distinct_and_a_round_token_is_not_last_attempt_output
         "末次尝试 · 未取到响应头，送达未知",
         "本轮首字 88 ms",
         "客户端档位 Fast",
-        "发出档位 标准",
-        "上游档位 Flex",
+        "本机目标档位 标准",
+        "本轮上游档位 Flex",
+        "尝试 2 次",
     ] {
         visible_ink(&frame, t.w.size, name);
     }
@@ -254,6 +255,99 @@ async fn tier_changes_stay_distinct_and_a_round_token_is_not_last_attempt_output
     }));
     t.unchanged();
     t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn unconfirmed_gateway_uses_attempt_terms_without_rewriting_the_receipt() {
+    for (stage, n, cause) in [
+        ("connect_failed", 1, "未建立上游连接"),
+        ("connect_failed", 2, "未建立上游连接"),
+        ("before_headers", 1, "未取到响应头，送达未知"),
+        ("before_headers", 2, "未取到响应头，送达未知"),
+        ("old_unknown", 1, "无法确认上游状态"),
+    ] {
+        let mut row = json!({"id":"local","model":"qa-local","appType":"codex","inference":true,
+            "transport":"websocket","upstreamTransport":"http","attempts":n,"statusCode":502,
+            "failureStage":stage,"outcome":"failed","serviceTier":"priority","clientServiceTier":"priority",
+            "latencyMs":848,"error":"上游返回 HTTP 502，合成反例"});
+        if n > 1 {
+            row["firstTokenMs"] = json!(88);
+            row["inputTokens"] = json!(50);
+        }
+        let mut t = Check::new(vec![row.clone()]).await;
+        let frame = t.draw();
+        visible_ink(&frame, t.w.size, &format!("尝试 {n} 次"));
+        visible_ink(&frame, t.w.size, "本机目标档位 Fast");
+        assert!(texts(&frame).iter().any(|(v, _)| v.contains(cause)));
+        assert!(
+            !texts(&frame)
+                .iter()
+                .any(|(v, _)| v.starts_with("发送 ") || v.contains("发出档位"))
+        );
+        let body = open(&mut t, "预览单条报告").await;
+        let current = t.draw();
+        visible_ink(&current, t.w.size, &format!("尝试次数{n}"));
+        let labels = texts(&current);
+        assert!(labels.iter().any(|(v, _)| v.contains("本机目标档位 Fast")));
+        // 口径说明本身以“发送次数”开头；只允许这一整句，不能误把数字标签放回去。
+        let notice =
+            "发送次数按尝试计，不代表送达或扣费。502 描述末次尝试，首字耗时可能来自此前的尝试。";
+        assert_eq!(
+            labels.iter().filter(|(text, _)| text == notice).count(),
+            usize::from(body.contains(notice))
+        );
+        assert!(!labels.iter().any(|(v,_)| (v.starts_with("发送次数") && v!=notice) || v.contains("发出 Fast")));
+        let cells = body
+            .lines()
+            .last()
+            .unwrap()
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        assert_eq!(cells.len(), 9);
+        assert!(cells[4].contains("发出 Fast"));
+        assert_eq!(cells[6], n.to_string());
+        assert_eq!(cells[8], if n == 2 { "848 / 88" } else { "848 / —" });
+        t.click("查看复制原文");
+        assert!(texts(&t.draw()).iter().any(|(s, _)| s == &body));
+        t.click("复制这 1 条");
+        assert!(t.copies == [body] && t.w.state.data("logs")["items"][0] == row);
+        t.w.state.core.close().await;
+    }
+}
+
+#[tokio::test]
+async fn generic_gateway_attempt_is_not_model_connection_evidence() {
+    for kind in ["文件", "其他"] {
+        let mut row = sample("generic-failure");
+        row["inference"] = json!(false);
+        row["failureStage"] = json!("connect_failed");
+        row["statusCode"] = json!(502);
+        row["outcome"] = json!("failed");
+        row["serviceTier"] = json!("standard");
+        if kind == "文件" {
+            row["fileAction"] = json!("content");
+        }
+        let mut t = Check::new(vec![row]).await;
+        t.visible("尝试 1 次");
+        assert!(
+            !texts(&t.draw())
+                .iter()
+                .any(|(v, _)| v.contains("未建立上游连接"))
+        );
+        let raw = open(&mut t, "预览单条报告").await;
+        assert!(raw.contains("502 失败 网关或响应异常") && !raw.contains("未建立上游连接"));
+        let frame = t.draw();
+        visible_ink(&frame, t.w.size, "尝试次数1");
+        assert!(
+            texts(&frame)
+                .iter()
+                .any(|(v, _)| v.contains("本机目标档位 标准"))
+        );
+        t.unchanged();
+        t.w.state.core.close().await;
+    }
 }
 
 #[tokio::test]

@@ -1422,6 +1422,14 @@ pub(super) fn log_item(
     let pair = reading.ok();
     let unknown = label == usage::Outcome::Unknown.label();
     let code = log_count(&row["statusCode"]);
+    // 非模型 502 也可能只有通用故障记录。只调整次数用词，不把它当作模型建连证据。
+    let uncertain = diagnosis.is_some_and(gateway::Diagnosis::uncertain_delivery)
+        || !is_model
+            && code == "502"
+            && matches!(
+                usage::outcome(row),
+                usage::Outcome::Failed | usage::Outcome::Interrupted
+            );
     let color = if unknown {
         p.muted
     } else if ok {
@@ -1548,7 +1556,22 @@ pub(super) fn log_item(
     } else {
         let [request, sent, upstream] =
             ["clientServiceTier", "serviceTier", "actualServiceTier"].map(|key| tier(s(row, key)));
-        if request == sent && sent == upstream {
+        if uncertain {
+            // 本机选择不证明发送成功；有多次尝试时，上游档位也可能来自此前的响应。
+            if request != sent {
+                facts.push(format!("客户端档位 {request}"));
+            }
+            if request != "未知" || sent != "未知" || upstream != "未知" {
+                facts.push(format!("本机目标档位 {sent}"));
+                facts.push(if upstream == "未知" {
+                    "上游档位未知".into()
+                } else if repeated {
+                    format!("本轮上游档位 {upstream}")
+                } else {
+                    format!("上游档位 {upstream}")
+                });
+            }
+        } else if request == sent && sent == upstream {
             if sent != "未知" {
                 facts.push(format!("服务档位 {sent}"));
             }
@@ -1569,7 +1592,9 @@ pub(super) fn log_item(
         }
     }
     if let Some(attempts) = attempts {
-        let action = if is_model && !attempted {
+        let action = if uncertain {
+            "尝试"
+        } else if is_model && !attempted {
             "尝试记录"
         } else {
             "发送"
