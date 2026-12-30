@@ -510,3 +510,169 @@ async fn denied_and_read_only_states_do_not_create_cleanup_or_restore_permission
     }
     t.close().await;
 }
+
+#[tokio::test]
+async fn handled_batches_with_work_left_only_show_an_inline_receipt() {
+    let mut t = Rig::start().await;
+    for (n, choice, confirm, verb) in [
+        (21, DISCARD, "确认放弃", "discard"),
+        (22, "清理残留", "确认清理", "discard"),
+        (23, RESTORE, "确认恢复", "restore"),
+    ] {
+        let mut v = batch(n);
+        if choice != RESTORE {
+            v["fileState"] = json!("different");
+            v["canRestore"] = json!(false);
+            v["state"] = json!("different");
+            if choice != DISCARD {
+                v["state"] = json!("cleared");
+                v["count"] = json!(0);
+            }
+        }
+        t.offer(v);
+        t.click(choice);
+        let screen = t.draw();
+        if choice != RESTORE {
+            assert!(screen.contains("保留原位置的另一文件") && !screen.contains("核对一致的原件"));
+        }
+        let post = t.post(confirm, verb, n);
+        assert!(
+            post.send(Ok(
+                json!({"action":verb,"ok":true,"pendingRecoveryError":true})
+            ))
+            .is_ok()
+        );
+        t.draw();
+        t.reply_read(snapshot(&format!("remaining-{n}"), false));
+        let result = t.draw();
+        assert!(result.contains("本次处理已生效，仍有暂存需要核查") && result.contains(READ));
+        assert!(!result.contains("未完成") && !result.contains("反馈这个问题"));
+        assert!(t.w.state.message.is_none());
+        t.no_action();
+    }
+    // 上次已生效不代表下一次也生效。无法核对的回执不产生成功提示。
+    t.offer(batch(24));
+    t.click(RESTORE);
+    let post = t.post("确认恢复", "restore", 24);
+    drop(post);
+    let result = t.draw();
+    assert!(result.contains("没有取得可核对的处理结果") && !result.contains("已生效"));
+    t.close().await;
+}
+
+#[tokio::test]
+async fn confirmation_only_describes_the_verified_file_and_batch() {
+    let mut t = Rig::start().await;
+    for (file, label, expected) in [
+        ("same", DISCARD, "待恢复记录及核对一致的原件"),
+        ("missing", DISCARD, "只放弃本机隔离的这批记录"),
+        ("untracked", DISCARD, "本次重新核对通过的暂存文件"),
+        ("same", RESTORE, "移除核对一致的原件"),
+        ("missing", RESTORE, "从本机隔离记录恢复"),
+        ("untracked", RESTORE, "重新核对这份暂存文件"),
+        ("missing", "清理残留", "只清理本批残留标记"),
+        ("same", "清理残留", "核对一致的原件和本批残留标记"),
+    ] {
+        let mut v = batch(25);
+        v["fileState"] = json!(file);
+        if label == "清理残留" {
+            v["state"] = json!("consumed");
+            v["canRestore"] = json!(false);
+            v["count"] = json!(0);
+        }
+        t.offer(v);
+        t.click(label);
+        let screen = t.draw();
+        assert!(screen.contains(expected));
+        if label != RESTORE {
+            assert!(screen.contains("不可撤销") && screen.contains("不删除已入库历史"));
+        }
+        t.click("取消");
+        t.no_action();
+    }
+    t.close().await;
+}
+
+#[tokio::test]
+async fn the_pending_view_uses_only_verified_filtered_rows_and_cannot_be_reactivated() {
+    let mut t = Rig::start().await;
+    let mut updated = snapshot("changed", false);
+    updated["items"][1]["outcome"] = json!("failed");
+    updated["items"][1]["statusCode"] = json!(504);
+    updated["items"][1]["latencyMs"] = json!(30000);
+    updated["items"][1]["error"] = json!("合成错误内容");
+    log_snapshot::refresh(&mut t.w.state);
+    t.reply_read(updated);
+    t.click("失败或断流");
+    t.offer(batch(26));
+    t.click(RESTORE);
+    let post = t.post("确认恢复", "restore", 26);
+    let waiting = t.draw();
+    assert!(
+        waiting.contains("上次快照 · 本页只读")
+            && waiting.contains("504 · 失败")
+            && waiting.contains("30.00 s")
+    );
+    for hidden in [
+        "200 · 完成",
+        "合成错误内容",
+        "qa-cedar",
+        "预览脱敏报告",
+        "核查暂存",
+        "清空",
+        "确认恢复",
+    ] {
+        assert!(!waiting.contains(hidden), "只读区域出现了 {hidden}");
+    }
+    t.click("504 · 失败");
+    t.w.key(Key::Escape, Modifiers::NONE);
+    t.no_action();
+    assert!(t.w.state.log_snapshot.recovery.writing());
+    log_snapshot::defer(&mut t.w.state);
+    let masked = t.draw();
+    assert!(masked.contains("已隐藏旧日志") && !masked.contains("504 · 失败"));
+    assert!(t.reads.try_recv().is_err());
+    assert!(
+        post.send(Err(crate::Error::conflict("fixture-pending")))
+            .is_ok()
+    );
+    let result = t.draw();
+    assert!(result.contains("原核查结果已失效") && !result.contains("本页只读"));
+    t.no_action();
+    t.close().await;
+}
+
+#[tokio::test]
+async fn a_pending_snapshot_does_not_cross_an_owner_or_data_change() {
+    for replace in [true, false] {
+        let mut t = Rig::start().await;
+        t.offer(batch(27));
+        t.click(DISCARD);
+        let post = t.post("确认放弃", "discard", 27);
+        assert!(t.draw().contains("上次快照"));
+        if replace {
+            t.w.state.put(KEY, snapshot("other", false));
+        } else {
+            t.w.state
+                .put("auth", json!({"authenticated":true,"account":{"id":828}}));
+        }
+        let hidden = t.draw();
+        assert!(
+            !hidden.contains("上次快照")
+                && !hidden.contains("200 · 完成")
+                && hidden.contains("已隐藏旧日志")
+        );
+        assert!(
+            post.send(Ok(
+                json!({"action":"discard","ok":true,"pendingRecoveryError":true})
+            ))
+            .is_ok()
+        );
+        let result = t.draw();
+        assert!(!result.contains("上次快照"));
+        if !replace {
+            assert!(!result.contains("已生效"));
+        }
+        t.close().await;
+    }
+}

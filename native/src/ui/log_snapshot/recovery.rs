@@ -2,6 +2,7 @@
 use super::*;
 
 const PATH: &str = "/api/desktop/logs/recovery";
+const REVIEW_WINDOW: Duration = Duration::from_secs(20);
 const CHANGED: &str = "暂存或本机日志已变化，原核查结果已失效。请重新核查。";
 const UNSUPPORTED: &str = "此版本不支持核查暂存。仍可查看本机日志，不能在这里恢复或放弃。";
 const INVALID: &str = "无法核实暂存状态，未开放处理操作。请重新核查。";
@@ -24,6 +25,8 @@ pub(in crate::ui) struct State {
 
 struct Write {
     owner: Owner,
+    snapshot: Weak<Value>,
+    started: Instant,
     action: Action,
     inbox: Inbox,
     detached: bool,
@@ -125,10 +128,50 @@ const EXPLANATIONS: &[(&str, &str)] = &[
     ),
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Original {
+    Same,
+    Missing,
+    Different,
+    Untracked,
+    Unavailable,
+}
+
+impl Original {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Same => "原件与这批记录核对一致",
+            Self::Missing => "原位置未找到文件",
+            Self::Different => "原位置是另一文件，会保留",
+            Self::Untracked => "原件没有同库比对凭据",
+            Self::Unavailable => "无法核对原位置",
+        }
+    }
+
+    fn discard(self) -> &'static str {
+        match self {
+            Self::Same => "永久放弃这批待恢复记录及核对一致的原件。",
+            Self::Missing => "只放弃本机隔离的这批记录，没有原件需要移除。",
+            Self::Different => "只放弃旧批次，保留原位置的另一文件。",
+            Self::Untracked => "放弃这批暂存，移除本次重新核对通过的暂存文件。",
+            Self::Unavailable => "放弃这批暂存；原件状态未核实。",
+        }
+    }
+
+    fn cleanup(self) -> &'static str {
+        match self {
+            Self::Same => "移除核对一致的原件和本批残留标记。",
+            Self::Missing => "原位置未找到文件，只清理本批残留标记。",
+            Self::Different => "只清理旧批次的残留标记，保留原位置的另一文件。",
+            Self::Untracked | Self::Unavailable => "清理本批残留标记，只移除重新核对一致的文件。",
+        }
+    }
+}
+
 struct Batch {
     count: u64,
     cleanup: bool,
-    file: &'static str,
+    file: Original,
     message: &'static str,
     can_restore: bool,
     can_discard: bool,
@@ -160,13 +203,12 @@ impl Batch {
             return None;
         }
         let state = response["state"].as_str()?;
-        let location = response["fileState"].as_str()?;
-        let file = match location {
-            "missing" => "原位置未找到文件",
-            "same" => "原件与这批记录核对一致",
-            "different" => "原位置是另一文件，会保留",
-            "unavailable" => "无法核对原位置",
-            "untracked" => "原件没有同库比对凭据",
+        let file = match response["fileState"].as_str()? {
+            "missing" => Original::Missing,
+            "same" => Original::Same,
+            "different" => Original::Different,
+            "unavailable" => Original::Unavailable,
+            "untracked" => Original::Untracked,
             _ => return None,
         };
         // 权限必须来自这一份回执。状态只能收紧权限，不能凭状态猜测允许处理。
@@ -180,9 +222,9 @@ impl Batch {
             || (can_restore
                 && (cleanup
                     || matches!(state, "disabled" | "capacity" | "conflict" | "different")
-                    || location == "different"))
+                    || file == Original::Different))
             || (cleanup && count != 0)
-            || (state == "different" && location != "different")
+            || (state == "different" && file != Original::Different)
         {
             return None;
         }
@@ -293,6 +335,7 @@ fn check(app: &mut Studio) {
         return;
     }
     let step = Step::Checking(request(app, "GET", json!({})), Instant::now());
+    app.log_snapshot.recovery.remaining = None;
     app.log_snapshot.recovery.serial += 1;
     app.log_snapshot.recovery.panel = Some(Panel {
         owner: identity(app),
@@ -320,8 +363,11 @@ fn submit(app: &mut Studio, view: Panel) {
     }
     let mut params = json!({"action":action.verb(),"confirm":true});
     params["revision"] = Value::String(batch.revision);
+    app.proxy.reveal_logs = true;
     app.log_snapshot.recovery.write = Some(Write {
         owner: view.owner,
+        snapshot: view.snapshot,
+        started: Instant::now(),
         action,
         inbox: request(app, "POST", params),
         detached: false,
@@ -356,24 +402,19 @@ fn finish(app: &mut Studio, job: Write, result: Option<Answer>) {
     if job.detached || job.owner != identity(app) || !visible(app) {
         return;
     }
+    app.proxy.reveal_logs = true;
     match accepted {
         Ok(remaining) => {
-            let message = match job.action {
-                Action::Restore => "已恢复这批暂存。",
-                Action::Discard => "已放弃这批暂存，已入库历史未删除。",
-                Action::Cleanup => "已清理核对一致的暂存残留，已入库历史未删除。",
-            };
             app.log_snapshot.recovery.remaining = remaining.then_some(job.owner);
-            if remaining {
-                if job.action == Action::Discard {
-                    app.warn("已放弃这批暂存，仍有待核查的收尾或其他暂存。");
-                } else {
-                    app.warn("本次处理已生效，仍有暂存需要核查。");
-                }
-            } else {
-                app.notice(message);
+            // 仍有暂存时只在核查入口提示，不把成功回执当成错误，也不遮住日志。
+            if !remaining {
+                app.notice(match job.action {
+                    Action::Restore => "已恢复这批暂存。",
+                    Action::Discard => "已放弃这批暂存，已入库历史未删除。",
+                    Action::Cleanup => "已清理本批暂存残留，已入库历史未删除。",
+                });
+                bind_notice(app);
             }
-            bind_notice(app);
         }
         Err(message) => {
             app.log_snapshot.recovery.panel = Some(Panel {
@@ -421,26 +462,101 @@ pub(super) fn guard(app: &mut Studio) {
     {
         view.step = Step::Error(CHANGED);
     } else if let Step::Checking(rx, started) = &view.step {
-        match rx.try_recv() {
-            Ok(Ok(value)) => {
-                view.step =
-                    Batch::parse(value).map_or(Step::Error(INVALID), |v| Step::Offer(v, None))
-            }
-            Ok(Err(e)) => {
-                view.step = Step::Error(failure(&e, "暂时无法核查这批记录。请稍后重新核查。"))
-            }
-            Err(mpsc::TryRecvError::Disconnected) => view.step = Step::Error(INVALID),
-            Err(mpsc::TryRecvError::Empty) => {
-                let left = Duration::from_secs(20).saturating_sub(started.elapsed());
-                if left.is_zero() {
-                    view.step = Step::Error("核查超时。没有提交恢复或放弃，请重新核查。");
-                } else {
-                    app.ctx.request_repaint_after(left);
+        let left = REVIEW_WINDOW.saturating_sub(started.elapsed());
+        // 窗口挂起后首帧收到的迟到回执也不能重新开放确认。
+        if left.is_zero() {
+            view.step = Step::Error("核查超时。没有提交恢复或放弃，请重新核查。");
+        } else {
+            match rx.try_recv() {
+                Ok(Ok(value)) => {
+                    view.step =
+                        Batch::parse(value).map_or(Step::Error(INVALID), |v| Step::Offer(v, None))
                 }
+                Ok(Err(e)) => {
+                    view.step = Step::Error(failure(&e, "暂时无法核查这批记录。请稍后重新核查。"))
+                }
+                Err(mpsc::TryRecvError::Disconnected) => view.step = Step::Error(INVALID),
+                Err(mpsc::TryRecvError::Empty) => app.ctx.request_repaint_after(left),
             }
         }
     }
     app.log_snapshot.recovery.panel = Some(view);
+}
+
+// 只借用提交时的同一份已核实快照。失焦、换代或等待过久后不再展示，不改变在途写入。
+pub(in crate::ui) fn waiting(app: &mut Studio, ui: &mut Ui) -> Option<Arc<Value>> {
+    let data = app.data(KEY);
+    let owner = identity(app);
+    let eligible =
+        current(app) && !app.busy(KEY) && !app.log_snapshot.due && ui.input(|i| i.focused);
+    let job = app.log_snapshot.recovery.write.as_mut()?;
+    let left = REVIEW_WINDOW.saturating_sub(job.started.elapsed());
+    let show = eligible
+        && !job.detached
+        && job.owner == owner
+        && !left.is_zero()
+        && job.snapshot.ptr_eq(&Arc::downgrade(&data));
+    if show {
+        ui.ctx().request_repaint_after(left);
+    } else {
+        job.snapshot = Weak::new();
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spinner();
+        ui.add(Label::new("正在更新本机暂存状态，请稍候…").selectable(false));
+        let text = if show {
+            "上次快照 · 本页只读"
+        } else {
+            "已隐藏旧日志，处理后重新读取"
+        };
+        ui.add(
+            Label::new(RichText::new(text).size(13.).color(palette(ui).secondary()))
+                .selectable(false),
+        );
+    });
+    show.then_some(data)
+}
+
+// 不复用可展开的日志卡片，也不复制行。只排版当前页的时间、固定状态和耗时。
+pub(in crate::ui) fn previous(ui: &mut Ui, rows: &[&Value]) {
+    if rows.is_empty() {
+        return;
+    }
+    let p = palette(ui);
+    quiet_group(ui, |ui| {
+        ui.spacing_mut().interact_size.y = 19.;
+        let cell = |ui: &mut Ui, text: &str, color| {
+            ui.add(
+                Label::new(RichText::new(text).monospace().size(13.).color(color))
+                    .selectable(false),
+            );
+        };
+        egui::Grid::new("暂存处理前的只读记录")
+            .spacing(vec2(18., 4.))
+            .show(ui, |ui| {
+                for label in ["本机时间", "结果", "总耗时"] {
+                    cell(ui, label, p.muted);
+                }
+                ui.end_row();
+                for row in rows {
+                    let time = DateTime::parse_from_rfc3339(s(row, "createdAt"))
+                        .map(|t| t.with_timezone(&Local).format("%m-%d %H:%M:%S").to_string())
+                        .unwrap_or_else(|_| "—".into());
+                    let (label, _) = proxy::status(row);
+                    let result = usage::counter(&row["statusCode"])
+                        .filter(|n| {
+                            (100..=599).contains(n) && label != usage::Outcome::Unknown.label()
+                        })
+                        .map_or_else(|| label.to_string(), |n| format!("{n} · {label}"));
+                    cell(ui, &time, p.secondary());
+                    cell(ui, &result, p.text);
+                    let duration = usage::counter(&row["latencyMs"])
+                        .map_or_else(|| "—".into(), |_| proxy::elapsed(&row["latencyMs"]));
+                    cell(ui, &duration, p.text);
+                    ui.end_row();
+                }
+            });
+    });
 }
 
 // 两个阶段共用一个弹层。第一次只查看影响范围，第二次才可提交，取消直接销毁本次核查。
@@ -463,7 +579,7 @@ fn details(ui: &mut Ui, batch: &Batch, action: Option<Action>, intent: &mut Inte
         } else {
             hint(ui, "暂无可核实的条数");
         }
-        chip(ui, batch.file, p.secondary());
+        chip(ui, batch.file.label(), p.secondary());
     });
     match action {
         None => {
@@ -478,11 +594,7 @@ fn details(ui: &mut Ui, batch: &Batch, action: Option<Action>, intent: &mut Inte
             if batch.can_discard {
                 ui.separator();
                 let (decision, label, warning) = if batch.cleanup {
-                    (
-                        Action::Cleanup,
-                        "清理残留",
-                        "只移除核对一致的原件及残留凭据，不删除已入库历史。",
-                    )
+                    (Action::Cleanup, "清理残留", batch.file.cleanup())
                 } else {
                     (
                         Action::Discard,
@@ -497,19 +609,25 @@ fn details(ui: &mut Ui, batch: &Batch, action: Option<Action>, intent: &mut Inte
             }
         }
         Some(Action::Restore) => {
-            ui.label("整批恢复到本机请求日志，只移除核对一致的原件。相同记录不重复计入，不覆盖已有历史。");
-            ui.colored_label(p.warn, "若以前在旧版清空过，恢复会让这些记录重新出现。");
+            let scope = match batch.file {
+                Original::Same => "整批恢复到本机，并移除核对一致的原件。",
+                Original::Missing => "从本机隔离记录恢复这批日志，无需原件。",
+                Original::Untracked => "重新核对这份暂存文件，整批恢复后移除对应文件。",
+                Original::Different | Original::Unavailable => {
+                    "整批恢复到本机，仅移除核对一致的原件。"
+                }
+            };
+            ui.label(scope);
+            hint(ui, "不覆盖已有历史，相同记录不重复计入。");
+            ui.colored_label(p.warn, "若以前在旧版清空过，恢复可能使旧记录重新出现。");
         }
         Some(Action::Discard) => {
-            ui.colored_label(
-                p.bad,
-                "永久放弃这批待恢复记录及核对一致的原件，不删除已入库历史。",
-            );
-            ui.label("此操作不可撤销。原位置如有不同文件，将保留该文件。");
+            ui.label(batch.file.discard());
+            ui.colored_label(p.bad, "放弃不可撤销，不删除已入库历史。");
         }
         Some(Action::Cleanup) => {
-            ui.label("不会再次导入，也不删除已入库历史或后来文件。");
-            ui.colored_label(p.warn, "只移除核对一致的原件及残留凭据，清理不可撤销。");
+            ui.label(batch.file.cleanup());
+            ui.colored_label(p.warn, "清理不可撤销，不会再次导入，也不删除已入库历史。");
         }
     }
 }
@@ -629,15 +747,13 @@ pub(in crate::ui) fn show(app: &mut Studio, ui: &mut Ui, data: &Value) {
         let available = current(app) && !app.busy(KEY) && !app.log_snapshot.recovery.active();
         quiet_group(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(if app.log_snapshot.recovery.remaining.is_some() {
-                        "本次处理已生效，仍有暂存需要核查"
-                    } else {
-                        "暂存日志未能完整恢复或收尾"
-                    })
-                    .size(13.)
-                    .color(palette(ui).warn),
-                );
+                let p = palette(ui);
+                let (message, color) = if app.log_snapshot.recovery.remaining.is_some() {
+                    ("本次处理已生效，仍有暂存需要核查", p.text)
+                } else {
+                    ("暂存日志未能完整恢复或收尾", p.warn)
+                };
+                ui.label(RichText::new(message).size(13.).color(color));
                 if ui
                     .add_enabled_ui(available, |ui| button(ui, "核查暂存"))
                     .inner

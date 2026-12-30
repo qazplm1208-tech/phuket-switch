@@ -1630,10 +1630,11 @@ fn log_pages(app: &mut Studio, ui: &mut Ui, total: usize) {
 fn logs(app: &mut Studio, ui: &mut Ui) {
     usage::check_owner(app);
     if app.log_snapshot.recovery.writing() {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            hint(ui, "正在更新本机暂存状态，请稍候…");
-        });
+        if let Some(data) = log_snapshot::recovery::waiting(app, ui) {
+            let (_, rows) = app.proxy.matching_logs(&data);
+            let page = rows.chunks(LOG_PAGE_SIZE).nth(app.proxy.view.page);
+            log_snapshot::recovery::previous(ui, page.unwrap_or_default());
+        }
         return;
     }
     if app.busy(log_snapshot::CLEAR) {
