@@ -831,11 +831,12 @@ impl Session {
                             &evidence.event,
                         ));
                     }
-                    let events = HttpEvents::new(*wire, a.direction, &plan.model, trace)
-                        .await
-                        .inspect_err(|_e| {
-                            trace.block();
-                        })?;
+                    let events =
+                        HttpEvents::new(*wire, evidence.block, a.direction, &plan.model, trace)
+                            .await
+                            .inspect_err(|_e| {
+                                trace.block();
+                            })?;
                     Source::Http(Box::new(events))
                 };
                 let mut capture = tool_history.take().unwrap_or_else(|| {
@@ -929,6 +930,10 @@ impl Session {
                             if retry::has_result(v) && !trace.metrics.unknown {
                                 trace.log["retryBlocked"] = json!("result");
                             }
+                        } else if let Source::Http(http) = &source
+                            && let Some(reason) = http.retry_block
+                        {
+                            trace.log["retryBlocked"] = json!(reason);
                         } else if retry::gateway_blocked(
                             v,
                             code,
@@ -936,8 +941,7 @@ impl Session {
                                 || delivered
                                 || round != 0
                                 || matches!(&source, Source::Http(http) if http.ambiguous_gateway()),
-                        ) || matches!(&source, Source::Http(http) if http.wrapped_gateway_blocked)
-                        {
+                        ) {
                             // 已提交的创建帧和回退 POST 同等处理。送达不明时交付本次错误，不能再选路或重提。
                             trace.block();
                         } else if !received && !delivered && round == 0 {

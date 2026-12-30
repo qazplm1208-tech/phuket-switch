@@ -204,6 +204,17 @@ impl Wire {
         let bytes = self.read(limit).await?;
         serde_json::from_slice(&bytes).map_err(|_| Error::upstream("上游未返回有效的 JSON 数据。"))
     }
+    fn option_evidence(plan: &Plan, decoder: &Sse, frames: Vec<Frame>) -> Evidence {
+        let block = if plan.responses() {
+            retry::batch_block(decoder, &frames)
+        } else {
+            None
+        };
+        match frames.into_iter().next() {
+            Some(Frame::Data(event)) => Evidence { event, block },
+            _ => Evidence::unknown(),
+        }
+    }
     fn peek_deadline(&self) -> tokio::time::Instant {
         tokio::time::Instant::now() + self.deadline.idle().min(Duration::from_millis(1200))
     }
@@ -243,29 +254,18 @@ impl Wire {
                         return Evidence::unknown();
                     }
                     bytes.extend_from_slice(&chunk);
-                    if self.sse
-                        && option
-                        && let Some(frame) = decoder.push(&chunk).into_iter().next()
-                    {
-                        return match frame {
-                            Frame::Data(v) => Evidence {
-                                event: v,
-                                block: None,
-                            },
-                            _ => Evidence::unknown(),
-                        };
+                    if self.sse && option {
+                        let frames = decoder.push(&chunk);
+                        if !frames.is_empty() {
+                            return Self::option_evidence(plan, &decoder, frames);
+                        }
                     }
                 }
             }
         }
         if option && self.sse {
-            if let Some(Frame::Data(v)) = decoder.finish().into_iter().next() {
-                return Evidence {
-                    event: v,
-                    block: None,
-                };
-            }
-            return Evidence::unknown();
+            let frames = decoder.finish();
+            return Self::option_evidence(plan, &decoder, frames);
         }
         if !option && plan.responses() && !plan.read_only() {
             // 502 空体或非结构化网关文字不能证明推理未送达；保留真实响应，不自动再次提交。
@@ -324,7 +324,7 @@ impl Wire {
             && (self.sse || self.content_type.contains("application/json"))
         {
             evidence = self.peek(plan, true, self.peek_deadline()).await;
-            if plan.responses() && evidence.block.is_none() && retry::failure(&evidence.event) {
+            if plan.responses() && retry::failure(&evidence.event) {
                 // 首个 SSE 事件也会直接到达自动选项降级入口。这里只判定能否重提，后续仍按原字节交付和计量。
                 evidence.guard_gateway(retry::status(&evidence.event));
                 if let Some(reason) = evidence.block {

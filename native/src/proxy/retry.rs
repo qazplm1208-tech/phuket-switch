@@ -432,6 +432,26 @@ fn gateway_refusal(v: &Value) -> bool {
     }
 }
 
+// 首次拒绝只允许同批出现结束符或心跳。先检查已读到的结果，不从半帧猜测内容。
+pub(super) fn batch_block(decoder: &Sse, frames: &[Frame]) -> Option<&'static str> {
+    let [Frame::Data(first), rest @ ..] = frames else {
+        return None;
+    };
+    if !failure(first) {
+        return None;
+    }
+    if rest
+        .iter()
+        .any(|f| matches!(f, Frame::Data(v) | Frame::Large(v) if generated(v)))
+    {
+        return Some("result");
+    }
+    (decoder.conflicting_name
+        || decoder.pending_event()
+        || rest.iter().any(|f| !matches!(f, Frame::Done)))
+    .then_some("uncertain")
+}
+
 #[derive(Default)]
 pub(super) struct Evidence {
     pub event: Value,
@@ -519,6 +539,9 @@ impl Evidence {
             }
             if !failure(last)
                 || gateway && ambiguous
+                // 真正的参数拒绝也必须是唯一业务事件；不能忽略前面的进度或本轮编号。
+                || responses && matches!(code, 400 | 422)
+                    && (ambiguous || events.len() != 1) && cache::rejection(last, false).is_some()
                 || events[..events.len() - 1].iter().any(|ev| {
                     !declared
                         || gateway && gateway_conflict(ev, true)

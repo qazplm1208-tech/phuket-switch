@@ -211,7 +211,8 @@ pub(super) struct HttpEvents {
     sse: Sse,
     original: Option<Sse>,
     seen_original: bool,
-    pub(super) wrapped_gateway_blocked: bool,
+    // 保留 HTTP 已拒绝重提的证据，不能在封装成 WS 事件后重新放行。
+    pub(super) retry_block: Option<&'static str>,
     saw_done: bool,
     translator: Option<Translator>,
     ended: bool,
@@ -219,13 +220,13 @@ pub(super) struct HttpEvents {
 impl HttpEvents {
     pub async fn new(
         mut wire: Wire,
+        mut retry_block: Option<&'static str>,
         direction: Option<Direction>,
         model: &str,
         trace: &mut Trace,
     ) -> Result<Self> {
         let mut queue = VecDeque::new();
         let ended = !wire.sse;
-        let mut wrapped_gateway_blocked = false;
         if ended {
             let mut value = wire
                 .json(if direction.is_some() {
@@ -243,8 +244,11 @@ impl HttpEvents {
                 queue.push_back(Packet::new(value, synthetic));
             } else if retry::failure(&value) {
                 // 无事件类型的原始 JSON 会再包一层 response；在包装前按原字段核对，避免漏看内层响应号或异码。
-                wrapped_gateway_blocked = direction.is_none()
-                    && retry::gateway_blocked(&value, retry::status(&value), false);
+                if direction.is_none()
+                    && retry::gateway_blocked(&value, retry::status(&value), false)
+                {
+                    retry_block.get_or_insert("uncertain");
+                }
                 queue.push_back(Packet::new(
                     json!({"type":"response.failed","response":value}),
                     synthetic,
@@ -307,7 +311,7 @@ impl HttpEvents {
             queue,
             ended,
             seen_original: false,
-            wrapped_gateway_blocked,
+            retry_block,
             saw_done: false,
             sse: Sse::new(MAX_BODY),
             original: direction.map(|_| Sse::new(16 * 1024 * 1024)),
@@ -324,6 +328,10 @@ impl HttpEvents {
                 .is_some_and(|sse| sse.conflicting_name)
     }
     fn queue_frames(&mut self, frames: Vec<Frame>) -> Result<()> {
+        // 未注入自动参数时没有前缀预读，仍需在首个终态截断队列前看完同批证据。
+        if self.original.is_none() && self.retry_block.is_none() {
+            self.retry_block = retry::batch_block(&self.sse, &frames);
+        }
         for frame in frames {
             match frame {
                 Frame::Data(v) => {

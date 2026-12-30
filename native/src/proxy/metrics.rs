@@ -134,6 +134,13 @@ impl Sse {
         self.name.clear();
         self.has_data = false;
     }
+    // 只看这一批已读到的位置，不为确认尾部再等下一段。注释心跳不构成新事件。
+    pub(super) fn pending_event(&self) -> bool {
+        self.has_data
+            || !self.name.is_empty()
+            || matches!(self.field, Field::Event)
+            || !self.prefix.is_empty() && !self.prefix.starts_with(b":")
+    }
     pub fn push(&mut self, chunk: &[u8]) -> Vec<Frame> {
         let mut out = Vec::new();
         let mut first = 0;
