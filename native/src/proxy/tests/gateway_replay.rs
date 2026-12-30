@@ -438,3 +438,99 @@ async fn progress_before_http_gateway_is_not_replayed_on_direct_or_fallback() {
         t.core.close().await;
     }
 }
+
+// 本地合成上游只给固定错误，不转发请求。精确错误码是未确认结果的证据，不能从消息猜。
+#[test]
+fn 五个不确定码仅核对既有结构化位置且不覆盖结果() {
+    for code in [
+        "UPSTREAM_ERROR",
+        "TRUNCATED",
+        "WS_UPSTREAM_INTERRUPTED",
+        "INVALID_RESPONSE",
+        "UPSTREAM_REDIRECT",
+    ] {
+        for field in ["code", "type"] {
+            let mut v = json!({"error":{"message":"合成说明"}});
+            v["error"][field] = json!(code);
+            assert_eq!(retry::status(&v), 0);
+            assert_eq!(inspect(&v), Some("uncertain"));
+            for status in [429, 503] {
+                assert!(
+                    retry::Evidence::responses_error(
+                        status,
+                        "application/json",
+                        v.to_string().as_bytes()
+                    )
+                    .block
+                    .is_none()
+                );
+            }
+            let mut nested = rejection();
+            nested["response"]["error"]["error"] = v["error"].clone();
+            assert_eq!(retry::status(&nested), 502);
+            assert_eq!(inspect(&nested), Some("uncertain"));
+            nested["response"]["usage"] = json!({"output_tokens":1});
+            assert_eq!(inspect(&nested), Some("result"));
+        }
+        for tag in [
+            code.to_ascii_lowercase(),
+            format!("X_{code}"),
+            format!("{code}_VENDOR"),
+        ] {
+            assert_eq!(
+                inspect(&json!({"error":{"code":tag,"message":"明确拒绝"}})),
+                None
+            );
+        }
+        assert_eq!(
+            inspect(
+                &json!({"error":{"id":code,"message":code},"metadata":{"type":code},
+            "previous_response_id":code,"request_id":code})
+            ),
+            None
+        );
+    }
+}
+
+#[tokio::test]
+async fn 同形错误不重提并保留原始应答和失败阶段() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    t.provider("codex", OPENAI, &mock.start().await, "", json!({}), true);
+    t.cfg(json!({"autoRetryCount":1,"failoverEnabled":false}));
+    let root = t.start(true).await;
+    let body = json!({"model":MODEL,"input":"本机合成"});
+    let err = json!({"error":{"code":"UPSTREAM_ERROR","message":"合成说明"}});
+    mock.push(Reply::json(502, err.clone()).header("retry-after", "0"));
+    mock.push(Reply::success("resp_next"));
+    let res = t.post(&root, body.clone()).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 502);
+    assert_eq!(
+        res.bytes().await.unwrap().as_ref(),
+        err.to_string().as_bytes()
+    );
+    assert_eq!(mock.seen.lock().len(), 1);
+    let ws_err = json!({"type":"error","status":502,"error":{"code":"WS_UPSTREAM_INTERRUPTED","message":"合成说明"}});
+    mock.ws(WsReply::Events(vec![ws_err.clone()]));
+    mock.ws(WsReply::Events(vec![complete_event("resp_later")]));
+    let mut client = ws_client(&root, ROUTE).await;
+    assert_eq!(ws_turn(&mut client, body.clone()).await, [ws_err]);
+    assert_eq!(mock.frames.lock().len(), 1);
+    let rows = t.wait_logs(2).await;
+    for row in list(&rows) {
+        assert_eq!(row["attempts"], 1);
+        assert_eq!(row["statusCode"], 502);
+        assert_eq!(row["retryBlocked"], "uncertain");
+    }
+    assert_eq!(rows[1]["upstreamStatus"], 502);
+    assert_eq!(rows[1]["failureStage"], "upstream_status");
+    assert!(rows[0].get("upstreamStatus").is_none() && rows[0].get("failureStage").is_none());
+    // 相同输入的下一次用户提交仍然可达。
+    assert_eq!(
+        t.post(&root, body).send().await.unwrap().status().as_u16(),
+        200
+    );
+    assert_eq!(mock.seen.lock().len(), 2);
+    drop(client);
+    t.core.close().await;
+}

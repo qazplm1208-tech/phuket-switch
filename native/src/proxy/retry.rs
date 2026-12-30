@@ -290,11 +290,26 @@ fn result_at(v: &Value, depth: u8) -> bool {
             .any(|k| result_at(&v[*k], depth + 1))
 }
 
+// 中转可能原样返回这些故障。即使带说明，也不能由此证明推理未执行。
+// 只匹配既有结构化字段的完整码，不把它们解释成新的 HTTP 状态。
+fn uncertain_code(tag: &str) -> bool {
+    matches!(
+        tag,
+        "UPSTREAM_ERROR"
+            | "TRUNCATED"
+            | "WS_UPSTREAM_INTERRUPTED"
+            | "INVALID_RESPONSE"
+            | "UPSTREAM_REDIRECT"
+    )
+}
+
 // 参数错误在原有业务口径下单独归为 400，不把它并入状态展示的首选码表。
 fn symbol_conflict(node: &Value) -> bool {
     ["code", "type"].iter().any(|key| {
         let tag = s(node, key);
-        symbolic_status(tag).is_some_and(|code| code != 502) || parameter_code(tag)
+        symbolic_status(tag).is_some_and(|code| code != 502)
+            || parameter_code(tag)
+            || uncertain_code(tag)
     })
 }
 
