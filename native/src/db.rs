@@ -1,5 +1,6 @@
 //! 兼容 1.x 的 SQLite 布局。状态和供应商在本进程缓存，外部写入以 data_version 失效。
 use crate::{Error, Result, canonical, id, mask, now};
+use log_clear::extra;
 use parking_lot::Mutex;
 use rusqlite::{
     Connection, OpenFlags, params, params_from_iter,
@@ -1116,14 +1117,19 @@ impl Db {
         let mut data = Vec::new();
         data.extend_from_slice(LOG_HEADER);
         for row in rows {
+            if data.len().saturating_add(row.body.len()) >= 64 * 1024 * 1024 {
+                return Err(Error::conflict("本批请求日志超过 64 MiB，未覆盖已有文件。"));
+            }
             data.extend_from_slice(row.body.as_bytes());
             data.push(b'\n');
         }
         log_clear::origin::attach(&db.conn, &mut data)?;
-        if crate::configs::files::pending_logs(core)?.as_deref() == Some(data.as_slice()) {
-            return Ok(());
-        }
-        crate::configs::files::replace_pending_logs(core, None, Some(&data))
+        extra::publish(&db.conn, core, data)?;
+        // 本次退出已经冻结入队。只有独占发布成功才撤掉内存中这一批，重复关闭不会再次发布。
+        let mut queue = self.1.buffer.lock();
+        queue.pending.clear();
+        queue.waiting = None;
+        Ok(())
     }
 
     pub(crate) fn note_log_error(&self) {
@@ -1134,23 +1140,20 @@ impl Db {
         use crate::configs::files;
         let db = self.0.lock();
         // 标记删除后进程退出，原文件可能已经消失；先看本库是否仍有未完成的清空。
-        if let Some(hold) = log_clear::read(&db.conn)? {
-            if !self.1.buffer.lock().pending.is_empty() {
-                return Err(Error::conflict("还有请求日志等待写入，已保留待核查记录。"));
+        if !self.1.buffer.lock().pending.is_empty() {
+            return Err(Error::conflict("还有请求日志等待写入，已保留待核查记录。"));
+        }
+        let primary = (|| -> Result<()> {
+            if let Some(hold) = log_clear::read(&db.conn)? {
+                log_clear::recover(&db.conn, core, &hold)?;
+            } else if let Some(original) = files::pending_snapshot(core)? {
+                log_clear::recover_file(&db.conn, core, &original)?;
             }
-            log_clear::recover(&db.conn, core, &hold)?;
-            self.1.buffer.lock().recovery_failed = false;
-            return Ok(());
-        }
-        if !core.data.join("native-pending-logs.jsonl").try_exists()? {
-            return Ok(());
-        }
-        let Some(snapshot) = files::pending_snapshot(core)? else {
-            return Ok(());
-        };
-        log_clear::recover_file(&db.conn, core, &snapshot)?;
-        self.1.buffer.lock().recovery_failed = false;
-        Ok(())
+            Ok(())
+        })();
+        let later = extra::recover_all(&db.conn, core);
+        self.1.buffer.lock().recovery_failed = primary.is_err() || later.is_err();
+        primary.and(later)
     }
 
     fn recent(&self, cursor: Option<&str>, limit: usize) -> Result<LogPage> {
@@ -1270,14 +1273,20 @@ impl Db {
         }
 
         // 沿用连接原有等待预算，争取写事务期间让出主连接。等待期间可读日志和接收响应。
-        let (millis, mut hold) = {
+        let (millis, mut hold, extras) = {
             let db = self.0.lock();
             let millis: u32 = db.conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+            let extras = core
+                .map(|core| extra::Inventory::scan(&db.conn, core))
+                .transpose()?
+                .unwrap_or_default();
+            extras.validate_clear()?;
             (
                 millis,
                 core.map(|_| log_clear::read(&db.conn))
                     .transpose()?
                     .flatten(),
+                extras,
             )
         };
         let budget = Duration::from_millis(u64::from(millis));
@@ -1322,17 +1331,22 @@ impl Db {
                         if let Some(core) = core {
                             #[cfg(test)]
                             clear_tests::cut("库行已删");
+                            extras.clear(&tx, core)?;
                             log_clear::commit(&db.conn, tx, core, before.as_ref(), hold.as_ref())?;
+                            #[cfg(test)]
+                            clear_tests::cut("全部清空已提交");
                         } else {
                             tx.commit()?;
                         }
+                        // 不能在入队锁内进行文件清理；清理失败时已提交的收据阻止重放。
+                        let waiting = core.is_some_and(|core| extras.cleanup(&db.conn, core));
                         // 此时仍持有数据库锁，后台写入不可能把旧批次重新落盘。
                         let mut q = self.1.buffer.lock();
                         q.pending.clear();
                         q.waiting = None;
                         q.failed = 0;
                         if core.is_some() {
-                            q.recovery_failed = false;
+                            q.recovery_failed = waiting;
                         }
                         return Ok(());
                     }

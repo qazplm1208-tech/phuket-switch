@@ -11,6 +11,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
+pub(super) mod extra;
 #[cfg(test)]
 mod ordinary_tests;
 pub(super) mod origin;

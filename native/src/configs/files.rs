@@ -358,21 +358,53 @@ fn replace(core: &Core, file: &Path, expected: Option<&[u8]>, next: Option<&[u8]
 }
 
 // 只有正常退出时数据库仍被其他程序锁定，才使用这个受保护的暂存文件。
-pub(crate) fn pending_logs(core: &Core) -> Result<Option<Vec<u8>>> {
-    read_bytes(core, &core.data.join("native-pending-logs.jsonl"))
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingSlot {
+    Main,
+    Second,
+    Third,
 }
-pub(crate) fn replace_pending_logs(
-    core: &Core,
-    old: Option<&[u8]>,
-    new: Option<&[u8]>,
-) -> Result<()> {
-    let path = core.data.join("native-pending-logs.jsonl");
+impl PendingSlot {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Main => "native-pending-logs.jsonl",
+            Self::Second => "native-pending-logs-2.batch",
+            Self::Third => "native-pending-logs-3.batch",
+        }
+    }
+}
+
+// 每个位置只允许一个发布中的临时文件。占用、崩溃遗留或异物均不接管，不扫描目录。
+pub(crate) fn publish_pending(core: &Core, slot: PendingSlot, bytes: &[u8]) -> Result<bool> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(Error::conflict("本批暂存超过文件大小限制，未写入。"));
+    }
+    let path = core.data.join(slot.name());
     check_path(core, &path)?;
-    replace(core, &path, old, new)
+    match fs::symlink_metadata(&path) {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let temp = format!(".{}.part", slot.name());
+    check_path(core, &core.data.join(&temp))?;
+    let mut output = tempfile::Builder::new()
+        .prefix(&temp)
+        .rand_bytes(0)
+        .tempfile_in(&core.data)?;
+    output.write_all(bytes)?;
+    output.as_file().sync_all()?;
+    check_path(core, &path)?;
+    match output.persist_noclobber(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.error.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.error.into()),
+    }
 }
 
 // 快照不持有文件锁。等数据库写锁时允许其他实例正常关闭，提交前再按同一打开的文件核验。
 pub(crate) struct PendingSnapshot {
+    slot: PendingSlot,
     pub bytes: Vec<u8>,
     pub stamp: [u8; 32],
 }
@@ -438,7 +470,10 @@ fn open_pending(path: &Path) -> std::io::Result<fs::File> {
 }
 
 pub(crate) fn pending_snapshot(core: &Core) -> Result<Option<PendingSnapshot>> {
-    let path = core.data.join("native-pending-logs.jsonl");
+    pending_at(core, PendingSlot::Main)
+}
+pub(crate) fn pending_at(core: &Core, slot: PendingSlot) -> Result<Option<PendingSnapshot>> {
+    let path = core.data.join(slot.name());
     check_path(core, &path)?;
     let file = match open_pending(&path) {
         Ok(file) => file,
@@ -447,7 +482,7 @@ pub(crate) fn pending_snapshot(core: &Core) -> Result<Option<PendingSnapshot>> {
     };
     let bytes = read_open_file(&path, &file)?;
     let stamp = pending_stamp(&file, &bytes)?;
-    Ok(Some(PendingSnapshot { bytes, stamp }))
+    Ok(Some(PendingSnapshot { slot, bytes, stamp }))
 }
 
 // 固定只处理本程序的暂存文件。Windows 保持同一文件句柄直到数据库给出提交结果，
@@ -481,7 +516,7 @@ pub(crate) fn clear_pending_logs<E: Into<Error>>(
     before: Option<&[u8]>,
     commit: impl FnOnce() -> std::result::Result<(), E>,
 ) -> Result<()> {
-    clear_pending_checked(core, before, None, commit, |_| Ok(()))
+    clear_pending_checked(core, PendingSlot::Main, before, None, commit, |_| Ok(()))
 }
 
 pub(crate) fn clear_pending_snapshot<E: Into<Error>>(
@@ -492,6 +527,7 @@ pub(crate) fn clear_pending_snapshot<E: Into<Error>>(
 ) -> Result<()> {
     clear_pending_checked(
         core,
+        before.map_or(PendingSlot::Main, |f| f.slot),
         before.map(|f| f.bytes.as_slice()),
         before.map(|f| f.stamp),
         commit,
@@ -501,6 +537,7 @@ pub(crate) fn clear_pending_snapshot<E: Into<Error>>(
 
 fn clear_pending_checked<E: Into<Error>>(
     core: &Core,
+    slot: PendingSlot,
     before: Option<&[u8]>,
     stamp: Option<[u8; 32]>,
     commit: impl FnOnce() -> std::result::Result<(), E>,
@@ -508,7 +545,9 @@ fn clear_pending_checked<E: Into<Error>>(
 ) -> Result<()> {
     let Some(bytes) = before else {
         // 等待写锁时新出现的文件不属于本轮清空。
-        replace_pending_logs(core, None, None)?;
+        if pending_at(core, slot)?.is_some() {
+            return Err(changed());
+        }
         return commit().map_err(Into::into);
     };
 
@@ -518,7 +557,7 @@ fn clear_pending_checked<E: Into<Error>>(
         use windows_sys::Win32::Storage::FileSystem::{
             DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
         };
-        let path = core.data.join("native-pending-logs.jsonl");
+        let path = core.data.join(slot.name());
         check_path(core, &path)?;
         let file = fs::OpenOptions::new()
             .read(true)
@@ -547,7 +586,7 @@ fn clear_pending_checked<E: Into<Error>>(
     #[cfg(unix)]
     let original = {
         use std::os::unix::fs::MetadataExt;
-        let path = core.data.join("native-pending-logs.jsonl");
+        let path = core.data.join(slot.name());
         check_path(core, &path)?;
         let file = open_pending(&path)?;
         if read_open_file(&path, &file)? != bytes
@@ -591,7 +630,7 @@ fn clear_pending_checked<E: Into<Error>>(
     // 非 Windows 或撤销标记也失败时，只能在原位置仍为空时复原，绝不替换新文件或异物。
     #[cfg(not(windows))]
     {
-        let path = core.data.join("native-pending-logs.jsonl");
+        let path = core.data.join(slot.name());
         let restore = || -> Result<()> {
             check_path(core, &path)?;
             if path.try_exists()? {

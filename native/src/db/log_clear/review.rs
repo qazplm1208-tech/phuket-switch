@@ -42,8 +42,36 @@ impl Db {
             TransactionBehavior::Deferred
         };
         let tx = Transaction::new_unchecked(&db.conn, mode)?;
-        let slot = read_slot(&tx);
-        let Ok(file) = files::pending_snapshot(core) else {
+        let extras = extra::Inventory::scan(&tx, core)?;
+        let primary = read_slot(&tx);
+        let original = files::pending_snapshot(core);
+        let primary_stamp = original.as_ref().ok().map(|f| f.as_ref().map(|v| v.stamp));
+        let has_main = !matches!((&primary, &original), (Ok(None), Ok(None)));
+        let blocked_main = primary.is_err()
+            || original.is_err()
+            || matches!((&primary,&original),(Ok(None),Ok(Some(f))) if !f.bytes.starts_with(LOG_HEADER)
+                || extras.more(None) && !matches!(project(&f.bytes[LOG_HEADER.len()..]),Ok(Some(_))));
+        let selected = if !has_main || blocked_main {
+            extras.select()
+        } else {
+            None
+        };
+        let remaining = extras.more(selected) || (selected.is_some() && has_main);
+        let (slot, original) = if let Some(index) = selected {
+            let (receipt, file) = extras.selected(core, index)?;
+            (Ok(receipt), Ok(file))
+        } else {
+            if !has_main && remaining {
+                return blocked(
+                    post,
+                    "unavailable",
+                    "unavailable",
+                    "附加暂存无法核对，请检查原件、链接和目录权限。",
+                );
+            }
+            (primary, original)
+        };
+        let Ok(file) = original else {
             return blocked(
                 post,
                 "unavailable",
@@ -179,6 +207,18 @@ impl Db {
             .expect("核查密钥长度固定");
         let version: i64 = tx.query_row("PRAGMA data_version", [], |r| r.get(0))?;
         mac.update(b"pending-review-v1");
+        mac.update(&[selected.map_or(0, |i| (i + 1) as u8)]);
+        extras.token(&mut mac);
+        if selected.is_some() {
+            match primary_stamp {
+                Some(Some(stamp)) => {
+                    mac.update(&[1]);
+                    mac.update(&stamp);
+                }
+                Some(None) => mac.update(&[0]),
+                None => mac.update(&[2]),
+            }
+        }
         mac.update(&version.to_le_bytes());
         mac.update(&tx.total_changes().to_le_bytes());
         mac.update(&hold.seal);
@@ -218,11 +258,25 @@ impl Db {
         if restore {
             import(&tx, &plan)?;
         }
-        if read_slot(&tx)?.as_ref() != (!ordinary).then_some(&hold)
+        if selected.is_none() && read_slot(&tx)?.as_ref() != (!ordinary).then_some(&hold)
+            || selected.is_some()
+                && files::pending_snapshot(core)
+                    .ok()
+                    .map(|f| f.map(|v| v.stamp))
+                    != primary_stamp
+            || extra::Inventory::scan(&tx, core)? != extras
             || !self.1.buffer.lock().pending.is_empty()
             || core.shutdown.is_cancelled()
         {
             return Err(stale());
+        }
+        if let Some(index) = selected {
+            let waiting = extras.decide(&db.conn, tx, core, index)? || remaining;
+            self.1.buffer.lock().recovery_failed = waiting;
+            return Ok(
+                json!({"ok":true,"action":action,"pendingRecoveryError":waiting,
+                "visibleChanged":restore&&!plan.missing.is_empty()}),
+            );
         }
         if ordinary {
             if files::pending_snapshot(core)?.is_none_or(|f| f.stamp != hold.source) {
@@ -235,7 +289,7 @@ impl Db {
             #[cfg(test)]
             super::super::clear_tests::cut("普通核查已提交");
             // 已核准的决定与凭据同库提交，不能把随后清理原件失败误报为本次确认未生效。
-            let waiting = recover(&db.conn, core, &receipt).is_err();
+            let waiting = recover(&db.conn, core, &receipt).is_err() || remaining;
             self.1.buffer.lock().recovery_failed = waiting;
             return Ok(
                 json!({"ok":true,"action":action,"pendingRecoveryError":waiting,
@@ -265,6 +319,7 @@ impl Db {
         } else {
             "手动放弃已提交"
         });
+        let separate = separate || remaining;
         self.1.buffer.lock().recovery_failed = separate;
         Ok(
             json!({"ok":true,"action":action,"pendingRecoveryError":separate,

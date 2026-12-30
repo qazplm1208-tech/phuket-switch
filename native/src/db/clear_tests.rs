@@ -797,3 +797,108 @@ fn a_late_replacement_rolls_back_an_ordinary_import_and_its_receipt() {
         assert_eq!(fs::read(file.with_extension("old")).unwrap(), data);
     }
 }
+
+// 多批与主槽使用同一个测试专用中断观察点；只退出本用例创建的子进程。
+#[tokio::test]
+async fn interrupted_extra_batch_commit_and_cleanup() {
+    const CASE: &str = "PHUKET_B32_CUT";
+    if let Ok(point) = std::env::var(CASE) {
+        let root = std::env::current_dir().unwrap();
+        assert_eq!(
+            root.parent().unwrap().canonicalize().unwrap(),
+            std::env::current_exe()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .canonicalize()
+                .unwrap()
+        );
+        assert!(
+            root.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("phuket-log-clear-")
+        );
+        for n in 1..=2 {
+            let c = Core::isolated(&root).unwrap();
+            if n == 2 && point.starts_with("附加导入") {
+                c.db.add_log(&entry("原行", 3), Some(3)).unwrap();
+            }
+            let peer = Connection::open(c.data.join("phuket-switch.db")).unwrap();
+            peer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            c.db.record_response(&entry(&format!("暂存-{n}"), n), Some(n));
+            c.db.close_logs(&c).await.unwrap();
+            peer.execute_batch("ROLLBACK").unwrap();
+        }
+        let wanted = point.clone();
+        HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |at| {
+                if at == wanted {
+                    std::process::exit(73)
+                }
+            }))
+        });
+        let c = Core::isolated(&root).unwrap();
+        if point.starts_with("附加确认") || point == "附加原件已收尾" {
+            for choice in ["discard", "restore"] {
+                let v = c.db.pending_log_review(&c).unwrap();
+                c.db.resolve_pending_logs(&c, choice, v["revision"].as_str().unwrap())
+                    .unwrap();
+            }
+        } else if !point.starts_with("附加导入") {
+            c.db.clear_history(&c).unwrap();
+        }
+        panic!("多批中断点未命中");
+    }
+    for point in [
+        "附加导入待提交",
+        "附加导入已提交",
+        "附加确认待提交",
+        "附加确认已提交",
+        "附加原件已收尾",
+        "库行已删",
+        "全部清空已提交",
+    ] {
+        let dir = temp();
+        let code = Command::new(std::env::current_exe().unwrap())
+            .current_dir(dir.path())
+            .args([
+                "--exact",
+                "db::clear_tests::interrupted_extra_batch_commit_and_cleanup",
+                "--quiet",
+                "--test-threads=1",
+            ])
+            .env(CASE, point)
+            .status()
+            .unwrap()
+            .code();
+        assert_eq!(code, Some(73), "{point}");
+        for _ in 0..2 {
+            let c = Core::isolated(dir.path()).unwrap();
+            let state = c.db.pending_log_review(&c).unwrap();
+            let waiting =
+                point.starts_with("附加导入") || matches!(point, "附加确认待提交" | "库行已删");
+            assert_eq!(
+                state["state"],
+                if waiting { "ambiguous" } else { "none" },
+                "{point}"
+            );
+            assert!(c.db.billing_logs(1).unwrap().is_empty());
+            let restored = point.starts_with("附加导入")
+                || matches!(point, "附加确认已提交" | "附加原件已收尾");
+            assert_eq!(
+                c.db.billing_logs(2).unwrap().len(),
+                usize::from(restored),
+                "{point}"
+            );
+            assert_eq!(
+                c.db.billing_logs(3).unwrap().len(),
+                usize::from(point.starts_with("附加导入"))
+            );
+            assert_eq!(
+                c.data.join("native-pending-logs-2.batch").exists(),
+                matches!(point, "附加确认待提交" | "库行已删")
+            );
+        }
+    }
+}
