@@ -257,6 +257,109 @@ async fn tier_changes_stay_distinct_and_a_round_token_is_not_last_attempt_output
 }
 
 #[tokio::test]
+async fn model_labels_stay_with_their_safe_values() {
+    let name = "qa-orchid-standard-multilingual-draft-reasoning-long-tail-south-018";
+    let mut row = sample("model-names");
+    row["model"] = json!(name);
+    row["effectiveModel"] = json!(name);
+    row["attempts"] = json!(2);
+    let mut t = Check::new(vec![row.clone()]).await;
+    t.click("用量与转发详情");
+    let frame = t.draw();
+    visible_ink(&frame, t.w.size, &format!("请求 / 本机末次选用  {name}"));
+    assert_eq!(
+        texts(&frame)
+            .iter()
+            .map(|(s, _)| s.matches(name).count())
+            .sum::<usize>(),
+        1
+    );
+
+    let alias = "pks-ag-north-qa-orchid-example-1324abcd1324abcd";
+    let target = format!("vendor/qa-{}south-018", "long-name-".repeat(18));
+    row["model"] = json!(alias);
+    row["effectiveModel"] = json!(target);
+    row["reportedModel"] = json!("合成响应字段不应显示");
+    t.w.state.put("logs", json!({"items":[row],"total":1}));
+    t.click("用量与转发详情");
+    let frame = t.draw();
+    for (label, value) in [("请求别名", alias), ("本机末次选用", target.as_str())] {
+        let field = format!("{label}  {value}");
+        let area = visible_ink(&frame, t.w.size, &field);
+        let first = frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == field => {
+                    Some(text.galley.rows[0].glyphs.len())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            first > label.chars().count() + 2,
+            "标签不能留在前一行：{area:?}"
+        );
+    }
+    assert!(
+        !texts(&frame)
+            .iter()
+            .any(|(s, _)| s.contains("实际模型") || s.contains("合成响应字段"))
+    );
+    t.unchanged();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn preset_models_and_cancelled_routes_do_not_claim_a_dispatch() {
+    for (attrs, expected) in [
+        (
+            json!({"attempts":null,"effectiveModel":"qa-orchid","providerId":null,"outcome":null,"statusCode":null}),
+            "请求模型  qa-orchid",
+        ),
+        (
+            json!({"attempts":0,"outcome":"not_sent","effectiveModel":"qa-local"}),
+            "本机目标  qa-local",
+        ),
+        (
+            json!({"attempts":1,"outcome":"cancelled","effectiveModel":"qa-local"}),
+            "本机目标  qa-local",
+        ),
+        (
+            json!({"attempts":1,"outcome":"not_sent","effectiveModel":"qa-local"}),
+            "本机目标  qa-local",
+        ),
+        (
+            json!({"attempts":0,"model":null,"effectiveModel":null}),
+            "模型  未记录",
+        ),
+        (
+            json!({"attempts":0,"model":"qa@private.invalid","effectiveModel":"https://private.invalid/model"}),
+            "模型  已隐藏",
+        ),
+    ] {
+        let mut row = sample("preset");
+        row["inference"] = json!(true);
+        row["serviceTier"] = json!("priority");
+        row.as_object_mut()
+            .unwrap()
+            .extend(attrs.as_object().unwrap().clone());
+        let mut t = Check::new(vec![row]).await;
+        t.click("用量与转发详情");
+        let frame = t.draw();
+        visible_ink(&frame, t.w.size, expected);
+        assert!(!texts(&frame).iter().any(|(s, _)| {
+            ["实际模型", "发出档位", "本机选用", "private.invalid"]
+                .iter()
+                .any(|v| s.contains(v))
+                || s.starts_with("发送 ")
+        }));
+        t.unchanged();
+        t.w.state.core.close().await;
+    }
+}
+
+#[tokio::test]
 async fn approved_body_is_the_exact_reply_and_all_nine_fields_are_readable() {
     let mut t = Check::new(vec![failure(), sample("other")]).await;
     t.click("失败或断流");

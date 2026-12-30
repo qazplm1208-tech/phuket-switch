@@ -1201,6 +1201,55 @@ pub(super) enum LogAction {
     Feedback,
 }
 
+fn model_detail(ui: &mut Ui, request: &str, target: &str, attempted: bool, repeated: bool) {
+    let p = palette(ui);
+    let width = ui.available_width();
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(16., 3.);
+        ui.spacing_mut().interact_size.y = 18.;
+        let mut field = |name: &str, value: &str| {
+            // 以整格换行，只有单格超过整行宽度时才在值内折行。详情保留完整可见名称。
+            let mut job = egui::text::LayoutJob::simple(
+                format!("{name}  "),
+                font.clone(),
+                p.secondary(),
+                width,
+            );
+            job.append(value, 0., egui::TextFormat::simple(font.clone(), p.text));
+            job.wrap.break_anywhere = true;
+            ui.add(Label::new(ui.painter().layout_job(job)));
+        };
+        let alias = crate::aggregation::is_alias(request);
+        let requested = if alias {
+            "请求别名"
+        } else {
+            "请求模型"
+        };
+        if request == target {
+            // 初始化时两个字段就可能相同；没有尝试凭据时，不把预填值当选路结果。
+            match request {
+                "—" => field("模型", "未记录"),
+                "模型已隐藏" | "[已隐藏]" | "[省略]" => field("模型", "已隐藏"),
+                _ if !attempted || alias => field(requested, request),
+                _ if repeated => field("请求 / 本机末次选用", request),
+                _ => field("请求 / 本机选用", request),
+            }
+        } else {
+            field(requested, request);
+            // 这是本机准备的目标名，不是上游自报；前一次尝试的型号可能不同。
+            let name = if !attempted || target == "—" {
+                "本机目标"
+            } else if repeated {
+                "本机末次选用"
+            } else {
+                "本机选用"
+            };
+            field(name, target);
+        }
+    });
+}
+
 pub(super) fn log_item(
     ui: &mut Ui,
     row: &Value,
@@ -1223,6 +1272,13 @@ pub(super) fn log_item(
         ui.spacing_mut().item_spacing.y = 6.;
     }
     let is_model = usage::model_request(row);
+    let attempted =
+        attempts.is_some_and(|n| n > 0) && !matches!(label, "未发送" | "已取消" | "结果未知");
+    let model_name = |key| {
+        let raw = s(row, key);
+        sources.model(if raw.trim().is_empty() { "" } else { raw })
+    };
+    let (requested, target) = (model_name("model"), model_name("effectiveModel"));
     let reading = usage::cache_reading(row);
     let pair = reading.ok();
     let unknown = label == usage::Outcome::Unknown.label();
@@ -1250,13 +1306,11 @@ pub(super) fn log_item(
         let t = time_label(s(row, "createdAt"));
         ui.label(RichText::new(t).size(12.5).monospace().color(p.muted));
         hint(ui, app_name(s(row, "appType")));
-        let (requested, actual) = (s(row, "model"), s(row, "effectiveModel"));
-        let model = if !requested.is_empty() && !actual.is_empty() && requested != actual {
-            format!("{} → {}", sources.model(requested), sources.model(actual))
-        } else {
-            sources
-                .model(if actual.is_empty() { requested } else { actual })
-                .to_owned()
+        let model = match (requested, target) {
+            ("—", name) | (name, "—") => name.to_owned(),
+            (a, b) if a == b => a.to_owned(),
+            (a, b) if is_model && !attempted => format!("{a} · 目标 {b}"),
+            (a, b) => format!("{a} → {b}"),
         };
         let budget = (ui.available_size_before_wrap().x
             - if in_logs && is_model && ok {
@@ -1356,11 +1410,12 @@ pub(super) fn log_item(
             }
         } else {
             // 服务档位与上游 HTTP 状态是不同读数。相同档位合并，变化时保留各自的来源。
+            let source = if attempted { "发出" } else { "目标" };
             if request == sent {
-                facts.push(format!("客户端/发出档位 {sent}"));
+                facts.push(format!("客户端/{source}档位 {sent}"));
             } else {
                 facts.push(format!("客户端档位 {request}"));
-                facts.push(format!("发出档位 {sent}"));
+                facts.push(format!("{source}档位 {sent}"));
             }
             facts.push(if upstream == "未知" {
                 "上游档位未知".into()
@@ -1370,7 +1425,12 @@ pub(super) fn log_item(
         }
     }
     if let Some(attempts) = attempts {
-        facts.push(format!("发送 {attempts} 次"));
+        let action = if is_model && !attempted {
+            "尝试记录"
+        } else {
+            "发送"
+        };
+        facts.push(format!("{action} {attempts} 次"));
     }
     if usage::counter(&row["firstTokenMs"]).is_some() {
         let field = if repeated { "本轮首字" } else { "首字" };
@@ -1422,11 +1482,7 @@ pub(super) fn log_item(
             );
         }
         if is_model {
-            ui.label(format!(
-                "请求模型  {}　实际模型  {}",
-                sources.model(s(row, "model")),
-                sources.model(s(row, "effectiveModel"))
-            ));
+            model_detail(ui, requested, target, attempted, repeated);
             ui.label(format!(
                 "输入 {}　缓存读取 {}　输出 {}　总计 {} 词元",
                 log_count(&row["inputTokens"]),
