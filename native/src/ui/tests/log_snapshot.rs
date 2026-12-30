@@ -199,6 +199,7 @@ async fn write_failure_guidance_needs_a_positive_count_and_never_starts_recovery
         ("waiting", None, true, false),
         ("zero", Some(0), false, false),
         ("failed", Some(2), false, false),
+        ("failed-no-queue", Some(2), false, false),
         ("mixed", Some(7), true, true),
         ("saved", None, false, true),
     ] {
@@ -210,6 +211,8 @@ async fn write_failure_guidance_needs_a_positive_count_and_never_starts_recovery
         }
         if pending {
             body["pendingLogWrites"] = json!(3);
+        } else if matches!(rev, "zero" | "failed-no-queue") {
+            body["pendingLogWrites"] = json!(0);
         }
         if review {
             body["pendingRecoveryError"] = json!(true);
@@ -219,11 +222,14 @@ async fn write_failure_guidance_needs_a_positive_count_and_never_starts_recovery
         let text = t.draw();
         let failed = count.is_some_and(|n| n > 0);
         assert_eq!(
-            text.contains("数据库暂时忙，3 条记录仍可查询，解锁后自动保存。"),
+            text.contains("待写 3 条：数据库暂时忙，记录仍可查询，解锁后自动保存。"),
             pending
         );
+        assert_eq!(text.matches("数据库暂时忙").count(), usize::from(pending));
+        assert!(!text.contains("待写 0 条"));
         for phrase in [
             "条日志未能保存",
+            "先核对回复与用量",
             "模型可能已收到请求",
             "请勿为补日志重发",
             "写入权限或占用",
@@ -239,6 +245,33 @@ async fn write_failure_guidance_needs_a_positive_count_and_never_starts_recovery
         }
         if let Some(n) = count.filter(|n| *n > 0) {
             assert!(text.contains(&format!("本次运行有 {n} 条日志未能保存。")));
+        }
+        if rev == "mixed" {
+            let frame = t.w.idle();
+            let all = texts(&frame);
+            let rect = |prefix: &str| all.iter().find(|(s, _)| s.starts_with(prefix)).unwrap().1;
+            let waiting = rect("待写 3 条");
+            let warning = rect("本次运行有 7 条日志未能保存。先核对回复与用量");
+            let guide = rect("模型可能已收到请求");
+            let search = rect("搜索模型、分组");
+            assert!(waiting.bottom() <= warning.top() && warning.bottom() <= guide.top());
+            assert!(guide.bottom() <= search.top());
+            let screen = Rect::from_min_size(Pos2::ZERO, t.w.size);
+            for label in ["核查暂存", "清空", "预览单条报告", "用量与转发详情"] {
+                assert!(screen.contains_rect(rect(label)), "混合状态遮挡了{label}");
+            }
+            if glass::skin(&t.w.state.ctx).is_some() {
+                let area = waiting.union(warning).union(guide).union(search);
+                assert!(
+                    frame
+                        .shapes
+                        .iter()
+                        .any(|s| matches!(&s.shape, egui::Shape::Vec(_))
+                            && s.shape.visual_bounding_rect().contains_rect(area)
+                            && s.shape.visual_bounding_rect().top() > rect("核查暂存").bottom()),
+                    "待写、失败和搜索应共用原有磨砂底板"
+                );
+            }
         }
         assert_eq!(text.contains("未能完整恢复"), review);
         assert!(text.contains("example-model") && !t.w.state.log_snapshot.recovery.active());

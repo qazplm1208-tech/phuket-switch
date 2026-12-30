@@ -1900,30 +1900,39 @@ impl State {
 }
 
 pub(super) fn log_save_status(ui: &mut Ui, data: &Value) {
-    if data["pendingRecoveryError"] == true {
+    let has_route = data["pendingRecoveryError"] == true;
+    if has_route {
         ui.colored_label(
             palette(ui).warn,
             "暂存日志未能完整恢复或收尾。请到「本地代理 → 请求日志」核查暂存。",
         );
     }
-    write_status(ui, data);
+    write_status(ui, data, has_route);
 }
 
-fn write_status(ui: &mut Ui, data: &Value) {
-    if let Some(count) = data["pendingLogWrites"].as_u64() {
+fn write_status(ui: &mut Ui, data: &Value, has_route: bool) {
+    if let Some(count) = data["pendingLogWrites"].as_u64().filter(|n| *n > 0) {
         hint(
             ui,
-            &format!("数据库暂时忙，{count} 条记录仍可查询，解锁后自动保存。"),
+            &format!("待写 {count} 条：数据库暂时忙，记录仍可查询，解锁后自动保存。"),
         );
     }
     if let Some(n) = data["logWriteFailures"].as_u64().filter(|n| *n > 0) {
         ui.colored_label(
             palette(ui).warn,
-            format!("本次运行有 {n} 条日志未能保存。模型可能已收到请求，请勿为补日志重发。"),
+            format!("本次运行有 {n} 条日志未能保存。先核对回复与用量，请勿为补日志重发。"),
         );
+        // 用量和通道页已有暂存提示时，不重复列出同一个入口。
+        let reopen = if has_route {
+            "重开后如有提示请先核查暂存。"
+        } else {
+            "重开后到「本地代理 → 请求日志」，如有提示请先核查暂存。"
+        };
         hint(
             ui,
-            "若保存仍失败，先检查数据目录的写入权限或占用情况，等请求结束后再正常退出。\n重开后到「本地代理 → 请求日志」，如有提示请先核查暂存。",
+            &format!(
+                "模型可能已收到请求。若保存仍失败，先检查数据目录的写入权限或占用情况。\n等请求结束后再正常退出。{reopen}"
+            ),
         );
     }
 }
@@ -2206,10 +2215,10 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
         .log_sources
         .set_health(app.proxy.health_scope().is_some());
     log_snapshot::recovery::show(app, ui, &data);
-    write_status(ui, &data);
     let selection = quiet_group(ui, |ui| {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 6.;
+            write_status(ui, &data, false);
             let (preview, clear) = log_tools(app, ui, !items.is_empty());
             let (total, rows) = ui
                 .horizontal_wrapped(|ui| {

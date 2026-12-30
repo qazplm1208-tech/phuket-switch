@@ -1016,6 +1016,9 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
             });
         });
         log_snapshot::status(app, ui);
+        if !show_unknown {
+            proxy::log_save_status(ui, &log);
+        }
     });
     if show_unknown {
         let scope = app.usage.local.log_scope();
@@ -1024,7 +1027,6 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         app.proxy.only_unknown();
         return;
     }
-    proxy::log_save_status(ui, &log);
     if history.is_empty() {
         app.usage.local.close_detail();
         app.usage.local.cache = Default::default();
