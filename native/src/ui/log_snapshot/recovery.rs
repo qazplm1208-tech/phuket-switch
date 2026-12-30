@@ -69,6 +69,7 @@ enum Step {
     Checking(Inbox, Instant),
     Offer(Review, Option<Action>),
     Error(&'static str),
+    ReadProtocol(&'static str),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -492,6 +493,15 @@ fn failure(error: &crate::Error, otherwise: &'static str) -> &'static str {
 
 fn finish(app: &mut Studio, job: Write, result: Option<Answer>) {
     // 写入完成后只回读普通日志。离页或换号后不在另一个身份下显示本次操作或接回确认。
+    // 只改变展示，不凭状态码跳过原有的结果核对。只有这两个错误码由写入前的检查返回。
+    let denied = match &result {
+        Some(Err(e)) if e.status == 403 => Some(match e.code.as_str() {
+            "CONFIRM_REQUIRED" => "本次操作缺少明确确认，当前未获授权。请重新核查后再确认。",
+            "REVIEW_REQUIRED" => "当前核查结果未授权这次操作。请重新核查后再确认。",
+            _ => "操作返回 403，处理结果尚未核实。请先重新核查，不要重复提交。",
+        }),
+        _ => None,
+    };
     let accepted = match result {
         Some(Ok(value))
             if value.as_object().is_some_and(|o| o.len() == 3)
@@ -534,7 +544,7 @@ fn finish(app: &mut Studio, job: Write, result: Option<Answer>) {
             app.log_snapshot.recovery.panel = Some(Panel {
                 owner: job.owner,
                 snapshot: Weak::new(),
-                step: Step::Error(message),
+                step: Step::Error(denied.unwrap_or(message)),
             });
         }
     }
@@ -587,7 +597,7 @@ pub(super) fn guard(app: &mut Studio) {
     if !visible || view.owner != owner || !app.ctx.input(|i| i.focused) {
         return;
     }
-    if !matches!(view.step, Step::Error(_))
+    if !matches!(view.step, Step::Error(_) | Step::ReadProtocol(_))
         && (!current(app) || !view.snapshot.ptr_eq(&Arc::downgrade(&app.data(KEY))))
     {
         view.step = Step::Error(CHANGED);
@@ -607,7 +617,12 @@ pub(super) fn guard(app: &mut Studio) {
                         Review::parse(value).map_or(Step::Error(INVALID), |v| Step::Offer(v, None))
                 }
                 Ok(Err(e)) => {
-                    view.step = Step::Error(failure(&e, "暂时无法核查这批记录。请稍后重新核查。"))
+                    let message = failure(&e, "暂时无法核查这批记录。请稍后重新核查。");
+                    view.step = if e.status == 400 {
+                        Step::ReadProtocol(message)
+                    } else {
+                        Step::Error(message)
+                    };
                 }
                 Err(mpsc::TryRecvError::Disconnected) => view.step = Step::Error(INVALID),
                 Err(mpsc::TryRecvError::Empty) => app.ctx.request_repaint_after(left),
@@ -875,6 +890,7 @@ fn dialog(app: &mut Studio, ui: &Ui) {
     let incompatible = matches!(
         view.step,
         Step::Error(INCOMPATIBLE | UNSUPPORTED | NO_ENTRY)
+            | Step::ReadProtocol(INCOMPATIBLE | UNSUPPORTED)
     );
     let screen = ui.ctx().content_rect();
     let (selected, display) = match &view.step {
@@ -906,8 +922,14 @@ fn dialog(app: &mut Studio, ui: &Ui) {
                             hint(ui, "正在核对本机暂存，不修改日志…");
                         });
                     }
-                    Step::Error(message) => {
+                    Step::Error(message) | Step::ReadProtocol(message) => {
                         ui.colored_label(p.warn, *message);
+                        if matches!(view.step, Step::ReadProtocol(_)) {
+                            hint(
+                                ui,
+                                "本次核查只读取暂存状态。请核对客户端与内核版本是否配套。",
+                            );
+                        }
                         if !available && !incompatible {
                             hint(ui, "关闭后查看本机日志的最新状态。");
                         }

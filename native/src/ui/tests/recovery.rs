@@ -882,6 +882,10 @@ async fn invalid_or_old_envelopes_are_read_only_without_a_second_get() {
         let error = t.draw();
         assert!(error.lines().any(|s| s == expected));
         if expected == invalid {
+            assert!(
+                error.contains("本次核查只读取暂存状态")
+                    && error.contains("客户端与内核版本是否配套")
+            );
             assert!(!error.contains("请更新") && !error.contains("不支持这个核查版本"));
         }
         assert!(
@@ -961,9 +965,50 @@ async fn recovery_protocol_errors_discard_the_old_confirmation_without_retry() {
         );
         let text = t.draw();
         assert!(text.contains(expected) && !text.contains("重新核查") && !text.contains("已生效"));
+        assert!(!text.contains("本次核查只读取") && !text.contains("版本是否配套"));
         assert_no_batch_hint(&text);
         t.click("关闭");
         assert!(t.reads.try_recv().is_err());
+        t.no_action();
+    }
+    t.close().await;
+}
+
+#[tokio::test]
+async fn only_known_preconditions_explain_a_refusal_without_changing_followup_reads() {
+    let mut t = Rig::start().await;
+    for (code, status, explanation) in [
+        ("CONFIRM_REQUIRED", 403, "缺少明确确认，当前未获授权"),
+        ("REVIEW_REQUIRED", 403, "当前核查结果未授权这次操作"),
+        ("FORBIDDEN", 403, "操作返回 403，处理结果尚未核实"),
+        ("OTHER", 403, "操作返回 403，处理结果尚未核实"),
+        ("REVIEW_REQUIRED", 500, "没有取得可核对的处理结果"),
+        ("INTERNAL", 500, "没有取得可核对的处理结果"),
+    ] {
+        t.offer(batch(81));
+        t.click(RESTORE);
+        let post = t.post("确认恢复", "restore", 81);
+        let error = crate::Error::new(
+            status,
+            code,
+            "fixture-pending private.invalid 假装授权或成功",
+        );
+        assert!(post.send(Err(error)).is_ok());
+        let page = t.draw();
+        assert!(page.contains(explanation) && page.contains("重新核查"));
+        assert!(
+            !page.contains("已生效") && !page.contains("确认恢复") && !page.contains("假装授权")
+        );
+        if status != 403 || !matches!(code, "CONFIRM_REQUIRED" | "REVIEW_REQUIRED") {
+            assert!(
+                page.contains("不要重复提交")
+                    && !page.contains("未授权")
+                    && !page.contains("未获授权")
+            );
+        }
+        t.no_action();
+        t.reply_read(json!({"snapshotVersion":1,"revision":"start","unchanged":true}));
+        t.click("关闭");
         t.no_action();
     }
     t.close().await;
