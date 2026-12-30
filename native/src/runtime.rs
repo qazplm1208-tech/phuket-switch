@@ -55,7 +55,7 @@ pub struct Runtime {
     pub core: Core,
     pub addr: SocketAddr,
     _instance: Arc<File>,
-    listener: tokio::task::JoinHandle<()>,
+    listener: Option<tokio::task::JoinHandle<()>>,
 }
 pub fn resources() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("PHUKET_SWITCH_RESOURCES") {
@@ -208,17 +208,32 @@ impl Runtime {
             core,
             addr,
             _instance: lock,
-            listener,
+            listener: Some(listener),
         })
     }
-    pub async fn stop(mut self) {
-        self.core.close().await;
-        if tokio::time::timeout(std::time::Duration::from_secs(4), &mut self.listener)
-            .await
-            .is_err()
+    /// 等待监听停止但不消耗 Runtime。确认保存或明确离开前，实例锁仍归本调用方持有。
+    pub async fn try_stop(&mut self) -> Result<()> {
+        if self.listener.is_none() {
+            return self.core.retry_log_close().await;
+        }
+        let result = self.core.try_close().await;
+        if let Some(mut listener) = self.listener.take()
+            && tokio::time::timeout(std::time::Duration::from_secs(4), &mut listener)
+                .await
+                .is_err()
         {
-            self.listener.abort();
-            let _ = self.listener.await;
+            listener.abort();
+            let _ = listener.await;
+        }
+        result
+    }
+
+    pub async fn stop(mut self) {
+        if self.try_stop().await.is_err() {
+            eprintln!("服务已停止，仍有本机请求日志未能保存。");
         }
     }
 }
+
+#[cfg(test)]
+mod log_close_tests;

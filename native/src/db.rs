@@ -1142,6 +1142,10 @@ impl Db {
         Ok(q.closing && !q.disabled && (!q.pending.is_empty() || !q.unsaved.is_empty()))
     }
 
+    pub(crate) fn log_close_started(&self) -> bool {
+        self.1.buffer.lock().closing
+    }
+
     pub(crate) async fn close_logs(&self, core: &crate::Core) -> Result<()> {
         if !Arc::ptr_eq(&core.db.1, &self.1) {
             return Err(Error::conflict("无法将日志保存到其他实例。"));

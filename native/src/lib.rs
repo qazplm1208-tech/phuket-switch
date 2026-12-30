@@ -151,12 +151,32 @@ impl Core {
     ) -> futures_util::future::BoxFuture<'a, Result<Value>> {
         Box::pin(api::handle(self, method, path, params))
     }
+    /// 先结束网络工作，再冻结队列。保存失败时，调用方应保留本实例和内存，等待明确选择。
+    pub async fn try_close(&self) -> Result<()> {
+        if !self.shutdown.is_cancelled() || !self.db.log_close_started() {
+            self.shutdown.cancel();
+            let _ = proxy::stop(self).await;
+            self.accounts.close().await;
+            network::close(self).await;
+        }
+        self.save_final_logs().await
+    }
+
+    /// 只重试已经冻结的日志，不重新发送请求，也不重新打开任何服务。
+    pub async fn retry_log_close(&self) -> Result<()> {
+        if !self.shutdown.is_cancelled() || !self.db.log_close_started() {
+            return Err(Error::conflict("只有停止服务并开始保存日志后才能重试。"));
+        }
+        self.save_final_logs().await
+    }
+
+    async fn save_final_logs(&self) -> Result<()> {
+        self.db.close_logs(self).await.map_err(|e|Error::new(e.status,"PENDING_LOGS_UNSAVED",
+            "服务已停止，仍有本机请求日志未保存。请检查磁盘空间、文件占用和目录权限；直接退出将丢失本批未保存日志。"))
+    }
+
     pub async fn close(&self) {
-        self.shutdown.cancel();
-        let _ = proxy::stop(self).await;
-        self.accounts.close().await;
-        network::close(self).await;
-        if self.db.close_logs(self).await.is_err() {
+        if self.try_close().await.is_err() {
             eprintln!("未能暂存待写请求日志，请检查应用数据目录是否可写。");
         }
     }
