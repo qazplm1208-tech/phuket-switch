@@ -1483,10 +1483,8 @@ pub(super) fn log_item(
         }
         if unknown || code == "—" && matches!(label, "已取消" | "未发送") {
             chip(ui, label, color);
-        } else if code == "502" && matches!(label, "已取消" | "未发送") {
-            chip(ui, &format!("记录码 {code} · {label}"), color);
-        } else if diagnosis.is_some_and(gateway::Diagnosis::local) {
-            chip(ui, &format!("本机 {code} · {label}"), color);
+        } else if let Some(prefix) = log_badge_prefix(row, label, diagnosis) {
+            chip(ui, &format!("{prefix} {code} · {label}"), color);
         } else {
             chip(ui, &format!("{code} · {label}"), color);
         }
@@ -1812,16 +1810,36 @@ fn log_terminal(word: &str) -> Option<&str> {
     }
 }
 
+// 绘制和反查共用前缀。仅见 502 不能区分上游返回、本机诊断或取消时留下的记录码。
+fn log_badge_prefix(
+    row: &Value,
+    label: &str,
+    diagnosis: Option<gateway::Diagnosis>,
+) -> Option<&'static str> {
+    if matches!(label, "已取消" | "未发送") && usage::counter(&row["statusCode"]) == Some(502)
+    {
+        Some("记录码")
+    } else if diagnosis.is_some_and(gateway::Diagnosis::local) {
+        Some("本机")
+    } else {
+        None
+    }
+}
+
 // 只识别“状态码 · 终态”及其空格简写，其余输入仍按原来的完整查询词搜索。
-fn log_badge(query: &str) -> Option<(u64, &str)> {
+fn log_badge(query: &str) -> Option<(u64, &str, Option<&str>)> {
     let (code, word) = query
         .split_once('·')
         .or_else(|| query.split_once(char::is_whitespace))?;
     let code = code.trim_end();
+    let (prefix, code) = match code.split_once(' ') {
+        Some((p @ ("本机" | "记录码"), n)) => (Some(p), n.trim_start()),
+        _ => (None, code),
+    };
     if code.len() != 3 || !matches!(code.as_bytes()[0], b'1'..=b'9') {
         return None;
     }
-    Some((code.parse().ok()?, log_terminal(word.trim_start())?))
+    Some((code.parse().ok()?, log_terminal(word.trim_start())?, prefix))
 }
 
 impl State {
@@ -1847,8 +1865,12 @@ impl State {
             }
             total += 1;
             if group.is_some_and(|filter| !log_status_matches(row, filter))
-                || badge.is_some_and(|(code, word)| {
-                    usage::counter(&row["statusCode"]) != Some(code) || status(row).0 != word
+                || badge.is_some_and(|(code, word, prefix)| {
+                    usage::counter(&row["statusCode"]) != Some(code)
+                        || status(row).0 != word
+                        || prefix.is_some_and(|p| {
+                            log_badge_prefix(row, word, gateway::read(row)) != Some(p)
+                        })
                 })
             {
                 continue;

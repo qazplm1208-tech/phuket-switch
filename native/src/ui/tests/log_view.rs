@@ -410,6 +410,53 @@ async fn terminal_search_respects_exact_names_before_applying_the_partition() {
 }
 
 #[tokio::test]
+async fn prefixed_badge_query_requires_the_visible_prefix() {
+    let mut w = small_window().await;
+    let mut local = sample("local");
+    local["statusCode"] = json!(502);
+    local["outcome"] = json!("failed");
+    local["attempts"] = json!(2);
+    local["failureStage"] = json!("before_headers");
+    let mut upstream = local.clone();
+    upstream["failureStage"] = json!("upstream_status");
+    upstream["upstreamStatus"] = json!(502);
+    upstream["error"] = json!("本机 502 · 失败");
+    let mut cancelled = local.clone();
+    cancelled["outcome"] = json!("cancelled");
+    let mut unsent = cancelled.clone();
+    unsent["attempts"] = json!(0);
+    let mut file = local.clone();
+    file["inference"] = json!(false);
+    file["fileAction"] = json!("content");
+    put(&mut w, &[local, upstream, file, cancelled, unsent]);
+    w.state.go_tab(Page::Proxy, 5);
+    for query in [
+        "本机 502 · 失败",
+        "记录码 502 · 已取消",
+        "记录码 502 · 未发送",
+    ] {
+        w.state.proxy.all_logs(&w.state.ctx);
+        type_query(&mut w, query);
+        assert!(shown(&mut w, "共 1 条") && shown(&mut w, query), "{query}");
+    }
+    for query in [
+        "记录码 502 · 失败",
+        "本机 502 · 已取消",
+        "本机 502 · 未发送",
+    ] {
+        w.state.proxy.all_logs(&w.state.ctx);
+        type_query(&mut w, query);
+        assert!(shown(&mut w, "共 0 条"), "{query}");
+    }
+    w.state.proxy.all_logs(&w.state.ctx);
+    type_query(&mut w, "502 · 失败");
+    assert!(shown(&mut w, "共 3 条"));
+    w.press_text("文件");
+    assert!(shown(&mut w, "共 1 条") && shown(&mut w, "502 · 失败"));
+    w.state.core.close().await;
+}
+
+#[tokio::test]
 async fn log_badge_search_keeps_plain_model_words_and_intersects_visible_filters() {
     let mut w = small_window().await;
     let completed = sample("model-ok");
