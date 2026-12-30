@@ -299,27 +299,76 @@ fn symbol_conflict(node: &Value) -> bool {
 }
 
 // 仅核对协议已有的状态位置。既不匹配消息文字，也不递归搜索模型正文或扩展数据。
+fn gateway_errors(v: &Value) -> impl Iterator<Item = &Value> {
+    [&v["error"], &v["response"]["error"], &v["message"]["error"]]
+        .into_iter()
+        .filter(|node| node.is_object())
+}
+
 fn gateway_nodes(v: &Value) -> impl Iterator<Item = &Value> {
-    [
-        v,
-        &v["response"],
-        &v["error"],
-        &v["response"]["error"],
-        &v["message"]["error"],
-    ]
-    .into_iter()
-    .filter(|node| node.is_object())
+    [v, &v["response"]]
+        .into_iter()
+        .filter(|n| n.is_object())
+        .chain(gateway_errors(v))
+}
+
+// 至多两层错误。错误对象自己的 id、请求追踪和前轮号都不代表本轮已分配响应。
+fn wrapped_nodes(v: &Value) -> impl Iterator<Item = (&Value, bool)> {
+    gateway_errors(v)
+        .flat_map(|e| {
+            [
+                (&e["response"], true),
+                (&e["error"], false),
+                (&e["error"]["response"], true),
+                (&e["response"]["error"], false),
+                (&e["response"]["error"]["response"], true),
+            ]
+        })
+        .filter(|(n, _)| n.is_object())
+}
+
+fn wrapped_conflict(v: &Value) -> bool {
+    let assigned = |node: &Value| !s(node, "response_id").trim().is_empty();
+    gateway_errors(v).any(assigned)
+        || wrapped_nodes(v).any(|(node, is_response)| {
+            assigned(node)
+                || is_response && !s(node, "id").trim().is_empty()
+                || matches!(
+                    s(node, "status"),
+                    "queued"
+                        | "in_progress"
+                        | "completed"
+                        | "incomplete"
+                        | "cancelled"
+                        | "canceled"
+                )
+                || matches!(
+                    s(node, "type"),
+                    "response.queued"
+                        | "response.in_progress"
+                        | "response.completed"
+                        | "response.incomplete"
+                        | "response.cancelled"
+                )
+                || ["status", "status_code", "code"].iter().any(|key| {
+                    number(&node[*key])
+                        .is_some_and(|code| (100..=599).contains(&code) && code != 502)
+                })
+                || symbol_conflict(node)
+        })
 }
 
 fn gateway_signal(v: &Value) -> bool {
-    gateway_nodes(v).any(|node| {
-        ["status", "status_code", "code"]
-            .iter()
-            .any(|key| number(&node[*key]) == Some(502))
-            || ["code", "type"]
+    gateway_nodes(v)
+        .chain(wrapped_nodes(v).map(|(node, _)| node))
+        .any(|node| {
+            ["status", "status_code", "code"]
                 .iter()
-                .any(|key| symbolic_status(s(node, key)) == Some(502))
-    })
+                .any(|key| number(&node[*key]) == Some(502))
+                || ["code", "type"]
+                    .iter()
+                    .any(|key| symbolic_status(s(node, key)) == Some(502))
+        })
 }
 
 // 非成功 HTTP 取实际响应码；WS 和 HTTP 200 的业务事件取原有首选码。
@@ -362,6 +411,7 @@ fn gateway_conflict(v: &Value, prior: bool) -> bool {
 fn gateway_refusal(v: &Value) -> bool {
     if !v.is_object()
         || gateway_conflict(v, false)
+        || wrapped_conflict(v)
         || !v["type"].is_null() && !matches!(s(v, "type"), "error" | "response.failed")
     {
         return false;

@@ -58,6 +58,78 @@ fn independent_numeric_and_symbolic_evidence_preserves_display_priority() {
     }
 }
 
+#[test]
+fn wrapped_response_identity_is_not_an_error_or_tracking_id() {
+    for detail in [
+        json!({"response_id":"resp_current"}),
+        json!({"response":{"id":"resp_current"}}),
+        json!({"response":{"status":"in_progress"}}),
+        json!({"response":{"status":"completed"}}),
+        json!({"response":{"status":"queued"}}),
+        json!({"response":{"error":{"code":"rate_limit_error"}}}),
+        json!({"error":{"status":"429"}}),
+        json!({"error":{"type":"invalid_request_error"}}),
+        json!({"error":{"response_id":"resp_current"}}),
+        json!({"error":{"response":{"id":"resp_current"}}}),
+    ] {
+        for mut v in [
+            rejection(),
+            json!({"type":"error","error":{"status":502,"code":"bad_gateway"}}),
+        ] {
+            let error = if v["type"] == "error" {
+                &mut v["error"]
+            } else {
+                &mut v["response"]["error"]
+            };
+            error
+                .as_object_mut()
+                .unwrap()
+                .extend(detail.as_object().unwrap().clone());
+            assert_eq!(inspect(&v), Some("uncertain"), "{detail}");
+            v["usage"] = json!({"input_tokens":2});
+            assert_eq!(inspect(&v), Some("result"));
+        }
+    }
+    for detail in [
+        json!({"id":"e","event_id":"e","request_id":"r","previous_response_id":"p"}),
+        json!({"response":{"previous_response_id":"p","status":"failed"}}),
+        json!({"response_id":"  ","response":{"id":"","status":"custom_state"}}),
+        json!({"error":{"id":"e","event_id":"e","request_id":"r","previous_response_id":"p","code":"bad_gateway"}}),
+        json!({"metadata":{"response_id":"resp_current","status":"completed"}}),
+        json!({"response":{"response":{"id":"非标准字段"}}}),
+    ] {
+        let mut v = rejection();
+        v["response"]["error"]
+            .as_object_mut()
+            .unwrap()
+            .extend(detail.as_object().unwrap().clone());
+        assert_eq!(inspect(&v), None, "{detail}");
+    }
+}
+
+#[tokio::test]
+async fn deep_gateway_signal_and_wrapped_receipt_both_block_replay() {
+    for native in [true, false] {
+        let t = Sandbox::new();
+        let mock = Mock::default();
+        t.main(&mock.start().await);
+        let root = t.start(true).await;
+        let mut client = ws_client(&root, ROUTE).await;
+        for (i,v) in [
+            json!({"type":"error","status":429,"error":{"status":429,"error":{"status_code":502},"retry_after_ms":0}}),
+            json!({"type":"error","status":502,"error":{"status":502,"code":"bad_gateway","response":{"status":"in_progress"},"retry_after_ms":0}}),
+        ].into_iter().enumerate() {
+            if native{mock.ws(WsReply::Events(vec![v.clone()]))}else{mock.push(Reply::sse(event(v.clone())))}
+            assert_eq!(ws_turn(&mut client,json!({"model":MODEL,"input":"合成"})).await,[v]);
+            let log=&t.wait_logs(i+1).await[0];
+            assert_eq!(log["retryBlocked"],"uncertain");
+            assert_eq!(mock.frames.lock().len()+mock.seen.lock().len(),i+1);
+        }
+        drop(client);
+        t.core.close().await;
+    }
+}
+
 #[tokio::test]
 async fn conflicting_http_codes_do_not_switch_even_with_zero_retry_budget() {
     let t = Sandbox::new();
