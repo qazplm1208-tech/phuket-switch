@@ -374,20 +374,22 @@ impl Post<'_> {
         let response = match result {
             Ok(Ok(response)) => response,
             err => {
-                let (safe, timed_out, request_error) = match err {
+                let (safe, timed_out, request_error, connect) = match err {
                     Ok(Err(e)) => {
                         if let Some(track) = lease.feedback
                             && !plan.read_only()
                         {
                             track.failed(sent, &e);
                         }
+                        let connect = e.is_connect();
                         (
-                            e.is_connect() || plan.read_only(),
+                            connect || plan.read_only(),
                             e.is_timeout(),
                             e.is_request(),
+                            connect && e.status().is_none(),
                         )
                     }
-                    _ => (plan.read_only(), true, false),
+                    _ => (plan.read_only(), true, false, false),
                 };
                 if safe && !self.follow_up && !self.deadline.left().is_zero() {
                     match self.budget.decide(plan, a, trace, 0, None).await? {
@@ -399,9 +401,15 @@ impl Post<'_> {
                 if !safe || self.follow_up {
                     trace.block();
                 }
-                trace.before_headers();
+                // 重试与换线已经决策完毕。只解释末次推理连接，不能由只读可重试推断建连失败。
+                let connect_failed = trace
+                    .before_headers(connect && !timed_out && !self.follow_up && !plan.read_only());
                 return Err(if timed_out {
                     timeout_error()
+                } else if connect_failed {
+                    Error::upstream(
+                        "本机 502：末次尝试未建立上游连接。请检查网络或代理，重试前先核对已有回复和实际用量。",
+                    )
                 } else if a.native && !safe && request_error && !self.follow_up {
                     // 只说明末次 HTTP 尝试；此前可能已按明确拒绝恢复过。原生 WS 断开另有提示。
                     let mut message =

@@ -52,9 +52,12 @@ pub(crate) enum Outcome {
     Failed,
 }
 
+pub(crate) const CONNECT_FAILED_LOG: &str = "本机 HTTP 502：末次尝试未建立上游连接。";
+
 /// 只解释最后一次尝试的 502，不参与终态、统计、恢复或重试判断。
 #[derive(Clone, Copy)]
 pub(crate) enum GatewayFailure {
+    ConnectFailed,
     BeforeHeaders,
     Upstream502,
     PartialOutput,
@@ -64,6 +67,7 @@ pub(crate) enum GatewayFailure {
 impl GatewayFailure {
     pub(crate) fn phrase(self) -> &'static str {
         match self {
+            Self::ConnectFailed => "未建立上游连接",
             Self::BeforeHeaders => "未取到响应头，送达未知",
             Self::Upstream502 => "上游返回 HTTP 502",
             Self::PartialOutput => "部分输出后中断",
@@ -162,7 +166,9 @@ impl<'a> Reading<'a> {
         let interrupted = self.outcome == Outcome::Interrupted
             && matches!(row["outcome"].as_str(), Some("truncated" | "failed"));
         match (stage, status) {
-            (Some("before_headers"), None) if http && failed && row["retryBlocked"] != "result" => {
+            (Some(phase @ ("before_headers" | "connect_failed")), None)
+                if http && failed && row["retryBlocked"] != "result" =>
+            {
                 // 单次尝试尚未见头，不应已有首字或用量。多次尝试则整轮指标可能属于前次。
                 if attempts == 1
                     && (!row["firstTokenMs"].is_null()
@@ -173,7 +179,25 @@ impl<'a> Reading<'a> {
                 {
                     return None;
                 }
-                Some(GatewayFailure::BeforeHeaders)
+                if phase == "before_headers" {
+                    return Some(GatewayFailure::BeforeHeaders);
+                }
+                // 先核对原始字段；不能把缺证据、冲突的流标记或旧错误文案解释成建连失败。
+                if row["inference"] != true
+                    || row.get("retryBlocked").is_some()
+                    || [
+                        "observedOutput",
+                        "observedToolRequest",
+                        "observedUsage",
+                        "transportInterrupted",
+                        "terminalBeforeDisconnect",
+                    ]
+                    .iter()
+                    .any(|&k| row.get(k).is_some_and(|v| v != false))
+                {
+                    return None;
+                }
+                Some(GatewayFailure::ConnectFailed)
             }
             (Some("upstream_status"), Some(502)) if failed => Some(GatewayFailure::Upstream502),
             // 心跳、首字节和流式参数均不能代替明确的部分输出证据。

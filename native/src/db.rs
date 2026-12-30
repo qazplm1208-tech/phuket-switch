@@ -471,6 +471,31 @@ fn scrub_log_error(error: &mut Value) {
 
 mod stream_flags;
 
+// 写入时核对原始条目，读取时核对清洗前的返回副本，不能先删掉矛盾字段再认定建连失败。
+fn project_connect_stage(row: &mut Value, source: Option<&Value>) {
+    use crate::diagnostics::insights::{CONNECT_FAILED_LOG, GatewayFailure, Reading};
+    let raw = source.unwrap_or(row);
+    if raw["failureStage"] != "connect_failed" {
+        return;
+    }
+    if matches!(
+        Reading::new(raw).gateway_failure(),
+        Some(GatewayFailure::ConnectFailed)
+    ) {
+        row["failureStage"] = json!("connect_failed");
+        row["error"] = json!(CONNECT_FAILED_LOG);
+    } else if let Some(fields) = row.as_object_mut() {
+        fields.remove("failureStage");
+        // 不回显伪造的错误，也不能把原来带错误的 HTTP 200 洗成成功。
+        if let Some(error) = fields.get_mut("error")
+            && !error.is_null()
+            && error != ""
+        {
+            *error = json!("代理请求异常。");
+        }
+    }
+}
+
 fn read_log(raw: &str) -> Result<(Option<i64>, Value)> {
     let mut log: Value = serde_json::from_str(raw)?;
     let obj = log
@@ -505,6 +530,7 @@ fn read_log(raw: &str) -> Result<(Option<i64>, Value)> {
     if let Some(error) = obj.get_mut("error") {
         scrub_log_error(error);
     }
+    project_connect_stage(&mut log, None);
     stream_flags::sanitize(&mut log);
     Ok((owner, log))
 }
@@ -922,6 +948,7 @@ impl Db {
         {
             v["failureStage"] = json!(stage);
         }
+        project_connect_stage(&mut v, Some(entry));
         stream_flags::append(entry, &mut v);
         if let Some(owner) = owner {
             v["_billingOwner"] = owner.into()
@@ -1550,6 +1577,64 @@ mod snapshot_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn connect_failure_is_checked_before_projection_and_before_read_sanitization() {
+        let event = json!({"model":"gpt-test","inference":true,"outcome":"failed","statusCode":502,
+            "transport":"http","upstreamTransport":"http","attempts":1,"failureStage":"connect_failed",
+            "error":"不能回显的原始信息"});
+        let check = |row: &Value, valid: bool| {
+            let saved = Db::log_record(row, None).unwrap();
+            for raw in [saved.body.clone(), row.to_string()] {
+                let (_, view) = read_log(&raw).unwrap();
+                assert_eq!(view.get("failureStage").is_some(), valid);
+                assert!(!view["error"].is_null() && view["error"] != "");
+                assert!(!view.to_string().contains("不能回显"));
+                if valid {
+                    assert_eq!(view["failureStage"], "connect_failed");
+                    assert_eq!(
+                        view["error"],
+                        crate::diagnostics::insights::CONNECT_FAILED_LOG
+                    );
+                }
+            }
+        };
+        check(&event, true);
+        for extra in [
+            json!({"upstreamStatus":null}),
+            json!({"upstreamStatus":407}),
+            json!({"upstreamStatus":"502"}),
+            json!({"outcome":"cancelled"}),
+            json!({"statusCode":504}),
+            json!({"statusCode":200,"outcome":"completed"}),
+            json!({"inference":false}),
+            json!({"attempts":0}),
+            json!({"attempts":1.0}),
+            json!({"retryBlocked":"uncertain"}),
+            json!({"attempts":2,"retryBlocked":"result"}),
+            json!({"streamInterrupted":true}),
+            json!({"firstTokenMs":0}),
+            json!({"ttftMs":1}),
+            json!({"inputTokens":1}),
+            json!({"transport":"websocket","upstreamTransport":"websocket"}),
+            json!({"observedOutput":true}),
+            json!({"observedUsage":"true"}),
+            json!({"observedToolRequest":true}),
+            json!({"transportInterrupted":true}),
+            json!({"terminalBeforeDisconnect":true}),
+        ] {
+            let mut row = event.clone();
+            row.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            check(&row, false);
+        }
+        let mut retry = event;
+        retry["attempts"] = json!(2);
+        retry["ttftMs"] = json!(12);
+        retry["retryEvents"] = json!([{"reason":"retry","status":502}]);
+        check(&retry, true);
+    }
+
     #[test]
     fn aggregate_members_survive_reopen_and_cannot_be_deleted_while_in_use() {
         let temp =

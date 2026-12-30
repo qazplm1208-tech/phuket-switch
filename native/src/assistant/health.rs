@@ -354,12 +354,17 @@ pub(super) fn assess(rows: &[Value], status: &Value, now: DateTime<Utc>) -> Asse
     let r = latest.entry.row;
     let status_code = latest.entry.status;
     if let Some(stage) = latest.entry.gateway_failure() {
-        let attempt = if latest.entry.attempts.is_some_and(|n| n > 1) {
+        let attempt = if matches!(stage, GatewayFailure::ConnectFailed)
+            || latest.entry.attempts.is_some_and(|n| n > 1)
+        {
             "最后一次尝试："
         } else {
             ""
         };
         let hint = match stage {
+            GatewayFailure::ConnectFailed => {
+                "请检查网络、代理或 TLS 连接。不能据此判断此前的请求是否扣费。"
+            }
             GatewayFailure::BeforeHeaders => "这是本地代理生成的 502，不能据此判断密钥失效。",
             GatewayFailure::Upstream502 => "可对照通道健康度与网络检测。",
             GatewayFailure::PartialOutput => "请保留已收到的内容。",

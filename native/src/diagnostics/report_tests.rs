@@ -259,6 +259,7 @@ fn results(text: &str) -> Vec<&str> {
         "伪造",
         "example.invalid",
         "before_headers",
+        "connect_failed",
         "upstream_status",
         "stream_interrupted",
     ] {
@@ -314,6 +315,10 @@ fn gateway_evidence_uses_identical_fixed_cells_in_every_scope() {
             json!({"failureStage":"before_headers","attempts":2,"ttftMs":12,"retryEvents":[{"status":502,"reason":"retry"}]}),
             "502 失败 未取到响应头，送达未知",
         ),
+        (
+            json!({"failureStage":"connect_failed","attempts":2,"ttftMs":12,"retryEvents":[{"status":502,"reason":"retry"}]}),
+            "502 失败 未建立上游连接",
+        ),
     ];
     let rows = examples
         .iter()
@@ -323,7 +328,7 @@ fn gateway_evidence_uses_identical_fixed_cells_in_every_scope() {
     let n = rows.len();
     let global = super::report::render(&rows, &Value::Null, &Value::Null);
     assert_eq!(results(&global), expected);
-    assert!(global.contains("成功 0，异常或未完成 8") && global.contains("502 同供应商重试"));
+    assert!(global.contains("成功 0，异常或未完成 9") && global.contains("502 同供应商重试"));
     for scope in ["recent", "filtered"] {
         let receipt = selection(&params(scope, n, &rows)).unwrap();
         assert!(receipt["matched"] == n && receipt["included"] == n);
@@ -336,9 +341,9 @@ fn gateway_evidence_uses_identical_fixed_cells_in_every_scope() {
             [expected[index]]
         );
     }
-    let inspection = super::report::inspection(&rows, &[0, 2, 4], 0, chrono::Utc::now());
+    let inspection = super::report::inspection(&rows, &[0, 2, 4, 8], 0, chrono::Utc::now());
     assert!(
-        inspection["inspected"] == n && inspection["pending"] == 3 && inspection["unknown"] == 0
+        inspection["inspected"] == n && inspection["pending"] == 4 && inspection["unknown"] == 0
     );
     assert_eq!(
         results(inspection["all"]["report"].as_str().unwrap()),
@@ -346,7 +351,7 @@ fn gateway_evidence_uses_identical_fixed_cells_in_every_scope() {
     );
     assert_eq!(
         results(inspection["unresolved"]["report"].as_str().unwrap()),
-        [expected[0], expected[2], expected[4]]
+        [expected[0], expected[2], expected[4], expected[8]]
     );
 }
 
@@ -354,6 +359,11 @@ fn gateway_evidence_uses_identical_fixed_cells_in_every_scope() {
 fn contradictory_and_untrusted_gateway_hints_keep_the_legacy_result() {
     for extra in [
         json!({}),
+        json!({"failureStage":"connect_failed","upstreamStatus":null}),
+        json!({"failureStage":"connect_failed","upstreamStatus":502}),
+        json!({"failureStage":"connect_failed","retryBlocked":"result","attempts":2}),
+        json!({"failureStage":"connect_failed","observedUsage":true}),
+        json!({"failureStage":"connect_failed","transport":"websocket","upstreamTransport":"websocket"}),
         json!({"failureStage":"before_headers","upstreamStatus":null}),
         json!({"failureStage":"before_headers","upstreamStatus":502}),
         json!({"failureStage":"before_headers","firstTokenMs":0}),

@@ -227,6 +227,10 @@ fn diagnosis_uses_last_attempt_evidence_without_free_text_or_actions() {
     );
     for (extra, expected) in [
         (
+            json!({"failureStage":"connect_failed","inference":true}),
+            "未建立上游连接",
+        ),
+        (
             json!({"failureStage":"before_headers","retryBlocked":"uncertain"}),
             "未取到响应头，送达未知",
         ),
@@ -256,6 +260,7 @@ fn diagnosis_uses_last_attempt_evidence_without_free_text_or_actions() {
             "内部来源",
             "余额",
             "配额",
+            "connect_failed",
             "before_headers",
             "stream_interrupted",
             "upstream_status",
@@ -280,6 +285,8 @@ fn stale_unknown_or_nested_evidence_cannot_attribute_a_502() {
     );
     for patch in [
         json!({}),
+        json!({"failureStage":"connect_failed","inference":true,"upstreamStatus":502}),
+        json!({"failureStage":"connect_failed","inference":true,"retryBlocked":"result"}),
         json!({"failureStage":"before_headers","upstreamStatus":502}),
         json!({"failureStage":"upstream_status","upstreamStatus":200}),
         json!({"failureStage":"合成未知枚举","upstreamStatus":200}),

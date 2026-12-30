@@ -124,6 +124,124 @@ async fn missing_headers_on_final_attempt_cannot_reuse_an_old_502() {
     t.core.close().await;
 }
 
+// 上一笔收到明确拒绝，第二笔根本未能建连。只读最后一次证据，不把第一次的头带过来。
+#[tokio::test]
+async fn refused_connection_after_an_http_rejection_is_only_the_last_attempt() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let t = Sandbox::new();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    t.main(&format!("http://{}", listener.local_addr().unwrap()));
+    let root = t.start(false).await;
+    t.cfg(json!({"autoRetryCount":1,"failoverEnabled":false,"requestTimeoutMs":10000}));
+    let first = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        drop(listener);
+        let mut bytes = Vec::new();
+        let mut part = [0; 4096];
+        while !bytes.windows(8).any(|chunk| chunk == b"qa-input") {
+            let n = conn.read(&mut part).await.unwrap();
+            assert!(n > 0 && bytes.len() < 65536);
+            bytes.extend_from_slice(&part[..n]);
+        }
+        conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 32\r\n\r\n{\"error\":{\"code\":\"bad_gateway\"}}").await.unwrap();
+        conn.shutdown().await.unwrap();
+    });
+    let response = t
+        .post(&root, json!({"model":MODEL,"input":"qa-input"}))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 502);
+    let reply = response.json::<Value>().await.unwrap();
+    first.await.unwrap();
+    let message = s(&reply["error"], "message");
+    assert!(message.contains("末次尝试未建立上游连接"));
+    let logs = t.wait_logs(1).await;
+    let row = &logs[0];
+    fields(row, None, Some("connect_failed"));
+    assert_eq!(row["attempts"], 2);
+    assert_eq!(row["retryEvents"][0]["status"], 502);
+    assert!(row.get("retryBlocked").is_none());
+    assert_eq!(
+        row["error"],
+        crate::diagnostics::insights::CONNECT_FAILED_LOG
+    );
+    for forbidden in [
+        "送达未知",
+        "未发送",
+        "未扣费",
+        "127.0.0.1",
+        "qa-input",
+        TOKEN,
+    ] {
+        assert!(!reply.to_string().contains(forbidden) && !row.to_string().contains(forbidden));
+    }
+    let report = t
+        .core
+        .call("GET", "/api/desktop/report", json!({}))
+        .await
+        .unwrap();
+    assert!(
+        report
+            .as_str()
+            .unwrap()
+            .contains(" | 502 失败 未建立上游连接 | 2 | 502 同供应商重试 | ")
+    );
+    t.core.close().await;
+}
+
+#[tokio::test]
+async fn connection_evidence_does_not_override_headers_results_cancellation_or_native_ws() {
+    let t = Sandbox::new();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    t.main(&format!("http://{}", listener.local_addr().unwrap()));
+    let input = json!({"model":MODEL,"input":"合成对照","stream":true});
+    let plan = t.plan(ROUTE, &input, HeaderMap::new());
+    let make = || metrics::Trace::new(&t.core, &plan, &input, None, false, Instant::now());
+    for (index, case) in [
+        "响应头",
+        "已有生成",
+        "取消",
+        "非推理",
+        "原生套接字",
+        "未确认",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut trace = make();
+        trace.attempt(if case == "原生套接字" {
+            "websocket"
+        } else {
+            "http"
+        });
+        match case {
+            "响应头" => trace.http_headers(502),
+            "已有生成" => {
+                trace.observe(&json!({"type":"response.output_text.delta","delta":"合成回复"}));
+                trace.retry("retry", 502);
+                trace.attempt("http");
+            }
+            "非推理" => trace.log["inference"] = json!(false),
+            "未确认" => trace.block(),
+            _ => {}
+        }
+        let accepted = trace.before_headers(true);
+        assert_eq!(accepted, case == "取消");
+        trace.finish(if case == "取消" { 499 } else { 502 });
+        let logs = t.wait_logs(index + 1).await;
+        assert_ne!(logs[0]["failureStage"], "connect_failed");
+        if case == "响应头" {
+            fields(&logs[0], Some(502), Some("upstream_status"));
+        }
+        if case == "取消" {
+            fields(&logs[0], None, None);
+        }
+    }
+    t.core.close().await;
+}
+
 #[tokio::test]
 async fn websocket_output_and_disconnect_have_no_http_status() {
     let t = Sandbox::new();

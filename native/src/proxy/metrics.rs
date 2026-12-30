@@ -555,6 +555,7 @@ fn label(all: &[Value], text: &str) -> String {
 // 仅记录最后一次实际尝试的传输证据。正文里的错误码和响应头状态不能互相代替。
 #[derive(Clone, Copy)]
 enum FailureStage {
+    ConnectFailed,
     BeforeHeaders,
     UpstreamStatus,
     StreamInterrupted,
@@ -577,6 +578,17 @@ impl AttemptEvidence {
             return;
         }
         let (stage, message) = match self.failure {
+            Some(FailureStage::ConnectFailed)
+                if code == 502
+                    && self.status.is_none()
+                    && log["outcome"] == "failed"
+                    && log.get("retryBlocked").is_none() =>
+            {
+                (
+                    "connect_failed",
+                    crate::diagnostics::insights::CONNECT_FAILED_LOG,
+                )
+            }
             Some(FailureStage::BeforeHeaders) => (
                 "before_headers",
                 "本机 HTTP 502：未取到上游响应头，送达未知。",
@@ -755,8 +767,27 @@ impl Trace {
             }
         }
     }
-    pub fn before_headers(&mut self) {
-        self.evidence.failure = Some(FailureStage::BeforeHeaders);
+    pub fn before_headers(&mut self, connect: bool) -> bool {
+        if self.evidence.status.is_some() || self.evidence.failure.is_some() {
+            return false;
+        }
+        // 先前的明确拒绝只留在重试记录里；有生成、终态或防重放证据时不作建连结论。
+        let m = &self.metrics;
+        let failed = connect
+            && self.log["inference"] == true
+            && self.log["upstreamTransport"] == "http"
+            && self.log.get("retryBlocked").is_none()
+            && !m.generation
+            && !m.output
+            && !m.unknown
+            && m.terminal.is_none()
+            && m.failed.is_none();
+        self.evidence.failure = Some(if failed {
+            FailureStage::ConnectFailed
+        } else {
+            FailureStage::BeforeHeaders
+        });
+        failed
     }
     pub fn interrupted_output(&mut self) {
         // 心跳、首字节、请求的流式参数，单独都不能证明已输出。
