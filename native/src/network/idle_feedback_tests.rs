@@ -179,3 +179,197 @@ fn bursts_and_requests_without_completion_are_not_evidence() {
     }
     assert_eq!(state.constrain(now, DEFAULT), DEFAULT);
 }
+
+fn beside(state: &mut State, conn: Link) {
+    state.enter();
+    assert!(matches!(state.start_kind(), Outcome::Solo));
+    state.stream_started(conn);
+    assert_eq!(state.streaming, Some(conn));
+}
+
+#[test]
+fn 普通池只认首段之后读完的另一连接且仍需两次() {
+    let now = Instant::now() + Duration::from_secs(1);
+    let gap = Duration::from_millis(160);
+    let mut state = State::default();
+    beside(&mut state, socket(0));
+    for n in 0..REQUIRED {
+        let t = now + Duration::from_secs(n.into());
+        miss(&mut state, u16::from(n) + 1, t, gap);
+        assert_eq!(state.active, 1);
+        assert!(state.last.is_none());
+        assert_eq!(
+            state.constrain(t, DEFAULT),
+            if n + 1 == REQUIRED {
+                gap * 3 / 4
+            } else {
+                DEFAULT
+            }
+        );
+    }
+    state.leave(Outcome::Body(socket(0)), now + Duration::from_secs(3));
+    assert_eq!(state.active, 0);
+    assert!(state.streaming.is_none() && state.last.is_none());
+    assert_eq!(
+        state.constrain(now + WINDOW + Duration::from_secs(3), DEFAULT),
+        DEFAULT
+    );
+}
+
+#[test]
+fn 无首段或身份不明以及两流任一顺序退出均不采信() {
+    let now = Instant::now();
+    let sent = now + Duration::from_millis(100);
+    for first in [
+        Outcome::Complete(socket(0)),
+        Outcome::Aborted(socket(0), sent),
+        Outcome::Unknown,
+        Outcome::Body(socket(1)),
+        Outcome::Reading(socket(1)),
+    ] {
+        let mut state = State::default();
+        beside(&mut state, socket(0));
+        one(&mut state, Outcome::Complete(socket(1)), now);
+        state.enter();
+        assert!(matches!(state.start_kind(), Outcome::Beside));
+        state.leave(first, sent);
+        assert!(state.overlap && state.streaming.is_none() && state.last.is_none());
+        state.stream_started(socket(1));
+        state.leave(Outcome::Aborted(socket(1), sent), sent);
+        assert!(state.streaming.is_none() && !state.overlap && state.series.is_none());
+    }
+    for (known, count) in [(false, 2), (true, 3), (true, 8)] {
+        let mut state = State::default();
+        state.enter();
+        if known {
+            state.stream_started(socket(0));
+        }
+        for _ in 1..count {
+            state.enter();
+        }
+        for _ in 1..count {
+            assert!(matches!(state.start_kind(), Outcome::Unknown));
+            state.leave(Outcome::Complete(socket(1)), sent);
+        }
+        state.stream_started(socket(0));
+        assert!(state.streaming.is_none());
+        state.leave(Outcome::Complete(socket(0)), sent);
+        assert!(state.last.is_none() && !state.overlap && state.active == 0);
+    }
+}
+
+#[test]
+fn 仅单一事件类型且首段登记不等待锁() {
+    let response = |ct: &str| -> Response {
+        http::Response::builder()
+            .header(
+                "content-type",
+                http::HeaderValue::from_bytes(ct.as_bytes()).unwrap(),
+            )
+            .body("test")
+            .unwrap()
+            .into()
+    };
+    let mut res = response("Text/Event-Stream; charset=utf-8");
+    assert!(one_type(&res, "text/event-stream"));
+    assert!(!one_type(
+        &response("text/event-streaming"),
+        "text/event-stream"
+    ));
+    assert!(one_type(
+        &response(" Application/JSON\t; charset=UTF-8"),
+        "application/json"
+    ));
+    for value in [
+        "text/event-stream; charset=utf-8, application/json",
+        "text/event-stream, application/json",
+        "text/event-stream; x=非标准",
+    ] {
+        assert!(!one_type(&response(value), "text/event-stream"));
+    }
+    res.headers_mut().append(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    assert!(!one_type(&res, "text/event-stream"));
+    let g = Arc::new(Generation::new(DEFAULT, Instant::now(), None));
+    let mut a = PoolUse::begin(g.clone());
+    a.end = Outcome::StreamHeaders(socket(1));
+    a.chunk(Some(&bytes::Bytes::new()));
+    let guard = g.advice.lock();
+    a.chunk(Some(&bytes::Bytes::from_static(b"data")));
+    assert!(guard.feedback.streaming.is_none());
+    drop(guard);
+    let other = PoolUse::begin(g.clone());
+    assert!(g.advice.lock().feedback.overlap);
+    drop(other);
+    drop(a);
+}
+
+#[test]
+fn 旁路已过期的空闲记录和先发送后归还均不贡献() {
+    let now = Instant::now();
+    let gap = Duration::from_millis(150);
+    let g = Arc::new(Generation::new(gap, now, None));
+    let mut live = PoolUse::begin(g.clone());
+    live.end = Outcome::StreamHeaders(socket(0));
+    live.chunk(Some(&bytes::Bytes::from_static(b"data")));
+    for end in [now - gap, now + gap] {
+        let mut other = PoolUse::begin(g.clone());
+        assert!(matches!(other.end, Outcome::Beside));
+        g.advice.lock().feedback.last = Some((socket(1), end));
+        other.end = Outcome::Aborted(socket(1), now);
+        drop(other);
+        let check = g.advice.lock();
+        assert!(check.feedback.series.is_none() && check.feedback.last.is_none());
+    }
+    drop(live);
+}
+
+#[tokio::test]
+async fn 登记桥外借前后均保留原重叠屏障且换代重新登记() {
+    let mut c = Clients::new(
+        |_| reqwest::Client::builder().no_proxy().build().ok(),
+        false,
+    )
+    .unwrap();
+    let watch = lifetime::Watch::default();
+    watch.bind(&mut c);
+    let now = Instant::now();
+    let g = c.select(now);
+    for detached in [false, true] {
+        let mut a = PoolUse::begin(g.clone());
+        assert_eq!(a.observed(), !detached);
+        assert!(matches!(a.end, Outcome::Unknown));
+        {
+            let mut hint = g.advice.lock();
+            hint.feedback.stream_started(socket(0));
+            assert!(hint.feedback.streaming.is_none());
+        }
+        a.end = Outcome::Body(socket(0));
+        let mut b = PoolUse::begin(g.clone());
+        assert_eq!(b.observed(), !detached);
+        b.end = Outcome::Complete(socket(1));
+        let proof = b.approval();
+        assert_eq!(proof.is_some(), !detached);
+        drop(b);
+        if let Some(p) = proof {
+            p.success();
+        }
+        {
+            let h = g.advice.lock();
+            assert_eq!(h.feedback.active, 1);
+            assert!(h.feedback.overlap && h.feedback.last.is_none() && h.feedback.series.is_none());
+        }
+        drop(a);
+        assert_eq!(g.advice.lock().feedback.active, 0);
+        if !detached {
+            drop(c.checkout().await.unwrap().into_client());
+        }
+    }
+    g.advice.lock().observe(BURST, now);
+    let next = c.select(now + Duration::from_secs(1));
+    assert!(!Arc::ptr_eq(&g, &next));
+    let fresh = PoolUse::begin(next.clone());
+    assert!(fresh.observed() && matches!(fresh.end, Outcome::Unknown));
+}
