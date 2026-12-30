@@ -322,6 +322,9 @@ fn wrapped_nodes(v: &Value) -> impl Iterator<Item = (&Value, bool)> {
                 (&e["error"]["response"], true),
                 (&e["response"]["error"], false),
                 (&e["response"]["error"]["response"], true),
+                // 与 detail 的第三个固定位置一致。只读结构化字段，不把消息字符串当作 JSON。
+                (&e["message"]["error"], false),
+                (&e["message"]["error"]["response"], true),
             ]
         })
         .filter(|(n, _)| n.is_object())

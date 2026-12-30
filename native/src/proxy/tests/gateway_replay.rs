@@ -107,6 +107,32 @@ fn wrapped_response_identity_is_not_an_error_or_tracking_id() {
     }
 }
 
+#[test]
+fn only_an_object_at_the_existing_message_error_path_is_evidence() {
+    for inner in [
+        json!({"status_code":"429"}),
+        json!({"code":"service_unavailable"}),
+        json!({"response_id":"resp_current"}),
+        json!({"response":{"id":"resp_current"}}),
+        json!({"response":{"status":"in_progress"}}),
+    ] {
+        let mut v = rejection();
+        v["response"]["error"]["message"] = json!({"error":inner});
+        assert_eq!(inspect(&v), Some("uncertain"));
+        v["response"]["error"]["message"]["error"]["usage"] = json!({"input_tokens":1});
+        assert_eq!(inspect(&v), Some("result"));
+    }
+    for message in [
+        json!(r#"{"error":{"status":429}}"#),
+        json!({"code":"rate_limit_error"}),
+        json!({"error":{"status":502,"id":"trace","previous_response_id":"prev"}}),
+    ] {
+        let mut v = rejection();
+        v["response"]["error"]["message"] = message;
+        assert_eq!(inspect(&v), None);
+    }
+}
+
 #[tokio::test]
 async fn deep_gateway_signal_and_wrapped_receipt_both_block_replay() {
     for native in [true, false] {
@@ -116,6 +142,7 @@ async fn deep_gateway_signal_and_wrapped_receipt_both_block_replay() {
         let root = t.start(true).await;
         let mut client = ws_client(&root, ROUTE).await;
         for (i,v) in [
+            json!({"type":"error","status":429,"error":{"status":429,"message":{"error":{"code":"bad_gateway"}},"retry_after_ms":0}}),
             json!({"type":"error","status":429,"error":{"status":429,"error":{"status_code":502},"retry_after_ms":0}}),
             json!({"type":"error","status":502,"error":{"status":502,"code":"bad_gateway","response":{"status":"in_progress"},"retry_after_ms":0}}),
         ].into_iter().enumerate() {
