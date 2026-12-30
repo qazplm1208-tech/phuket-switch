@@ -96,7 +96,7 @@ fn observation(pair: &[Sample; 2]) -> String {
     "总耗时不足以计算比值。".into()
 }
 
-fn detail(ui: &mut Ui, r: &Receipt) -> Rect {
+fn detail(ui: &mut Ui, r: &Receipt) -> f32 {
     let pair = &r.rounds[r.round];
     let plan = &r.plan;
     let selected = if plan.default_model {
@@ -127,8 +127,9 @@ fn detail(ui: &mut Ui, r: &Receipt) -> Rect {
     row(ui, "上游报告", pair, |s| {
         s.reported.as_deref().unwrap_or("未报告").into()
     });
-    let models = ui.min_rect();
     row(ui, "请求档位", pair, |s| s.requested.into());
+    // 以整行（含左右读数）排版后的下沿为准，窗口底边落在两行之间，不露出下一行的半截字。
+    let first_readings = ui.min_rect().bottom() + ui.spacing().item_spacing.y * 0.5;
     row(ui, "上游档位", pair, |s| s.actual.into());
     row(ui, "实际发起", pair, |s| {
         s.attempts
@@ -155,7 +156,7 @@ fn detail(ui: &mut Ui, r: &Receipt) -> Rect {
         ui,
         "实际发起包含超时和回退，不是连接数或扣费笔数。上游报告不代表型号验证；解码速度按文本流首末时间估算。",
     );
-    models
+    first_readings
 }
 
 fn rounds(ui: &mut Ui, r: &mut Receipt) {
@@ -281,11 +282,17 @@ fn rounds(ui: &mut Ui, r: &mut Receipt) {
             egui::collapsing_header::CollapsingState::load(ui.ctx(), details.header_response.id)
                 .is_some_and(|state| state.is_open());
     }
+    if r.reveal_models && ui.input(|i| i.raw_scroll_delta.y != 0.) {
+        r.reveal_models = false;
+    }
     if details.fully_open()
         && std::mem::take(&mut r.reveal_models)
-        && let Some(models) = details.body_returned
+        && let Some(bottom) = details.body_returned
     {
-        ui.scroll_to_rect(models.expand(4.), None);
+        let edge = ui.clip_rect().intersect(ui.ctx().content_rect()).bottom();
+        if bottom > edge {
+            ui.scroll_with_delta(vec2(0., edge - bottom));
+        }
     }
 }
 

@@ -597,7 +597,13 @@ async fn opening_details_reveals_the_model_evidence_once_without_resubmitting() 
         let frame = t.w.idle();
         let screen = Rect::from_min_size(Pos2::ZERO, t.w.size);
         let mut bottom = 0.;
-        for text in ["选择型号：", "基础型号：", "最终发出", "上游报告"] {
+        for text in [
+            "选择型号：",
+            "基础型号：",
+            "最终发出",
+            "上游报告",
+            "请求档位",
+        ] {
             let rect = frame
                 .shapes
                 .iter()
@@ -1189,5 +1195,86 @@ fn speed_queue_keeps_base_identity_but_not_free_text_or_forged_fields() {
             wrong["samples"][0][field] = forged;
             assert!(lab::speed::metrics_only(Ok(wrong)).is_err());
         }
+    }
+}
+
+#[tokio::test]
+async fn requested_tier_and_both_values_fit_the_settled_first_view() {
+    for (width, height, density) in [
+        (920., 620., 1.),
+        (920., 620., 1.25),
+        (920., 620., 1.5),
+        (920., 620., 2.),
+        (960., 620., 1.5),
+        (1140., 760., 1.5),
+    ] {
+        let mut t = Check::new().await;
+        t.w.size = vec2(width, height);
+        t.w.density = Some(density);
+        let job = t.confirm();
+        t.deliver(&job, Ok(sample(&job)));
+        t.w.press_text("请求明细");
+        let measure = |t: &mut Check| {
+            for _ in 0..36 {
+                t.w.idle();
+            }
+            let viewport = Rect::from_min_size(Pos2::ZERO, t.w.size);
+            let frame = t.w.idle();
+            let mut cells = Vec::new();
+            for shape in &frame.shapes {
+                let egui::Shape::Text(label) = &shape.shape else {
+                    continue;
+                };
+                let clip = viewport.intersect(shape.clip_rect);
+                for line in &label.galley.rows {
+                    let rect = line.rect().translate(label.pos.to_vec2());
+                    cells.push((line.text(), rect, clip));
+                }
+            }
+            // 审核排版行盒，而不是只看中心点或凭控件名称判断可见。
+            let mut y = 0.;
+            for key in [
+                "请求明细",
+                "选择型号：",
+                "基础型号：",
+                "最终发出",
+                "上游报告",
+                "请求档位",
+            ] {
+                let (_, rect, clip) = cells
+                    .iter()
+                    .find(|(text, rect, _)| text.starts_with(key) && rect.center().y > y)
+                    .expect("明细行缺失");
+                assert!(
+                    clip.expand(0.5).contains_rect(*rect),
+                    "{width}×{height}，倍率 {density}，{key} 被裁切：{rect:?} / {clip:?}"
+                );
+                y = rect.center().y;
+            }
+            for value in ["标准", "Fast"] {
+                assert!(
+                    cells.iter().any(|(text, rect, clip)| text == value
+                        && (rect.center().y - y).abs() < 2.
+                        && clip.expand(0.5).contains_rect(*rect)),
+                    "请求档位未完整显示：{value}"
+                );
+            }
+            for (text, rect, clip) in &cells {
+                if text == "上游档位" && rect.center().y > y && rect.top() < clip.bottom() {
+                    assert!(
+                        clip.expand(0.5).contains_rect(*rect),
+                        "不能把截断转移到下一行"
+                    );
+                }
+            }
+            y
+        };
+        let first = measure(&mut t);
+        assert!(
+            (first - measure(&mut t)).abs() < 0.5,
+            "停留时不应发生二次定位"
+        );
+        t.idle_calls();
+        t.w.state.core.close().await;
     }
 }
