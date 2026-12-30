@@ -46,6 +46,7 @@ pub(in crate::ui) struct LogTerms {
     alias: String,
     source_code: Option<String>,
     health_badge: Option<String>,
+    pub(in crate::ui) terminal: &'static str,
     pub(in crate::ui) text: String,
 }
 
@@ -228,6 +229,8 @@ impl Sources {
                         alias,
                         source_code: self.codes.get(s(row, "providerId")).cloned(),
                         health_badge: badges.for_row(row),
+                        // 终态单独按整词比较，不并入模糊文本；文件读完沿用行内标记。
+                        terminal: proxy::status(row).0,
                         text,
                     }
                 })

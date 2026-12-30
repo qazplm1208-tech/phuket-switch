@@ -304,3 +304,95 @@ fn hidden_source_fields_never_become_search_terms() {
     );
     assert_eq!(Arc::strong_count(&logs), 1);
 }
+
+#[tokio::test]
+async fn log_search_matches_the_visible_terminal_not_raw_outcome_or_error() {
+    let mut w = small_window().await;
+    let rows: Vec<_> = [
+        json!({"statusCode":499,"attempts":0,"outcome":"cancelled"}),
+        json!({"statusCode":null,"outcome":"not_sent"}),
+        json!({"statusCode":499,"outcome":"cancelled"}),
+        json!({}),
+        json!({"outcome":"incomplete"}),
+        json!({"streamInterrupted":true}),
+        json!({"statusCode":503,"outcome":"failed","error":"仅原文含未发送与取消"}),
+        json!({"fileAction":"content","inference":false}),
+        json!({"outcome":null,"statusCode":null}),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, patch)| {
+        let mut row = sample(&format!("private-row-{i}"));
+        row.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        row
+    })
+    .collect();
+    put(&mut w, &rows);
+    w.state.go_tab(Page::Proxy, 5);
+    let (tx, rx) = mpsc::channel();
+    w.state.log_snapshot.recovery.requests = Some(tx);
+    for (query, n) in [
+        ("未发送", 2),
+        ("取消", 1),
+        (" 已取消 ", 1),
+        ("499", 2),
+        ("完成", 1),
+        ("未完成", 1),
+        ("流中断", 1),
+        ("失败", 1),
+        ("代理已读完", 1),
+        ("未知", 1),
+        ("结果未知", 1),
+        ("未发", 0),
+        ("cancelled", 0),
+        ("private-row", 0),
+        ("仅原文", 0),
+    ] {
+        w.state.proxy.all_logs(&w.state.ctx);
+        type_query(&mut w, query);
+        assert!(shown(&mut w, &format!("共 {n} 条")), "终态查询：{query}");
+    }
+    w.state.proxy.all_logs(&w.state.ctx);
+    type_query(&mut w, "未发送");
+    assert!(shown(&mut w, "499 · 未发送"));
+    w.press_text("取消");
+    assert!(shown(&mut w, "共 0 条"));
+    w.press_text("全部状态");
+    put(&mut w, &rows[2..]);
+    assert!(shown(&mut w, "共 0 条"));
+    assert!(rx.try_recv().is_err() && w.state.core.db.snapshot().unwrap().is_empty());
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn terminal_search_respects_exact_names_before_applying_the_partition() {
+    let mut w = small_window().await;
+    let mut cancelled = sample("cancelled");
+    cancelled["statusCode"] = json!(499);
+    let mut names = vec![];
+    for key in ["model", "providerName", "phuketGroupName"] {
+        let mut named = sample(key);
+        named[key] = json!("已取消");
+        names.push(named);
+    }
+    names.push(cancelled.clone());
+    put(&mut w, &names);
+    w.state.go_tab(Page::Proxy, 5);
+    type_query(&mut w, "已取消");
+    assert!(shown(&mut w, "共 3 条"));
+    w.press_text("取消");
+    assert!(shown(&mut w, "共 0 条"));
+    // 精确同名项在用量范围外时，不能压掉范围内真正的取消记录。
+    put(&mut w, &[names[0].clone(), cancelled]);
+    w.state.go_tab(Page::Usage, 2);
+    w.press_text("全部模型");
+    w.press_text("qa-orchid");
+    w.press_text("查看请求日志");
+    type_query(&mut w, "已取消");
+    assert!(shown(&mut w, "共 1 条") && shown(&mut w, "499 · 已取消"));
+    w.press_text("完成");
+    assert!(shown(&mut w, "共 0 条"));
+    w.state.core.close().await;
+}

@@ -1779,6 +1779,13 @@ impl State {
     fn matching_logs<'a>(&mut self, data: &'a Arc<Value>) -> (usize, Vec<&'a Value>) {
         let query = usage::labels::log_query(&self.view.search);
         let unknown = matches!(query.as_str(), "未知" | "结果未知");
+        let terminal = match query.as_str() {
+            "取消" => Some("已取消"),
+            word @ ("未发送" | "已取消" | "完成" | "未完成" | "流中断" | "失败" | "代理已读完") => {
+                Some(word)
+            }
+            _ => None,
+        };
         let terms = (!query.is_empty() && !unknown).then(|| self.log_sources.log_terms(data));
         let mut total = 0;
         let mut rows = Vec::new();
@@ -1796,12 +1803,16 @@ impl State {
             if let Some(terms) = terms {
                 let term = &terms[index];
                 // 可见会话或短码精确命中优先于同字样的模型。重名保留全部，状态筛选不能回退到模糊结果。
-                if term.exact_label(&query) {
+                // 终态词与可见名称同名时，优先保留完整名称；分区仍在命中后取交集。
+                let named = term.text.contains(&query);
+                if term.exact_label(&query)
+                    || terminal.is_some() && named && term.text.lines().any(|v| v == query)
+                {
                     if !exact {
                         rows.clear();
                         exact = true;
                     }
-                } else if exact || !term.text.contains(&query) {
+                } else if exact || !named && terminal != Some(term.terminal) {
                     continue;
                 }
             }
