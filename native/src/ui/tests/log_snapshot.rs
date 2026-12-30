@@ -580,6 +580,111 @@ async fn mixed_save_notices_keep_the_first_action_clear_of_the_bottom_edge() {
 }
 
 #[tokio::test]
+async fn paged_scope_keeps_the_first_report_visible_after_filter_and_page_changes() {
+    for health in [false, true] {
+        let mut t = Test::new().await;
+        let (tx, previews) = mpsc::channel();
+        t.w.state.proxy.report_requests = Some(tx);
+        let (tx, recovery) = mpsc::channel();
+        t.w.state.log_snapshot.recovery.requests = Some(tx);
+        let clear = t.clear_in_memory();
+        let mut body = list("paged");
+        body["pendingLogWrites"] = json!(3);
+        body["logWriteFailures"] = json!(2);
+        body["pendingRecoveryError"] = json!(true);
+        for (i, row) in body["items"].as_array_mut().unwrap().iter_mut().enumerate() {
+            row["phuketGroupId"] = json!(8102);
+            row["phuketGroupName"] = json!("合成东岸");
+            if [0, 2, 3, 36].contains(&i) {
+                row["statusCode"] = json!(503);
+                row["outcome"] = json!("failed");
+                row["error"] = json!("合成来源暂不可用");
+            }
+        }
+        let read = t.start(None);
+        t.deliver(&read, Ok(body));
+        let (source, tab, entry, title, back) = if health {
+            (
+                Page::Monitor,
+                0,
+                "合成东岸",
+                "健康范围 39 条",
+                "返回通道监控",
+            )
+        } else {
+            (Page::Usage, 2, "查看请求日志", "用量范围 39 条", "返回用量")
+        };
+        t.w.state.go_tab(source, tab);
+        t.draw();
+        let read = t.request(Some("paged"));
+        t.deliver(&read, Ok(same("paged")));
+        t.w.press_text(entry);
+        let read = t.request(Some("paged"));
+        t.deliver(&read, Ok(same("paged")));
+        for (action, expected) in [
+            ("", "共 39 条 · 第 1 / 3 页"),
+            ("失败或断流", "共 4 条"),
+            ("全部状态", "共 39 条 · 第 1 / 3 页"),
+            ("下一页", "共 39 条 · 第 2 / 3 页"),
+            ("上一页", "共 39 条 · 第 1 / 3 页"),
+        ] {
+            if !action.is_empty() {
+                t.w.press_text(action);
+            }
+            let text = t.draw();
+            assert!(text.contains(title) && text.contains(expected) && text.contains(back));
+            assert!(
+                text.contains("核查暂存")
+                    && text.contains("上次刷新成功")
+                    && text.contains("最近请求")
+            );
+            assert_eq!(text.contains("下一页"), action != "失败或断流");
+            if action != "失败或断流" {
+                let frame = t.w.idle();
+                let view = Rect::from_min_size(Pos2::ZERO, t.w.size);
+                for name in [
+                    "上一页",
+                    "下一页",
+                    "查看全部日志",
+                    back,
+                    "用量与转发详情",
+                    "预览单条报告",
+                ] {
+                    let r = label(&frame, name);
+                    assert!(view.contains_rect(r), "{title} {name} 超出窗口：{r:?}");
+                    if !health {
+                        assert!(
+                            view.bottom() - r.bottom() >= 12.,
+                            "用量范围操作贴底：{name}"
+                        );
+                    }
+                }
+            }
+            assert!(previews.try_recv().is_err());
+        }
+        t.w.press_text("预览单条报告");
+        let q = previews.try_recv().unwrap();
+        assert_eq!(q.params["scope"], "single");
+        assert_eq!(q.params["items"].as_array().unwrap().len(), 1);
+        assert_eq!(q.params["items"][0]["id"], "check-0");
+        t.w.key(Key::Escape, Modifiers::NONE);
+        assert!(t.w.state.proxy.report.is_none() && t.draw().contains(title));
+        t.none();
+        t.w.press_text(back);
+        assert!(t.w.state.page == source);
+        let read = t.request(Some("paged"));
+        t.deliver(&read, Ok(same("paged")));
+        assert!(
+            previews.try_recv().is_err()
+                && recovery.try_recv().is_err()
+                && clear.try_recv().is_err()
+        );
+        t.none();
+        t.close().await;
+    }
+}
+
+#[tokio::test]
 async fn rejected_clear_preserves_scope_filter_and_only_the_verified_row() {
     let mut t = Test::new().await;
     let actions = t.clear_in_memory();

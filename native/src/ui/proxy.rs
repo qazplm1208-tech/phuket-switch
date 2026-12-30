@@ -1939,7 +1939,12 @@ fn write_status(ui: &mut Ui, data: &Value, has_route: bool) {
     }
 }
 // 范围与日志页的附加筛选分层；只有明确查看全部才解除范围。
-fn log_scope_bar(app: &mut Studio, ui: &mut Ui, totals: Option<(usize, usize)>) -> bool {
+fn log_scope_bar(
+    app: &mut Studio,
+    ui: &mut Ui,
+    totals: Option<(usize, usize)>,
+    pager: &mut Option<LogPages>,
+) -> bool {
     let count = match totals {
         Some((n, kept)) if n != kept => format!(" {n} 条 / 最近 {kept} 条"),
         Some((n, _)) => format!(" {n} 条"),
@@ -1993,6 +1998,7 @@ fn log_scope_bar(app: &mut Studio, ui: &mut Ui, totals: Option<(usize, usize)>) 
     };
     let mut back = false;
     let mut all = false;
+    let paged = pager.is_some();
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(title).font(heading(13.)));
         if !wire.is_empty() {
@@ -2014,9 +2020,19 @@ fn log_scope_bar(app: &mut Studio, ui: &mut Ui, totals: Option<(usize, usize)>) 
                 && button(ui, "查看全部日志")
                     .on_hover_text("解除范围并从第 1 页显示全部记录。也会重置原来的普通日志查找。")
                     .clicked();
+            if matches!(link, LogLink::Scoped { .. })
+                && let Some(pages) = pager.take_if(|p| p.reserve_inline(ui))
+            {
+                pages.buttons(ui, &mut app.proxy.view.page);
+                hint(ui, &pages.caption(app.proxy.view.page));
+            }
         });
     });
     if !labels.is_empty() {
+        if paged && pager.is_none() {
+            // 来源和刷新时间均为文字，外层也按原有的 20 点文字行排版，不再预留按钮高度。
+            ui.spacing_mut().interact_size.y = 20.;
+        }
         let width = ui.available_width();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 18.;
@@ -2131,34 +2147,63 @@ fn log_tools(app: &mut Studio, ui: &mut Ui, enabled: bool) -> (bool, bool) {
     (preview, clear)
 }
 
-fn log_pages(app: &mut Studio, ui: &mut Ui, total: usize) {
-    let pages = total.div_ceil(LOG_PAGE_SIZE);
-    app.proxy.view.page = app.proxy.view.page.min(pages - 1);
-    ui.horizontal(|ui| {
-        hint(
-            ui,
-            &format!(
-                "共 {} 条 · 第 {} / {} 页",
-                total,
-                app.proxy.view.page + 1,
-                pages
-            ),
-        );
-        right(ui, |ui| {
-            if ui
-                .add_enabled(app.proxy.view.page + 1 < pages, Button::new("下一页"))
-                .clicked()
-            {
-                app.proxy.view.page += 1;
-            }
-            if ui
-                .add_enabled(app.proxy.view.page > 0, Button::new("上一页"))
-                .clicked()
-            {
-                app.proxy.view.page -= 1;
-            }
-        });
-    });
+// 页码和两个按钮只排一次。能借用范围栏的空位时靠近放，否则仍占独立一行。
+struct LogPages {
+    total: usize,
+    pages: usize,
+}
+
+impl LogPages {
+    fn new(page: &mut usize, total: usize) -> Option<Self> {
+        let pages = total.div_ceil(LOG_PAGE_SIZE);
+        if pages > 0 {
+            *page = (*page).min(pages - 1);
+        }
+        (pages > 1).then_some(Self { total, pages })
+    }
+
+    fn caption(&self, page: usize) -> String {
+        format!("共 {} 条 · 第 {} / {} 页", self.total, page + 1, self.pages)
+    }
+
+    fn reserve_inline(&self, ui: &mut Ui) -> bool {
+        let width = |text: &str, font| {
+            ui.painter()
+                .layout_no_wrap(text.to_owned(), font, palette(ui).muted)
+                .size()
+                .x
+                .ceil()
+        };
+        let spacing = ui.spacing();
+        let button = |name| {
+            width(name, egui::TextStyle::Button.resolve(ui.style())) + 2. * spacing.button_padding.x
+        };
+        // 按末页的位数留足宽度，翻到两位页码时也不移动按钮。
+        let needed = width(&self.caption(self.pages - 1), FontId::proportional(13.))
+            + button("上一页")
+            + button("下一页");
+        let gap = ((ui.available_width() - needed) / 2.).floor();
+        if gap < 6. {
+            return false;
+        }
+        // 只分配右侧空位。两处内间距至少 6 点，有富余再与「查看全部日志」拉开。
+        let inner = spacing.item_spacing.x.min(gap);
+        ui.spacing_mut().item_spacing.x = inner;
+        ui.add_space((gap - inner).min(8.));
+        true
+    }
+
+    fn buttons(&self, ui: &mut Ui, page: &mut usize) {
+        if ui
+            .add_enabled(*page + 1 < self.pages, Button::new("下一页"))
+            .clicked()
+        {
+            *page += 1;
+        }
+        if ui.add_enabled(*page > 0, Button::new("上一页")).clicked() {
+            *page -= 1;
+        }
+    }
 }
 
 // 只在当前绘制范围传递提示所占的宽度；不保存行号、账号或内容。
@@ -2206,7 +2251,7 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
         return;
     }
     if matches!(app.proxy.log_link, Some(LogLink::Expired { .. })) {
-        quiet_group(ui, |ui| log_scope_bar(app, ui, None));
+        quiet_group(ui, |ui| log_scope_bar(app, ui, None, &mut None));
         return;
     }
     log_snapshot::load(app);
@@ -2267,15 +2312,22 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
             } else {
                 app.proxy.view.align(&rows)
             };
+            let mut pager = LogPages::new(&mut app.proxy.view.page, rows.len());
             if app.proxy.log_link.is_some()
-                && log_scope_bar(app, ui, (!data.is_null()).then_some((total, items.len())))
+                && log_scope_bar(
+                    app,
+                    ui,
+                    (!data.is_null()).then_some((total, items.len())),
+                    &mut pager,
+                )
             {
                 return None;
             }
-            if rows.len() > LOG_PAGE_SIZE {
-                log_pages(app, ui, rows.len());
-            } else if !rows.is_empty() {
-                app.proxy.view.page = 0;
+            if let Some(pages) = pager {
+                ui.horizontal(|ui| {
+                    hint(ui, &pages.caption(app.proxy.view.page));
+                    right(ui, |ui| pages.buttons(ui, &mut app.proxy.view.page));
+                });
             }
             log_snapshot::status(app, ui);
             Some((preview, total, rows, anchor))
