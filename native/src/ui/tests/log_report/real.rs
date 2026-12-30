@@ -1480,6 +1480,112 @@ async fn adjacent_waited_popups_leave_both_buttons_and_the_report_in_reach() {
 }
 
 #[tokio::test]
+async fn stopped_cards_use_the_recorded_terminal_without_inventing_an_error() {
+    for (state, code, attempts, text) in [
+        ("cancelled", 499, 1, "499 已取消"),
+        ("cancelled", 502, 2, "502 已取消"),
+        ("cancelled", 429, 1, "429 已取消"),
+        ("not_sent", 502, 0, "502 未发送"),
+    ] {
+        let mut row = sample("stop-card");
+        row["outcome"] = json!(state);
+        row["attempts"] = json!(attempts);
+        row["statusCode"] = json!(code);
+        row["clientServiceTier"] = json!("standard");
+        row["serviceTier"] = json!("priority");
+        let mut t = Check::new(vec![row]).await;
+        let body = open(&mut t, "预览单条报告").await;
+        t.visible(text);
+        t.visible(&format!("尝试记录{attempts}"));
+        let labels = texts(&t.draw());
+        assert!(!labels.iter().any(|(v, _)| v.starts_with("发送次数")
+            || v.starts_with("502 仅指末次")
+            || v.contains("网关或响应异常")
+            || v.contains("客户端断开")));
+        if state == "cancelled" {
+            assert!(
+                body.contains("发出 Fast")
+                    && labels.iter().any(|(v, _)| v.contains("本机目标档位 Fast"))
+            );
+        } else {
+            assert!(body.contains("未发出") && labels.iter().any(|(v, _)| v.contains("未发出")));
+            assert!(!labels.iter().any(|(v, _)| v.contains("本机目标档位 Fast")));
+        }
+        t.click("查看复制原文");
+        assert!(texts(&t.draw()).iter().any(|(v, _)| v == &body));
+        t.unchanged();
+        t.click("复制这 1 条");
+        assert!(t.copies == [body]);
+        t.w.state.core.close().await;
+    }
+}
+
+#[tokio::test]
+async fn attempt_guidance_stays_with_legacy_and_scrolled_gateway_rows() {
+    const EXTRA: &str =
+        "发送次数按尝试计，不代表送达或扣费。502 描述末次尝试，首字耗时可能来自此前的尝试。";
+    let mut last = sample("last-gateway");
+    last["statusCode"] = json!(502);
+    last["outcome"] = json!("failed");
+    last["attempts"] = json!(2);
+    last["failureStage"] = json!("before_headers");
+    last["serviceTier"] = json!("priority");
+    last["firstTokenMs"] = json!(88);
+    for (count, legacy) in [(2, false), (2, true), (12, false)] {
+        let mut rows = vec![sample("ok"); count - 1];
+        rows.push(last.clone());
+        let mut t = Check::new(rows).await;
+        t.click(OPEN);
+        let job = t.job("recent", count);
+        let mut receipt =
+            t.w.state
+                .core
+                .call("GET", PATH, job.params.clone())
+                .await
+                .unwrap();
+        let mut original = s(&receipt, "report").to_owned();
+        assert!(original.contains(EXTRA));
+        if legacy {
+            original = original.replace(EXTRA, "");
+            receipt["report"] = json!(original);
+        }
+        t.send(&job, Ok(receipt));
+        for _ in 0..8 {
+            t.draw();
+        }
+        let frame = t.draw();
+        let labels = texts(&frame);
+        assert_eq!(
+            labels
+                .iter()
+                .any(|(v, _)| v == "原文“发出”指目标档位，不代表送达。"),
+            !legacy
+        );
+        if count == 2 && !legacy {
+            visible_ink(&frame, t.w.size, EXTRA);
+            visible_ink(&frame, t.w.size, "502 失败 未取到响应头，送达未知");
+            assert!(!labels.iter().any(|(v, _)| v.starts_with("502 仅指末次")));
+        } else {
+            if count > 2 {
+                t.click("下一条异常");
+                t.visible("第 12 / 12 条");
+            }
+            visible_ink(
+                &t.draw(),
+                t.w.size,
+                "502 仅指末次尝试，首字耗时可能来自此前的尝试。",
+            );
+        }
+        t.click("查看复制原文");
+        assert!(texts(&t.draw()).iter().any(|(v, _)| v == &original));
+        t.unchanged();
+        t.click(&format!("复制最近 {count} 条"));
+        assert!(t.copies == [original]);
+        t.w.state.core.close().await;
+    }
+}
+
+#[tokio::test]
 async fn long_limit_text_scrolls_to_the_end_and_leaving_the_page_hides_it() {
     let mut row = failure();
     row["error"] = json!(format!(

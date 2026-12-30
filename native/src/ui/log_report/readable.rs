@@ -99,9 +99,15 @@ fn uncertain_delivery(result: &str) -> bool {
     )
 }
 
+fn stopped_result(result: &str) -> Option<(&str, &str)> {
+    let (code, rest) = result.split_once(' ')?;
+    let state = rest.split(' ').next()?;
+    matches!(state, "已取消" | "未发送").then_some((code, state))
+}
+
 fn display_row(fields: [&str; 9]) -> [String; 9] {
     let mut display = fields.map(str::to_owned);
-    if uncertain_delivery(fields[5]) {
+    if stopped_result(fields[5]).is_some() || uncertain_delivery(fields[5]) {
         // 仅改易读副本，九列原文中的“发出”和计数仍按回执原样保留。
         display[4] = fields[4].replacen("发出 ", "本机目标档位 ", 1);
     }
@@ -421,18 +427,37 @@ impl Table {
                 .color(p.muted),
         );
         if privacy.is_some() {
-            ui.add(
-                Label::new(RichText::new(ATTEMPTS).size(12.5).color(p.secondary()))
-                    .selectable(false)
-                    .wrap(),
-            );
+            // 档位词只在带附注且原表确有“发出”这一项时解释。拆成整组，窄窗各自折行。
+            let target = self.rows.iter().any(|row| {
+                row[4]
+                    .split(" → ")
+                    .any(|part| part.starts_with("发出 ") || part.starts_with("本机目标档位 "))
+            });
+            let width = ui.available_width();
+            ui.horizontal_wrapped(|ui| {
+                for text in std::iter::once(ATTEMPTS)
+                    .chain(target.then_some("原文“发出”指目标档位，不代表送达。"))
+                {
+                    let line = ui.painter().layout(
+                        text.to_owned(),
+                        FontId::proportional(12.5),
+                        p.secondary(),
+                        width,
+                    );
+                    ui.add(Label::new(line).selectable(false));
+                }
+            });
         }
         if let Some(extra) = &self.sections {
             extra.paint(ui, 0..extra.advice, marks);
         }
         let mut spans = Vec::with_capacity(self.rows.len());
         // 单条卡片与顶部说明同屏；列表仍需在跳转到具体异常时看得见末次提示。
-        let explained = self.rows.len() == 1 && privacy.is_some();
+        // 只在无需滚动的短表中去重。长表和有网络章节的报告仍随异常行带上说明。
+        let explained = privacy.is_some()
+            && self.sections.is_none()
+            && self.rows.len() <= 2
+            && !self.position.scrollable;
         for (i, fields) in self.rows.iter().enumerate() {
             ui.add_space(5.);
             ui.separator();
@@ -572,6 +597,7 @@ fn record(ui: &mut Ui, number: usize, row: &[String; 9], explained: bool) {
         timing,
     ] = row;
     let p = palette(ui);
+    let stop = stopped_result(result);
     let tone = match result.split_whitespace().nth(1) {
         Some("完成") => p.good,
         _ if abnormal(result) => p.bad,
@@ -595,17 +621,22 @@ fn record(ui: &mut Ui, number: usize, row: &[String; 9], explained: bool) {
             .inner_margin(Margin::symmetric(7, 2))
             .corner_radius(5)
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new(result_badge(row))
-                        .font(heading(13.))
-                        .color(tone),
-                );
+                // 记录码携带的尾句不是取消原因。只改徽标，异常定位继续使用完整的原结果格。
+                let badge = match stop {
+                    Some((code, state)) => format!("{code} {state}"),
+                    None => result_badge(row),
+                };
+                ui.label(RichText::new(badge).font(heading(13.)).color(tone));
             });
         trailing(ui, pair(ui, "总耗时 / 首字（ms）", timing));
     });
     let uncertain = uncertain_delivery(result);
     // 多次发送时，结果是末次的状态；这条请求的首字计时未必来自同一次发送。
-    if !explained && result.starts_with("502 ") && attempts.parse::<u64>().is_ok_and(|n| n > 1) {
+    if stop.is_none()
+        && !explained
+        && result.starts_with("502 ")
+        && attempts.parse::<u64>().is_ok_and(|n| n > 1)
+    {
         let note = if timing
             .split_once(" / ")
             .is_some_and(|(_, first)| first != "—")
@@ -631,7 +662,9 @@ fn record(ui: &mut Ui, number: usize, row: &[String; 9], explained: bool) {
         field(ui, "连接", wire);
         field(
             ui,
-            if uncertain {
+            if stop.is_some() {
+                "尝试记录"
+            } else if uncertain {
                 "尝试次数"
             } else {
                 "发送次数"
