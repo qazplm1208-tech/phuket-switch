@@ -38,6 +38,12 @@ impl AccountNotice {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FailureNotice {
+    text: &'static str,
+    mapping: Option<receipt::BaseHint>,
+}
+
 #[derive(Default)]
 pub(super) struct History {
     owner: Option<u64>,
@@ -51,7 +57,7 @@ pub(super) struct History {
     selected: usize,
     current: Option<Id>,
     differences: [Option<&'static str>; 2],
-    failure: Option<&'static str>,
+    failure: Option<FailureNotice>,
     confirm_clear: bool,
 }
 
@@ -409,6 +415,7 @@ pub(in crate::ui) fn receive(app: &mut Studio, reply: Reply) {
     let history = &mut app.lab.speed;
     // 普通缓存和成功提示都不接触整份回包，尤其是 previewText 和失败原文。
     use receipt::Rejected;
+    let base = plan.base_hint();
     let result = reply
         .done
         .map_err(|_| Rejected::Invalid)
@@ -416,7 +423,7 @@ pub(in crate::ui) fn receive(app: &mut Studio, reply: Reply) {
     match result {
         Ok(receipt) => history.save(receipt),
         Err(reason) => {
-            history.failure = Some(match reason {
+            let text = match reason {
                 Rejected::Base => "本次基础型号与提交不符，未收录。",
                 Rejected::Standard => "本次标准档发出型号与提交不符，未收录。",
                 Rejected::Fast => "本次 Fast 发出型号与提交不符，未收录。",
@@ -425,6 +432,10 @@ pub(in crate::ui) fn receive(app: &mut Studio, reply: Reply) {
                     "本次没有可核对的回执，实际次数未记录。请先检查供应商配置。"
                 }
                 Rejected::Invalid => "本次没有可核对的回执，实际次数未记录。已有结果不变。",
+            };
+            history.failure = Some(FailureNotice {
+                text,
+                mapping: (reason == Rejected::Base && history.receipts.is_empty()).then_some(base),
             });
         }
     }
@@ -501,7 +512,13 @@ pub(in crate::ui) fn guard(app: &mut Studio) {
 
 pub(super) fn results(app: &mut Studio, ui: &mut Ui, height: f32) {
     let busy = app.busy(KEY);
-    panel::show(&mut app.lab.speed, ui, height, busy);
+    let expected = app
+        .lab
+        .speed
+        .failure
+        .and_then(|notice| notice.mapping)
+        .and_then(|base| base.local_name(app));
+    panel::show(&mut app.lab.speed, ui, height, busy, expected.as_deref());
 }
 
 #[cfg(test)]

@@ -45,6 +45,32 @@ pub(super) fn reported(raw: &str) -> Option<String> {
     visible(raw, true)
 }
 
+// 失败提示只临时持有提交时的两个等值标记，不保留型号原文、配置、账号或错误回包。
+#[derive(Clone, Copy)]
+pub(super) struct BaseHint {
+    provider: Id,
+    model: Id,
+}
+
+impl BaseHint {
+    pub(super) fn local_name(self, app: &Studio) -> Option<String> {
+        let providers = app.data("providers");
+        let p = arr(&providers).iter().find(|p| {
+            p["protocol"] == "openai-responses" && Id::new(s(p, "id")) == self.provider
+        })?;
+        // 只从该供应商的可选型号和默认型号中核对；目录缺项、来源变更或名称不安全就留空。
+        let name = arr(&p["availableModels"])
+            .iter()
+            .chain([&p["model"], &p["claudeModelMap"]["defaultModel"]])
+            .filter_map(Value::as_str)
+            .find(|name| Id::new(*name) == self.model)?;
+        if name == s(p, "id") || name == s(p, "name") {
+            return None;
+        }
+        reported(name)
+    }
+}
+
 #[derive(PartialEq, Eq, Hash)]
 pub(in crate::ui::lab) struct Plan {
     pub(super) provider: String,
@@ -189,6 +215,13 @@ impl Plan {
                 }
             },
         )
+    }
+
+    pub(super) fn base_hint(&self) -> BaseHint {
+        BaseHint {
+            provider: self.provider_id,
+            model: self.base_id,
+        }
     }
 
     pub(super) fn matches(&self, app: &Studio, job: &Query) -> bool {

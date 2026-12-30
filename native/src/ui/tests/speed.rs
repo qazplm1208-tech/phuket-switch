@@ -327,6 +327,78 @@ async fn missing_or_invalid_receipt_never_turns_an_old_result_into_a_success() {
 }
 
 #[tokio::test]
+async fn first_base_refusal_only_identifies_a_safe_local_model_from_the_submitted_plan() {
+    let mut t = Check::new().await;
+    let mut cfg = crate::db::fast_defaults();
+    cfg["strategy"] = json!("hybrid");
+    cfg["fastModelMap"] = json!({"gpt-6.2-astra":"gpt-6.3-astra"});
+    t.w.state.put("fast", cfg);
+    let job = t.confirm();
+    let mut wrong = sample(&job);
+    wrong["model"] = json!("qa-foreign-unchecked");
+    wrong["samples"][0]["reportedModel"] = json!("qa-spoofed-alias");
+    // 派发后再改策略；不能从新的编辑值或这次拒绝的回包推测旧单的基础名。
+    t.w.state.put("fast", crate::db::fast_defaults());
+    t.deliver(&job, Ok(wrong));
+    let text = t.visible();
+    for label in [
+        "未收录",
+        "本机预期基础型号：gpt-6.2-astra",
+        "请核对该供应商的 Fast 型号映射。",
+    ] {
+        assert!(text.contains(label), "缺少本机核对线索：{label}");
+    }
+    for private in [
+        "qa-foreign-unchecked",
+        "qa-spoofed-alias",
+        "上一份",
+        "请求明细",
+        "上次结果",
+        "耗时比",
+    ] {
+        assert!(
+            !text.contains(private),
+            "拒绝后不得回显未核实内容或虚构历史"
+        );
+    }
+    // 同一型号只留在别的供应商目录中，也不借用它做当前的可展示名称。
+    let mut providers = (*t.w.state.data("providers")).clone();
+    providers[0]["availableModels"] = json!(["gpt-6.3-astra"]);
+    providers[1]["availableModels"] = json!(["gpt-6.2-astra"]);
+    t.w.state.put("providers", providers);
+    let gone = t.visible();
+    assert!(gone.contains("核对该供应商") && !gone.contains("预期基础型号"));
+    t.w.press_text("关闭提示");
+    assert!(!t.visible().contains("核对该供应商"));
+    t.idle_calls();
+    let next = t.confirm();
+    t.deliver(&next, Ok(sample(&next)));
+    let text = t.visible();
+    assert!(text.contains("请求成功") && !text.contains("上一份") && !text.contains("未收录"));
+    t.idle_calls();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn unsafe_local_base_keeps_the_guidance_without_exposing_a_name() {
+    let mut t = Check::new().await;
+    let mut cfg = crate::db::fast_defaults();
+    cfg["strategy"] = json!("hybrid");
+    cfg["fastModelMap"] = json!({"private-local-name":"gpt-6.3-astra"});
+    t.w.state.put("fast", cfg);
+    let mut providers = (*t.w.state.data("providers")).clone();
+    providers[0]["availableModels"] = json!(["gpt-6.3-astra", "private-local-name"]);
+    t.w.state.put("providers", providers);
+    let job = t.confirm();
+    t.deliver(&job, Ok(sample(&job)));
+    let text = t.visible();
+    assert!(text.contains("未收录") && text.contains("核对该供应商"));
+    assert!(!text.contains("private-local-name") && !text.contains("预期基础型号"));
+    t.idle_calls();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
 async fn queue_keeps_only_metrics_and_paired_rounds_are_not_two_independent_medians() {
     let mut t = Check::new().await;
     t.w.press_text("1");

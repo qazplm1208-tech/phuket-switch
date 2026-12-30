@@ -491,7 +491,13 @@ fn account_notice(ui: &mut Ui, notice: AccountNotice, busy: bool) {
     );
 }
 
-pub(super) fn show(history: &mut History, ui: &mut Ui, height: f32, busy: bool) {
+pub(super) fn show(
+    history: &mut History,
+    ui: &mut Ui,
+    height: f32,
+    busy: bool,
+    expected: Option<&str>,
+) {
     card(ui, |ui| {
         let p = palette(ui);
         ui.set_min_height(height.min(406.));
@@ -518,8 +524,14 @@ pub(super) fn show(history: &mut History, ui: &mut Ui, height: f32, busy: bool) 
                 ui.spinner();
                 hint(ui, "正在等待测速结果，不会重复提交。");
             });
-        } else if let Some(message) = history.failure {
-            ui.colored_label(p.warn, message);
+        } else if let Some(notice) = history.failure {
+            ui.colored_label(p.warn, notice.text);
+            if notice.mapping.is_some() {
+                if let Some(name) = expected {
+                    ui.label(format!("本机预期基础型号：{name}"));
+                }
+                hint(ui, "请核对该供应商的 Fast 型号映射。");
+            }
         }
         if let Some(r) = history.receipts.get_mut(history.selected) {
             if let Some(change) = history.differences[history.selected] {
