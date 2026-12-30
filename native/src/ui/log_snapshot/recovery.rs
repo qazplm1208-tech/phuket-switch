@@ -4,7 +4,7 @@ use super::*;
 const PATH: &str = "/api/desktop/logs/recovery";
 const REVIEW_WINDOW: Duration = Duration::from_secs(20);
 const CHANGED: &str = "暂存或本机日志已变化，原核查结果已失效。请重新核查。";
-const UNSUPPORTED: &str = "此版本不支持核查暂存。仍可查看本机日志，不能在这里恢复或放弃。";
+const UNSUPPORTED: &str = "此版本不支持核查暂存。请更新 Phuket Switch 后重试。仍可查看本机日志。";
 const INVALID: &str = "无法核实暂存状态，未开放处理操作。请重新核查。";
 const UNKNOWN: &str = "没有取得可核对的处理结果。请先重新核查，不要重复提交。";
 
@@ -41,7 +41,7 @@ struct Panel {
 
 enum Step {
     Checking(Inbox, Instant),
-    Offer(Batch, Option<Action>),
+    Offer(Review, Option<Action>),
     Error(&'static str),
 }
 
@@ -265,6 +265,78 @@ impl Batch {
     }
 }
 
+// v2 只为这一份核查附上可见提示。批次权限和确认材料仍由原八字段解析器接管。
+struct Review {
+    batch: Batch,
+    display: Option<BatchHint>,
+}
+
+struct BatchHint {
+    label: &'static str,
+    other: u64,
+    days: Option<[chrono::NaiveDate; 2]>,
+}
+
+impl BatchHint {
+    fn parse(value: &Value) -> Option<Self> {
+        let fields = value.as_object()?;
+        if fields.len() != 3 {
+            return None;
+        }
+        let other = fields.get("otherItems")?.as_u64().filter(|&n| n <= 5)?;
+        let label = match fields.get("slot")?.as_str()? {
+            "main" if other > 0 => "主批",
+            "extraA" => "附加 A",
+            "extraB" => "附加 B",
+            _ => return None,
+        };
+        let day = |v: &Value| {
+            let text = v.as_str()?;
+            if text.len() != 10 || text.starts_with("0000") {
+                return None;
+            }
+            let date = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
+            (date.to_string() == text).then_some(date)
+        };
+        let days = match fields.get("days")? {
+            Value::Null => None,
+            Value::Array(pair) if pair.len() == 2 => {
+                let (start, end) = (day(&pair[0])?, day(&pair[1])?);
+                if start > end {
+                    return None;
+                }
+                Some([start, end])
+            }
+            _ => return None,
+        };
+        Some(Self { label, other, days })
+    }
+}
+
+impl Review {
+    fn parse(mut response: Value) -> Option<Self> {
+        let fields = response.as_object_mut()?;
+        if fields.len() != 3 || fields.get("version")?.as_u64() != Some(2) {
+            return None;
+        }
+        let review = fields.remove("review")?;
+        let state = review["state"].as_str()?;
+        let display = match fields.get("display")? {
+            Value::Null => None,
+            _ if matches!(state, "none" | "busy") => return None,
+            value => Some(BatchHint::parse(value)?),
+        };
+        let incomplete = matches!(state, "damaged" | "unavailable");
+        let batch = Batch::parse(review)?;
+        if display.as_ref().is_some_and(|hint| hint.days.is_some())
+            && (incomplete || batch.cleanup || batch.count == 0)
+        {
+            return None;
+        }
+        Some(Self { batch, display })
+    }
+}
+
 impl State {
     pub(in crate::ui) fn open(&self) -> bool {
         self.panel.is_some()
@@ -335,7 +407,7 @@ fn check(app: &mut Studio) {
     {
         return;
     }
-    let step = Step::Checking(request(app, "GET", json!({})), Instant::now());
+    let step = Step::Checking(request(app, "GET", json!({"version":2})), Instant::now());
     app.log_snapshot.recovery.remaining = None;
     app.log_snapshot.recovery.serial += 1;
     app.log_snapshot.recovery.panel = Some(Panel {
@@ -347,7 +419,7 @@ fn check(app: &mut Studio) {
 }
 
 fn submit(app: &mut Studio, view: Panel) {
-    let Step::Offer(batch, Some(action)) = view.step else {
+    let Step::Offer(Review { batch, .. }, Some(action)) = view.step else {
         return;
     };
     if !current(app)
@@ -470,9 +542,16 @@ pub(super) fn guard(app: &mut Studio) {
             view.step = Step::Error("核查超时。没有提交恢复或放弃，请重新核查。");
         } else {
             match rx.try_recv() {
+                // 旧内核会拒绝新参数，也可能只回旧版八字段。两种情况都不重发空对象。
+                Ok(Ok(value)) if value["version"].as_u64() == Some(1) => {
+                    view.step = Step::Error(UNSUPPORTED)
+                }
+                Ok(Err(e)) if e.status == 400 && e.code == "INVALID_REQUEST" => {
+                    view.step = Step::Error(UNSUPPORTED)
+                }
                 Ok(Ok(value)) => {
                     view.step =
-                        Batch::parse(value).map_or(Step::Error(INVALID), |v| Step::Offer(v, None))
+                        Review::parse(value).map_or(Step::Error(INVALID), |v| Step::Offer(v, None))
                 }
                 Ok(Err(e)) => {
                     view.step = Step::Error(failure(&e, "暂时无法核查这批记录。请稍后重新核查。"))
@@ -668,6 +747,61 @@ fn details(ui: &mut Ui, batch: &Batch, action: Option<Action>, intent: &mut Inte
     }
 }
 
+// 摘要和确认共用这段不可编辑的提示。代号不参与路由，日期不按本机时区换算。
+fn batch_header(ui: &mut Ui, title: &str, display: Option<&BatchHint>, waiting: bool) -> f32 {
+    let p = palette(ui);
+    let start = ui.cursor().top();
+    ui.horizontal_wrapped(|ui| {
+        section(ui, title);
+        if let Some(info) = display.filter(|_| !waiting) {
+            chip(ui, info.label, p.accent);
+            if info.other != 0 {
+                let text = format!("另有 {} 项待核查", info.other);
+                ui.add(
+                    Label::new(RichText::new(text).size(13.).color(p.secondary()))
+                        .selectable(false),
+                );
+            }
+        }
+        chip(ui, "仅本机", p.muted);
+    });
+    let Some(info) = display else {
+        return 0.;
+    };
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.;
+        ui.spacing_mut().interact_size.y = 18.;
+        if let Some([from, to]) = info.days {
+            // 普通日志刷新期间不展示旧提示；保持行数，确认键不会因轮询上下移动。
+            let text = if waiting {
+                "正在核对日志是否变化…".to_owned()
+            } else if from == to {
+                format!("记录日期（UTC）  {from}")
+            } else {
+                format!("记录日期（UTC）  {from} 至 {to}")
+            };
+            ui.add(
+                Label::new(RichText::new(text).size(13.).color(p.text))
+                    .selectable(false)
+                    .wrap(),
+            );
+        }
+        let note = if waiting {
+            "正在刷新本机日志，已暂时隐藏批次提示。"
+        } else if info.other == 0 {
+            "代号只用于区分批次，不表示时间先后。"
+        } else {
+            "代号不表示时间先后。待核项数不是日志条数或可恢复批数。"
+        };
+        ui.add(
+            Label::new(RichText::new(note).size(12.5).color(p.secondary()))
+                .selectable(false)
+                .wrap(),
+        );
+    });
+    (ui.cursor().top() - start - ui.spacing().interact_size.y - ui.spacing().item_spacing.y).max(0.)
+}
+
 fn dialog(app: &mut Studio, ui: &Ui) {
     let Some(mut view) = app.log_snapshot.recovery.panel.take() else {
         return;
@@ -678,9 +812,9 @@ fn dialog(app: &mut Studio, ui: &Ui) {
     let waiting = app.busy(KEY);
     let available = current(app);
     let screen = ui.ctx().content_rect();
-    let selected = match &view.step {
-        Step::Offer(_, action) => *action,
-        _ => None,
+    let (selected, display) = match &view.step {
+        Step::Offer(review, action) => (*action, review.display.as_ref()),
+        _ => (None, None),
     };
     let title = match selected {
         Some(Action::Restore) => "恢复这批暂存？",
@@ -696,13 +830,10 @@ fn dialog(app: &mut Studio, ui: &Ui) {
         .show(ui.ctx(), |ui| {
             ui.set_width((screen.width() - 78.).clamp(240., 480.));
             let p = palette(ui);
-            ui.horizontal_wrapped(|ui| {
-                section(ui, title);
-                chip(ui, "仅本机", p.muted);
-            });
+            let extra = batch_header(ui, title, display, waiting);
             ScrollArea::vertical()
                 .id_salt(("核查内容", selected))
-                .max_height((screen.height() - 184.).max(88.))
+                .max_height((screen.height() - 184. - extra).max(88.))
                 .show(ui, |ui| match &view.step {
                     Step::Checking(..) => {
                         ui.horizontal(|ui| {
@@ -716,9 +847,12 @@ fn dialog(app: &mut Studio, ui: &Ui) {
                             hint(ui, "关闭后查看本机日志的最新状态。");
                         }
                     }
-                    Step::Offer(batch, action) => {
-                        details(ui, batch, *action, &mut intent);
-                        if action.is_some() && waiting {
+                    Step::Offer(review, action) => {
+                        if waiting && review.display.is_some() {
+                            ui.disable();
+                        }
+                        details(ui, &review.batch, *action, &mut intent);
+                        if action.is_some() && waiting && review.display.is_none() {
                             hint(ui, "正在核对日志是否变化，请稍候。");
                         }
                     }
@@ -753,8 +887,13 @@ fn dialog(app: &mut Studio, ui: &Ui) {
                 });
             });
         });
-    if close || modal.should_close() || ui.input(|i| !i.focused || i.key_pressed(egui::Key::Escape))
-    {
+    let leaving = close
+        || modal.should_close()
+        || ui.input(|i| !i.focused || i.key_pressed(egui::Key::Escape));
+    if display.is_some() && (leaving || matches!(intent, Intent::Check | Intent::Submit)) {
+        ui.ctx().request_discard("离开核查时立即撤下本批提示");
+    }
+    if leaving {
         return;
     }
     match intent {
@@ -763,8 +902,8 @@ fn dialog(app: &mut Studio, ui: &Ui) {
             return;
         }
         Intent::Choose(action) => {
-            if let Step::Offer(batch, choice) = &mut view.step
-                && batch.permits(action)
+            if let Step::Offer(review, choice) = &mut view.step
+                && review.batch.permits(action)
             {
                 *choice = Some(action);
             }
@@ -813,4 +952,121 @@ pub(in crate::ui) fn show(app: &mut Studio, ui: &mut Ui, data: &Value) {
         });
     }
     dialog(app, ui);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn original() -> Value {
+        json!({"version":1,"state":"ready","fileState":"same","count":3,
+               "canRestore":true,"canDiscard":true,"revision":"b".repeat(64),"message":"核查样本"})
+    }
+
+    #[test]
+    fn the_original_eight_fields_are_still_checked_separately() {
+        let old = original();
+        assert_eq!(old.as_object().unwrap().len(), 8);
+        assert!(Batch::parse(old.clone()).is_some());
+        assert!(Review::parse(old.clone()).is_none());
+        for key in old.as_object().unwrap().keys() {
+            let mut v = old.clone();
+            v.as_object_mut().unwrap().remove(key);
+            assert!(Batch::parse(v).is_none());
+        }
+        for (key, bad) in [
+            ("version", json!(2)),
+            ("revision", json!("短标记")),
+            ("count", json!(-1)),
+            ("canDiscard", json!(1)),
+            ("display", Value::Null),
+        ] {
+            let mut v = old.clone();
+            v[key] = bad;
+            assert!(Batch::parse(v.clone()).is_none());
+            assert!(Review::parse(json!({"version":2,"review":v,"display":null})).is_none());
+        }
+    }
+
+    #[test]
+    fn hints_accept_only_exact_versions_slots_counts_and_calendar_days() {
+        let display = json!({"slot":"extraA","otherItems":1,"days":["2024-02-29","2026-01-01"]});
+        let valid = json!({"version":2,"review":original(),"display":display});
+        assert!(Review::parse(valid.clone()).is_some());
+        for path in ["version", "review", "display", "slot", "days", "otherItems"] {
+            let mut v = valid.clone();
+            let target = if matches!(path, "version" | "review" | "display") {
+                &mut v
+            } else {
+                &mut v["display"]
+            };
+            target.as_object_mut().unwrap().remove(path);
+            assert!(Review::parse(v).is_none());
+        }
+        for invalid in [json!(1), json!(2.0), json!("2"), json!(3), Value::Null] {
+            let mut v = valid.clone();
+            v["version"] = invalid;
+            assert!(Review::parse(v).is_none());
+        }
+        for key in ["slot", "otherItems", "days"] {
+            let mut v = valid.clone();
+            v[key] = v["display"][key].take();
+            assert!(Review::parse(v).is_none());
+        }
+        for slot in ["main", "extraA", "extraB"] {
+            for n in 0..=5 {
+                let v = json!({"version":2,"review":original(),"display":{"slot":slot,"otherItems":n,"days":null}});
+                assert_eq!(Review::parse(v).is_some(), slot != "main" || n > 0);
+            }
+        }
+        for bad in [
+            json!(-1),
+            json!(6),
+            json!(2.0),
+            json!("1"),
+            json!(true),
+            Value::Null,
+        ] {
+            let mut v = display.clone();
+            v["otherItems"] = bad;
+            assert!(BatchHint::parse(&v).is_none());
+        }
+        for bad in ["extraC", "extraa", "extraA ", "主批", "1", ""] {
+            let mut v = display.clone();
+            v["slot"] = json!(bad);
+            assert!(BatchHint::parse(&v).is_none());
+        }
+        for bad in [
+            json!([]),
+            json!(["2026-12-30"]),
+            json!([null, "2026-12-30"]),
+            json!(["2026-12-29", "2026-12-30", "2026-12-31"]),
+            json!(["2026-12-30", "2026-12-29"]),
+            json!(["2026-02-29", "2026-12-31"]),
+            json!(["0000-02-01", "2026-12-30"]),
+            json!(["2026-1-01", "2026-12-30"]),
+            json!(["2026-12-28T00:00:00Z", "2026-12-30"]),
+            json!(["2026-04-31", "2026-12-30"]),
+            json!(["2026-01-01", "2026-12-30 "]),
+            json!("2026-12-30"),
+        ] {
+            let mut v = display.clone();
+            v["days"] = bad;
+            assert!(BatchHint::parse(&v).is_none());
+        }
+        for state in [
+            "none",
+            "busy",
+            "consumed",
+            "cleared",
+            "damaged",
+            "unavailable",
+        ] {
+            let mut v = valid.clone();
+            v["review"]["state"] = json!(state);
+            v["review"]["canRestore"] = json!(false);
+            v["review"]["count"] = json!(0);
+            assert!(Review::parse(v).is_none());
+        }
+    }
 }

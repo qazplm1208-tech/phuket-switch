@@ -25,6 +25,10 @@ fn batch(n: u64) -> Value {
         "message":"清空时原库为空，无法判定是否曾在旧版清空。请核对后选择恢复或放弃这批记录。"})
 }
 
+fn envelope(review: Value, display: Value) -> Value {
+    json!({"version":2,"review":review,"display":display})
+}
+
 fn snapshot(version: &str, added: bool) -> Value {
     let mut second = super::usage_log::sample("other");
     second["model"] = json!("qa-cedar");
@@ -135,12 +139,15 @@ impl Rig {
     fn get(&mut self, label: &str) -> Response {
         self.click(label);
         let (method, path, params, tx) = self.jobs.try_recv().expect("必须由用户点击核查");
-        assert!(method == "GET" && path == REVIEW && params == json!({}));
+        assert!(method == "GET" && path == REVIEW && params == json!({"version":2}));
         self.no_action();
         tx
     }
     fn offer(&mut self, body: Value) {
-        assert!(self.get(READ).send(Ok(body)).is_ok());
+        self.offer_display(body, Value::Null);
+    }
+    fn offer_display(&mut self, body: Value, display: Value) {
+        assert!(self.get(READ).send(Ok(envelope(body, display))).is_ok());
         self.draw();
         self.no_action();
     }
@@ -168,7 +175,7 @@ async fn checks_are_explicit_cancel_is_final_and_clear_is_mutually_exclusive() {
     t.no_action();
     let late = t.get(READ);
     t.click("取消");
-    assert!(late.send(Ok(batch(1))).is_err());
+    assert!(late.send(Ok(envelope(batch(1), Value::Null))).is_err());
     assert!(!t.draw().contains(RESTORE));
     for choice in [RESTORE, DISCARD] {
         t.offer(batch(2));
@@ -260,7 +267,11 @@ async fn snapshot_race_and_conflict_both_require_a_new_review_and_explicit_confi
     t.w.run(press(false));
     assert!(t.draw().contains("已变化"));
     t.no_action();
-    assert!(t.get("重新核查").send(Ok(batch(5))).is_ok());
+    assert!(
+        t.get("重新核查")
+            .send(Ok(envelope(batch(5), Value::Null)))
+            .is_ok()
+    );
     t.draw();
     t.click(DISCARD);
     let tx = t.post("确认放弃", "discard", 5);
@@ -273,7 +284,11 @@ async fn snapshot_race_and_conflict_both_require_a_new_review_and_explicit_confi
     assert!(t.draw().contains("已变化"));
     t.no_action();
     assert!(t.reads.try_recv().is_err());
-    assert!(t.get("重新核查").send(Ok(batch(6))).is_ok());
+    assert!(
+        t.get("重新核查")
+            .send(Ok(envelope(batch(6), Value::Null)))
+            .is_ok()
+    );
     t.draw();
     t.click(DISCARD);
     t.no_action();
@@ -751,5 +766,243 @@ async fn pending_history_counts_use_the_search_and_page_not_the_batch() {
             && empty.contains("上次快照 · 筛选后 0 条 / 本页 0 条")
     );
     assert!(!empty.contains("1.20 s") && !empty.contains("本机时间"));
+    t.close().await;
+}
+
+const MAIN: &str = "主批";
+const EXTRA_A: &str = "附加 A";
+const EXTRA_B: &str = "附加 B";
+
+fn assert_no_batch_hint(text: &str) {
+    for part in [
+        MAIN,
+        EXTRA_A,
+        EXTRA_B,
+        "记录日期（UTC）",
+        "项待核查",
+        "2026-12-28",
+        "2026-12-30",
+        "extraA",
+        "extraB",
+    ] {
+        assert!(!text.contains(part), "核查上下文未清理：{part}");
+    }
+}
+
+#[tokio::test]
+async fn each_equal_size_batch_requires_its_own_review_hint_and_confirmation() {
+    let mut t = Rig::start().await;
+    for (i, slot, label, days) in [
+        (2, "main", MAIN, json!(["2026-12-28", "2026-12-30"])),
+        (1, "extraA", EXTRA_A, json!(["2026-12-29", "2026-12-29"])),
+        (0, "extraB", EXTRA_B, Value::Null),
+    ] {
+        let n = 41 + i;
+        t.offer_display(batch(n), json!({"slot":slot,"otherItems":i,"days":days}));
+        let first = t.draw();
+        let pick = label_point(&mut t.w, DISCARD);
+        t.click(DISCARD);
+        let second = t.draw();
+        for screen in [first, second] {
+            assert!(
+                screen.contains(label)
+                    && screen.contains("可核对 2 条")
+                    && screen.contains("不表示时间先后")
+            );
+            assert_eq!(screen.contains("项待核查"), i > 0);
+            if i > 0 {
+                assert!(
+                    screen.contains(&format!("另有 {i} 项待核查"))
+                        && screen.contains("不是日志条数或可恢复批数")
+                );
+                assert!(screen.contains("记录日期（UTC）"));
+            }
+            match i {
+                2 => assert!(screen.contains("2026-12-28 至 2026-12-30")),
+                1 => assert_eq!(screen.matches("2026-12-29").count(), 1),
+                _ => assert!(!screen.contains("记录日期") && !screen.contains("最后一批")),
+            }
+            assert!(!screen.contains(slot));
+        }
+        // 相同条数与相同操作时，在第一次选择的原位置再点也不能直接提交。
+        t.w.click(pick.x, pick.y);
+        t.no_action();
+        let hold = t.post("确认放弃", "discard", n);
+        assert_no_batch_hint(&t.draw());
+        // 剩余提示为零也不能自行推断所有处理均已完成。
+        assert!(
+            hold.send(Ok(
+                json!({"ok":true,"action":"discard","pendingRecoveryError":true})
+            ))
+            .is_ok()
+        );
+        t.draw();
+        t.reply_read(snapshot(&format!("batch-{n}"), false));
+        let page = t.draw();
+        assert!(page.contains("已生效") && page.contains(READ));
+        assert_no_batch_hint(&page);
+        t.no_action();
+    }
+    t.close().await;
+}
+
+fn label_point(w: &mut Window, name: &str) -> Pos2 {
+    texts(&w.idle())
+        .into_iter()
+        .rfind(|(t, _)| t == name)
+        .expect("缺少暂存核查控件")
+        .1
+        .center()
+}
+
+#[tokio::test]
+async fn invalid_or_old_envelopes_are_read_only_without_a_second_get() {
+    let mut t = Rig::start().await;
+    let hint = json!({"slot":"extraA","otherItems":1,"days":null});
+    for result in [
+        Err(crate::Error::bad("fixture-pending")),
+        Err(crate::Error::missing("private.invalid")),
+        Ok(batch(51)),
+    ] {
+        assert!(t.get(READ).send(result).is_ok());
+        let error = t.draw();
+        assert!(error.contains("此版本不支持核查暂存") && error.contains("请更新"));
+        assert!(
+            !error.contains("重新核查") && !error.contains(RESTORE) && !error.contains(DISCARD)
+        );
+        t.no_action();
+        t.click("关闭");
+    }
+    for bad in [
+        json!({"version":2,"review":batch(52)}),
+        json!({"version":2,"review":batch(52),"display":hint,"unknown":true}),
+        envelope(
+            batch(52),
+            json!({"slot":"extraA","otherItems":1,"days":null,"unknown":"fixture-pending"}),
+        ),
+        envelope(batch(52), json!({"slot":"main","otherItems":0,"days":null})),
+        envelope(
+            batch(52),
+            json!({"slot":"extraB","otherItems":6,"days":null}),
+        ),
+        envelope(
+            batch(52),
+            json!({"slot":"extraB","otherItems":5,"days":["2026-12-30","2026-12-28"]}),
+        ),
+        envelope(
+            batch(52),
+            json!({"slot":"extraA","otherItems":0,"days":["2026-02-29","2026-02-29"]}),
+        ),
+    ] {
+        assert!(t.get(READ).send(Ok(bad)).is_ok());
+        let error = t.draw();
+        assert!(
+            error.contains("无法核实暂存状态")
+                && !error.contains(RESTORE)
+                && !error.contains(DISCARD)
+        );
+        assert_no_batch_hint(&error);
+        t.no_action();
+        t.click("关闭");
+    }
+    let mut denied = batch(53);
+    denied["canRestore"] = json!(false);
+    denied["canDiscard"] = json!(false);
+    denied["revision"] = json!("");
+    t.offer_display(denied, hint);
+    let read_only = t.draw();
+    assert!(
+        read_only.contains(EXTRA_A) && !read_only.contains(RESTORE) && !read_only.contains(DISCARD)
+    );
+    t.click("关闭");
+    t.close().await;
+}
+
+#[tokio::test]
+async fn review_labels_cannot_cross_refresh_conflict_or_accounts() {
+    let mut t = Rig::start().await;
+    let old = json!({"slot":"extraA","otherItems":1,"days":["2026-12-28","2026-12-30"]});
+    let new = json!({"slot":"extraB","otherItems":0,"days":null});
+    let late = t.get(READ);
+    t.click("取消");
+    t.offer_display(batch(61), old.clone());
+    assert!(late.send(Ok(envelope(batch(60), new.clone()))).is_err());
+    t.click(RESTORE);
+    assert!(t.draw().contains(EXTRA_A));
+    let at = label_point(&mut t.w, "确认恢复");
+    log_snapshot::refresh(&mut t.w.state);
+    assert_no_batch_hint(&t.draw());
+    assert_eq!(at, label_point(&mut t.w, "确认恢复"));
+    t.click("确认恢复");
+    t.no_action();
+    t.reply_read(json!({"snapshotVersion":1,"revision":"start","unchanged":true}));
+    assert!(t.draw().contains(EXTRA_A));
+    assert_eq!(at, label_point(&mut t.w, "确认恢复"));
+    let post = t.post("确认恢复", "restore", 61);
+    assert_no_batch_hint(&t.draw());
+    assert!(
+        post.send(Err(crate::Error::conflict("fixture-pending")))
+            .is_ok()
+    );
+    let error = t.draw();
+    assert!(error.contains("原核查结果已失效"));
+    assert_no_batch_hint(&error);
+    t.no_action();
+    let current = t.get("重新核查");
+    assert_no_batch_hint(&t.draw());
+    assert!(current.send(Ok(envelope(batch(62), new))).is_ok());
+    let screen = t.draw();
+    assert!(screen.contains(EXTRA_B) && !screen.contains(EXTRA_A) && !screen.contains("记录日期"));
+    t.click(DISCARD);
+    log_snapshot::refresh(&mut t.w.state);
+    t.reply_read(snapshot("replaced", false));
+    assert_no_batch_hint(&t.draw());
+    t.no_action();
+    t.click("关闭");
+    t.offer_display(batch(63), old);
+    t.click(DISCARD);
+    t.w.state
+        .put("auth", json!({"authenticated":true,"account":{"id":37}}));
+    assert_no_batch_hint(&t.draw());
+    assert!(!t.w.state.log_snapshot.recovery.open());
+    t.close().await;
+}
+
+#[tokio::test]
+async fn focus_loss_erases_the_prompt_and_never_rebinds_a_late_hint() {
+    let mut t = Rig::start().await;
+    let hint = json!({"slot":"extraA","otherItems":1,"days":["2026-12-28","2026-12-30"]});
+    for pending in [false, true] {
+        let reply = t.get(READ);
+        if !pending {
+            assert!(reply.send(Ok(envelope(batch(64), hint.clone()))).is_ok());
+            t.draw();
+            t.click(DISCARD);
+            assert!(t.draw().contains(EXTRA_A));
+        }
+        let ctx = t.w.state.ctx.clone();
+        t.w.tick += 1;
+        let mut input = egui::RawInput {
+            time: Some(t.w.tick as f64 / 60.),
+            focused: false,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, t.w.size)),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = t.w.density;
+        let frame = ctx.run(input, |ctx| t.w.state.update(ctx, &mut t.w.frame));
+        for (word, _) in texts(&frame) {
+            assert_no_batch_hint(&word);
+        }
+        assert!(!t.w.state.log_snapshot.recovery.open());
+        if pending {
+            assert!(reply.send(Ok(envelope(batch(65), hint.clone()))).is_err());
+        }
+        assert_no_batch_hint(&t.draw());
+        t.no_action();
+    }
     t.close().await;
 }
