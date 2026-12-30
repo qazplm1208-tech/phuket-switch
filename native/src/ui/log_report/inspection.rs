@@ -7,6 +7,29 @@ const FULL: &str = "/api/desktop/report";
 const NOTE: &str =
     "所有时间为 UTC。代号只在本报告内有效。未包含账号、地址、密钥、对话正文及原始错误文本。";
 
+const ATTEMPT_NOTE: &str =
+    "发送次数按尝试计，不代表送达或扣费。502 描述末次尝试，首字耗时可能来自此前的尝试。";
+
+// 注释必须原位相连。只有本份表格内已核验的故障结果格能支持新增说明。
+// 重试链、耗时、网络段里的 502，以及未发送或已取消的旧记录都不是依据。
+fn valid_note(note: &str, rows: &[[&str; 9]]) -> bool {
+    match note.strip_prefix(NOTE) {
+        Some("") => true,
+        Some(ATTEMPT_NOTE) => rows.iter().any(|row| match row[5] {
+            // 文件与非模型也可能收到 502。通用结果不需要模型、具体传输或尝试数作旁证。
+            "502 失败 网关或响应异常" | "502 流中断 网关或响应异常" => true,
+            "502 失败 未建立上游连接"
+            | "502 失败 未取到响应头，送达未知"
+            | "502 失败 上游返回 HTTP 502"
+            | "502 流中断 部分输出后中断"
+            | "502 失败 上游 HTTP 200，响应异常"
+            | "502 流中断 上游 HTTP 200，响应异常" => !row[1].contains('（'),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
 pub(in crate::ui) struct Batch {
     pub sampled: String,
     pub inspected: usize,
@@ -78,6 +101,70 @@ fn checked_rows(body: &str, count: usize) -> Option<Vec<[&str; 9]>> {
 // 单条、当前匹配和最近记录的正式九列表也核对结果格，不能把伪造行降级为可复制原文。
 // 无此表头的旧摘要、表格之后的独立扩展章节仍由原有纯文本预览处理。
 pub(super) fn valid_selection(body: &str, count: usize) -> bool {
+    // 新说明不能借旧摘要、未知列或扩展章节降级为可复制的纯文本。
+    let marked = body.contains("发送次数按尝试计") || body.contains("502 描述末次尝试");
+    // 没有正式表格的旧摘要仍作纯文本处理，不能借此给完整注释续写任意尾句。
+    if !marked && !body.contains("## 请求记录\n\n") {
+        return !body.lines().any(|line| {
+            line.split_once(NOTE)
+                .is_some_and(|(_, tail)| !tail.is_empty())
+        });
+    }
+    if marked
+        || body.contains(NOTE)
+        || body.starts_with("# Phuket Switch 故障报告 · ") && body.contains(readable::COLUMNS)
+    {
+        let mut parts = body.splitn(4, "\n\n");
+        let (Some(title), Some(generated), Some(summary), Some(table)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        let Some((counts, note)) = summary.split_once('\n') else {
+            return false;
+        };
+        if !table.starts_with("## 请求记录\n\n") || body.matches(NOTE).count() != 1 {
+            return false;
+        }
+        if marked {
+            let Some(matched) = counts
+                .strip_prefix("命中 ")
+                .and_then(|s| s.split_once(" 条，"))
+                .and_then(|(n, _)| n.parse::<usize>().ok())
+            else {
+                return false;
+            };
+            let limit = if matched > LIMIT {
+                "，仅含最近 100 条"
+            } else {
+                ""
+            };
+            let Some(stamp) = generated
+                .strip_prefix("生成于 ")
+                .and_then(|s| s.strip_suffix(&format!(" UTC，版本 {VERSION}")))
+            else {
+                return false;
+            };
+            return matched.min(LIMIT) == count
+                && counts == format!("命中 {matched} 条，实际收录 {count} 条{limit}。")
+                && [Scope::Single, Scope::Filtered, Scope::Recent]
+                    .into_iter()
+                    .any(|s| {
+                        title == format!("# Phuket Switch 故障报告 · {}", s.title())
+                            && (s != Scope::Single || matched == 1)
+                    })
+                && chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S")
+                    .is_ok_and(|at| at.format("%Y-%m-%d %H:%M:%S").to_string() == stamp)
+                && !body.contains('\r')
+                && table.ends_with('\n')
+                && note != NOTE
+                && body.matches(ATTEMPT_NOTE).count() == 1
+                && checked_rows(table, count).is_some_and(|rows| valid_note(note, &rows));
+        }
+        if note != NOTE {
+            return false;
+        }
+    }
     let Some(start) = body.find("## 请求记录\n\n") else {
         return true;
     };
@@ -105,9 +192,17 @@ fn receipt(value: Value, scope: Scope, n: usize, generated: &str) -> Option<Opti
         phase: Phase::Empty,
     };
     let body = candidate.checked_body(value)?;
-    if body.len()>128*1024 || !body.ends_with('\n') || body.contains('\r') ||
-        !body.starts_with(&format!("# Phuket Switch 故障报告 · {}\n\n{generated}\n\n命中 {n} 条，实际收录 {n} 条。\n{NOTE}\n\n",scope.title()))
-        || readable::Table::parse(&body,scope,n).is_none() {return None;}
+    if body.len() > 128 * 1024
+        || !body.ends_with('\n')
+        || body.contains('\r')
+        || !body.starts_with(&format!(
+            "# Phuket Switch 故障报告 · {}\n\n{generated}\n\n命中 {n} 条，实际收录 {n} 条。\n",
+            scope.title()
+        ))
+        || readable::Table::parse(&body, scope, n).is_none()
+    {
+        return None;
+    }
     Some(Some(body))
 }
 
@@ -141,7 +236,11 @@ impl Batch {
         )?;
         if let Some(body) = &all {
             fn table(s: &str, n: usize) -> Option<Vec<[&str; 9]>> {
-                checked_rows(s.splitn(4, "\n\n").nth(3)?, n)
+                // 全部与待核实各按自己的九列表核对，不能借另一份的 502 放行。
+                let mut parts = s.splitn(4, "\n\n");
+                let note = parts.nth(2)?.split_once('\n')?.1;
+                let rows = checked_rows(parts.next()?, n)?;
+                valid_note(note, &rows).then_some(rows)
             }
             let whole = table(body, inspected)?;
             if let Some(part) = &unresolved {
@@ -214,9 +313,9 @@ fn global_table(body: &str) -> Option<readable::Table> {
         return None;
     }
     let rest = body.strip_prefix("# Phuket Switch 故障报告\n\n生成于 ")?;
-    let (stamp, rest) = rest.split_once(&format!(
-        " UTC，版本 {VERSION}\n\n仅含本机最近的请求概要，{NOTE}\n\n## 本地代理\n\n"
-    ))?;
+    let (stamp, rest) =
+        rest.split_once(&format!(" UTC，版本 {VERSION}\n\n仅含本机最近的请求概要，"))?;
+    let (note, rest) = rest.split_once("\n\n## 本地代理\n\n")?;
     let time = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S").ok()?;
     if time.format("%Y-%m-%d %H:%M:%S").to_string() != stamp {
         return None;
@@ -247,7 +346,11 @@ fn global_table(body: &str) -> Option<readable::Table> {
             "- 对照通道健康度与网络检测，确认失败集中在哪个分组或连接方式。"|
             "- 当前记录未指向特定故障。请保留故障时的时间和操作步骤。")){return None;}
     // 只有整份全局报告通过核对才开放预览。表后的建议不属于请求，不能从末尾倒数行数。
-    readable::Table::global(body, checked_rows(table, n)?)
+    let rows = checked_rows(table, n)?;
+    if !valid_note(note, &rows) {
+        return None;
+    }
+    readable::Table::global(body, rows)
 }
 
 #[cfg(test)]
@@ -355,6 +458,90 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_exact_gateway_note_is_bound_to_checked_results() {
+        let make = |note: &str, result: &str| {
+            format!(
+                "# Phuket Switch 故障报告 · 单条请求\n\n生成于 2026-12-30 01:02:03 UTC，版本 {VERSION}\n\n命中 1 条，实际收录 1 条。\n{note}\n\n## 请求记录\n\n{}\n{}\n| 未记录 | Codex P1 G1 | C1 / M1 | HTTP → HTTP | 未记录 | {result} | 2 | 502 同供应商重试 | 502 / 88 |\n",
+                readable::COLUMNS,
+                readable::RULE
+            )
+        };
+        let note = format!("{NOTE}{ATTEMPT_NOTE}");
+        for channel in ["Codex（文件）", "Codex（非模型或未识别）"] {
+            for cell in ["502 失败 网关或响应异常", "502 流中断 网关或响应异常"]
+            {
+                let body = make(&note, cell).replace("Codex P1", &format!("{channel} P1"));
+                assert!(valid_selection(&body, 1));
+                assert!(valid_selection(&body.replace("| 2 |", "| — |"), 1));
+                assert!(!valid_selection(
+                    &body.replace(cell, "502 失败 未建立上游连接"),
+                    1
+                ));
+            }
+        }
+        let legacy = "# 请求摘要 · 单条请求\n生成于 2026-12-30 01:02:03 UTC\n所有时间为 UTC。旧版摘要。\n| 第 1 条 | 状态 502 |\n";
+        assert!(valid_selection(legacy, 1));
+        assert!(!valid_selection(&format!("{legacy}{ATTEMPT_NOTE}"), 1));
+        assert!(!valid_selection(&format!("{legacy}{NOTE}任意后缀"), 1));
+        for cell in [
+            "502 失败 未建立上游连接",
+            "502 失败 未取到响应头，送达未知",
+            "502 失败 上游返回 HTTP 502",
+            "502 流中断 部分输出后中断",
+            "502 失败 上游 HTTP 200，响应异常",
+            "502 流中断 上游 HTTP 200，响应异常",
+            "502 失败 网关或响应异常",
+            "502 流中断 网关或响应异常",
+        ] {
+            assert!(valid_selection(&make(NOTE, cell), 1));
+            assert!(valid_selection(&make(&note, cell), 1));
+        }
+        let cell = "502 失败 未建立上游连接";
+        for forged in [
+            format!("{NOTE} 任意说明"),
+            format!("{NOTE} {ATTEMPT_NOTE}"),
+            format!("{NOTE}\n{ATTEMPT_NOTE}"),
+            format!("{NOTE}\r\n{ATTEMPT_NOTE}"),
+            format!("{note}。"),
+            format!("{note} "),
+            format!("{note}{ATTEMPT_NOTE}"),
+            note.replace("扣费", "免费"),
+            note.replace("502", "503"),
+            note.replace("有效。", "有效。\u{200b}"),
+            note.replace("文本。", "文本。 "),
+        ] {
+            assert!(!valid_selection(&make(&forged, cell), 1));
+        }
+        for wrong in [
+            "200 完成",
+            "429 失败 限流",
+            "503 失败 暂不可用",
+            "502 未发送",
+            "502 已取消 网关或响应异常",
+            "502 完成 网关或响应异常",
+            "502 失败 限流",
+            "0502 失败 网关或响应异常",
+            "502 失败 未建立上游连接，未扣费",
+        ] {
+            assert!(!valid_selection(&make(&note, wrong), 1));
+        }
+        let full = make(&note, cell);
+        for bad in [
+            full.replace("发送次数 |", "次数 |"),
+            full.replace("HTTP → HTTP", "WS → WS"),
+            full.replace("| 2 |", "| 0 |"),
+            full.replace("命中 1", "命中 2"),
+            full.replace("Codex P1", "Codex（文件） P1"),
+            full.replace("## 请求记录", "## 未知章节"),
+            full.replace("2026-12-30", "2026-12-30 任意说明"),
+            format!("{full}\n## 未知章节\n"),
+            format!("{}\n{ATTEMPT_NOTE}\n", make(NOTE, cell)),
+        ] {
+            assert!(!valid_selection(&bad, 1));
+        }
+    }
+
+    #[test]
     fn global_sections_require_the_current_renderer_and_the_complete_envelope() {
         let body = format!(
             "# Phuket Switch 故障报告\n\n生成于 2026-12-30 01:02:03 UTC，版本 {VERSION}\n\n仅含本机最近的请求概要，{NOTE}\n\n## 本地代理\n\n未取得代理状态\n\n共 1 条。模型请求：成功 0，异常或未完成 1，取消 0，未发送 0；非模型或未识别 0 条。\n\n## 最近网络检测\n\n尚未取得网络检测结果。\n\n入口可达不代表模型推理成功。导出期间没有执行新测试。\n\n## 请求记录\n\n{}\n{}\n| 未记录 | Codex — — | — / — | HTTP → HTTP | 未记录 | 502 失败 网关或响应异常 | 2 | — | 125 / 88 |\n\n## 排查建议\n\n- 对照通道健康度与网络检测，确认失败集中在哪个分组或连接方式。\n",
@@ -362,6 +549,17 @@ mod tests {
             readable::RULE
         );
         assert_eq!(global_count(&body), Some(1));
+        let extended = body.replace(NOTE, &format!("{NOTE}{ATTEMPT_NOTE}"));
+        assert_eq!(global_count(&extended), Some(1));
+        for invalid in [
+            extended.replace("仅含本机最近的请求概要，", ""),
+            extended.replace("502 失败 网关或响应异常", "429 失败 限流"),
+            extended.replace(ATTEMPT_NOTE, &format!(" {ATTEMPT_NOTE}")),
+            extended.replace(ATTEMPT_NOTE, &format!("\n{ATTEMPT_NOTE}")),
+            extended.replace(ATTEMPT_NOTE, &format!("{ATTEMPT_NOTE}额外内容")),
+        ] {
+            assert_eq!(global_count(&invalid), None);
+        }
         for (from, to) in [
             ("版本 ", "版本 旧版"),
             ("未取得代理状态", "来源不明"),

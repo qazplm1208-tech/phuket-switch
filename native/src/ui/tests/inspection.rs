@@ -191,6 +191,128 @@ async fn sample(t: &Check) -> Value {
 }
 
 #[tokio::test]
+async fn file_and_other_gateway_receipts_use_the_real_renderer_in_both_views() {
+    for (file, interrupted) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut t = Check::open().await;
+        let mut row = super::usage_log::sample("non-model-gateway");
+        row["inference"] = json!(false);
+        row["statusCode"] = json!(502);
+        row["failureStage"] = json!("connect_failed");
+        row["outcome"] = json!(if interrupted { "truncated" } else { "failed" });
+        if file {
+            row["model"] = json!("files:content");
+            row["fileAction"] = json!("content");
+        }
+        let result = if interrupted {
+            "502 流中断 网关或响应异常"
+        } else {
+            "502 失败 网关或响应异常"
+        };
+        let channel = if file {
+            "Codex（文件）"
+        } else {
+            "Codex（非模型或未识别）"
+        };
+        // 待核实子集只有 429。不能把全表中其他记录的 502 或重试链当成本行结果。
+        let mut prior = super::usage_log::sample("only-retry");
+        prior["outcome"] = json!("failed");
+        prior["statusCode"] = json!(429);
+        prior["retryEvents"] = json!([{"status":502,"reason":"retry"}]);
+        prior["latencyMs"] = json!(502);
+        let mut data = sample(&t).await;
+        data["inspection"] = crate::diagnostics::inspection_report(
+            &[row.clone(), prior],
+            &[1],
+            0,
+            chrono::Utc::now(),
+        );
+        assert!(s(&data["inspection"]["all"], "report").contains(result));
+        assert!(!s(&data["inspection"]["unresolved"], "report").contains("发送次数按尝试计"));
+        t.inspect(data.clone());
+        for (open, key, confirm) in [
+            (ALL, "all", "复制本次全部 2 条"),
+            (PENDING, "unresolved", "复制待核实 1 条"),
+        ] {
+            t.click(open);
+            t.click("查看复制原文");
+            let raw = s(&data["inspection"][key], "report");
+            assert!(t.text().contains(raw));
+            t.silent();
+            t.click(confirm);
+            assert!(t.copies.len() == 1 && t.copies[0].as_bytes() == raw.as_bytes());
+            t.copies.clear();
+        }
+        let core = t.w.state.core.clone();
+        core.db.add_log(&row, None).unwrap();
+        let job = t.global();
+        let receipt = core
+            .call(&job.method, &job.path, job.params.clone())
+            .await
+            .unwrap();
+        let body = receipt.as_str().unwrap();
+        assert!(
+            body.contains(channel) && body.contains(result) && !body.contains("未建立上游连接")
+        );
+        t.reply(&job, Ok(receipt.clone()));
+        assert!(t.text().contains("易读预览"));
+        t.click("查看复制原文");
+        assert!(t.text().contains(body));
+        t.silent();
+        t.click("复制最近 1 条及网络状态");
+        assert!(t.copies.len() == 1 && t.copies[0].as_bytes() == body.as_bytes());
+        t.close().await;
+    }
+}
+
+#[tokio::test]
+async fn inspection_notes_use_only_their_own_receipt_and_copy_original_bytes() {
+    const NOTE: &str =
+        "所有时间为 UTC。代号只在本报告内有效。未包含账号、地址、密钥、对话正文及原始错误文本。";
+    const EXTRA: &str =
+        "发送次数按尝试计，不代表送达或扣费。502 描述末次尝试，首字耗时可能来自此前的尝试。";
+    let mut t = Check::open().await;
+    for extended in [false, true] {
+        let mut value = sample(&t).await;
+        for key in ["all", "unresolved"] {
+            let body = s(&value["inspection"][key], "report")
+                .replace("200 流中断", "502 失败 网关或响应异常");
+            assert!(body.contains("502 失败 网关或响应异常"));
+            let note = if extended {
+                format!("{NOTE}{EXTRA}")
+            } else {
+                NOTE.to_owned()
+            };
+            value["inspection"][key]["report"] = json!(body.replace(NOTE, &note));
+        }
+        t.inspect(value.clone());
+        for (open, key, confirm) in [
+            (ALL, "all", "复制本次全部 2 条"),
+            (PENDING, "unresolved", "复制待核实 1 条"),
+        ] {
+            t.click(open);
+            assert!(t.text().contains("易读预览"));
+            t.click("查看复制原文");
+            let raw = s(&value["inspection"][key], "report");
+            assert!(t.text().contains(raw));
+            t.silent();
+            t.click(confirm);
+            assert!(t.copies.len() == 1 && t.copies[0].as_bytes() == raw.as_bytes());
+            t.copies.clear();
+        }
+    }
+    for key in ["all", "unresolved"] {
+        let mut invalid = sample(&t).await;
+        let raw = s(&invalid["inspection"][key], "report").replace(NOTE, &format!("{NOTE}{EXTRA}"));
+        invalid["inspection"][key]["report"] = json!(raw);
+        t.inspect(invalid);
+        let text = t.text();
+        assert!(!text.contains(ALL) && !text.contains(PENDING));
+        t.silent();
+    }
+    t.close().await;
+}
+
+#[tokio::test]
 async fn two_receipts_are_bound_to_one_check_and_never_search_live_rows() {
     let mut t = Check::open().await;
     t.click(DIAG);
@@ -617,6 +739,10 @@ async fn fixed_global_window(gateway: &str) {
          - 对照通道健康度与网络检测，确认失败集中在哪个分组或连接方式。\n"
     );
     check_global_window(&mut t, &job, &body, gateway);
+    let extended=body.replace("原始错误文本。","原始错误文本。发送次数按尝试计，不代表送达或扣费。502 描述末次尝试，首字耗时可能来自此前的尝试。");
+    t.copies.clear();
+    let job = t.global();
+    check_global_window(&mut t, &job, &extended, gateway);
     t.close().await;
 }
 
@@ -631,7 +757,9 @@ async fn global_readable_keeps_the_before_headers_cell() {
 }
 
 fn check_global_window(t: &mut Check, job: &Query, body: &str, gateway: &str) {
-    assert!(!body.contains("末次尝试"));
+    if body.contains("末次尝试") {
+        assert_eq!(body.matches("原始错误文本。发送次数按尝试计，不代表送达或扣费。502 描述末次尝试，首字耗时可能来自此前的尝试。").count(),1);
+    }
     t.reply(job, Ok(json!(body)));
     t.w.size = vec2(720., 540.);
     for _ in 0..8 {

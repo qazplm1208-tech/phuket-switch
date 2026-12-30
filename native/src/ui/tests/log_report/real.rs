@@ -576,6 +576,60 @@ async fn single_from_log_or_usage_replaces_detail_and_returns_to_the_same_row() 
 }
 
 #[tokio::test]
+async fn annotated_scope_receipts_keep_exact_bytes_and_cannot_fall_back_to_raw() {
+    const NOTE: &str =
+        "所有时间为 UTC。代号只在本报告内有效。未包含账号、地址、密钥、对话正文及原始错误文本。";
+    const EXTRA: &str =
+        "发送次数按尝试计，不代表送达或扣费。502 描述末次尝试，首字耗时可能来自此前的尝试。";
+    for (key, button, confirm) in [
+        ("single", "预览单条报告", "复制这 1 条"),
+        ("filtered", OPEN, "复制当前 1 条"),
+        ("recent", OPEN, "复制最近 1 条"),
+    ] {
+        let mut row = sample("gateway");
+        row["statusCode"] = json!(502);
+        row["outcome"] = json!("failed");
+        row["attempts"] = json!(2);
+        row["failureStage"] = json!("before_headers");
+        row["firstTokenMs"] = json!(88);
+        let mut t = Check::new(vec![row]).await;
+        if key == "filtered" {
+            t.click("失败或断流");
+        }
+        for suffix in ["", EXTRA, " 后缀"] {
+            t.click(button);
+            let job = t.job(key, 1);
+            let mut reply =
+                t.w.state
+                    .core
+                    .call("GET", PATH, job.params.clone())
+                    .await
+                    .unwrap();
+            let raw = s(&reply, "report")
+                .replace(EXTRA, "")
+                .replace(NOTE, &format!("{NOTE}{suffix}"));
+            reply["report"] = json!(raw);
+            t.send(&job, Ok(reply));
+            if suffix == " 后缀" {
+                t.visible("返回的报告与预览范围不符或无效，未复制任何内容。");
+                t.click(confirm);
+                t.unchanged();
+                t.escape();
+                continue;
+            }
+            t.visible("易读预览");
+            t.click("查看复制原文");
+            assert!(texts(&t.draw()).iter().any(|(s, _)| s == &raw));
+            t.unchanged();
+            t.click(confirm);
+            assert!(t.copies.len() == 1 && t.copies[0].as_bytes() == raw.as_bytes());
+            t.copies.clear();
+        }
+        t.w.state.core.close().await;
+    }
+}
+
+#[tokio::test]
 async fn zero_can_replace_a_recent_report_and_no_copy_survives() {
     let mut rows = vec![failure(); 127];
     rows[99]["statusCode"] = json!(502);
