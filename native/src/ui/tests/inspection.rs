@@ -526,6 +526,7 @@ async fn cancelling_three_after_global_39_retires_only_the_previous_copy_notice(
 async fn global_readable_switches_on_the_same_request_and_copies_only_the_receipt() {
     let mut t = Check::open().await;
     let core = t.w.state.core.clone();
+    let mut rows = Vec::new();
     for n in (1..=27).rev() {
         let mut row = super::usage_log::sample(&format!("sample-{n}"));
         row["createdAt"] = json!(format!("2026-12-29T23:14:{n:02}Z"));
@@ -542,15 +543,96 @@ async fn global_readable_switches_on_the_same_request_and_copies_only_the_receip
             }
         }
         core.db.add_log(&row, None).unwrap();
+        rows.push(row);
     }
+    // 全局回执读取入库记录，另用入库前的有序快照核对整张九列表，不改写任一回执。
+    rows.reverse();
+    let job = t.global();
     let raw = core
-        .call("GET", "/api/desktop/report", json!({}))
+        .call(&job.method, &job.path, job.params.clone())
         .await
         .unwrap();
+    let recent = core
+        .call(
+            "GET",
+            "/api/desktop/report/selection",
+            json!({"scope":"recent","matched":27,"items":rows}),
+        )
+        .await
+        .unwrap();
+    let (_, table) = recent["report"]
+        .as_str()
+        .unwrap()
+        .split_once("## 请求记录\n\n")
+        .unwrap();
+    let gateway = table
+        .lines()
+        .nth(2 + 10)
+        .unwrap()
+        .split(" | ")
+        .nth(5)
+        .unwrap();
+    assert_eq!(table, global_requests(gateway));
     let body = raw.as_str().unwrap();
-    assert!(body.contains("502 失败 未取到响应头，送达未知") && !body.contains("末次尝试"));
+    let (_, records) = body.split_once("## 请求记录\n\n").unwrap();
+    assert_eq!(records.split_once("\n## 排查建议\n\n").unwrap().0, table);
+    check_global_window(&mut t, &job, body, gateway);
+    println!("合成全局回执第 11、25 条结果格：{gateway}");
+    t.close().await;
+}
+
+// 两种精确回执都走同一套窗口操作。阶段证据的生成另由内核 report_tests 逐格核对。
+fn global_requests(gateway: &str) -> String {
+    let mut table = String::from(
+        "| 时间 | 客户端与通道 | 会话 / 模型 | 连接 | 档位 | 结果 | 发送次数 | 重试与回退 | 总耗时 / 首字（ms） |\n\
+         | --- | --- | --- | --- | --- | --- | ---: | --- | ---: |\n",
+    );
+    for n in 1..=27 {
+        let (result, attempts, timing) = match n {
+            11 => (gateway, 2, "840 / 88"),
+            17 => ("429 失败 限流", 2, "840 / 88"),
+            25 => (gateway, 2, "840 / —"),
+            _ => ("200 完成", 1, "87 / —"),
+        };
+        table.push_str(&format!(
+            "| 2026-12-29 23:14:{n:02} | Codex P1 — | C1 / M1 | HTTP → HTTP | 未记录 | {result} | {attempts} | — | {timing} |\n"
+        ));
+    }
+    table
+}
+
+async fn fixed_global_window(gateway: &str) {
+    let mut t = Check::open().await;
     let job = t.global();
-    t.reply(&job, Ok(raw.clone()));
+    let table = global_requests(gateway);
+    let body = format!(
+        "# Phuket Switch 故障报告\n\n生成于 2026-12-30 00:00:05 UTC，版本 {VERSION}\n\n\
+         仅含本机最近的请求概要，所有时间为 UTC。代号只在本报告内有效。未包含账号、地址、密钥、对话正文及原始错误文本。\n\n\
+         ## 本地代理\n\n未取得代理状态\n\n\
+         共 27 条。模型请求：成功 24，异常或未完成 3，取消 0，未发送 0；非模型或未识别 0 条。\n\n\
+         ## 最近网络检测\n\n尚未取得网络检测结果。\n\n\
+         入口可达不代表模型推理成功。导出期间没有执行新测试。\n\n\
+         ## 请求记录\n\n{table}\n## 排查建议\n\n\
+         - 等待限流窗口结束，检查并发请求。\n\
+         - 对照通道健康度与网络检测，确认失败集中在哪个分组或连接方式。\n"
+    );
+    check_global_window(&mut t, &job, &body, gateway);
+    t.close().await;
+}
+
+#[tokio::test]
+async fn global_readable_keeps_the_legacy_gateway_cell() {
+    fixed_global_window("502 失败 网关或响应异常").await;
+}
+
+#[tokio::test]
+async fn global_readable_keeps_the_before_headers_cell() {
+    fixed_global_window("502 失败 未取到响应头，送达未知").await;
+}
+
+fn check_global_window(t: &mut Check, job: &Query, body: &str, gateway: &str) {
+    assert!(!body.contains("末次尝试"));
+    t.reply(job, Ok(json!(body)));
     t.w.size = vec2(720., 540.);
     for _ in 0..8 {
         t.idle();
@@ -572,6 +654,7 @@ async fn global_readable_switches_on_the_same_request_and_copies_only_the_receip
     t.click("下一条异常");
     let current = t.text();
     assert!(current.contains("第 11 / 27 条") && current.contains("840 / 88"));
+    assert_eq!(current.lines().filter(|s| *s == gateway).count(), 1);
     assert_eq!(
         current
             .matches("502 仅指末次尝试，首字耗时可能来自此前的发送。")
@@ -604,7 +687,10 @@ async fn global_readable_switches_on_the_same_request_and_copies_only_the_receip
     assert!(limited.contains("第 17 / 27 条") && limited.contains("429 失败 限流"));
     assert!(!limited.contains("502 仅指末次尝试"));
     t.click("下一条异常");
-    assert!(t.text().contains("502 仅指末次尝试。"));
+    let last = t.text();
+    assert!(last.contains("第 25 / 27 条") && last.contains("840 / —"));
+    assert_eq!(last.lines().filter(|s| *s == gateway).count(), 1);
+    assert_eq!(last.matches("502 仅指末次尝试。").count(), 1);
     t.click("看建议");
     assert!(t.text().contains("排查建议") && t.text().contains("等待限流窗口结束"));
     t.click("查看复制原文");
@@ -616,7 +702,6 @@ async fn global_readable_switches_on_the_same_request_and_copies_only_the_receip
     t.silent();
     t.click("复制最近 27 条及网络状态");
     assert!(t.copies.len() == 1 && t.copies[0].as_bytes() == body.as_bytes());
-    t.close().await;
 }
 
 #[tokio::test]
