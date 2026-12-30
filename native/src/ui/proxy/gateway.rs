@@ -40,7 +40,7 @@ impl Diagnosis {
             Self::Partial => "收到部分输出后中断",
             Self::Response200 => "上游 HTTP 200，响应异常",
             Self::Stream(s) => match s.end {
-                End::AfterCompletion => "上游报完成后传输中断",
+                End::AfterCompletion => "上游报完成后断开",
                 End::Disconnected => "上游传输中断",
                 End::Missing => "响应流未完整结束",
             },
@@ -63,26 +63,49 @@ impl Diagnosis {
     // 只分组绘制固定短语；不会修改原日志、报告预览或复制文本。
     pub(super) fn show(self, ui: &mut Ui, repeated: bool) {
         let p = palette(ui);
-        ui.spacing_mut().item_spacing = vec2(12., 2.);
+        ui.spacing_mut().item_spacing = vec2(9., 2.);
         let title = if repeated {
             format!("末次尝试 · {}", self.title())
         } else {
             self.title().to_owned()
         };
         ui.add(Label::new(RichText::new(title).color(p.bad)).extend());
+        // 先读主因和重发风险，再看支撑证据，窄窗不把提醒孤零零挤到下一行。
+        let risk = matches!(self, Self::Stream(s) if s.tool);
+        let advice = RichText::new(self.advice()).size(12.5).color(if risk {
+            p.warn
+        } else {
+            p.secondary()
+        });
+        ui.add(Label::new(advice).extend());
         if let Self::Stream(s) = self {
-            for text in [
-                s.output.then_some("已见回复文本"),
+            let signals = [
+                s.output.then_some("已见回复"),
                 s.tool.then_some("工具请求（执行未知）"),
                 s.usage.then_some("已报用量（实扣待核）"),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                ui.add(Label::new(RichText::new(text).size(13.).color(p.secondary())).extend());
+            ];
+            // 可整组放下时一起换行；比证据组更窄时，仍保持每条证据完整。
+            let gap = ui.spacing().item_spacing.x;
+            let lines = signals.map(|s| {
+                s.map(|text| {
+                    ui.painter().layout_no_wrap(
+                        text.into(),
+                        FontId::proportional(12.5),
+                        p.secondary(),
+                    )
+                })
+            });
+            let width = lines
+                .iter()
+                .flatten()
+                .fold(-gap, |sum, line| sum + line.size().x + gap);
+            if width > ui.available_size_before_wrap().x && width <= ui.max_rect().width() {
+                ui.end_row();
+            }
+            for line in lines.into_iter().flatten() {
+                ui.add(Label::new(line).extend());
             }
         }
-        ui.add(Label::new(RichText::new(self.advice()).size(12.5).color(p.muted)).extend());
     }
 
     pub(super) fn http(self) -> Option<u64> {

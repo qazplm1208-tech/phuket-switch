@@ -111,11 +111,11 @@ async fn local_stream_evidence_is_visible_but_never_appended_to_the_report() {
     );
     let mut t = Check::new(vec![row.clone()]).await;
     let labels = [
-        "上游报完成后传输中断",
-        "已见回复文本",
+        "上游报完成后断开",
+        "重发可能重复操作",
+        "已见回复",
         "工具请求（执行未知）",
         "已报用量（实扣待核）",
-        "重发可能重复操作",
     ];
     let check = |frame: &egui::FullOutput, size| {
         let mut last = None;
@@ -163,6 +163,95 @@ async fn local_stream_evidence_is_visible_but_never_appended_to_the_report() {
     ));
     t.visible("本次请求");
     check(&t.draw(), t.w.size);
+    t.unchanged();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn repeated_stream_keeps_the_warning_by_the_cause_and_the_first_token_with_the_round() {
+    let mut row = sample("two-attempts");
+    row.as_object_mut().unwrap().extend(json!({
+        "statusCode":502,"outcome":"truncated","attempts":2,"streaming":true,"streamInterrupted":true,
+        "transport":"websocket","upstreamTransport":"http","upstreamStatus":200,
+        "clientServiceTier":"standard","serviceTier":"default","firstTokenMs":234,
+        "observedOutput":true,"observedToolRequest":true,"observedUsage":true,
+        "transportInterrupted":true,"terminalBeforeDisconnect":true,"retryBlocked":"result"
+    }).as_object().unwrap().clone());
+    let mut t = Check::new(vec![row.clone()]).await;
+    let check = |frame: &egui::FullOutput, size| {
+        let ink = |s| visible_ink(frame, size, s);
+        let main = ink("末次尝试 · 上游报完成后断开");
+        let risk = ink("重发可能重复操作");
+        assert!(main.right() < risk.left() && (main.center().y - risk.center().y).abs() < 2.);
+        for signal in ["已见回复", "工具请求（执行未知）", "已报用量（实扣待核）"]
+        {
+            assert!((ink(signal).center().y - main.center().y).abs() < 2.);
+        }
+        let wire = ink("WS → HTTP");
+        for label in [
+            "上游 HTTP 200",
+            "客户端/发出档位 标准",
+            "上游档位未知",
+            "发送 2 次",
+            "本轮首字 234 ms",
+        ] {
+            assert!((ink(label).center().y - wire.center().y).abs() < 2.);
+        }
+        assert!(!texts(frame).iter().any(|(s, _)| s.contains("上游 未知")));
+    };
+    check(&t.draw(), t.w.size);
+    t.w.state.go_tab(Page::Usage, 2);
+    t.draw();
+    t.frame(vec![
+        Event::PointerMoved(pos2(640., 440.)),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -2400.),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..20 {
+        t.draw();
+    }
+    t.click(&format!(
+        "{}\nca11aabb0011",
+        time_label(s(&row, "createdAt"))
+    ));
+    t.visible("本次请求");
+    check(&t.draw(), t.w.size);
+    t.unchanged();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn tier_changes_stay_distinct_and_a_round_token_is_not_last_attempt_output() {
+    let mut row = sample("earlier-token");
+    row.as_object_mut().unwrap().extend(
+        json!({
+            "statusCode":502,"outcome":"failed","attempts":2,"firstTokenMs":88,
+            "failureStage":"before_headers","retryBlocked":"uncertain",
+            "clientServiceTier":"priority","serviceTier":"standard","actualServiceTier":"flex"
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let mut t = Check::new(vec![row]).await;
+    let frame = t.draw();
+    for name in [
+        "末次尝试 · 未取到响应头，送达未知",
+        "本轮首字 88 ms",
+        "客户端档位 Fast",
+        "发出档位 标准",
+        "上游档位 Flex",
+    ] {
+        visible_ink(&frame, t.w.size, name);
+    }
+    assert!(!texts(&frame).iter().any(|(s, _)| {
+        ["上游 HTTP", "已见回复", "工具请求", "已报用量"]
+            .iter()
+            .any(|key| s.contains(key))
+    }));
     t.unchanged();
     t.w.state.core.close().await;
 }

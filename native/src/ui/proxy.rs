@@ -1149,6 +1149,13 @@ pub(super) fn log_item(
     let p = palette(ui);
     let (label, ok) = status(row);
     let diagnosis = gateway::read(row);
+    let attempts = usage::counter(&row["attempts"]);
+    let repeated = attempts.is_some_and(|n| n > 1);
+    if diagnosis.is_some() && !in_logs {
+        // 用量弹窗与请求日志使用相近的行距，避免短提示继承整行按钮高度。
+        ui.spacing_mut().interact_size.y = 24.;
+        ui.spacing_mut().item_spacing.y = 6.;
+    }
     let is_model = usage::model_request(row);
     let reading = usage::cache_reading(row);
     let pair = reading.ok();
@@ -1244,7 +1251,7 @@ pub(super) fn log_item(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().interact_size.y = 20.;
             if let Some(diagnosis) = diagnosis {
-                diagnosis.show(ui, row["attempts"].as_u64().is_some_and(|n| n > 1));
+                diagnosis.show(ui, repeated);
             } else if let Some(reason) = reason {
                 ui.colored_label(p.bad, reason);
             }
@@ -1279,22 +1286,34 @@ pub(super) fn log_item(
             ["clientServiceTier", "serviceTier", "actualServiceTier"].map(|key| tier(s(row, key)));
         if request == sent && sent == upstream {
             if sent != "未知" {
-                facts.push(format!("档位 {sent}"));
+                facts.push(format!("服务档位 {sent}"));
             }
         } else {
-            facts.push(format!("客户端 {request} / 发出 {sent} / 上游 {upstream}"));
+            // 服务档位与上游 HTTP 状态是不同读数。相同档位合并，变化时保留各自的来源。
+            if request == sent {
+                facts.push(format!("客户端/发出档位 {sent}"));
+            } else {
+                facts.push(format!("客户端档位 {request}"));
+                facts.push(format!("发出档位 {sent}"));
+            }
+            facts.push(if upstream == "未知" {
+                "上游档位未知".into()
+            } else {
+                format!("上游档位 {upstream}")
+            });
         }
     }
-    if let Some(attempts) = usage::counter(&row["attempts"]) {
+    if let Some(attempts) = attempts {
         facts.push(format!("发送 {attempts} 次"));
     }
     if usage::counter(&row["firstTokenMs"]).is_some() {
-        facts.push(format!("首字 {}", elapsed(&row["firstTokenMs"])));
+        let field = if repeated { "本轮首字" } else { "首字" };
+        facts.push(format!("{field} {}", elapsed(&row["firstTokenMs"])));
     }
     if !facts.is_empty() {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().interact_size.y = 18.;
-            ui.spacing_mut().item_spacing.x = 14.;
+            ui.spacing_mut().item_spacing = vec2(10., 2.);
             for value in facts {
                 ui.add(Label::new(RichText::new(value).size(12.5).color(p.muted)).extend());
             }
