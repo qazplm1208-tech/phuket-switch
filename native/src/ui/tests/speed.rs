@@ -38,6 +38,24 @@ impl Check {
             "未确认不得提交，切换收据不得重测"
         );
     }
+    // 走原生认证回执分发，失效的分组只补空白演示数据，避免演示目录重置测试身份。
+    fn auth_reply(&mut self, auth: Value) {
+        self.w
+            .state
+            .tx
+            .send(Reply {
+                key: "auth".into(),
+                path: "/api/phuket/status".into(),
+                generation: self.w.state.cache["auth"].generation,
+                done: Ok(auth),
+                success: String::new(),
+                refresh: vec![],
+            })
+            .unwrap();
+        self.w.state.drain();
+        self.w.state.put("groups", json!({"groups":[]}));
+        self.idle_calls();
+    }
     fn confirm(&mut self) -> Query {
         self.w.press_text(START);
         self.idle_calls();
@@ -353,6 +371,147 @@ fn stamped(job: &Query, second: u8, ms: u64) -> Value {
 fn displayed_time(t: &mut Check, second: u8) -> bool {
     let time = time_label(&format!("2026-12-29T13:27:{second:02}Z"));
     texts(&t.w.idle()).iter().any(|(s, _)| s.contains(&time))
+}
+
+#[tokio::test]
+async fn only_a_real_change_with_prior_work_needs_an_account_notice() {
+    let mut t = Check::new().await;
+    let account = |id| json!({"authenticated":true,"account":{"id":id}});
+    for id in [41, 42] {
+        t.auth_reply(account(id));
+        assert!(t.visible().contains("尚未开始测试"));
+    }
+    let job = t.confirm();
+    t.deliver(&job, Ok(sample(&job)));
+    t.auth_reply(account(42));
+    assert!(t.visible().contains("1200 ms"));
+    t.w.press_text("清空结果");
+    t.w.press_text("确认清空这份");
+    t.auth_reply(account(43));
+    assert!(t.visible().contains("尚未开始测试"));
+    t.w.press_text(START);
+    t.auth_reply(account(43));
+    t.w.idle();
+    assert!(t.w.state.modal.is_some());
+    t.auth_reply(account(44));
+    let text = t.visible();
+    assert!(
+        t.w.state.modal.is_none()
+            && text.contains("已切换账户")
+            && text.contains("刚才的测试未提交")
+    );
+    assert!(!text.contains("尚未开始测试") && !text.contains("1200 ms"));
+    let fresh = t.confirm();
+    assert!(!t.visible().contains("原账户"));
+    t.deliver(&fresh, Ok(sample(&fresh)));
+    t.auth_reply(json!({"authenticated":true,"account":{"id":44,"username":"合成改名"}}));
+    assert!(!t.visible().contains("已切换账户"));
+    let last = t.confirm();
+    t.deliver(&last, Ok(sample(&last)));
+    t.auth_reply(json!({"authenticated":false}));
+    let text = t.visible();
+    assert!(text.contains("当前未登录") && !text.contains("已切换账户"));
+    assert!(!text.contains("1200 ms") && !text.contains("合成改名"));
+    t.idle_calls();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn previous_submission_stays_detached_for_both_reply_orders_and_an_auth_gap() {
+    for order in 0..3 {
+        let mut t = Check::new().await;
+        t.auth_reply(json!({"authenticated":true,"account":{"id":5101}}));
+        t.w.idle();
+        let job = t.confirm();
+        if order == 2 {
+            t.auth_reply(Value::Null);
+            assert!(!t.visible().contains("已切换账户"));
+        }
+        t.auth_reply(json!({"authenticated":true,"account":{"id":5102}}));
+        // 不插入界面帧时，旧回执会在下一次绘制前到达。
+        if order == 0 {
+            let text = t.visible();
+            assert!(text.contains("刚才的测试已提交") && text.contains("仍在等待回执"));
+            t.w.press_text(START);
+            assert!(t.w.state.modal.is_none());
+        }
+        t.deliver(&job, Ok(sample(&job)));
+        let text = t.visible();
+        for expected in [
+            "已切换账户",
+            "刚才的测试已提交",
+            "不显示原账户",
+            "是否终止或扣费",
+            "结果和账单",
+        ] {
+            assert!(text.contains(expected), "提示缺项：{expected}");
+        }
+        for forbidden in [
+            "尚未开始测试",
+            "仍在等待回执",
+            "1200 ms",
+            "5101",
+            "合成回复",
+            "上一份",
+        ] {
+            assert!(!text.contains(forbidden));
+        }
+        let next = t.confirm();
+        t.deliver(&job, Ok(sample(&job)));
+        assert!(t.w.state.busy(KEY));
+        t.deliver(&next, Ok(stamped(&next, 4, 1357)));
+        let text = t.visible();
+        assert!(text.contains("1357 ms") && !text.contains("原账户") && !text.contains("上一份"));
+        t.idle_calls();
+        t.w.state.core.close().await;
+    }
+}
+
+#[tokio::test]
+async fn long_failures_keep_codes_with_reasons_without_pushing_details_off_screen() {
+    let mut t = Check::new().await;
+    t.w.press_text("1");
+    t.w.press_text("3");
+    let job = t.confirm();
+    let mut response = sample(&job);
+    for row in response["samples"].as_array_mut().unwrap() {
+        row["ok"] = json!(false);
+        row["statusCode"] = json!(if row["run"] == 3 { 503 } else { 429 });
+        row["latencyMs"] = json!(83);
+    }
+    t.deliver(&job, Ok(response));
+    for width in [920., 960., 1140.] {
+        t.w.size = vec2(width, 620.);
+        let frame = t.w.idle();
+        let lines = frame
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    return None;
+                };
+                text.galley
+                    .text()
+                    .contains("失败 3 次：")
+                    .then_some(&text.galley.rows)
+            })
+            .flat_map(|rows| rows.iter().map(|r| r.text()))
+            .collect::<Vec<_>>();
+        for clue in ["429 限流", "503 服务异常"] {
+            assert_eq!(
+                lines
+                    .iter()
+                    .map(|line| line.matches(clue).count())
+                    .sum::<usize>(),
+                2
+            );
+        }
+        assert!(lines.len() <= 2 && lines.last().unwrap().ends_with("稍后再试"));
+        assert!(label(&frame, "请求明细").bottom() < t.w.size.y);
+        assert!(!t.visible().contains("耗时比"));
+    }
+    t.idle_calls();
+    t.w.state.core.close().await;
 }
 
 #[tokio::test]

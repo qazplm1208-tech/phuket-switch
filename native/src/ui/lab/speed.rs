@@ -9,9 +9,40 @@ use receipt::Receipt;
 pub(in crate::ui) const KEY: &str = "测速.对比";
 const PATH: &str = "/api/lab/speed-compare";
 
+#[derive(Clone, Copy)]
+enum PriorTest {
+    History,
+    Unconfirmed,
+    Submitted,
+}
+
+#[derive(Clone, Copy)]
+enum AccountNotice {
+    // 认证缓存重读期间只保留等值标记和操作阶段，不延长旧结果或输入的寿命。
+    Checking(Id, PriorTest),
+    Switched(PriorTest),
+    SignedOut(PriorTest),
+}
+
+impl AccountNotice {
+    fn resolve(prior: Id, test: PriorTest, auth: &Value, current: Option<Id>) -> Option<Self> {
+        if auth.is_null() {
+            Some(Self::Checking(prior, test))
+        } else if auth["authenticated"] == false {
+            Some(Self::SignedOut(test))
+        } else if current.is_some_and(|id| id != prior) {
+            Some(Self::Switched(test))
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct History {
     owner: Option<u64>,
+    account: Option<Id>,
+    notice: Option<AccountNotice>,
     draft: Option<Plan>,
     pending: Option<(u64, Plan)>,
     receipts: Vec<Receipt>,
@@ -23,6 +54,30 @@ pub(super) struct History {
 }
 
 impl History {
+    fn leaving(
+        &self,
+        confirming: bool,
+        auth: &Value,
+        current: Option<Id>,
+    ) -> Option<AccountNotice> {
+        let (prior, test) = if let Some(AccountNotice::Checking(prior, test)) = self.notice {
+            (prior, test)
+        } else {
+            let prior = self.account?;
+            let test = if self.pending.is_some() {
+                PriorTest::Submitted
+            } else if confirming && self.draft.is_some() {
+                PriorTest::Unconfirmed
+            } else if !self.receipts.is_empty() || self.failure.is_some() {
+                PriorTest::History
+            } else {
+                return None;
+            };
+            (prior, test)
+        };
+        AccountNotice::resolve(prior, test, auth, current)
+    }
+
     fn observe(&mut self, plan: &Plan) {
         for (delta, result) in self.differences.iter_mut().zip(&self.receipts) {
             *delta = plan.difference(&result.plan);
@@ -144,6 +199,7 @@ impl History {
     }
 
     fn clear_results(&mut self) {
+        self.notice = None;
         self.confirm_clear = false;
         self.receipts.clear();
         self.differences = [None; 2];
@@ -237,6 +293,7 @@ pub(in crate::ui) fn begin(app: &mut Studio, job: &Query) -> bool {
         && let Some(plan) = draft.filter(|p| p.matches(app, job))
     {
         app.lab.speed.pending = Some((job.generation, plan));
+        app.lab.speed.notice = None;
         app.lab.speed.failure = None;
         return true;
     }
@@ -309,15 +366,15 @@ pub(in crate::ui) fn receive(app: &mut Studio, reply: Reply) {
         return;
     }
     app.cache.remove(KEY);
+    if app.lab.speed.owner != usage::owner(&app.data("auth")) {
+        // 同一帧先收到身份、再收到旧测速回执时，也要在丢弃在途标志前完成隔离。
+        guard(app);
+        return;
+    }
     let Some((generation, plan)) = app.lab.speed.pending.take() else {
         return;
     };
-    if generation != reply.generation
-        || reply.path != PATH
-        || app.hidden
-        || app.quit
-        || app.lab.speed.owner != usage::owner(&app.data("auth"))
-    {
+    if generation != reply.generation || reply.path != PATH || app.hidden || app.quit {
         return;
     }
     let history = &mut app.lab.speed;
@@ -335,11 +392,15 @@ pub(in crate::ui) fn receive(app: &mut Studio, reply: Reply) {
 }
 
 pub(in crate::ui) fn guard(app: &mut Studio) {
-    if app.lab.speed.current.is_none() && app.page != Page::Lab {
+    if app.lab.speed.current.is_none() && app.lab.speed.notice.is_none() && app.page != Page::Lab {
         return;
     }
-    let owner = usage::owner(&app.data("auth"));
-    let reset = app.hidden || app.quit || app.lab.speed.owner != owner;
+    let auth = app.data("auth");
+    let owner = usage::owner(&auth);
+    let reset = app.hidden
+        || app.quit
+        || app.lab.speed.owner != owner
+        || matches!(app.lab.speed.notice, Some(AccountNotice::Checking(..))) && !auth.is_null();
     let visible = !reset && app.page == Page::Lab && app.tab == 1;
     let confirming = app
         .modal
@@ -365,9 +426,21 @@ pub(in crate::ui) fn guard(app: &mut Studio) {
         app.lab.compare.clear_input(&app.ctx);
     }
     if reset {
+        // 原隔离键还含用户名、邮箱，资料变化不等于换号。提示只认两个已认证的正整数编号。
+        let account = auth["account"]["id"]
+            .as_i64()
+            .filter(|&id| owner.is_some() && id > 0)
+            .map(Id::new);
+        let notice = if app.hidden || app.quit {
+            None
+        } else {
+            app.lab.speed.leaving(confirming, &auth, account)
+        };
         // 原任务的忙碌标志保留到回执到达，避免切回来时并发再测。旧回执不再有接收人。
         app.lab.speed = History {
             owner,
+            account,
+            notice,
             ..History::default()
         };
         app.lab.compare = runner::Form::default();

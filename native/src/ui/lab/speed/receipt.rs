@@ -301,6 +301,11 @@ impl Sample {
     }
 }
 
+pub(super) struct Problems {
+    pub(super) sides: Vec<(String, Vec<String>)>,
+    pub(super) help: &'static str,
+}
+
 pub(super) struct Receipt {
     pub(super) plan: Plan,
     pub(super) base: Option<String>,
@@ -430,7 +435,7 @@ impl Receipt {
         })
     }
 
-    pub(super) fn problem(&self) -> Option<String> {
+    pub(super) fn problem(&self) -> Option<Problems> {
         let mut problems = Vec::new();
         let mut throttled = false;
         let mut denied = false;
@@ -445,13 +450,12 @@ impl Receipt {
                 }
             }
             if !issues.is_empty() {
-                let more = if issues.len() > 2 { "等" } else { "" };
-                issues.truncate(2);
+                if issues.len() > 2 {
+                    issues.truncate(2);
+                    issues[1].push('等');
+                }
                 let count = self.rounds.len() - self.successes(i);
-                problems.push(format!(
-                    "{side} 失败 {count} 次：{}{more}",
-                    issues.join("、")
-                ));
+                problems.push((format!("{side} 失败 {count} 次："), issues));
             }
         }
         if problems.is_empty() {
@@ -464,7 +468,10 @@ impl Receipt {
         } else {
             "查看请求明细"
         };
-        Some(format!("{} · {help}", problems.join("；")))
+        Some(Problems {
+            sides: problems,
+            help,
+        })
     }
 }
 

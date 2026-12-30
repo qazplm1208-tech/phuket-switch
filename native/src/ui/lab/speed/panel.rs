@@ -247,6 +247,51 @@ fn rounds(ui: &mut Ui, r: &mut Receipt) {
     ui.collapsing("请求明细", |ui| detail(ui, r));
 }
 
+// 先尝试单行，放不下时按标准和 Fast 分行。更窄时也只在完整的错误原因之间换行。
+fn problem_text(ui: &Ui, problem: receipt::Problems) -> String {
+    let fits = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.into(), FontId::proportional(12.5), palette(ui).warn)
+            .size()
+            .x
+            .ceil()
+            <= ui.available_width()
+    };
+    let mut lines = Vec::new();
+    for (label, reasons) in problem.sides {
+        let line = format!("{label}{}", reasons.join("、"));
+        if fits(&line) {
+            lines.push(line);
+        } else {
+            let mut row = label;
+            for (i, reason) in reasons.into_iter().enumerate() {
+                let joined = format!("{row}{}{reason}", if i == 0 { "" } else { "、" });
+                if fits(&joined) {
+                    row = joined;
+                } else {
+                    lines.push(row);
+                    row = reason;
+                }
+            }
+            lines.push(row);
+        }
+    }
+    let one_line = format!("{} · {}", lines.join("；"), problem.help);
+    if fits(&one_line) {
+        return one_line;
+    }
+    let Some(last) = lines.last_mut() else {
+        return problem.help.into();
+    };
+    let guided = format!("{last} · {}", problem.help);
+    if fits(&guided) {
+        *last = guided;
+    } else {
+        lines.push(problem.help.into());
+    }
+    lines.join("\n")
+}
+
 fn summary(ui: &mut Ui, r: &mut Receipt) {
     let p = palette(ui);
     let plan = &r.plan;
@@ -299,7 +344,11 @@ fn summary(ui: &mut Ui, r: &mut Receipt) {
         }
     });
     if let Some(message) = r.problem() {
-        ui.label(RichText::new(message).size(12.5).color(p.warn));
+        ui.label(
+            RichText::new(problem_text(ui, message))
+                .size(12.5)
+                .color(p.warn),
+        );
     }
     if let Some(tiers) = r.mixed_tiers() {
         ui.label(RichText::new(tiers).size(12.5).color(p.warn));
@@ -353,6 +402,36 @@ fn clear_action(history: &mut History, ui: &mut Ui) {
     }
 }
 
+fn account_notice(ui: &mut Ui, notice: AccountNotice, busy: bool) {
+    let (title, test) = match notice {
+        AccountNotice::Checking(_, test) => ("账户状态待确认", test),
+        AccountNotice::Switched(test) => ("已切换账户", test),
+        AccountNotice::SignedOut(test) => ("当前未登录", test),
+    };
+    match test {
+        PriorTest::History => ui.strong(title),
+        PriorTest::Unconfirmed => ui.strong(format!("{title} · 刚才的测试未提交")),
+        PriorTest::Submitted => ui.strong(format!("{title} · 刚才的测试已提交")),
+    };
+    hint(
+        ui,
+        if matches!(notice, AccountNotice::Checking(..)) {
+            "暂不显示此前的测速记录。"
+        } else {
+            "本页不显示原账户的测速记录。"
+        },
+    );
+    hint(ui, "不能据此判断已发请求是否终止或扣费。");
+    hint(
+        ui,
+        if busy {
+            "仍在等待回执，暂时不能开始新测试。"
+        } else {
+            "重测前，请先核对原账户的结果和账单。"
+        },
+    );
+}
+
 pub(super) fn show(history: &mut History, ui: &mut Ui, height: f32, busy: bool) {
     card(ui, |ui| {
         let p = palette(ui);
@@ -374,7 +453,7 @@ pub(super) fn show(history: &mut History, ui: &mut Ui, height: f32, busy: bool) 
                 right(ui, |ui| clear_action(history, ui));
             }
         });
-        if busy {
+        if busy && history.notice.is_none() {
             ui.horizontal_wrapped(|ui| {
                 ui.spinner();
                 hint(ui, "正在等待测速结果，不会重复提交。");
@@ -389,13 +468,17 @@ pub(super) fn show(history: &mut History, ui: &mut Ui, height: f32, busy: bool) 
                 chip(ui, "上次结果", p.muted);
             }
             summary(ui, r);
-        } else if !busy && history.failure.is_none() {
+        } else if (!busy || history.notice.is_some()) && history.failure.is_none() {
             ui.add_space((height * 0.26).max(54.));
             ui.vertical_centered(|ui| {
                 let (rect, _) = ui.allocate_exact_size(vec2(40., 40.), Sense::hover());
                 ui.painter().circle_filled(rect.center(), 20., p.soft);
                 draw_icon(ui, rect.center(), 18., Icon::Chart, p.accent);
                 ui.add_space(6.);
+                if let Some(notice) = history.notice {
+                    account_notice(ui, notice, busy);
+                    return;
+                }
                 ui.strong("尚未开始测试");
                 hint(ui, "每轮先标准、再 Fast，确认后才会发出请求。");
                 hint(ui, "窗口内最多保留两份，复测优先保留另一组条件。");
