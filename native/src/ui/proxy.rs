@@ -8,6 +8,7 @@ const UNKNOWN: usize = 6;
 #[derive(Default)]
 struct LogView {
     search: String,
+    show_status_example: bool,
     filter: usize,
     page: usize,
     // 同一快照内可按位置区分重复行。跨快照只恢复身份完整、前后都唯一的记录。
@@ -1800,18 +1801,41 @@ fn log_status_matches(v: &Value, filter: usize) -> bool {
     }
 }
 
+fn log_terminal(word: &str) -> Option<&str> {
+    match word {
+        "取消" => Some("已取消"),
+        "断流" => Some("流中断"),
+        "未发送" | "已取消" | "完成" | "未完成" | "流中断" | "失败" | "代理已读完" => {
+            Some(word)
+        }
+        _ => None,
+    }
+}
+
+// 只识别“状态码 · 终态”及其空格简写，其余输入仍按原来的完整查询词搜索。
+fn log_badge(query: &str) -> Option<(u64, &str)> {
+    let (code, word) = query
+        .split_once('·')
+        .or_else(|| query.split_once(char::is_whitespace))?;
+    let code = code.trim_end();
+    if code.len() != 3 || !matches!(code.as_bytes()[0], b'1'..=b'9') {
+        return None;
+    }
+    Some((code.parse().ok()?, log_terminal(word.trim_start())?))
+}
+
 impl State {
     fn matching_logs<'a>(&mut self, data: &'a Arc<Value>) -> (usize, Vec<&'a Value>) {
         let query = usage::labels::log_query(&self.view.search);
-        let unknown = matches!(query.as_str(), "未知" | "结果未知");
-        let terminal = match query.as_str() {
-            "取消" => Some("已取消"),
-            word @ ("未发送" | "已取消" | "完成" | "未完成" | "流中断" | "失败" | "代理已读完") => {
-                Some(word)
-            }
+        let group = match query.as_str() {
+            "未知" | "结果未知" => Some(UNKNOWN),
+            "失败或断流" => Some(2),
             _ => None,
         };
-        let terms = (!query.is_empty() && !unknown).then(|| self.log_sources.log_terms(data));
+        let terminal = log_terminal(&query);
+        let badge = log_badge(&query);
+        let terms = (!query.is_empty() && group.is_none() && badge.is_none())
+            .then(|| self.log_sources.log_terms(data));
         let mut total = 0;
         let mut rows = Vec::new();
         let mut exact = false;
@@ -1822,7 +1846,11 @@ impl State {
                 _ => {}
             }
             total += 1;
-            if unknown && !log_status_matches(row, UNKNOWN) {
+            if group.is_some_and(|filter| !log_status_matches(row, filter))
+                || badge.is_some_and(|(code, word)| {
+                    usage::counter(&row["statusCode"]) != Some(code) || status(row).0 != word
+                })
+            {
                 continue;
             }
             if let Some(terms) = terms {
@@ -1996,13 +2024,20 @@ fn log_tools(app: &mut Studio, ui: &mut Ui, enabled: bool) -> (bool, bool) {
     let mut preview = false;
     let mut clear = false;
     ui.horizontal_wrapped(|ui| {
-        let search = filter(
-            ui,
-            &mut app.proxy.view.search,
-            "搜索模型、分组、会话、来源或状态码",
-        )
-        .on_hover_text("支持会话别名、供应商或分组显示名及其短码；输入“未知”只看结果未知的记录。");
+        let prompt = if app.proxy.view.show_status_example {
+            "可搜状态、状态码，如 499 · 未发送"
+        } else {
+            "搜索模型、分组、会话、来源或状态码"
+        };
+        let search = filter(ui, &mut app.proxy.view.search, prompt)
+            .on_hover_text("支持会话别名、供应商或分组显示名及其短码。\n可搜“断流”“失败或断流”或“499 未发送”。\n输入“未知”只看结果未知的记录。");
         app.proxy.log_editor = Some(search.id);
+        // 进入空框时给出示例；输入、撤销或清空后恢复通用提示，不改变焦点或撤销栈。
+        app.proxy.view.show_status_example = search.has_focus()
+            && app.proxy.view.search.is_empty()
+            && (search.clicked()
+                || search.gained_focus()
+                || app.proxy.view.show_status_example && ui.input(|i| i.keys_down.is_empty()));
         if search.changed() {
             app.proxy.view.reset_filter();
         }

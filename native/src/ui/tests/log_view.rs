@@ -341,6 +341,18 @@ async fn log_search_matches_the_visible_terminal_not_raw_outcome_or_error() {
         ("完成", 1),
         ("未完成", 1),
         ("流中断", 1),
+        ("断流", 1),
+        ("失败或断流", 3),
+        ("499 · 未发送", 1),
+        ("499 未发送", 1),
+        ("499·已取消", 1),
+        ("200  断流", 1),
+        ("200 · 代理已读完", 1),
+        ("200 未完成", 1),
+        ("499 完成", 0),
+        ("+499 未发送", 0),
+        ("499 · 未发送 其他", 0),
+        ("完成 ca11aabb", 0),
         ("失败", 1),
         ("代理已读完", 1),
         ("未知", 1),
@@ -393,6 +405,51 @@ async fn terminal_search_respects_exact_names_before_applying_the_partition() {
     type_query(&mut w, "已取消");
     assert!(shown(&mut w, "共 1 条") && shown(&mut w, "499 · 已取消"));
     w.press_text("完成");
+    assert!(shown(&mut w, "共 0 条"));
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn log_badge_search_keeps_plain_model_words_and_intersects_visible_filters() {
+    let mut w = small_window().await;
+    let completed = sample("model-ok");
+    let mut named = sample("model-failed");
+    named["model"] = json!("海风未完成样机");
+    named["statusCode"] = json!(504);
+    named["outcome"] = json!("failed");
+    let mut interrupted = sample("file-stream");
+    interrupted["fileAction"] = json!("content");
+    interrupted["streamInterrupted"] = json!(true);
+    let mut unsent = sample("unsent");
+    unsent["attempts"] = json!(0);
+    unsent["statusCode"] = json!(499);
+    unsent["outcome"] = json!("cancelled");
+    put(&mut w, &[completed, named, interrupted, unsent]);
+    w.state.go_tab(Page::Proxy, 5);
+
+    w.press_text(SEARCH);
+    assert!(shown(&mut w, "可搜状态、状态码，如 499 · 未发送"));
+    w.run(vec![Event::Text("完成".into())]);
+    assert!(shown(&mut w, "共 2 条"));
+    w.press_text("失败或断流");
+    assert!(shown(&mut w, "504 · 失败"));
+    w.state.proxy.all_logs(&w.state.ctx);
+    type_query(&mut w, "200 · 完成");
+    assert!(shown(&mut w, "共 1 条") && shown(&mut w, "200 · 完成"));
+
+    w.state.proxy.all_logs(&w.state.ctx);
+    type_query(&mut w, "失败或断流");
+    assert!(shown(&mut w, "共 2 条"));
+    w.press_text("文件");
+    assert!(shown(&mut w, "共 1 条") && shown(&mut w, "200 · 流中断"));
+
+    from_usage(&mut w);
+    type_query(&mut w, "断流");
+    assert!(shown(&mut w, "共 0 条"));
+    w.press_text("重置日志筛选");
+    type_query(&mut w, "499 · 未发送");
+    assert!(shown(&mut w, "共 1 条") && shown(&mut w, "499 · 未发送"));
+    w.press_text("取消");
     assert!(shown(&mut w, "共 0 条"));
     w.state.core.close().await;
 }
