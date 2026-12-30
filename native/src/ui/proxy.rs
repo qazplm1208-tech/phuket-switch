@@ -1919,7 +1919,11 @@ fn write_status(ui: &mut Ui, data: &Value) {
     if let Some(n) = data["logWriteFailures"].as_u64().filter(|n| *n > 0) {
         ui.colored_label(
             palette(ui).warn,
-            format!("本次运行有 {n} 条日志未能保存。请检查数据目录是否可写或正被其他程序占用。"),
+            format!("本次运行有 {n} 条日志未能保存。模型可能已收到请求，请勿为补日志重发。"),
+        );
+        hint(
+            ui,
+            "若保存仍失败，先检查数据目录的写入权限或占用情况，等请求结束后再正常退出。\n重开后到「本地代理 → 请求日志」，如有提示请先核查暂存。",
         );
     }
 }

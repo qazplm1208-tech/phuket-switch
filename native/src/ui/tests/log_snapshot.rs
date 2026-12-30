@@ -189,6 +189,66 @@ async fn a_real_404_is_the_only_fallback_and_never_forwards_snapshot_parameters(
 }
 
 #[tokio::test]
+async fn write_failure_guidance_needs_a_positive_count_and_never_starts_recovery() {
+    let mut t = Test::new().await;
+    let (tx, recovery) = mpsc::channel();
+    t.w.state.log_snapshot.recovery.requests = Some(tx);
+    let mut prior = None;
+    for (rev, count, pending, review) in [
+        ("normal", None, false, false),
+        ("waiting", None, true, false),
+        ("zero", Some(0), false, false),
+        ("failed", Some(2), false, false),
+        ("mixed", Some(7), true, true),
+        ("saved", None, false, true),
+    ] {
+        t.w.state.last_poll = Instant::now();
+        let job = t.start(prior);
+        let mut body = full(rev);
+        if let Some(n) = count {
+            body["logWriteFailures"] = json!(n);
+        }
+        if pending {
+            body["pendingLogWrites"] = json!(3);
+        }
+        if review {
+            body["pendingRecoveryError"] = json!(true);
+        }
+        t.deliver(&job, Ok(body));
+        prior = Some(rev);
+        let text = t.draw();
+        let failed = count.is_some_and(|n| n > 0);
+        assert_eq!(
+            text.contains("数据库暂时忙，3 条记录仍可查询，解锁后自动保存。"),
+            pending
+        );
+        for phrase in [
+            "条日志未能保存",
+            "模型可能已收到请求",
+            "请勿为补日志重发",
+            "写入权限或占用",
+            "请求结束后再正常退出",
+            "本地代理 → 请求日志",
+            "如有提示请先核查暂存",
+        ] {
+            assert_eq!(
+                text.matches(phrase).count(),
+                usize::from(failed),
+                "快照 {rev}：{phrase}"
+            );
+        }
+        if let Some(n) = count.filter(|n| *n > 0) {
+            assert!(text.contains(&format!("本次运行有 {n} 条日志未能保存。")));
+        }
+        assert_eq!(text.contains("未能完整恢复"), review);
+        assert!(text.contains("example-model") && !t.w.state.log_snapshot.recovery.active());
+        assert!(recovery.try_recv().is_err());
+        t.none();
+    }
+    t.close().await;
+}
+
+#[tokio::test]
 async fn invalid_replies_keep_stale_data_and_retry_does_not_clear_the_error_early() {
     let mut t = Test::new().await;
     let job = t.start(None);
