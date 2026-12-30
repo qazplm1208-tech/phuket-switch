@@ -13,6 +13,10 @@ use bytes::Bytes;
 use futures_util::stream;
 use std::error::Error as _;
 
+#[cfg(test)]
+#[path = "http_outcome_tests.rs"]
+mod http_outcome_tests;
+
 fn large_body() -> Error {
     Error::new(413, "REQUEST_TOO_LARGE", "请求体超出 128 MiB 限制。")
 }
@@ -455,6 +459,7 @@ impl Pipe {
             let elapsed = self.trace.elapsed();
             let frames = self.decoder.finish();
             self.observe_frames(frames, elapsed);
+            self.trace.metrics.finish_http_response(true);
             if let Some(t) = &mut self.translator {
                 let bytes = t.finish()?;
                 let failed = t.is_failed();
@@ -495,6 +500,7 @@ impl Pipe {
                         self.trace.bind_delivery(&v);
                     }
                     self.trace.observe(&v);
+                    self.trace.metrics.finish_http_response(false);
                 }
                 _ if self.check_terminal
                     && self.wire.ok()
@@ -571,6 +577,10 @@ fn pipe(
     // 跨协议时转换器会生成客户端看到的新编号，不能用原 Messages 编号登记续接。
     let translated_ids = (plan.aggregated && plan.responses() && direction.is_some())
         .then(|| Sse::new(MAX_DIAGNOSTIC));
+    let check_terminal = plan.responses() && direction.is_none() && !plan.read_only();
+    if check_terminal && wire.ok() {
+        trace.metrics.watch_http_response();
+    }
     let state = Pipe {
         stop,
         wire,
@@ -579,7 +589,7 @@ fn pipe(
         model,
         translated_ids,
         translator: direction.map(|d| Translator::new(d, &plan.model)),
-        check_terminal: plan.responses() && direction.is_none() && !plan.read_only(),
+        check_terminal,
         read_only: plan.read_only(),
         json: JsonProbe::new(MAX_DIAGNOSTIC),
         size: 0,

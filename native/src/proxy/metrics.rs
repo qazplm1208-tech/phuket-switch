@@ -163,6 +163,51 @@ impl Sse {
     }
 }
 
+// 仅直通 Responses HTTP 启用；WS、转换流和其他协议继续走原判据。
+#[derive(Default, PartialEq, Eq)]
+enum HttpTail {
+    #[default]
+    Off,
+    Open,
+    Pending,
+    Contradictory,
+}
+
+impl HttpTail {
+    fn observe(&mut self, v: &Value, kind: &str, output: bool) -> Option<&'static str> {
+        let states = [&v["status"], &v["response"]["status"]];
+        let has = |state: &str| states.iter().any(|s| **s == state);
+        if matches!(kind, "response.cancelled" | "response.canceled")
+            || has("cancelled")
+            || has("canceled")
+        {
+            return Some("cancelled");
+        }
+        if kind == "response.incomplete" || has("incomplete") {
+            return Some("incomplete");
+        }
+        let pending = matches!(kind, "response.in_progress" | "response.queued")
+            || has("in_progress")
+            || has("queued");
+        if matches!(kind, "response.completed" | "message_stop") || has("completed") {
+            if !pending && states.iter().all(|s| s.is_null() || **s == "completed") {
+                *self = Self::Open;
+                return Some("completed");
+            }
+            // 先等待真正的终态，不将互相矛盾的快照当作本轮成功。
+            *self = Self::Contradictory;
+        } else if *self != Self::Contradictory {
+            if pending {
+                *self = Self::Pending;
+            } else if output {
+                // 开头的进行中不能否决后续有效输出；心跳和纯用量也不能抹掉末尾的进行中。
+                *self = Self::Open;
+            }
+        }
+        None
+    }
+}
+
 enum Snapshot {
     Unknown,
     Implicit,
@@ -185,6 +230,7 @@ pub(super) struct Metrics {
     pub unknown: bool,
     pub done: bool,
     snapshot: Option<Snapshot>,
+    http_tail: HttpTail,
     pub terminal: Option<&'static str>,
     pub failed: Option<u16>,
     pub tier: Option<String>,
@@ -237,6 +283,21 @@ fn diagnostic(v: &Value) -> Option<Value> {
     Some(result)
 }
 impl Metrics {
+    pub(super) fn watch_http_response(&mut self) {
+        self.http_tail = HttpTail::Open;
+    }
+
+    pub(super) fn finish_http_response(&mut self, stream: bool) {
+        // 只在正常读完时修正业务结果。缺尾、空流、无效帧和真实传输错误仍由原路径判定。
+        if self.terminal.is_none()
+            && !self.unknown
+            && (self.http_tail == HttpTail::Contradictory
+                || self.http_tail == HttpTail::Pending && (!stream || self.done && self.output))
+        {
+            self.terminal = Some("incomplete");
+        }
+    }
+
     // 仅用于缓存。WS 回退会把快照转换成事件，不能用合成的完成事件证明上游已经完成。
     pub fn note_snapshot(&mut self, v: &Value) {
         self.snapshot = if v["type"] == "response.completed" || v["status"] == "completed" {
@@ -306,7 +367,10 @@ impl Metrics {
                 }
                 Frame::Done => {
                     self.done = true;
-                    if self.output && !self.unknown {
+                    if self.output
+                        && !self.unknown
+                        && matches!(self.http_tail, HttpTail::Off | HttpTail::Open)
+                    {
                         self.terminal.get_or_insert("completed");
                     }
                 }
@@ -348,7 +412,7 @@ impl Metrics {
                     || !s(&choice["message"], "content").is_empty()
             }
         };
-        if text
+        let visible = text
             || (self.first_token.is_none()
                 && (!s(data, "output_text").is_empty()
                     || list(&data["output"])
@@ -359,11 +423,19 @@ impl Metrics {
                     || list(&v["candidates"])
                         .iter()
                         .flat_map(|c| list(&c["content"]["parts"]))
-                        .any(|p| !s(p, "text").is_empty())))
-        {
+                        .any(|p| !s(p, "text").is_empty())));
+        if visible {
             self.output = true;
             self.attempt_output = true;
             self.first_token.get_or_insert(elapsed);
+        }
+        // 线路归属仍按交付编号登记；自动缓存比较不能借用进行中或自相矛盾的编号。
+        let accept_id = self.http_tail == HttpTail::Off || self.terminal.is_none();
+        if self.http_tail != HttpTail::Off && self.terminal.is_none() {
+            self.terminal = self.http_tail.observe(v, kind, produced || visible);
+            if self.http_tail != HttpTail::Open {
+                self.response_id = None;
+            }
         }
         if kind.is_empty() || kind == "response.completed" || v["status"] == "completed" {
             if let Some(diag) = diagnostic(&data["prompt_cache_diagnostics"]) {
@@ -372,7 +444,10 @@ impl Metrics {
             if let Some(m) = data["model"].as_str().filter(|m| m.len() <= 256) {
                 self.model = Some(m.to_owned());
             }
-            if let Some(id) = data["id"].as_str().filter(|id| routing::valid_id(id, 512)) {
+            if accept_id
+                && matches!(self.http_tail, HttpTail::Off | HttpTail::Open)
+                && let Some(id) = data["id"].as_str().filter(|id| routing::valid_id(id, 512))
+            {
                 self.response_id = Some(id.to_owned());
             }
         }
@@ -381,7 +456,7 @@ impl Metrics {
         {
             self.tier = Some(t.to_owned());
         }
-        if self.terminal.is_none() {
+        if self.http_tail == HttpTail::Off && self.terminal.is_none() {
             self.terminal = match (kind, s(v, "status")) {
                 ("response.completed" | "message_stop", _) | (_, "completed") => Some("completed"),
                 ("response.cancelled", _) | (_, "cancelled") => Some("cancelled"),
