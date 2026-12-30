@@ -105,6 +105,7 @@ impl Deadline {
 
 pub(super) struct Wire {
     response: reqwest::Response,
+    feedback: Option<crate::network::PoolUse>,
     pending: VecDeque<Bytes>,
     failure: Option<Error>,
     eof: bool,
@@ -117,7 +118,15 @@ pub(super) struct Wire {
     pub deadline: Deadline,
 }
 impl Wire {
-    fn new(response: reqwest::Response, deadline: Deadline, plan: &Plan) -> Self {
+    fn new(
+        response: reqwest::Response,
+        deadline: Deadline,
+        plan: &Plan,
+        mut feedback: Option<crate::network::PoolUse>,
+    ) -> Self {
+        if let Some(track) = &mut feedback {
+            track.headers(&response);
+        }
         let status = response.status().as_u16();
         let all = response.headers();
         let sse = streaming(all);
@@ -140,6 +149,7 @@ impl Wire {
         }
         Self {
             response,
+            feedback,
             pending: VecDeque::new(),
             failure: None,
             eof: false,
@@ -156,19 +166,26 @@ impl Wire {
         (200..300).contains(&self.status)
     }
     pub async fn next(&mut self) -> Result<Option<Bytes>> {
-        if let Some(chunk) = self.pending.pop_front() {
-            return Ok(Some(chunk));
-        }
-        if let Some(err) = self.failure.take() {
+        let chunk = if let Some(chunk) = self.pending.pop_front() {
+            Some(chunk)
+        } else if let Some(err) = self.failure.take() {
             return Err(err);
+        } else if self.eof {
+            None
+        } else {
+            timeout(self.deadline.idle(), self.response.chunk())
+                .await
+                .map_err(|_| timeout_error())?
+                .map_err(|_| Error::upstream("上游响应流异常中断。"))?
+        };
+        if let Some(track) = &mut self.feedback {
+            track.chunk(chunk.as_ref());
+            if chunk.is_none() {
+                // 起点是实际读尽，不是收到响应头，也不包含后续业务处理。
+                self.feedback = None;
+            }
         }
-        if self.eof {
-            return Ok(None);
-        }
-        timeout(self.deadline.idle(), self.response.chunk())
-            .await
-            .map_err(|_| timeout_error())?
-            .map_err(|_| Error::upstream("上游响应流异常中断。"))
+        Ok(chunk)
     }
     pub async fn read(&mut self, limit: usize) -> Result<Vec<u8>> {
         let mut buf = Vec::new();
@@ -352,12 +369,20 @@ impl Post<'_> {
         trace.attempt("http");
         let wait = Duration::from_millis(self.budget.first_byte(plan.read_only()))
             .min(self.deadline.idle());
+        let sent = Instant::now();
         let result = timeout(wait, req.send()).await;
         let response = match result {
             Ok(Ok(response)) => response,
             err => {
                 let (safe, timed_out) = match err {
-                    Ok(Err(e)) => (e.is_connect() || plan.read_only(), e.is_timeout()),
+                    Ok(Err(e)) => {
+                        if let Some(track) = lease.feedback
+                            && !plan.read_only()
+                        {
+                            track.failed(sent, &e);
+                        }
+                        (e.is_connect() || plan.read_only(), e.is_timeout())
+                    }
                     _ => (plan.read_only(), true),
                 };
                 if safe && !self.follow_up && !self.deadline.left().is_zero() {
@@ -380,7 +405,7 @@ impl Post<'_> {
         };
         trace.http_headers(response.status().as_u16());
         lease.observe(&response);
-        let mut wire = Wire::new(response, self.deadline, plan);
+        let mut wire = Wire::new(response, self.deadline, plan, lease.feedback);
         if (300..400).contains(&wire.status) {
             trace.block();
             return Err(Error::new(

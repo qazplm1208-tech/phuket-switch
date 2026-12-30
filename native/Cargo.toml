@@ -47,6 +47,7 @@ libc = "0.2"
 hmac = "0.12"
 hex = "0.4"
 httpdate = "1"
+hyper-util = { version = "=0.1.22", default-features = false, features = ["client-legacy", "http1"] }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 regex = "1"

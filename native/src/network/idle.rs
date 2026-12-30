@@ -1,4 +1,7 @@
 //! 按上游和既有出口收紧 HTTP/1.1 空闲期限，不改变发送、读超时或重试。
+#[path = "idle_feedback.rs"]
+mod feedback;
+pub(crate) use feedback::PoolUse;
 use parking_lot::Mutex;
 use reqwest::Client;
 use std::{
@@ -10,15 +13,17 @@ use tokio::sync::OnceCell;
 pub(super) const DEFAULT: Duration = Duration::from_secs(90);
 const BURST: Duration = Duration::from_millis(32);
 
-fn peer_limit(headers: &http::HeaderMap) -> Option<Duration> {
-    if !headers.contains_key("keep-alive")
-        || headers.get_all("connection").iter().any(|v| {
-            v.to_str().is_ok_and(|v| {
-                v.split(',')
-                    .any(|name| name.trim().eq_ignore_ascii_case("close"))
-            })
+fn closing(headers: &http::HeaderMap) -> bool {
+    headers.get_all("connection").iter().any(|v| {
+        v.to_str().is_ok_and(|v| {
+            v.split(',')
+                .any(|name| name.trim().eq_ignore_ascii_case("close"))
         })
-    {
+    })
+}
+
+fn peer_limit(headers: &http::HeaderMap) -> Option<Duration> {
+    if !headers.contains_key("keep-alive") || closing(headers) {
         return None;
     }
     headers
@@ -50,6 +55,7 @@ struct Advice {
     target: Duration,
     last: Instant,
     longer: Option<(Duration, u8)>,
+    feedback: feedback::State,
 }
 impl Advice {
     fn observe(&mut self, limit: Duration, now: Instant) {
@@ -88,6 +94,7 @@ impl Generation {
                 target: applied,
                 last: now,
                 longer: None,
+                feedback: feedback::State::default(),
             }),
             client: OnceCell::new_with(seed),
         }
@@ -95,29 +102,32 @@ impl Generation {
     fn next(&self, now: Instant) -> Duration {
         let hint = self.advice.lock();
         if now.saturating_duration_since(hint.last) >= DEFAULT {
-            return DEFAULT;
+            return hint.feedback.constrain(now, DEFAULT);
         }
         let age = now.saturating_duration_since(self.created);
         // 池本身尚年轻时，所有连接都在期限内，不为刚预热的连接多做一次握手。
-        if (hint.target < self.applied && age >= hint.target)
+        let normal = if (hint.target < self.applied && age >= hint.target)
             || (hint.target > self.applied && age >= Duration::from_secs(2))
         {
             hint.target
         } else {
             self.applied
-        }
+        };
+        hint.feedback.constrain(now, normal)
     }
 }
 
 pub(crate) struct Lease {
     pub(crate) client: Client,
     generation: Option<Arc<Generation>>,
+    pub(crate) feedback: Option<PoolUse>,
 }
 impl Lease {
     pub(super) fn fixed(client: Client) -> Self {
         Self {
             client,
             generation: None,
+            feedback: None,
         }
     }
     pub(crate) fn observe(&self, response: &reqwest::Response) {
@@ -156,7 +166,17 @@ impl Clients {
         let mut active = self.0.active.lock();
         let limit = active.next(now);
         if limit != active.applied {
-            *active = Arc::new(Generation::new(limit, now, None));
+            let mut next = Generation::new(limit, now, None);
+            {
+                // 临时上限不能替代服务本身的有效声明，也不能因重复收到偏长声明就被冲掉。
+                let current = active.advice.lock();
+                let hint = next.advice.get_mut();
+                if current.feedback.carry(now, &mut hint.feedback) {
+                    hint.target = current.target;
+                    hint.last = current.last;
+                }
+            }
+            *active = Arc::new(next);
         }
         active.clone()
     }
@@ -180,6 +200,7 @@ impl Clients {
             .clone();
         Some(Lease {
             client,
+            feedback: Some(PoolUse::begin(generation.clone())),
             generation: Some(generation),
         })
     }

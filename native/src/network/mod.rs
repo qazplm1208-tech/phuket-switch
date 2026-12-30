@@ -3,6 +3,7 @@ mod bound_dns;
 mod bridge;
 mod hops;
 mod idle;
+pub(crate) use idle::PoolUse;
 #[cfg(target_os = "macos")]
 mod native_mac;
 #[cfg(windows)]

@@ -2856,6 +2856,7 @@ dependencies = [
  "http",
  "http-body-util",
  "httpdate",
+ "hyper-util",
  "image",
  "libc",
  "lzma-rust2",
