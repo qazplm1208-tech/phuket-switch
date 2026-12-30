@@ -1920,7 +1920,9 @@ fn write_status(ui: &mut Ui, data: &Value, has_route: bool) {
     if let Some(n) = data["logWriteFailures"].as_u64().filter(|n| *n > 0) {
         ui.colored_label(
             palette(ui).warn,
-            format!("本次运行有 {n} 条日志未能保存。先核对回复与用量，请勿为补日志重发。"),
+            format!(
+                "本次运行有 {n} 条日志未能保存。先核对原应用回复和服务平台用量，请勿为补日志重发。"
+            ),
         );
         // 用量和通道页已有暂存提示时，不重复列出同一个入口。
         let reopen = if has_route {
@@ -1931,7 +1933,7 @@ fn write_status(ui: &mut Ui, data: &Value, has_route: bool) {
         hint(
             ui,
             &format!(
-                "模型可能已收到请求。若保存仍失败，先检查数据目录的写入权限或占用情况。\n等请求结束后再正常退出。{reopen}"
+                "模型可能已收到请求，本机统计也可能漏记这笔。若保存仍失败，先检查数据目录的写入权限或占用。\n等请求结束后再正常退出。{reopen}"
             ),
         );
     }
@@ -2217,7 +2219,11 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
     log_snapshot::recovery::show(app, ui, &data);
     let selection = quiet_group(ui, |ui| {
         ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 6.;
+            // 小窗同时有保存告警与分页或返回区时，只收紧行间距。用原始条数判断，避免键入时跳动。
+            let tight = ui.ctx().content_rect().height() < 700.
+                && (items.len() > LOG_PAGE_SIZE || app.proxy.log_link.is_some())
+                && data["logWriteFailures"].as_u64().is_some_and(|n| n > 0);
+            ui.spacing_mut().item_spacing.y = if tight { 3. } else { 6. };
             write_status(ui, &data, false);
             let (preview, clear) = log_tools(app, ui, !items.is_empty());
             let (total, rows) = ui

@@ -229,7 +229,8 @@ async fn write_failure_guidance_needs_a_positive_count_and_never_starts_recovery
         assert!(!text.contains("待写 0 条"));
         for phrase in [
             "条日志未能保存",
-            "先核对回复与用量",
+            "先核对原应用回复和服务平台用量",
+            "本机统计也可能漏记这笔",
             "模型可能已收到请求",
             "请勿为补日志重发",
             "写入权限或占用",
@@ -251,7 +252,7 @@ async fn write_failure_guidance_needs_a_positive_count_and_never_starts_recovery
             let all = texts(&frame);
             let rect = |prefix: &str| all.iter().find(|(s, _)| s.starts_with(prefix)).unwrap().1;
             let waiting = rect("待写 3 条");
-            let warning = rect("本次运行有 7 条日志未能保存。先核对回复与用量");
+            let warning = rect("本次运行有 7 条日志未能保存。先核对原应用回复和服务平台用量");
             let guide = rect("模型可能已收到请求");
             let search = rect("搜索模型、分组");
             assert!(waiting.bottom() <= warning.top() && warning.bottom() <= guide.top());
@@ -518,6 +519,63 @@ impl Test {
         let (tx, rx) = mpsc::channel();
         self.w.state.log_snapshot.clear_requests = Some(tx);
         rx
+    }
+}
+
+#[tokio::test]
+async fn mixed_save_notices_keep_the_first_action_clear_of_the_bottom_edge() {
+    for scoped in [false, true] {
+        let mut t = Test::new().await;
+        let (tx, previews) = mpsc::channel();
+        t.w.state.proxy.report_requests = Some(tx);
+        let (tx, recovery) = mpsc::channel();
+        t.w.state.log_snapshot.recovery.requests = Some(tx);
+        let mut body = list("mixed");
+        if scoped {
+            body["items"].as_array_mut().unwrap().truncate(6);
+            body["total"] = json!(6);
+        }
+        body["items"][0]["statusCode"] = json!(503);
+        body["items"][0]["error"] = json!("合成来源暂不可用");
+        body["pendingLogWrites"] = json!(3);
+        body["logWriteFailures"] = json!(2);
+        body["pendingRecoveryError"] = json!(true);
+        let read = t.start(None);
+        t.deliver(&read, Ok(body));
+        if scoped {
+            t.w.state.go_tab(Page::Usage, 2);
+            t.draw();
+            let read = t.request(Some("mixed"));
+            t.deliver(&read, Ok(same("mixed")));
+            t.w.press_text("查看请求日志");
+            let read = t.request(Some("mixed"));
+            t.deliver(&read, Ok(same("mixed")));
+        }
+        let text = t.draw();
+        assert!(text.contains(if scoped {
+            "用量范围 6 条"
+        } else {
+            "共 39 条 · 第 1 / 3 页"
+        }));
+        let frame = t.w.idle();
+        let screen = Rect::from_min_size(Pos2::ZERO, t.w.size);
+        for action in ["用量与转发详情", "预览单条报告"] {
+            let hit = label(&frame, action);
+            assert!(
+                screen.contains_rect(hit) && screen.bottom() - hit.bottom() >= 12.,
+                "首条操作贴底：{action} {hit:?}"
+            );
+        }
+        assert!(previews.try_recv().is_err() && recovery.try_recv().is_err());
+        t.w.press_text("预览单条报告");
+        let report = previews.try_recv().unwrap();
+        assert_eq!(report.params["scope"], "single");
+        assert_eq!(report.params["items"][0]["id"], "check-0");
+        t.w.key(Key::Escape, Modifiers::NONE);
+        assert!(t.w.state.proxy.report.is_none() && previews.try_recv().is_err());
+        assert!(recovery.try_recv().is_err());
+        t.none();
+        t.close().await;
     }
 }
 
