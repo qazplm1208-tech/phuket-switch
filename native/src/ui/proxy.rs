@@ -2045,24 +2045,46 @@ fn log_scope_bar(app: &mut Studio, ui: &mut Ui, totals: Option<(usize, usize)>) 
     back || all
 }
 
+fn log_search_hint(ui: &Ui, search: &Response) {
+    if !(search.hovered() || search.has_focus())
+        || !ui.input(|i| i.focused && i.pointer.has_pointer())
+    {
+        return;
+    }
+    // 右对齐区排完刷新按钮后，只在余下的空白内绘字，不分配控件、不改变换行或焦点。
+    let gap = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+    let center = pos2(gap.center().x, search.rect.center().y);
+    let ink = palette(ui).muted;
+    for (text, size) in [
+        ("同名用短码 · 可搜会话别名、502、断流或“未知”", 12.),
+        ("同名用短码 · 搜 502 或未知", 12.),
+        ("搜 502、短码或未知", 12.),
+        ("搜502/短码/未知", 11.6),
+    ] {
+        let line = ui
+            .painter()
+            .layout_no_wrap(text.into(), FontId::proportional(size), ink);
+        let bounds = Rect::from_center_size(center, line.size());
+        if gap.contains_rect(bounds) {
+            ui.painter().galley(bounds.min, line, ink);
+            break;
+        }
+    }
+}
+
 fn log_tools(app: &mut Studio, ui: &mut Ui, enabled: bool) -> (bool, bool) {
     let enabled = enabled && !app.log_snapshot.recovery.active();
     let mut preview = false;
     let mut clear = false;
     ui.horizontal_wrapped(|ui| {
-        let prompt = if app.proxy.view.show_status_example {
+        let prompt = if app.proxy.view.show_status_example && ui.input(|i| i.focused) {
             "可搜状态、状态码，如 499 · 未发送"
         } else {
             "搜索模型、分组、会话、来源或状态码"
         };
         let search = filter(ui, &mut app.proxy.view.search, prompt);
-        // 下方紧邻状态筛选和刷新时间，帮助只向上展开，仍用原搜索框判断悬停。
-        let mut help = egui::Tooltip::for_enabled(&search);
-        help.popup = help.popup.align(egui::RectAlign::TOP_START).align_alternatives(&[]);
-        help.show(|ui| {
-            ui.set_max_width(ui.spacing().tooltip_width);
-            ui.label("支持会话别名、供应商或分组显示名及其短码。\n可搜“断流”“失败或断流”或“499 未发送”。\n输入“未知”只看结果未知的记录。");
-        });
+        // 原搜索框负责判断悬停和焦点。提示只画在预览与刷新按钮之间的空白处，
+        // 不遮挡上方页签、下方状态筛选和刷新时间。
         app.proxy.log_editor = Some(search.id);
         // 进入空框时给出示例；输入、撤销或清空后恢复通用提示，不改变焦点或撤销栈。
         app.proxy.view.show_status_example = search.has_focus()
@@ -2092,6 +2114,7 @@ fn log_tools(app: &mut Studio, ui: &mut Ui, enabled: bool) -> (bool, bool) {
             if icon_button(ui, Icon::Refresh, "立即刷新").clicked() {
                 log_snapshot::refresh(app);
             }
+            log_search_hint(ui, &search);
         });
     });
     (preview, clear)

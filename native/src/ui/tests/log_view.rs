@@ -168,12 +168,34 @@ async fn search_help_leaves_the_filter_clickable_and_the_editor_focused() {
         w.run(vec![Event::PointerMoved(point)]);
         w.tick += 72;
         let frame = w.idle();
-        let (_, help) = texts(&frame)
+        let (text, help) = texts(&frame)
             .into_iter()
-            .find(|(t, _)| t.starts_with("支持会话别名"))
-            .expect("悬停后应看到搜索说明");
-        assert!(help.top() >= 0. && help.bottom() < input.top());
-        assert!(!help.intersects(label(&frame, "失败或断流")));
+            .find(|(t, _)| t.contains("短码"))
+            .expect("搜索行应有简短示例");
+        assert!(
+            text.contains('搜')
+                && text.contains("502")
+                && text.contains("未知")
+                && !text.contains('\n')
+        );
+        assert!(w.state.ctx.memory(|m| {
+            !m.layer_ids()
+                .any(|id| id.order == egui::Order::Tooltip && m.areas().is_visible(&id))
+        }));
+        // 提示整行留在预览与刷新之间，不得挤到上下两排。清空按钮前还要留出刷新热区。
+        assert!((help.center().y - input.center().y).abs() < 3.);
+        assert!(help.left() > label(&frame, "预览脱敏报告").right() + 6.);
+        assert!(help.right() < label(&frame, "清空").left() - 50.);
+        for name in [
+            "代理与接管",
+            "跨协议路由",
+            "请求日志",
+            "失败或断流",
+            "文件",
+            "结果未知",
+        ] {
+            assert!(!help.intersects(label(&frame, name)), "不得盖住{name}");
+        }
     };
     hover(&mut w, input.center());
     w.press_text("失败或断流");
@@ -185,6 +207,51 @@ async fn search_help_leaves_the_filter_clickable_and_the_editor_focused() {
     assert_eq!(w.state.ctx.memory(|m| m.focused()), Some(focus));
     w.run(vec![Event::Text("败".into())]);
     assert!(shown(&mut w, "失败") && shown(&mut w, "共 1 条"));
+    w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn search_help_stays_inside_the_toolbar_and_clears_on_blur() {
+    let mut w = small_window().await;
+    let mut items = rows();
+    items[0]["statusCode"] = json!(502);
+    put(&mut w, &items[..2]);
+    w.state.put("路由.列表", json!([]));
+    w.state.go_tab(Page::Proxy, 5);
+    let initial = w.idle();
+    let input = label(&initial, SEARCH);
+    let filter = label(&initial, "失败或断流");
+    type_query(&mut w, "502");
+    let point = input.center();
+    w.run(vec![Event::PointerMoved(point)]);
+    w.tick += 72;
+    let hovered = w.idle();
+    assert_eq!(label(&hovered, "失败或断流"), filter);
+    assert!(texts(&hovered).iter().any(|(t, _)| t.contains("短码")));
+
+    // 不移动指针，单独让合成窗口失焦；输入内容和筛选都要保留。
+    w.tick += 168;
+    let mut raw = egui::RawInput {
+        time: Some(w.tick as f64 / 60.),
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, w.size)),
+        focused: false,
+        events: vec![Event::WindowFocused(false)],
+        ..Default::default()
+    };
+    raw.viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .native_pixels_per_point = w.density;
+    let ctx = w.state.ctx.clone();
+    let blurred = ctx.run(raw, |ctx| w.state.update(ctx, &mut w.frame));
+    assert!(ctx.input(|i| !i.focused && i.pointer.hover_pos() == Some(point)));
+    assert!(texts(&blurred).iter().all(|(t, _)| !t.contains("短码")));
+    assert_eq!(label(&blurred, "失败或断流"), filter);
+    w.press_text("跨协议路由");
+    assert_eq!(w.state.tab, 2);
+    assert!(texts(&w.idle()).iter().all(|(t, _)| !t.contains("短码")));
+    w.press_text("请求日志");
+    assert!(shown(&mut w, "502") && shown(&mut w, "共 1 条"));
     w.state.core.close().await;
 }
 
