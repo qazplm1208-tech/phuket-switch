@@ -246,6 +246,42 @@ async fn refused_receipt_stays_bound_to_last_submission_until_a_new_dispatch() {
 }
 
 #[tokio::test]
+async fn rejected_speed_advice_points_to_the_submitted_provider_after_switch_and_cancel() {
+    let mut t = Check::new().await;
+    let job = t.confirm();
+    assert_eq!(job.params["providerId"], "demo1");
+    let mut wrong = sample(&job);
+    wrong["model"] = json!("qa-foreign-unchecked");
+    t.deliver(&job, Ok(wrong));
+    t.w.press_text("Only Astra");
+    t.w.press_text("Pro 500");
+    for action in ["切换后", "退出键", "取消"] {
+        if action != "切换后" {
+            t.w.press_text(START);
+            assert!(t.w.state.modal.is_some());
+            t.idle_calls();
+            if action == "退出键" {
+                t.w.key(Key::Escape, Modifiers::NONE);
+            } else {
+                t.w.press_text("取消");
+            }
+        }
+        let text = t.visible();
+        assert!(
+            t.w.state.modal.is_none() && text.contains("Pro 500") && text.contains("gpt-6.2-sol")
+        );
+        assert!(text.contains("提交时本机预期基础型号：gpt-6.3-astra"));
+        assert!(text.contains("请核对上次提交所用供应商的 Fast 型号映射。"));
+        assert!(!text.contains("该供应商") && !text.contains("qa-foreign-unchecked"));
+        t.idle_calls();
+    }
+    t.w.press_text("关闭提示");
+    assert!(!t.visible().contains("上次提交"));
+    t.idle_calls();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
 async fn each_mismatched_lane_has_one_check_and_never_displays_an_untrusted_model() {
     let mut t = Check::new().await;
     for (lanes, reason, advice) in [
@@ -273,6 +309,7 @@ async fn each_mismatched_lane_has_one_check_and_never_displays_an_untrusted_mode
         let text = t.visible();
         assert!(text.contains(&format!("上次提交未收录：{reason}。")) && text.contains(advice));
         assert_eq!(text.matches("请核对").count(), 1);
+        assert!(text.contains("请核对上次提交所用供应商"));
         for wrong in [
             "qa-untrusted",
             "本机预期基础型号",
@@ -434,6 +471,7 @@ async fn missing_or_invalid_receipt_never_turns_an_old_result_into_a_success() {
     assert!(
         text.contains("历史结果")
             && text.contains("上次提交未收录：没有可核对")
+            && text.contains("上次提交所用的供应商配置")
             && !text.contains("错误正文")
     );
     t.w.state.core.close().await;
@@ -457,7 +495,7 @@ async fn first_base_refusal_only_identifies_a_safe_local_model_from_the_submitte
     for label in [
         "未收录",
         "本机预期基础型号：gpt-6.2-astra",
-        "请核对该供应商的 Fast 型号映射。",
+        "请核对上次提交所用供应商的 Fast 型号映射。",
     ] {
         assert!(text.contains(label), "缺少本机核对线索：{label}");
     }
@@ -482,12 +520,12 @@ async fn first_base_refusal_only_identifies_a_safe_local_model_from_the_submitte
     t.w.state.put("providers", providers);
     let gone = t.visible();
     assert!(
-        gone.contains("核对该供应商")
+        gone.contains("核对上次提交所用供应商")
             && gone.contains("已隐藏或不可用")
             && !gone.contains("预期基础型号")
     );
     t.w.press_text("关闭提示");
-    assert!(!t.visible().contains("核对该供应商"));
+    assert!(!t.visible().contains("核对上次提交所用供应商"));
     t.idle_calls();
     let next = t.confirm();
     t.deliver(&next, Ok(sample(&next)));
@@ -510,7 +548,7 @@ async fn unsafe_local_base_keeps_the_guidance_without_exposing_a_name() {
     let job = t.confirm();
     t.deliver(&job, Ok(sample(&job)));
     let text = t.visible();
-    assert!(text.contains("未收录") && text.contains("核对该供应商"));
+    assert!(text.contains("未收录") && text.contains("核对上次提交所用供应商"));
     assert!(
         text.contains("已隐藏或不可用")
             && !text.contains("private-local-name")

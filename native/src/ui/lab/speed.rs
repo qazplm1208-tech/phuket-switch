@@ -428,27 +428,27 @@ pub(in crate::ui) fn receive(app: &mut Studio, reply: Reply) {
             let (text, advice) = match reason {
                 Rejected::Base => (
                     "上次提交未收录：基础型号不符。",
-                    "请核对该供应商的 Fast 型号映射。",
+                    "请核对上次提交所用供应商的 Fast 型号映射。",
                 ),
                 Rejected::Standard => (
                     "上次提交未收录：标准档发出型号不符。",
-                    "请核对该供应商标准档对应的基础型号。",
+                    "请核对上次提交所用供应商标准档对应的基础型号。",
                 ),
                 Rejected::Fast => (
                     "上次提交未收录：Fast 发出型号不符。",
-                    "请核对该供应商的 Fast 型号映射和回退设置。",
+                    "请核对上次提交所用供应商的 Fast 型号映射和回退设置。",
                 ),
                 Rejected::Both => (
                     "上次提交未收录：两档发出型号均不符。",
-                    "请核对该供应商的基础型号和 Fast 型号映射。",
+                    "请核对上次提交所用供应商的基础型号和 Fast 型号映射。",
                 ),
                 Rejected::Invalid if !history.receipts.is_empty() => (
                     "上次提交未收录：没有可核对的回执。",
-                    "已有结果不变，实际次数未记录。请检查供应商配置。",
+                    "已有结果不变，实际次数未记录。请检查上次提交所用的供应商配置。",
                 ),
                 Rejected::Invalid => (
                     "上次提交未收录：没有可核对的回执。",
-                    "实际次数未记录，请检查供应商配置。",
+                    "实际次数未记录。请检查上次提交所用的供应商配置。",
                 ),
             };
             history.failure = Some(FailureNotice {
