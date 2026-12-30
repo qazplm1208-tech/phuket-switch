@@ -285,6 +285,11 @@ async fn attempt_evidence_is_reset_independently_of_existing_retry_protection() 
 #[tokio::test]
 async fn pending_file_recovery_only_keeps_valid_stage_and_integer_status() {
     let t = Sandbox::new();
+    // 普通自动恢复需要已有记录作为参照；另一归属的旧行不计入下面的两条样本。
+    t.core
+        .db
+        .add_log(&json!({"id":"恢复参照","statusCode":200}), Some(9))
+        .unwrap();
     let lock = rusqlite::Connection::open(t.core.data.join("phuket-switch.db")).unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     t.core.db.record_response(

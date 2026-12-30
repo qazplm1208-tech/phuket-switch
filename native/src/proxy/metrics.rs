@@ -559,8 +559,12 @@ enum FailureStage {
     UpstreamStatus,
     StreamInterrupted,
 }
+#[path = "stream_evidence.rs"]
+mod stream_evidence;
+
 #[derive(Default)]
 struct AttemptEvidence {
+    observed: stream_evidence::Observed,
     status: Option<u16>,
     failure: Option<FailureStage>,
 }
@@ -894,6 +898,7 @@ impl Trace {
             return;
         }
         self.evidence.record(&mut self.log, code);
+        self.evidence.observed.record(&mut self.log);
         self.log["latencyMs"] = json!(self.elapsed());
         self.log["firstTokenMs"] = json!(m.first_token);
         self.log["ttftMs"] = json!(m.first_token.or(m.first_byte));

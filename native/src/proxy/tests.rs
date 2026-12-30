@@ -26,6 +26,7 @@ mod aggregation_loopback;
 mod failure_stage;
 mod keep_alive;
 mod redaction;
+mod stream_evidence;
 mod ws_gateway;
 
 struct Sandbox {

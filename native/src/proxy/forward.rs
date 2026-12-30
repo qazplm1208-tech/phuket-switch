@@ -340,7 +340,11 @@ async fn video_response(
     let mut terminal = Value::Null;
     if wire.sse {
         let mut decoder = Sse::new(MAX_BODY);
-        'read: while let Some(chunk) = wire.next().await? {
+        'read: while let Some(chunk) = wire
+            .next()
+            .await
+            .inspect_err(|e| trace.http_read_error(e))?
+        {
             if raw.len().saturating_add(chunk.len()) > MAX_BODY {
                 return Err(Error::upstream("视频回调响应过大。"));
             }
@@ -351,6 +355,7 @@ async fn video_response(
                 let Frame::Data(mut event) = frame else {
                     continue;
                 };
+                trace.upstream_event(&event);
                 trace.metrics.generation |= retry::generated(&event);
                 if event["type"] == "response.output_item.done" && event["item"].is_object() {
                     done.push(event["item"].take());
@@ -424,6 +429,9 @@ impl Pipe {
     fn observe_frames(&mut self, frames: Vec<Frame>, elapsed: u64) {
         if self.wire.ok() && self.translator.is_none() {
             self.trace.bind_frames(&frames);
+        }
+        if self.wire.ok() {
+            self.trace.upstream_frames(&frames);
         }
         self.trace.metrics.frames(frames, elapsed);
     }
@@ -519,7 +527,10 @@ impl Pipe {
         while !self.done {
             let chunk = tokio::select! {
                 _=self.stop.cancelled()=>return Err(cancelled()),
-                chunk=self.wire.next()=>chunk.inspect_err(|_| self.trace.interrupted_output())?
+                chunk=self.wire.next()=>chunk.inspect_err(|error| {
+                    self.trace.http_read_error(error);
+                    self.trace.interrupted_output();
+                })?
             };
             let Some(chunk) = chunk else {
                 return self.finish();

@@ -131,11 +131,12 @@ impl Socket {
     pub async fn close(&mut self) {
         let _ = tokio::time::timeout(Duration::from_millis(100), self.stream.close(None)).await;
     }
-    async fn next(&mut self, received: bool) -> Result<Packet> {
+    async fn next(&mut self, received: bool, trace: &mut Trace) -> Result<Packet> {
         loop {
             match self.stream.next().await {
                 Some(Ok(Message::Text(text))) => {
                     let event = serde_json::from_str::<Value>(&text).unwrap_or_default();
+                    trace.upstream_event(&event);
                     return Ok(Packet {
                         event,
                         raw: Some(text.into()),
@@ -156,6 +157,23 @@ impl Socket {
                         "WS_NO_ACCOUNT",
                         "上游 WebSocket 暂无可用账号。",
                     ));
+                }
+                None | Some(Ok(Message::Close(_))) => {
+                    trace.disconnected();
+                    return Err(interrupted());
+                }
+                Some(Err(e)) => {
+                    use tokio_tungstenite::tungstenite::{Error as WsError, error::ProtocolError};
+                    if matches!(
+                        e,
+                        WsError::Io(_)
+                            | WsError::ConnectionClosed
+                            | WsError::AlreadyClosed
+                            | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake)
+                    ) {
+                        trace.disconnected();
+                    }
+                    return Err(interrupted());
                 }
                 _ => return Err(interrupted()),
             }
@@ -329,9 +347,16 @@ impl HttpEvents {
             if self.ended {
                 return Err(forward::truncated());
             }
-            if let Some(chunk) = self.wire.next().await? {
+            if let Some(chunk) = self
+                .wire
+                .next()
+                .await
+                .inspect_err(|e| trace.http_read_error(e))?
+            {
                 if let Some(original) = self.original.as_mut() {
-                    for frame in original.push(&chunk) {
+                    let frames = original.push(&chunk);
+                    trace.upstream_frames(&frames);
+                    for frame in frames {
                         self.saw_done |= matches!(frame, Frame::Done);
                         if let Frame::Data(v) = frame {
                             trace.metrics.generation |= retry::generated(&v);
@@ -353,6 +378,9 @@ impl HttpEvents {
                     chunk
                 };
                 let frames = self.sse.push(&bytes);
+                if self.original.is_none() {
+                    trace.upstream_frames(&frames);
+                }
                 self.queue_frames(frames)?;
             } else {
                 self.ended = true;
@@ -361,6 +389,9 @@ impl HttpEvents {
                     self.queue_frames(frames)?;
                 }
                 let frames = self.sse.finish();
+                if self.original.is_none() {
+                    trace.upstream_frames(&frames);
+                }
                 self.queue_frames(frames)?;
             }
         }
@@ -378,7 +409,7 @@ impl Source {
         deadline: transport::Deadline,
     ) -> Result<Packet> {
         match self {
-            Self::Native(ws) => deadline.run(ws.next(received)).await,
+            Self::Native(ws) => deadline.run(ws.next(received, trace)).await,
             // HTTP 已按每个字节块重置空闲计时；不能再按完整 SSE 事件计时，否则心跳会失效。
             Self::Http(http) => http.next(trace).await,
         }

@@ -465,6 +465,8 @@ fn scrub_log_error(error: &mut Value) {
     }
 }
 
+mod stream_flags;
+
 fn read_log(raw: &str) -> Result<(Option<i64>, Value)> {
     let mut log: Value = serde_json::from_str(raw)?;
     let obj = log
@@ -499,6 +501,7 @@ fn read_log(raw: &str) -> Result<(Option<i64>, Value)> {
     if let Some(error) = obj.get_mut("error") {
         scrub_log_error(error);
     }
+    stream_flags::sanitize(&mut log);
     Ok((owner, log))
 }
 
@@ -913,6 +916,7 @@ impl Db {
         {
             v["failureStage"] = json!(stage);
         }
+        stream_flags::append(entry, &mut v);
         if let Some(owner) = owner {
             v["_billingOwner"] = owner.into()
         }
