@@ -33,7 +33,7 @@ async fn compare_counts_every_send_and_preserves_the_fallback_identity() {
     };
     let transport = Memory::new([
         ok(),
-        mock(502, json!({})),
+        mock(502, json!({"error":{"code":"bad_gateway"}})),
         ok(),
         ok(),
         mock(503, json!({})),
@@ -113,6 +113,9 @@ async fn timeout_counts_started_calls_not_plans_and_keeps_last_http_evidence() {
             if self.0.fetch_add(1, Ordering::Relaxed) == 0
                 && let Some(status) = self.1
             {
+                if status == 502 {
+                    return Ok(mock(status, json!({"error":{"code":"bad_gateway"}})));
+                }
                 return Ok(mock(status, json!({})));
             }
             std::future::pending().await
@@ -294,5 +297,133 @@ async fn large_gemini_model_is_kept_for_diagnostics_only() {
                 && row["cachedTokens"].is_null()
                 && row["cacheHitRatePct"].is_null()
         );
+    }
+}
+
+// 真正的空对象没有明确拒单证据：两种入口均保留原始 502 和映射型号。
+#[tokio::test]
+async fn empty_fast_gateway_is_not_a_rejection_receipt() {
+    let sender = Memory::new([mock(502, json!({}))]);
+    let row = chat(&sender, &provider(), Duration::from_secs(2)).await;
+    assert_eq!(sender.calls.lock().len(), 1);
+    let ok = mock(200, json!({"status":"completed","output_text":"合成对照"}));
+    let pair = Memory::new([ok, mock(502, json!({}))]);
+    let params = json!({"providerId":"p","prompt":"合成请求","runs":1,"maxOutputTokens":30});
+    let opts = Options::parse(&params, true).unwrap();
+    let result = execute(&pair, &provider(), &opts, &fast(), Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(pair.calls.lock().len(), 2);
+    assert_eq!(result["attempts"], 2);
+    assert_eq!(result["samples"][0]["ok"], true);
+    for sample in [&row, &result["samples"][1]] {
+        assert_eq!(sample["statusCode"], 502);
+        assert_eq!(sample["attempts"], 1);
+        assert_eq!(sample["effectiveModel"], "gpt-6-astra-fast");
+        assert_eq!(sample["ok"], false);
+        assert!(sample.get("fallbackStatus").is_none());
+        assert!(sample["cacheHitRatePct"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn fast_gateway_uses_responses_evidence_without_returning_private_details() {
+    let rejection = json!({"error":{"code":"bad_gateway","message":"仅合成错误上下文"}});
+    let denial =
+        json!({"type":"response.failed","response":{"status":"failed","error":rejection["error"]}});
+    let raw = |s: String| {
+        http::Response::builder()
+            .status(502)
+            .header("content-type", "text/event-stream")
+            .body(s)
+            .unwrap()
+            .into()
+    };
+    let event = |v: Value| format!("data: {v}\n\n");
+    for response in [
+        mock(
+            502,
+            json!({"error":rejection["error"],"usage":{"output_tokens":1}}),
+        ),
+        mock(
+            502,
+            json!({"error":rejection["error"],"output":[{"type":"function_call","name":"only_local"}]}),
+        ),
+        mock(
+            502,
+            json!({"error":{"code":"bad_gateway","response_id":"resp_assigned"}}),
+        ),
+        mock(
+            502,
+            json!({"error":{"status":502,"code":"rate_limit_error"}}),
+        ),
+        raw(event(json!({"type":"response.in_progress"})) + &event(denial.clone())),
+        raw(event(denial.clone())
+            + &event(json!({"type":"response.completed","response":{"usage":{"input_tokens":1}}}))),
+        raw(
+            event(json!({"type":"response.output_text.delta","delta":"仅合成错误上下文"}))
+                + &event(denial.clone()),
+        ),
+    ] {
+        let sender = Memory::new([response]);
+        let receipt = chat(&sender, &provider(), Duration::from_secs(2)).await;
+        assert_eq!(sender.calls.lock().len(), 1);
+        assert_eq!(receipt["attempts"], 1);
+        assert_eq!(receipt["statusCode"], 502);
+        assert_eq!(receipt["ok"], false);
+        assert!(!receipt.to_string().contains("仅合成错误上下文"));
+        assert!(receipt.get("fallbackStatus").is_none());
+    }
+    // 不把前轮引用或追踪号当作已分配的本轮响应编号；第二次也失败时不再降级。
+    let sender = Memory::new([
+        mock(
+            502,
+            json!({"previous_response_id":"resp_prior","request_id":"req_prior","error":rejection["error"]}),
+        ),
+        mock(502, rejection),
+    ]);
+    let receipt = chat(&sender, &provider(), Duration::from_secs(2)).await;
+    assert_eq!(sender.calls.lock().len(), 2);
+    assert_eq!(receipt["attempts"], 2);
+    assert_eq!(receipt["fallbackStatus"], 502);
+    assert_eq!(receipt["statusCode"], 502);
+    assert_eq!(receipt["ok"], false);
+    assert!(!receipt.to_string().contains("仅合成错误上下文"));
+}
+
+#[tokio::test]
+async fn fast_requires_eof_within_the_read_and_attempt_budget() {
+    use futures_util::{StreamExt, stream};
+    let start = || Ok::<_, std::io::Error>(br#"{"error":{"code":"bad_gateway"}}"#.to_vec());
+    let raw = |b: reqwest::Body| {
+        http::Response::builder()
+            .status(502)
+            .header("content-type", "Application/JSON; charset=utf-8")
+            .body(b)
+            .unwrap()
+            .into()
+    };
+    let failure = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+    let broken = stream::iter([start(), Err(failure)]);
+    let oversized = stream::iter([start(), Ok(vec![b' '; 256 * 1024])]);
+    let stalled = stream::iter([start()]).chain(stream::pending());
+    for (body, budget) in [
+        (reqwest::Body::wrap_stream(broken), Duration::from_secs(2)),
+        (
+            reqwest::Body::wrap_stream(oversized),
+            Duration::from_secs(2),
+        ),
+        (
+            reqwest::Body::wrap_stream(stalled),
+            Duration::from_millis(30),
+        ),
+    ] {
+        let sender = Memory::new([raw(body)]);
+        let row = chat(&sender, &provider(), budget).await;
+        assert_eq!(sender.calls.lock().len(), 1);
+        assert_eq!(row["attempts"], 1);
+        assert_eq!(row["statusCode"], 502);
+        assert_eq!(row["ok"], false);
+        assert!(row.get("fallbackStatus").is_none());
     }
 }

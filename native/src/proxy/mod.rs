@@ -58,6 +58,52 @@ fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
         .unwrap_or("")
         .trim()
 }
+/// 仅用于 Fast 混合回退。只返回本次 Responses 网关拒绝是否允许降级，不向调用方暴露错误正文。
+pub(crate) async fn responses_gateway_allows_fallback(response: &mut reqwest::Response) -> bool {
+    use transport::MAX_DIAGNOSTIC;
+    if response.status() != StatusCode::BAD_GATEWAY
+        || response
+            .content_length()
+            .is_some_and(|n| n > MAX_DIAGNOSTIC as u64)
+    {
+        return false;
+    }
+    let mut types = response.headers().get_all(header::CONTENT_TYPE).iter();
+    let content_type = match types.next() {
+        Some(value) => match value.to_str() {
+            Ok(value) => value.trim().to_ascii_lowercase(),
+            Err(_) => return false,
+        },
+        None => String::new(),
+    };
+    let mime = content_type.split(';').next().unwrap_or_default().trim();
+    if types.next().is_some()
+        || !(matches!(
+            mime,
+            "" | "application/json" | "text/json" | "text/plain" | "text/event-stream"
+        ) || mime.ends_with("+json"))
+    {
+        return false;
+    }
+    // 与代理错误预读同限；所有分块共用一个截止点，不能只凭已读到的前缀再发。
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+    let mut raw = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout_at(deadline, response.chunk()).await {
+            Ok(Ok(Some(part))) if part.len() <= MAX_DIAGNOSTIC - raw.len() => {
+                raw.extend_from_slice(&part);
+            }
+            Ok(Ok(None)) if tokio::time::Instant::now() < deadline => {
+                return retry::Evidence::responses_error(502, &content_type, &raw)
+                    .block
+                    .is_none();
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn put_header(headers: &mut HeaderMap, name: &'static str, val: &str) {
     if !val.is_empty()
         && val.len() <= 8192

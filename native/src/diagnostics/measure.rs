@@ -244,6 +244,8 @@ impl Measurement {
         if matches!(response.status().as_u16(), 502 | 503)
             && let Some(base) = post.fallback.take()
             && base != self.effective
+            && (response.status().as_u16() == 503
+                || crate::proxy::responses_gateway_allows_fallback(&mut response).await)
         {
             self.fallback_status = self.status;
             drop(response);
