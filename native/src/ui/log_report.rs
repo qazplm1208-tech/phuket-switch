@@ -129,7 +129,12 @@ pub(super) fn guard(app: &mut Studio) {
     }
 }
 
-fn begin<'a>(app: &mut Studio, scope: Scope, rows: impl ExactSizeIterator<Item = &'a Value>) {
+fn begin<'a>(
+    app: &mut Studio,
+    scope: Scope,
+    rows: impl ExactSizeIterator<Item = &'a Value>,
+    original: bool,
+) {
     cancel(app);
     if app.busy("清空日志") {
         return;
@@ -162,7 +167,7 @@ fn begin<'a>(app: &mut Studio, scope: Scope, rows: impl ExactSizeIterator<Item =
     app.proxy.report = Some(Preview {
         owner: usage::owner(&app.data("auth")),
         origin: (app.page, app.tab),
-        original: false,
+        original,
         scope,
         matched,
         generation: app.data_epoch,
@@ -178,7 +183,7 @@ fn begin<'a>(app: &mut Studio, scope: Scope, rows: impl ExactSizeIterator<Item =
 }
 
 pub(super) fn single(app: &mut Studio, row: &Value) {
-    begin(app, Scope::Single, std::iter::once(row));
+    begin(app, Scope::Single, std::iter::once(row), false);
 }
 
 impl Preview {
@@ -266,18 +271,23 @@ pub(super) fn show(
     filtered: bool,
     open: bool,
 ) {
-    let choose = |app: &mut Studio, current: bool| {
+    let choose = |app: &mut Studio, current: bool, original: bool| {
         if current {
-            begin(app, Scope::Filtered, rows.iter().copied());
+            begin(app, Scope::Filtered, rows.iter().copied(), original);
         } else {
-            begin(app, Scope::Recent, items.iter());
+            begin(app, Scope::Recent, items.iter(), original);
         }
     };
     if open {
-        choose(app, filtered);
+        choose(app, filtered, false);
     }
     if let Some(current) = dialog(app, ui, filtered.then_some((rows.len(), items.len()))) {
-        choose(app, current);
+        // 仅同一弹层内手动换范围时沿用阅读选择。失效或只能显示原文的回执不传递偏好。
+        let original = app.proxy.report.as_ref().is_some_and(|p| {
+            p.original && !matches!(p.phase, Phase::Failed(_) | Phase::Ready { table: None, .. })
+        });
+        choose(app, current, original);
+        ui.ctx().request_discard("切换报告范围后立即撤下旧正文");
     }
 }
 
@@ -467,6 +477,10 @@ fn dialog(app: &mut Studio, ui: &Ui, counts: Option<(usize, usize)>) -> Option<b
             let spacing = ui.spacing().item_spacing.y;
             let footer = 32. + 6. + 2. * spacing + if badge_above { 24. + spacing } else { 0. };
             let body_height = (height - (ui.cursor().top() - start) - footer).clamp(30., 500.);
+            // 只在正文需要滚动时让出滑块展开后的宽度；悬停不会盖住右对齐的耗时或原文。
+            let bar = &mut ui.spacing_mut().scroll;
+            bar.floating_allocated_width =
+                bar.bar_width + bar.bar_inner_margin + bar.bar_outer_margin;
             let scroll = ScrollArea::vertical()
                 .animated(false)
                 .id_salt(("报告正文", preview.generation, preview.original))

@@ -411,6 +411,133 @@ async fn long_report_uses_actual_rows_in_both_views_and_preserves_approved_bytes
 }
 
 #[tokio::test]
+async fn manual_scope_changes_keep_raw_mode_but_restart_at_the_first_row() {
+    let mut rows = vec![failure(); 39];
+    rows[..8].fill(sample("local"));
+    let mut t = Check::new(rows).await;
+    t.click("完成");
+    let first = open(&mut t, OPEN).await;
+    t.click("查看复制原文");
+    assert!(texts(&t.draw()).iter().any(|(s, _)| s == &first));
+    let recent = open(&mut t, "最近记录 · 39 条").await;
+    t.visible("第 1 / 39 条");
+    assert!(label(&t.draw(), &recent).top() > t.visible("UTC").bottom());
+    t.click("到末条");
+    t.visible("第 39 / 39 条");
+    assert!(label(&t.draw(), &recent).top() < 0.);
+    let current = open(&mut t, "当前匹配 · 8 条").await;
+    t.visible("第 1 / 8 条");
+    assert!(label(&t.draw(), &current).top() > t.visible("UTC").bottom());
+    assert!(!texts(&t.draw()).iter().any(|(s, _)| s == &recent));
+    t.click("复制当前 8 条");
+    assert!(t.copies == [current]);
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn unavailable_or_fallback_previews_cannot_pass_on_a_raw_preference() {
+    let mut t = Check::new(vec![sample("local"), failure()]).await;
+    t.click("完成");
+    for step in 0..4 {
+        let body = open(&mut t, OPEN).await;
+        t.visible("#01");
+        t.click("查看复制原文");
+        let (tx, rx) = mpsc::channel();
+        t.w.state.proxy.report_requests = Some(tx);
+        t.jobs = rx;
+        t.click("最近记录 · 2 条");
+        let pending = t.job("recent", 2);
+        t.visible("正在生成预览…");
+        assert!(!texts(&t.draw()).iter().any(|(s, _)| s == &body));
+        t.click("复制最近 2 条");
+        t.unchanged();
+        match step {
+            0 => {
+                t.w.state.cache.remove(crate::ui::log_report::KEY);
+                t.visible("暂时无法生成指定范围的报告，请关闭后重试。");
+                t.send(&pending, Ok(fixture(&pending)));
+                t.click("复制最近 2 条");
+                t.unchanged();
+            }
+            1 => {
+                t.ready(&pending);
+            }
+            2 => {
+                t.send(&pending, Err(crate::Error::missing("旧版不支持")));
+                t.visible("此版本无法生成指定范围的报告。未复制任何内容。");
+            }
+            _ => {
+                t.w.state
+                    .put("auth", json!({"authenticated":true,"account":{"id":21}}));
+                t.send(&pending, Ok(fixture(&pending)));
+                t.unchanged();
+                assert!(t.w.state.proxy.report.is_none());
+                break;
+            }
+        }
+        open(&mut t, "当前匹配 · 1 条").await;
+        t.visible("#01");
+        t.click("查看复制原文");
+        t.escape();
+        t.unchanged();
+    }
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn hovering_the_report_scrollbar_keeps_the_duration_column_clear() {
+    let mut row = sample("local");
+    row["latencyMs"] = json!(2200);
+    row["firstTokenMs"] = json!(200);
+    let mut t = Check::new(vec![row; 8]).await;
+    let body = open(&mut t, OPEN).await;
+    t.frame(vec![
+        Event::PointerMoved(pos2(550., 360.)),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -205.),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    let mut before = None;
+    for _ in 0..2 {
+        for _ in 0..12 {
+            t.draw();
+        }
+        let frame = t.draw();
+        let timing = visible_ink(&frame, t.w.size, "总耗时 / 首字（ms）2200 / 200");
+        let bar = frame
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r)
+                    if r.rect.right() > t.w.size.x * 0.8
+                        && (0.5..=16.).contains(&r.rect.width())
+                        && r.rect.height() > 18. =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("滚动后的报告应有滑块");
+        assert!(
+            timing.right() + 2. <= bar.left(),
+            "耗时与滑块重叠：{timing:?} / {bar:?}"
+        );
+        if let Some((right, width)) = before {
+            assert_eq!(right, timing.right());
+            assert!(bar.width() > width, "悬停应覆盖滑块展开状态");
+        }
+        before = Some((timing.right(), bar.width()));
+        t.frame(vec![Event::PointerMoved(bar.center())]);
+    }
+    t.click("复制最近 8 条");
+    assert!(t.copies == [body]);
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
 async fn no_failure_does_not_offer_a_false_jump_and_reopening_starts_fresh() {
     let mut rows = vec![sample("test"); 28];
     rows[4]["retryEvents"] = json!([{"status":502,"reason":"retry"}]);
