@@ -700,6 +700,94 @@ async fn a_new_column_or_unknown_section_is_displayed_as_inert_complete_text() {
 }
 
 #[tokio::test]
+async fn completed_file_badge_finds_the_same_log_and_preserves_the_receipt() {
+    let mut file = sample("file-ok");
+    file["appType"] = json!("claude");
+    file["inference"] = json!(false);
+    file["fileAction"] = json!("list");
+    let mut model = sample("ordinary");
+    model["model"] = json!("文件处理模型");
+    let mut t = Check::new(vec![model, file.clone()]).await;
+    t.click("文件");
+    t.click(OPEN);
+    let job = t.job("filtered", 1);
+    assert_eq!(job.params["items"], json!([file]));
+    let receipt =
+        t.w.state
+            .core
+            .call("GET", PATH, job.params.clone())
+            .await
+            .unwrap();
+    let original = s(&receipt, "report").to_owned();
+    let fields: Vec<_> = original
+        .lines()
+        .last()
+        .unwrap()
+        .trim_matches('|')
+        .split('|')
+        .map(str::trim)
+        .collect();
+    assert_eq!(fields.len(), 9);
+    assert!(fields[1].starts_with("Claude Code（文件） "));
+    assert_eq!(fields[5], "200 完成");
+    t.send(&job, Ok(receipt));
+    let frame = t.draw();
+    visible_ink(&frame, t.w.size, "200 代理已读完");
+    let (badge, _) = texts(&frame)
+        .into_iter()
+        .find(|(v, _)| v == "200 代理已读完")
+        .expect("易读报告缺少文件终态");
+    let word = badge.split_once(' ').unwrap().1.to_owned();
+    assert_eq!(word, proxy::status(&file).0);
+    t.click("查看复制原文");
+    assert!(texts(&t.draw()).iter().any(|(v, _)| v == &original));
+    t.unchanged();
+    t.click("复制当前 1 条");
+    assert!(t.copies == [original]);
+    t.copies.clear();
+    t.w.press_text("搜索模型、分组、会话、来源或状态码");
+    t.frame(vec![Event::Text(word)]);
+    t.click(OPEN);
+    let again = t.job("filtered", 1);
+    assert_eq!(again.params["items"], json!([file]));
+    t.unchanged();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn file_completion_is_not_a_model_result_or_an_abnormal_jump() {
+    let mut rows = vec![sample("ordinary"); 12];
+    rows[0]["model"] = json!("files:content");
+    rows[0]["statusCode"] = json!(206);
+    rows[1]["model"] = json!("文件");
+    rows[2]["inference"] = json!(false);
+    rows[4]["fileAction"] = json!("get");
+    rows[4]["statusCode"] = json!(504);
+    rows[8]["effectiveModel"] = json!("files:upload");
+    rows[9]["fileAction"] = json!("get");
+    rows[9]["outcome"] = json!("incomplete");
+    let mut t = Check::new(rows).await;
+    let body = open(&mut t, OPEN).await;
+    assert!(body.contains(" | 206 完成 | ") && !body.contains("代理已读完"));
+    t.visible("206 代理已读完");
+    t.visible("200 完成");
+    t.click("下一条异常");
+    t.visible("第 5 / 12 条");
+    t.visible("504 失败 网关超时");
+    t.click("查看复制原文");
+    t.click("下一条异常");
+    t.click("易读预览");
+    t.visible("第 10 / 12 条");
+    t.visible("200 未完成");
+    t.click("下一条异常");
+    t.visible("第 5 / 12 条");
+    t.unchanged();
+    t.click("复制最近 12 条");
+    assert!(t.copies == [body]);
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
 async fn long_report_uses_actual_rows_in_both_views_and_preserves_approved_bytes() {
     let mut rows = vec![sample("same"); 100];
     rows[1]["outcome"] = json!("cancelled");

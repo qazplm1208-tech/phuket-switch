@@ -540,6 +540,25 @@ fn field(ui: &mut Ui, name: &str, value: &str) {
     });
 }
 
+// 已核验的第二列是「客户端（类别） 供应商代号 分组代号」。从右侧剥离两个代号，
+// 保留带空格的客户端名。只替换易读徽标，不改九列、异常定位和复制原文。
+fn result_badge(row: &[String; 9]) -> String {
+    let result = &row[5];
+    if let Some(code) = result.strip_suffix(" 完成")
+        && matches!(code.as_bytes(), [b'2', b'0'..=b'9', b'0'..=b'9'])
+        && row[1]
+            .rsplitn(3, ' ')
+            .nth(2)
+            .is_some_and(|s| s.ends_with("（文件）"))
+        && !row[3].ends_with("未发送")
+        && !row[4].ends_with("未发出")
+        && (row[6] == "—" || row[6].parse::<u32>().is_ok_and(|n| n > 0))
+    {
+        return format!("{code} 代理已读完");
+    }
+    result.clone()
+}
+
 fn record(ui: &mut Ui, number: usize, row: &[String; 9], explained: bool) {
     let [
         time,
@@ -576,7 +595,11 @@ fn record(ui: &mut Ui, number: usize, row: &[String; 9], explained: bool) {
             .inner_margin(Margin::symmetric(7, 2))
             .corner_radius(5)
             .show(ui, |ui| {
-                ui.label(RichText::new(result).font(heading(13.)).color(tone));
+                ui.label(
+                    RichText::new(result_badge(row))
+                        .font(heading(13.))
+                        .color(tone),
+                );
             });
         trailing(ui, pair(ui, "总耗时 / 首字（ms）", timing));
     });
