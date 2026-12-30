@@ -185,6 +185,115 @@ async fn compare_requires_confirmation_and_keeps_two_measured_models_not_the_edi
 }
 
 #[tokio::test]
+async fn refused_receipt_stays_bound_to_last_submission_until_a_new_dispatch() {
+    let mut t = Check::new().await;
+    let reject = |job: &Query| {
+        let mut reply = sample(job);
+        reply["model"] = json!("qa-foreign-unchecked");
+        reply
+    };
+    let job = t.confirm();
+    t.deliver(&job, Ok(reject(&job)));
+    let previous = |t: &mut Check| {
+        let text = t.visible();
+        assert!(text.contains("上次提交未收录：基础型号不符。"));
+        assert!(text.contains("本机预期基础型号：gpt-6.3-astra"));
+        assert!(!text.contains("本机预期基础型号：gpt-6.2-astra"));
+        for hidden in [
+            "本次基础型号",
+            "qa-foreign-unchecked",
+            "历史结果",
+            "请求明细",
+            "上一份",
+            "耗时比",
+        ] {
+            assert!(!text.contains(hidden), "拒收信息不能变成新计划或有效历史");
+        }
+        t.idle_calls();
+    };
+    previous(&mut t);
+    let mut cfg = crate::db::fast_defaults();
+    cfg["strategy"] = json!("hybrid");
+    cfg["fastModelMap"] = json!({"gpt-6.2-astra":"gpt-6.3-astra"});
+    t.w.state.put("fast", cfg);
+    previous(&mut t);
+    t.w.press_text("gpt-6.3-astra");
+    t.w.press_text("gpt-6.2-astra");
+    previous(&mut t);
+    for esc in [true, false] {
+        t.w.press_text(START);
+        let modal = t.w.state.modal.as_ref().unwrap();
+        assert_eq!(modal.query.params["model"], "gpt-6.2-astra");
+        assert!(modal.body.contains("gpt-6.2-astra"));
+        t.idle_calls();
+        if esc {
+            t.w.key(Key::Escape, Modifiers::NONE);
+        } else {
+            t.w.press_text("取消");
+        }
+        assert!(t.w.state.modal.is_none());
+        previous(&mut t);
+    }
+    let next = t.confirm();
+    assert_eq!(next.params["model"], "gpt-6.2-astra");
+    assert!(!t.visible().contains("上次提交未收录"));
+    t.deliver(&next, Ok(reject(&next)));
+    let text = t.visible();
+    assert!(text.contains("上次提交未收录") && text.contains("本机预期基础型号：gpt-6.2-astra"));
+    assert!(!text.contains("本机预期基础型号：gpt-6.3-astra") && !text.contains("上一份"));
+    t.idle_calls();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn each_mismatched_lane_has_one_check_and_never_displays_an_untrusted_model() {
+    let mut t = Check::new().await;
+    for (lanes, reason, advice) in [
+        ([true, false], "标准档发出型号不符", "标准档对应的基础型号"),
+        (
+            [false, true],
+            "Fast 发出型号不符",
+            "Fast 型号映射和回退设置",
+        ),
+        (
+            [true, true],
+            "两档发出型号均不符",
+            "基础型号和 Fast 型号映射",
+        ),
+    ] {
+        let job = t.confirm();
+        let mut data = sample(&job);
+        for (i, bad) in lanes.into_iter().enumerate() {
+            if bad {
+                data["samples"][i]["effectiveModel"] = json!("qa-untrusted-target");
+                data["samples"][i]["reportedModel"] = json!("qa-untrusted-label");
+            }
+        }
+        t.deliver(&job, Ok(data));
+        let text = t.visible();
+        assert!(text.contains(&format!("上次提交未收录：{reason}。")) && text.contains(advice));
+        assert_eq!(text.matches("请核对").count(), 1);
+        for wrong in [
+            "qa-untrusted",
+            "本机预期基础型号",
+            "历史结果",
+            "请求明细",
+            "上一份",
+            "耗时比",
+        ] {
+            assert!(
+                !text.contains(wrong),
+                "不能回显错单、生成历史或补造型号证据"
+            );
+        }
+        t.idle_calls();
+    }
+    t.w.press_text("关闭提示");
+    assert!(!t.visible().contains("上次提交"));
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
 async fn changed_prompt_and_policy_neither_resubmit_nor_silently_change_a_confirmation() {
     let mut t = Check::new().await;
     let first = t.confirm();
@@ -318,11 +427,15 @@ async fn missing_or_invalid_receipt_never_turns_an_old_result_into_a_success() {
     let mut data = sample(&malformed);
     data["samples"][1]["mode"] = json!("standard");
     t.deliver(&malformed, Ok(data));
-    assert!(t.visible().contains("上次结果") && !t.visible().contains("上一份"));
+    assert!(t.visible().contains("历史结果") && !t.visible().contains("上一份"));
     let unavailable = t.confirm();
     t.deliver(&unavailable, Err(crate::Error::bad("不应保留的错误正文")));
     let text = t.visible();
-    assert!(text.contains("上次结果") && text.contains("没有可核对") && !text.contains("错误正文"));
+    assert!(
+        text.contains("历史结果")
+            && text.contains("上次提交未收录：没有可核对")
+            && !text.contains("错误正文")
+    );
     t.w.state.core.close().await;
 }
 
@@ -354,6 +467,7 @@ async fn first_base_refusal_only_identifies_a_safe_local_model_from_the_submitte
         "上一份",
         "请求明细",
         "上次结果",
+        "历史结果",
         "耗时比",
     ] {
         assert!(
@@ -367,7 +481,11 @@ async fn first_base_refusal_only_identifies_a_safe_local_model_from_the_submitte
     providers[1]["availableModels"] = json!(["gpt-6.2-astra"]);
     t.w.state.put("providers", providers);
     let gone = t.visible();
-    assert!(gone.contains("核对该供应商") && !gone.contains("预期基础型号"));
+    assert!(
+        gone.contains("核对该供应商")
+            && gone.contains("已隐藏或不可用")
+            && !gone.contains("预期基础型号")
+    );
     t.w.press_text("关闭提示");
     assert!(!t.visible().contains("核对该供应商"));
     t.idle_calls();
@@ -393,7 +511,11 @@ async fn unsafe_local_base_keeps_the_guidance_without_exposing_a_name() {
     t.deliver(&job, Ok(sample(&job)));
     let text = t.visible();
     assert!(text.contains("未收录") && text.contains("核对该供应商"));
-    assert!(!text.contains("private-local-name") && !text.contains("预期基础型号"));
+    assert!(
+        text.contains("已隐藏或不可用")
+            && !text.contains("private-local-name")
+            && !text.contains("预期基础型号")
+    );
     t.idle_calls();
     t.w.state.core.close().await;
 }
@@ -1168,7 +1290,10 @@ async fn foreign_model_evidence_keeps_both_receipts_intact() {
         t.deliver(&job, Ok(data));
         let screen = t.visible();
         assert!(
-            screen.contains(reason) && screen.contains("上次结果"),
+            screen.contains(reason)
+                && screen.contains("历史结果")
+                && screen.contains("上次提交未收录")
+                && !screen.contains("上次结果"),
             "错误来源未指明：{which}"
         );
         assert!(displayed_time(&mut t, 2) && screen.contains("1700 ms"));

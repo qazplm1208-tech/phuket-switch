@@ -530,14 +530,22 @@ pub(super) fn show(
                 if let Some(name) = expected {
                     ui.label(format!("本机预期基础型号：{name}"));
                 }
-                hint(ui, "请核对该供应商的 Fast 型号映射。");
+                if expected.is_none() {
+                    hint(ui, "提交时的预期型号已隐藏或不可用。");
+                }
             }
+            hint(ui, notice.advice);
         }
         if let Some(r) = history.receipts.get_mut(history.selected) {
+            let label = if history.failure.is_some() {
+                "历史结果"
+            } else {
+                "上次结果"
+            };
             if let Some(change) = history.differences[history.selected] {
-                chip(ui, &format!("参数已改 · {change} · 以下为上次结果"), p.warn);
+                chip(ui, &format!("参数已改 · {change} · 以下为{label}"), p.warn);
             } else if history.failure.is_some() || busy {
-                chip(ui, "上次结果", p.muted);
+                chip(ui, label, p.muted);
             }
             summary(ui, r);
         } else if !waiting_here && history.failure.is_none() {
