@@ -403,3 +403,135 @@ fn contradictory_and_untrusted_gateway_hints_keep_the_legacy_result() {
         );
     }
 }
+
+// 使用独立的预期字面量，防止说明、空格或换行变化绕过桌面回执契约。
+fn assert_attempt_note(body: &str, global: bool, expected: bool) {
+    const BASE: &str =
+        "所有时间为 UTC。代号只在本报告内有效。未包含账号、地址、密钥、对话正文及原始错误文本。";
+    const EXTRA: &str =
+        "发送次数按尝试计，不代表送达或扣费。502 描述末次尝试，首字耗时可能来自此前的尝试。";
+    let prefix = if global {
+        "仅含本机最近的请求概要，"
+    } else {
+        ""
+    };
+    let suffix = if expected { EXTRA } else { "" };
+    let next = if global {
+        "## 本地代理"
+    } else {
+        "## 请求记录"
+    };
+    assert!(body.contains(&format!("\n{prefix}{BASE}{suffix}\n\n{next}\n")));
+    assert_eq!(body.matches(BASE).count(), 1);
+    assert_eq!(body.matches(EXTRA).count(), usize::from(expected));
+    let cells = results(body);
+    assert_eq!(
+        cells
+            .iter()
+            .any(|cell| cell.starts_with("502 失败 ") || cell.starts_with("502 流中断 ")),
+        expected
+    );
+}
+
+#[test]
+fn attempt_note_matches_the_result_not_prior_codes_or_timing() {
+    for (extra, expected) in [
+        (json!({"failureStage":"connect_failed"}), true),
+        (
+            json!({"failureStage":"before_headers","attempts":2,"firstTokenMs":88}),
+            true,
+        ),
+        (
+            json!({"outcome":"truncated","streaming":true,"streamInterrupted":true}),
+            true,
+        ),
+        (json!({"upstreamStatus":200}), true),
+        (json!({"attempts":null,"statusCode":502.0}), true),
+        (
+            json!({"failureStage":"connect_failed","upstreamStatus":502}),
+            true,
+        ),
+        (
+            json!({"outcome":"cancelled","streamInterrupted":true}),
+            false,
+        ),
+        (json!({"outcome":"not_sent"}), false),
+        (json!({"attempts":0}), false),
+        (json!({"outcome":"incomplete"}), false),
+        (json!({"statusCode":"502"}), false),
+        (json!({"statusCode":501.9}), false),
+        (
+            json!({"statusCode":null,"outcome":null,"error":null}),
+            false,
+        ),
+        (
+            json!({"statusCode":429,"attempts":502,"latencyMs":502,"firstTokenMs":502,
+            "upstreamStatus":502,"retryEvents":[{"reason":"retry","status":502}]}),
+            false,
+        ),
+    ] {
+        let r = gateway_row(extra);
+        let net = json!({"direct":{"configured":true,"statusCode":502,"latencyMs":502}});
+        let rows = std::slice::from_ref(&r);
+        let global = super::report::render(rows, &net, &Value::Null);
+        assert_attempt_note(&global, true, expected);
+        for scope in ["single", "filtered", "recent"] {
+            let answer = selection(&params(scope, 1, rows)).unwrap();
+            assert_attempt_note(answer["report"].as_str().unwrap(), false, expected);
+        }
+    }
+}
+
+#[test]
+fn attempt_note_is_local_to_the_visible_range_and_each_inspection_receipt() {
+    let prior =
+        gateway_row(json!({"statusCode":429,"retryEvents":[{"status":502,"reason":"retry"}]}));
+    let failed = gateway_row(json!({"failureStage":"upstream_status","upstreamStatus":502}));
+    let mut rows = vec![prior.clone(); 100];
+    rows.push(failed.clone());
+    assert_attempt_note(
+        &super::report::render(&rows, &Value::Null, &Value::Null),
+        true,
+        false,
+    );
+    for expected in [false, true] {
+        if expected {
+            rows[99] = failed.clone();
+        }
+        let answer = selection(&params("filtered", 101, &rows[..100])).unwrap();
+        assert_attempt_note(answer["report"].as_str().unwrap(), false, expected);
+    }
+    let mixed = [prior, failed.clone(), failed];
+    for (pending, expected) in [(&[0][..], false), (&[1, 2][..], true)] {
+        let pair = super::report::inspection(&mixed, pending, 0, chrono::Utc::now());
+        assert_attempt_note(pair["all"]["report"].as_str().unwrap(), false, true);
+        assert_attempt_note(
+            pair["unresolved"]["report"].as_str().unwrap(),
+            false,
+            expected,
+        );
+    }
+}
+
+#[tokio::test]
+async fn attempt_note_keeps_persisted_previous_timing_and_last_connection_stage_separate() {
+    let (_temp, core) = isolated();
+    let sample = patch(
+        row("末次建连"),
+        json!({"inference":true,"statusCode":502,"outcome":"failed",
+        "failureStage":"connect_failed","transport":"websocket","upstreamTransport":"http","attempts":2,
+        "latencyMs":848,"firstTokenMs":88,"inputTokens":50,"retryEvents":[{"reason":"retry","status":429}]}),
+    );
+    core.db.add_log(&sample, None).unwrap();
+    let saved = core.db.logs(None, 100).unwrap();
+    let global = core.call("GET", LEGACY, json!({})).await.unwrap();
+    let text = global.as_str().unwrap();
+    assert_attempt_note(text, true, true);
+    assert_eq!(results(text), ["502 失败 未建立上游连接"]);
+    assert!(text.contains(
+        "WS → HTTP | 未记录 | 502 失败 未建立上游连接 | 2 | 429 同供应商重试 | 848 / 88 |"
+    ));
+    assert!(!text.contains("上游返回 HTTP 502"));
+    assert_eq!(core.db.logs(None, 100).unwrap(), saved);
+    core.close().await;
+}

@@ -11,6 +11,15 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 const REPORT_LIMIT: usize = 100;
+const PRIVACY_NOTE: &str =
+    "所有时间为 UTC。代号只在本报告内有效。未包含账号、地址、密钥、对话正文及原始错误文本。";
+const ATTEMPT_NOTE: &str =
+    "发送次数按尝试计，不代表送达或扣费。502 描述末次尝试，首字耗时可能来自此前的尝试。";
+
+fn report_note(prefix: &'static str, has_gateway: bool) -> String {
+    let extra = if has_gateway { ATTEMPT_NOTE } else { "" };
+    format!("{prefix}{PRIVACY_NOTE}{extra}\n")
+}
 
 /// 仅读取最近的检测快照及一百条本地日志，绝不触发复测或查询网站账单。
 pub fn report(core: &Core) -> Result<String> {
@@ -106,10 +115,11 @@ fn receipt<'a>(
         format!("# Phuket Switch 故障报告 · {title}\n"),
         generated(at),
         format!("命中 {matched} 条，实际收录 {included} 条{limit}。"),
-        "所有时间为 UTC。代号只在本报告内有效。未包含账号、地址、密钥、对话正文及原始错误文本。\n"
-            .into(),
     ];
-    log_table(&mut lines, rows.map(Reading::new));
+    let note = lines.len();
+    lines.push(String::new());
+    let has_gateway = log_table(&mut lines, rows.map(Reading::new));
+    lines[note] = report_note("", has_gateway);
     Some(json!({
         "version":1, "scope":scope, "matched":matched, "included":included,
         "report":lines.join("\n") + "\n"
@@ -502,7 +512,8 @@ fn outcome(entry: Reading<'_>) -> String {
     format!("{status} {label} {reason}").trim_end().to_owned()
 }
 
-fn log_table<'a>(lines: &mut Vec<String>, rows: impl IntoIterator<Item = Reading<'a>>) {
+// 只在写入结果列时判断是否需要说明。此前的重试码、网络检测和未收录行都不算。
+fn log_table<'a>(lines: &mut Vec<String>, rows: impl IntoIterator<Item = Reading<'a>>) -> bool {
     lines.extend([
         "## 请求记录\n".into(),
         "| 时间 | 客户端与通道 | 会话 / 模型 | 连接 | 档位 | 结果 | 发送次数 | 重试与回退 | 总耗时 / 首字（ms） |".into(),
@@ -519,7 +530,10 @@ fn log_table<'a>(lines: &mut Vec<String>, rows: impl IntoIterator<Item = Reading
         let next = group.len() + 1;
         format!("{prefix}{}", group.entry(value).or_insert(next))
     };
+    let mut has_gateway = false;
     for entry in rows {
+        has_gateway |= entry.status == Some(502)
+            && matches!(entry.outcome, Outcome::Failed | Outcome::Interrupted);
         let row = entry.row;
         let category = match entry.kind {
             Kind::Model => "",
@@ -569,6 +583,7 @@ fn log_table<'a>(lines: &mut Vec<String>, rows: impl IntoIterator<Item = Reading
             logged(counter(&row["firstTokenMs"]))
         ));
     }
+    has_gateway
 }
 
 pub(super) fn render(rows: &[Value], network: &Value, proxy: &Value) -> String {
@@ -624,17 +639,18 @@ pub(super) fn render(rows: &[Value], network: &Value, proxy: &Value) -> String {
     } else {
         "未取得代理状态".into()
     };
-    let mut lines = vec![
-        "# Phuket Switch 故障报告\n".into(),
-        generated(Utc::now()),
-        "仅含本机最近的请求概要，所有时间为 UTC。代号只在本报告内有效。未包含账号、地址、密钥、对话正文及原始错误文本。\n".into(),
+    let mut lines = vec!["# Phuket Switch 故障报告\n".into(), generated(Utc::now())];
+    let note = lines.len();
+    lines.push(String::new());
+    lines.extend([
         "## 本地代理\n".into(),status,
         format!("\n共 {} 条。模型请求：成功 {completed}，异常或未完成 {}，取消 {cancelled}，未发送 {unsent}{extra}；非模型或未识别 {other} 条。\n",rows.len(),failed.len()),
         "## 最近网络检测\n".into(),
-    ];
+    ]);
     network_info(&mut lines, network);
     lines.push("\n入口可达不代表模型推理成功。导出期间没有执行新测试。\n".into());
-    log_table(&mut lines, entries.iter().copied());
+    let has_gateway = log_table(&mut lines, entries.iter().copied());
+    lines[note] = report_note("仅含本机最近的请求概要，", has_gateway);
     lines.push("\n## 排查建议\n".into());
     let before = lines.len();
     if rows
