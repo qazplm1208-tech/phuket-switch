@@ -3,8 +3,12 @@ use receipt::Sample;
 
 fn short_field(ui: &mut Ui, text: &str, font: FontId, ink: Color32) {
     let line = connection::Source::plain(text).layout(ui, ui.available_width(), font, ink);
-    ui.add(Label::new(line).selectable(false))
-        .on_hover_text(text);
+    // 滚动后指针可能正好停在某个读数上；内容完整时不再弹出同文浮层遮住下一行。
+    let shortened = line.text() != text;
+    let field = ui.add(Label::new(line).selectable(false));
+    if shortened {
+        field.on_hover_text(text);
+    }
 }
 
 const WEIGHTS: [f32; 3] = [0.88, 1., 1.];

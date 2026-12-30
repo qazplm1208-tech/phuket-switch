@@ -639,6 +639,50 @@ async fn opening_details_reveals_the_model_evidence_once_without_resubmitting() 
 }
 
 #[tokio::test]
+async fn only_shortened_readings_need_a_tooltip() {
+    let mut t = Check::new().await;
+    let job = t.confirm();
+    let mut reply = sample(&job);
+    let full = "gpt-measured-family-long-snapshot-2026-12-30";
+    reply["samples"][0]["reportedModel"] = json!(full);
+    t.deliver(&job, Ok(reply));
+    t.w.press_text("请求明细");
+    for _ in 0..36 {
+        t.w.idle();
+    }
+    let frame = t.w.idle();
+    let hover = |t: &mut Check, point| {
+        t.w.run(vec![Event::PointerMoved(point)]);
+        for _ in 0..36 {
+            t.w.idle();
+        }
+        texts(&t.w.idle())
+    };
+    let short = label(&frame, "300 ms").center();
+    let labels = hover(&mut t, short);
+    assert_eq!(
+        labels.iter().filter(|(s, _)| s == "300 ms").count(),
+        1,
+        "完整读数不应重复浮显"
+    );
+    t.w.run(vec![Event::PointerGone]);
+    let y = label(&frame, "上游报告").center().y;
+    let clipped = texts(&frame)
+        .into_iter()
+        .find(|(s, r)| s.contains('…') && (r.center().y - y).abs() < 2.)
+        .expect("长型号应在当前列截短")
+        .1;
+    assert!(
+        hover(&mut t, clipped.center())
+            .iter()
+            .any(|(s, _)| s == full),
+        "长型号必须仍能查看全文"
+    );
+    t.idle_calls();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
 async fn long_failures_keep_codes_with_reasons_without_pushing_details_off_screen() {
     let mut t = Check::new().await;
     t.w.press_text("1");
