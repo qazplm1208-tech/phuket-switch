@@ -1188,10 +1188,27 @@ fn local_original(ui: &mut Ui, row: &Value, reason: &LocalReason<'_>) {
     } else {
         220.
     };
-    let available = ui.max_rect().right() - link.rect.right() - reserve;
+    // 相邻两行可能分别有或没有等待提示。按本页最靠右的入口对齐，不靠点击穿透浮层。
+    let column = ui
+        .stack()
+        .iter()
+        .find_map(|s| s.tags().get_downcast::<f32>(WAIT_COLUMN))
+        .copied();
+    let right_edge = link.rect.right() + column.map_or(0., |w| (w - wait_width(ui, row)).max(0.));
+    let room = ui.max_rect().right() - right_edge - reserve;
+    let dock = column.is_some() && room >= 140.;
+    // 在窄列仍能容纳正文时，给入口和上方状态留出一个按钮高度的间距。
+    let right_edge = if !dock {
+        link.rect.right()
+    } else if room < 250. {
+        right_edge + (room - 168.).clamp(0., link.rect.height())
+    } else {
+        right_edge
+    };
+    let available = ui.max_rect().right() - right_edge - reserve;
     let gap = 9.;
     let width = available
-        .clamp(300., 432.)
+        .clamp(if dock { 140. } else { 300. }, 432.)
         .min((screen.width() - 64.).max(200.));
     let popup = egui::Popup::from_toggle_button_response(&link)
         .id(popup_id)
@@ -1226,7 +1243,16 @@ fn local_original(ui: &mut Ui, row: &Value, reason: &LocalReason<'_>) {
         let top = (link.rect.top() - 2. * link.rect.height())
             .min(screen.bottom() - height - ui.spacing().item_spacing.y)
             .max(screen.top());
-        popup.at_position(pos2(link.rect.right(), top))
+        popup.at_position(pos2(right_edge, top))
+    };
+    let compact = width < 250. && dock;
+    let mut next_line = None;
+    let close = |ui: &mut Ui| {
+        right(ui, |ui| {
+            if ui.link("收起原文").clicked() {
+                ui.close();
+            }
+        });
     };
     // 在按下别处时就收起，避免启动报告的那一帧在弹窗后方继续画出普通文字。
     let press = ui.input(|i| {
@@ -1260,19 +1286,28 @@ fn local_original(ui: &mut Ui, row: &Value, reason: &LocalReason<'_>) {
                     .with_timezone(&chrono::Local)
                     .format("%H:%M:%S")
                     .to_string();
-                ui.label(
-                    RichText::new(clock)
-                        .monospace()
-                        .size(12.5)
-                        .color(palette(ui).secondary()),
-                );
-            }
-            right(ui, |ui| {
-                if ui.link("收起原文").clicked() {
-                    ui.close();
+                let text = RichText::new(clock)
+                    .monospace()
+                    .size(12.5)
+                    .color(palette(ui).secondary());
+                if compact {
+                    next_line = Some(text);
+                } else {
+                    ui.label(text);
                 }
-            });
+            }
+            if !compact {
+                close(ui);
+            }
         });
+        if compact {
+            ui.horizontal(|ui| {
+                if let Some(text) = next_line {
+                    ui.label(text);
+                }
+                close(ui);
+            });
+        }
         hint(ui, "已脱敏，普通文字仍可能含隐私。原文不加入报告。");
         ui.separator();
         // 使用与请求日志相同的严格错误脱敏。保留原有换行和安全尾句，不做列表摘要截断。
@@ -1286,12 +1321,17 @@ fn local_original(ui: &mut Ui, row: &Value, reason: &LocalReason<'_>) {
             ..egui::style::ScrollStyle::solid()
         };
         ui.visuals_mut().extreme_bg_color = palette(ui).strong_border();
-        ScrollArea::vertical()
+        let mut area = ScrollArea::vertical()
             .max_height(max_height)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.add(Label::new(clean).wrap().selectable(false));
-            });
+            .auto_shrink([false, true]);
+        if compact {
+            // 初次排版时还不知道窄列会折几行。先用可用高度测量，再按实际正文收缩，
+            // 避免中等长度的短文沿用上一帧的单行高度，出现不必要的滚动条。
+            area = area.min_scrolled_height(max_height);
+        }
+        area.show(ui, |ui| {
+            ui.add(Label::new(clean).wrap().selectable(false));
+        });
     });
 }
 
@@ -1984,6 +2024,21 @@ fn log_pages(app: &mut Studio, ui: &mut Ui, total: usize) {
     });
 }
 
+// 只在当前绘制范围传递提示所占的宽度；不保存行号、账号或内容。
+const WAIT_COLUMN: &str = "限流入口让位";
+
+fn wait_width(ui: &Ui, row: &Value) -> f32 {
+    if usage::counter(&row["retryAfterMs"]).is_none() {
+        return 0.;
+    }
+    let wait = format!("上游建议等待 {}", elapsed(&row["retryAfterMs"]));
+    ui.painter()
+        .layout_no_wrap(wait, FontId::proportional(13.), palette(ui).muted)
+        .size()
+        .x
+        + ui.spacing().item_spacing.x
+}
+
 fn logs(app: &mut Studio, ui: &mut Ui) {
     usage::check_owner(app);
     if app.log_snapshot.recovery.writing() {
@@ -2152,12 +2207,21 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
         return;
     }
     card(ui, |ui| {
-        for (index, row) in rows
+        let page = rows
             .iter()
             .skip(app.proxy.view.page * LOG_PAGE_SIZE)
-            .take(LOG_PAGE_SIZE)
-            .enumerate()
-        {
+            .take(LOG_PAGE_SIZE);
+        let mut count = 0;
+        let mut max_wait: f32 = 0.;
+        if page.len() > 1 {
+            for row in page.clone() {
+                if custom_limit_reason(row).is_some_and(|s| !s.trim().is_empty()) {
+                    count += 1;
+                    max_wait = max_wait.max(wait_width(ui, row));
+                }
+            }
+        }
+        for (index, row) in page.enumerate() {
             if index > 0 {
                 ui.separator();
             }
@@ -2170,7 +2234,13 @@ fn logs(app: &mut Studio, ui: &mut Ui) {
                 .get(&key)
                 .is_some_and(|&(pos, _)| pos == position);
             let mut open = was_open;
-            let item = ui.push_id((app.proxy.log_epoch, key, position), |ui| {
+            let mut scope = egui::UiBuilder::new().id_salt((app.proxy.log_epoch, key, position));
+            if count > 1 && max_wait > 0. && usage::counter(&row["statusCode"]) == Some(429) {
+                scope = scope.ui_stack_info(
+                    egui::UiStackInfo::default().with_tag_value(WAIT_COLUMN, max_wait),
+                );
+            }
+            let item = ui.scope_builder(scope, |ui| {
                 match log_item(ui, row, &app.proxy.log_sources, Some(&mut open)) {
                     Some(LogAction::Report) => log_report::single(app, row),
                     Some(LogAction::Feedback) => app.feedback_box.open("network"),

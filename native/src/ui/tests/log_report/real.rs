@@ -1174,6 +1174,76 @@ async fn rate_limit_disclosure_is_bound_to_one_snapshot_and_keeps_exact_standard
 }
 
 #[tokio::test]
+async fn adjacent_waited_popups_leave_both_buttons_and_the_report_in_reach() {
+    let mut a = failure();
+    a["error"] = json!("合成第一行的普通描述。".repeat(5));
+    let mut b = a.clone();
+    b["retryAfterMs"] = json!(4500);
+    b["error"] = json!("合成第二行的普通描述。");
+    let mut t = Check::new(vec![a, b]).await;
+    t.click("查看脱敏原文");
+    for (expected, offset) in [
+        ("第一行", -5.),
+        ("第二行", 0.),
+        ("第一行", 5.),
+        ("第二行", 0.),
+    ] {
+        for _ in 0..8 {
+            t.draw();
+        }
+        let frame = t.draw();
+        let ink = |s: &str| visible_ink(&frame, t.w.size, s);
+        let label = format!("合成{expected}");
+        let location = frame.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(txt) if txt.galley.text().starts_with(&label) => {
+                Some((txt.visual_bounding_rect(), shape.clip_rect))
+            }
+            _ => None,
+        });
+        assert!(location.is_some(), "点击相邻入口后缺少{expected}正文");
+        let (b, clip) = location.unwrap();
+        assert!(
+            clip.expand(1.).contains_rect(b),
+            "正文裁剪 {b:?}，可用区域 {clip:?}"
+        );
+        let area =
+            t.w.state
+                .ctx
+                .memory(|m| m.layer_ids().collect::<Vec<_>>())
+                .into_iter()
+                .find(|l| egui::Popup::is_id_open(&t.w.state.ctx, l.id))
+                .and_then(|l| t.w.state.ctx.memory(|m| m.area_rect(l.id)))
+                .expect("缺少限流浮层");
+        let other = ink("查看脱敏原文");
+        for control in [
+            other,
+            ink("收起脱敏原文"),
+            ink("预览单条报告"),
+            ink("反馈请求问题"),
+        ] {
+            assert!(
+                !area.intersects(control.expand(5.)),
+                "浮层遮挡操作：{area:?} / {control:?}"
+            );
+        }
+        // 点正文不能激活背后的列表；点击另一个入口本身才切换。
+        let body = b.center();
+        t.w.click(body.x, body.y);
+        assert!(
+            texts(&t.draw()).iter().any(|(s, _)| s.starts_with(&label)),
+            "点击正文后不应切换记录"
+        );
+        t.unchanged();
+        t.w.click(other.center().x, other.center().y + offset);
+    }
+    let close = visible_ink(&t.draw(), t.w.size, "收起原文").center();
+    t.w.click(close.x, close.y);
+    assert!(!egui::Popup::is_any_open(&t.w.state.ctx));
+    t.unchanged();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
 async fn long_limit_text_scrolls_to_the_end_and_leaving_the_page_hides_it() {
     let mut row = failure();
     row["error"] = json!(format!(
