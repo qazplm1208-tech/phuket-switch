@@ -679,3 +679,148 @@ async fn short_and_boundary_windows_keep_both_modes_index_and_confirmation_apart
     assert!(t.copies == [body]);
     t.w.state.core.close().await;
 }
+
+#[tokio::test]
+async fn rate_limit_free_text_needs_a_local_click_and_cannot_follow_a_report() {
+    let mut row = failure();
+    row["error"] = json!(format!(
+        "普通前句甲。Authorization: Bearer mock-only-77；https://test.invalid/hidden；qa@test.invalid\n{}保留尾句乙。",
+        "合成说明。".repeat(55)
+    ));
+    let mut t = Check::new(vec![row.clone()]).await;
+    let contains =
+        |frame: &egui::FullOutput, word: &str| texts(frame).iter().any(|(s, _)| s.contains(word));
+    t.visible("429 · 失败");
+    t.visible("请求限流");
+    t.visible("上游建议等待 30.00 s");
+    let point = t.visible("查看脱敏原文").center();
+    for _ in 0..6 {
+        let frame = t.frame(vec![Event::PointerMoved(point)]);
+        assert!(!contains(&frame, "普通前句甲"));
+    }
+    t.click("用量与转发详情");
+    assert!(!contains(&t.draw(), "普通前句甲"));
+    t.click("查看脱敏原文");
+    let frame = t.draw();
+    for visible in ["限流原文 · 仅本机", "普通前句甲", "保留尾句乙", "[已隐藏]"]
+    {
+        assert!(contains(&frame, visible));
+    }
+    for private in ["mock-only-77", "test.invalid", "/hidden", "Bearer"] {
+        assert!(!contains(&frame, private));
+    }
+    t.unchanged();
+    t.escape();
+    assert!(!contains(&t.draw(), "普通前句甲"));
+    t.click("查看脱敏原文");
+    let report = open(&mut t, OPEN).await;
+    assert!(report.contains("429 失败 限流") && report.contains("限流等待 30000 ms"));
+    for marker in [
+        "普通前句甲",
+        "保留尾句乙",
+        "限流原文 · 仅本机",
+        "test.invalid",
+    ] {
+        assert!(!report.contains(marker) && !contains(&t.draw(), marker));
+    }
+    t.click("复制最近 1 条");
+    assert!(t.copies == [report] && t.w.state.data("logs")["items"][0] == row);
+    assert!(!contains(&t.draw(), "普通前句甲"));
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn rate_limit_disclosure_is_bound_to_one_snapshot_and_keeps_exact_standard_reasons() {
+    let mut a = failure();
+    a["error"] = json!("该组每分钟请求数超限，请在 30 秒后重试。\n合成后缀甲");
+    let mut b = a.clone();
+    b["error"] = json!("合成后缀乙");
+    let mut t = Check::new(vec![a.clone()]).await;
+    let closed = |t: &mut Check| {
+        assert!(!texts(&t.draw()).iter().any(|(s, _)| s.contains("合成后缀")));
+        t.unchanged();
+    };
+    closed(&mut t);
+    t.click("查看脱敏原文");
+    assert!(
+        texts(&t.draw())
+            .iter()
+            .any(|(s, _)| s.contains("合成后缀甲"))
+    );
+    t.w.state.put("logs", json!({"items":[b],"total":1}));
+    closed(&mut t);
+    let pos = t.visible("查看脱敏原文").center();
+    for pressed in [true, false] {
+        if !pressed {
+            t.w.state.put("logs", json!({"items":[a],"total":1}));
+        }
+        t.frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    closed(&mut t);
+    for (input, expected) in [
+        (
+            "该组每分钟请求数超限，请在30秒后重试。",
+            "该组每分钟请求数超限。",
+        ),
+        ("连接等待 30 秒后中断。", "连接等待 30 秒后中断。"),
+        ("上游请求限流（429）。", "上游请求限流（429）。"),
+    ] {
+        a["error"] = json!(input);
+        t.w.state.put("logs", json!({"items":[a],"total":1}));
+        t.visible(expected);
+        t.visible("上游建议等待 30.00 s");
+        assert!(!texts(&t.draw()).iter().any(|(s, _)| s == "查看脱敏原文"));
+    }
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn long_limit_text_scrolls_to_the_end_and_leaving_the_page_hides_it() {
+    let mut row = failure();
+    row["error"] = json!(format!(
+        "仅在本机查看。\n{}保留最后一句。",
+        "模拟说明一行。\n".repeat(36)
+    ));
+    let mut t = Check::new(vec![row]).await;
+    t.click("查看脱敏原文");
+    let locate = |frame: &egui::FullOutput| {
+        frame.shapes.iter().find_map(|shape| {
+            let egui::Shape::Text(text) = &shape.shape else {
+                return None;
+            };
+            text.galley
+                .text()
+                .ends_with("保留最后一句。")
+                .then(|| (shape.clip_rect, text.visual_bounding_rect()))
+        })
+    };
+    let (clip, text) = locate(&t.draw()).expect("缺少原文结尾");
+    assert!(text.bottom() > clip.bottom());
+    t.frame(vec![
+        Event::PointerMoved(clip.center()),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -1800.),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..25 {
+        t.draw();
+    }
+    let (clip, text) = locate(&t.draw()).expect("原文应允许滚动");
+    assert!(text.top() < clip.top() && text.bottom() <= clip.bottom() + 1.);
+    t.w.state.hidden = true;
+    t.draw();
+    t.w.state.hidden = false;
+    assert!(locate(&t.draw()).is_none());
+    t.unchanged();
+    t.w.state.core.close().await;
+}

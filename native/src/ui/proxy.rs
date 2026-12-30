@@ -1016,6 +1016,9 @@ pub(super) fn transport(val: &str) -> &'static str {
 }
 // 只去掉和结构化等待值完全相同的重试尾句，保留原因和其他时间信息。
 fn log_reason(row: &Value) -> String {
+    if custom_limit_reason(row).is_some() {
+        return "请求限流".into();
+    }
     let reason = short(&crate::redact(s(row, "error").trim()), 195);
     if let Some(ms) = usage::counter(&row["retryAfterMs"])
         && ms.is_multiple_of(1000)
@@ -1032,6 +1035,99 @@ fn log_reason(row: &Value) -> String {
         }
     }
     reason
+}
+
+// 先核对整条消息，再决定能否直接显示。不能拿截断后的前缀或脱敏占位符当可信模板。
+fn custom_limit_reason(row: &Value) -> Option<&str> {
+    if usage::counter(&row["statusCode"]) != Some(429) {
+        return None;
+    }
+    let raw = s(row, "error");
+    let text = raw.trim();
+    let standard = matches!(
+        text,
+        "限流"
+            | "请求限流"
+            | "上游请求限流（429）。"
+            | "该组每分钟请求数超限。"
+            | "请求过于频繁，请稍后再试。"
+            | "请求限流。"
+    ) || [
+        ("该组每分钟请求数超限，请在 ", " 秒后重试。"),
+        ("该组每分钟请求数超限，请在", "秒后重试。"),
+        ("连接等待 ", " 秒后中断。"),
+    ]
+    .into_iter()
+    .any(|(head, tail)| {
+        text.strip_prefix(head)
+            .and_then(|s| s.strip_suffix(tail))
+            .is_some_and(|n| {
+                (1..=5).contains(&n.len())
+                    && n.bytes().all(|b| b.is_ascii_digit())
+                    && n.parse::<u32>().is_ok_and(|v| v <= 86_400)
+            })
+    });
+    (!standard).then_some(raw)
+}
+
+fn limit_original(ui: &mut Ui, row: &Value, raw: &str) {
+    // 查看状态只属于这一行与本次快照。浮层不缓存原文，切换记录、离页或失焦时不跟随。
+    let link = ui
+        .push_id(("限流原文", std::ptr::from_ref(row)), |ui| {
+            ui.link(RichText::new("查看脱敏原文").size(12.5))
+        })
+        .inner;
+    let screen = ui.ctx().content_rect();
+    let width = (screen.width() - 64.).clamp(200., 432.);
+    let popup = egui::Popup::from_toggle_button_response(&link)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(width)
+        .gap(5.);
+    if !link.clicked() && !popup.is_open() {
+        return;
+    }
+    // 在按下别处时就收起，避免启动报告的那一帧在弹窗后方继续画出普通文字。
+    let press = ui.input(|i| {
+        i.pointer
+            .any_pressed()
+            .then(|| i.pointer.interact_pos())
+            .flatten()
+    });
+    if !ui.is_rect_visible(link.rect)
+        || !ui.input(|i| i.focused)
+        || ui.memory(|m| {
+            m.top_modal_layer()
+                .is_some_and(|layer| layer != ui.layer_id())
+        })
+        || press.is_some_and(|pos| {
+            !link.rect.contains(pos) && !popup.get_popup_rect().is_some_and(|r| r.contains(pos))
+        })
+    {
+        egui::Popup::close_id(ui.ctx(), popup.get_id());
+        return;
+    }
+    popup.show(|ui| {
+        ui.set_width(width);
+        ui.horizontal(|ui| {
+            ui.strong("限流原文 · 仅本机");
+            right(ui, |ui| {
+                if ui.link("收起原文").clicked() {
+                    ui.close();
+                }
+            });
+        });
+        hint(ui, "已脱敏，普通文字仍可能含隐私。原文不加入报告。");
+        ui.separator();
+        // 使用与请求日志相同的严格错误脱敏。保留原有换行和安全尾句，不做列表摘要截断。
+        let mut clean = raw.to_owned();
+        crate::error::redaction::message(&mut clean);
+        ScrollArea::vertical()
+            .max_height((screen.height() * 0.35).clamp(72., 240.))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.add(Label::new(clean).wrap().selectable(false));
+            });
+    });
 }
 
 pub(super) enum LogAction {
@@ -1154,6 +1250,11 @@ pub(super) fn log_item(
             }
             if !ok && let Some(wait) = &retry {
                 ui.add(Label::new(RichText::new(wait).size(13.).color(p.muted)).extend());
+            }
+            if code == "429"
+                && let Some(error) = custom_limit_reason(row).filter(|s| !s.trim().is_empty())
+            {
+                limit_original(ui, row, error);
             }
         });
     }
