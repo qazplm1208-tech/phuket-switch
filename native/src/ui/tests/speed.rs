@@ -805,6 +805,57 @@ async fn long_local_expected_model_wraps_without_a_stranded_colon_or_a_tooltip()
 }
 
 #[tokio::test]
+async fn expected_model_keeps_the_local_suffix_and_balances_only_wrapped_names() {
+    for name in [
+        "qa-orchid-text-worker-multilingual-draft-reasoning-original-south-018",
+        "qa-local-sample-test-sample-test-sample-test-sample-test-sample-test-sample-test-south-018",
+    ] {
+        let mut t = Check::new().await;
+        let mut cfg = crate::db::fast_defaults();
+        cfg["strategy"] = json!("hybrid");
+        cfg["fastModelMap"] = json!({(name):"gpt-6.3-astra"});
+        t.w.state.put("fast", cfg);
+        let mut providers = (*t.w.state.data("providers")).clone();
+        providers[0]["availableModels"] = json!(["gpt-6.3-astra", name]);
+        t.w.state.put("providers", providers);
+        let job = t.confirm();
+        assert_eq!(job.params["model"], "gpt-6.3-astra");
+        let mut wrong = sample(&job);
+        wrong["model"] = json!("qa-foreign-unchecked");
+        t.deliver(&job, Ok(wrong));
+        for (width, density) in [(920., 1.), (920., 1.5), (920., 2.), (1140., 1.5)] {
+            t.w.size = vec2(width, 620.);
+            t.w.density = Some(density);
+            let frame = t.w.idle();
+            let mut shown = 0;
+            for shape in &frame.shapes {
+                let egui::Shape::Text(t) = &shape.shape else {
+                    continue;
+                };
+                let g = &t.galley;
+                if !g.text().ends_with(name) {
+                    continue;
+                }
+                shown += 1;
+                assert!(!g.elided);
+                assert_eq!(
+                    g.rows.iter().map(|r| r.text()).collect::<String>(),
+                    g.text()
+                );
+                if g.rows.len() > 1 {
+                    let last = g.rows.last().unwrap();
+                    assert!(last.text().ends_with("south-018"));
+                    assert!(last.size.x >= g.size().x * 0.5, "末行不应只剩短尾码");
+                }
+            }
+            assert_eq!(shown, 1);
+            t.idle_calls();
+        }
+        t.w.state.core.close().await;
+    }
+}
+
+#[tokio::test]
 async fn interrupted_confirmation_never_attributes_billing_to_an_unsubmitted_test() {
     let account = |id| json!({"authenticated":true,"account":{"id":id}});
     for has_prior in [false, true] {

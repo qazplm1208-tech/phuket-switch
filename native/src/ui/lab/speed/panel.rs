@@ -460,17 +460,38 @@ fn clear_action(history: &mut History, ui: &mut Ui) {
 // 名称来自原计划对应的本机白名单。短名与标题同排，长名独占完整行宽，不将冒号挤到行首。
 fn expected_model(ui: &mut Ui, name: &str) {
     let title = "提交时本机预期基础型号";
-    let line = ui.painter().layout_no_wrap(
-        format!("{title}：{name}"),
-        egui::TextStyle::Body.resolve(ui.style()),
-        palette(ui).text,
-    );
-    if line.size().x.ceil() <= ui.available_width() {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let ink = palette(ui).text;
+    let width = ui.available_width();
+    let line = ui
+        .painter()
+        .layout_no_wrap(format!("{title}：{name}"), font.clone(), ink);
+    if line.size().x.ceil() <= width {
         ui.add(Label::new(line).selectable(false));
-    } else {
-        hint(ui, title);
-        ui.add(Label::new(name).wrap().selectable(false));
+        return;
     }
+    hint(ui, title);
+    let layout = |w| ui.painter().layout(name.to_owned(), font.clone(), ink, w);
+    let mut model = layout(width);
+    if model.rows.len() > 1 {
+        // 保持原行数，按实测字宽收紧排版。仍由 egui 优先在连字符等词界折行，不改型号文本。
+        let mut low = model.rows.iter().map(|r| r.size.x).sum::<f32>() / model.rows.len() as f32;
+        let mut high = width;
+        for _ in 0..6 {
+            if high - low <= 1.0 {
+                break;
+            }
+            let mid = (low + high) * 0.5;
+            let trial = layout(mid);
+            if trial.rows.len() > model.rows.len() {
+                low = mid;
+            } else {
+                high = mid;
+                model = trial;
+            }
+        }
+    }
+    ui.add(Label::new(model).selectable(false));
 }
 
 fn account_notice(ui: &mut Ui, notice: AccountNotice, busy: bool) {
