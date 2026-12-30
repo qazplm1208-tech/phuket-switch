@@ -929,12 +929,14 @@ impl Session {
                             if retry::has_result(v) && !trace.metrics.unknown {
                                 trace.log["retryBlocked"] = json!("result");
                             }
-                        } else if code == 502
-                            && (received
+                        } else if retry::gateway_blocked(
+                            v,
+                            code,
+                            received
                                 || delivered
                                 || round != 0
-                                || !retry::gateway_refusal(v)
-                                || matches!(&source, Source::Http(http) if http.ambiguous_gateway()))
+                                || matches!(&source, Source::Http(http) if http.ambiguous_gateway()),
+                        ) || matches!(&source, Source::Http(http) if http.wrapped_gateway_blocked)
                         {
                             // 已提交的创建帧和回退 POST 同等处理。送达不明时交付本次错误，不能再选路或重提。
                             trace.block();

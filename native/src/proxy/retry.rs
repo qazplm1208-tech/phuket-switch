@@ -40,39 +40,48 @@ pub(super) fn status(v: &Value) -> u16 {
             return code as u16;
         }
     }
-    for key in [
+    [
         s(e, "code"),
         s(v, "code"),
         s(e, "type"),
         s(&v["response"], "code"),
-    ] {
-        match key {
-            "rate_limit_error" | "rate_limit_exceeded" | "too_many_requests" => return 429,
-            "overloaded_error" => return 529,
-            "server_error" | "bad_gateway" => return 502,
-            "service_unavailable" => return 503,
-            "timeout" | "gateway_timeout" => return 504,
-            "previous_response_not_found" | "previous_response_id_not_found" => return 400,
-            _ => (),
-        }
-    }
-    0
+    ]
+    .into_iter()
+    .find_map(symbolic_status)
+    .unwrap_or_default()
+}
+
+// 展示仍按原先的数字、符号优先级取首项。是否能再提交，不能只看首项。
+fn symbolic_status(key: &str) -> Option<u16> {
+    Some(match key {
+        "rate_limit_error" | "rate_limit_exceeded" | "too_many_requests" => 429,
+        "overloaded_error" => 529,
+        "server_error" | "bad_gateway" => 502,
+        "service_unavailable" => 503,
+        "timeout" | "gateway_timeout" => 504,
+        "previous_response_not_found" | "previous_response_id_not_found" => 400,
+        _ => return None,
+    })
+}
+
+fn parameter_code(key: &str) -> bool {
+    [
+        "invalid_parameter",
+        "invalid_request_error",
+        "unsupported_parameter",
+        "unknown_parameter",
+        "unrecognized_parameter",
+        "invalid_argument",
+        "invalid_value",
+    ]
+    .iter()
+    .any(|code| key.eq_ignore_ascii_case(code))
 }
 pub(super) fn invalid_parameter(v: &Value) -> bool {
     let e = detail(v);
-    [s(e, "code"), s(e, "type")].iter().any(|k| {
-        matches!(
-            k.to_ascii_lowercase().as_str(),
-            "invalid_parameter"
-                | "invalid_request_error"
-                | "unsupported_parameter"
-                | "unknown_parameter"
-                | "unrecognized_parameter"
-                | "invalid_argument"
-                | "invalid_value"
-        )
-    })
+    parameter_code(s(e, "code")) || parameter_code(s(e, "type"))
 }
+
 pub(super) fn after(raw: &str) -> Option<u64> {
     let raw = raw.trim();
     if raw.is_empty() || raw.len() > 64 {
@@ -281,6 +290,48 @@ fn result_at(v: &Value, depth: u8) -> bool {
             .any(|k| result_at(&v[*k], depth + 1))
 }
 
+// 参数错误在原有业务口径下单独归为 400，不把它并入状态展示的首选码表。
+fn symbol_conflict(node: &Value) -> bool {
+    ["code", "type"].iter().any(|key| {
+        let tag = s(node, key);
+        symbolic_status(tag).is_some_and(|code| code != 502) || parameter_code(tag)
+    })
+}
+
+// 仅核对协议已有的状态位置。既不匹配消息文字，也不递归搜索模型正文或扩展数据。
+fn gateway_nodes(v: &Value) -> impl Iterator<Item = &Value> {
+    [
+        v,
+        &v["response"],
+        &v["error"],
+        &v["response"]["error"],
+        &v["message"]["error"],
+    ]
+    .into_iter()
+    .filter(|node| node.is_object())
+}
+
+fn gateway_signal(v: &Value) -> bool {
+    gateway_nodes(v).any(|node| {
+        ["status", "status_code", "code"]
+            .iter()
+            .any(|key| number(&node[*key]) == Some(502))
+            || ["code", "type"]
+                .iter()
+                .any(|key| symbolic_status(s(node, key)) == Some(502))
+    })
+}
+
+// 非成功 HTTP 取实际响应码；WS 和 HTTP 200 的业务事件取原有首选码。
+// 首选异码或无可用状态时，另一个明确的 502 不能授权切线、降级或展开历史。
+pub(super) fn gateway_blocked(v: &Value, code: u16, ambiguous: bool) -> bool {
+    if code == 502 {
+        ambiguous || !gateway_refusal(v)
+    } else {
+        gateway_signal(v)
+    }
+}
+
 // 仅用于真实的 Responses HTTP 502。空壳、相互矛盾的状态或已分配的响应编号，
 // 即使带 error 也不足以让本地代理再次提交。是否已有输出或用量由原有判据优先检查。
 fn gateway_conflict(v: &Value, prior: bool) -> bool {
@@ -288,29 +339,27 @@ fn gateway_conflict(v: &Value, prior: bool) -> bool {
     if !response.is_null() && !response.is_object() {
         return true;
     }
-    [v, response, &v["error"], &response["error"]]
-        .iter()
-        .any(|node| {
-            let status = &node["status"];
-            let status_ok = status.is_null()
-                || if prior {
-                    matches!(status.as_str(), Some("queued" | "in_progress"))
-                } else {
-                    status == "failed" || number(status) == Some(502)
-                };
-            !status_ok
-                || !node["status_code"].is_null() && number(&node["status_code"]) != Some(502)
-                || number(&node["code"]).is_some_and(|n| n != 502)
-        })
-        || [v, response].iter().any(|node| {
-            populated(&node["id"])
-                || populated(&node["response_id"])
-                || prior && !node["error"].is_null()
-        })
+    gateway_nodes(v).any(|node| {
+        let status = &node["status"];
+        let status_ok = status.is_null()
+            || if prior {
+                matches!(status.as_str(), Some("queued" | "in_progress"))
+            } else {
+                status == "failed" || number(status) == Some(502)
+            };
+        !status_ok
+            || !node["status_code"].is_null() && number(&node["status_code"]) != Some(502)
+            || number(&node["code"]).is_some_and(|n| n != 502)
+            || symbol_conflict(node)
+    }) || [v, response].iter().any(|node| {
+        populated(&node["id"])
+            || populated(&node["response_id"])
+            || prior && !node["error"].is_null()
+    })
 }
 
 // WS 业务事件也复用同一拒绝判据，但不能将事件码记成 HTTP 响应头。
-pub(super) fn gateway_refusal(v: &Value) -> bool {
+fn gateway_refusal(v: &Value) -> bool {
     if !v.is_object()
         || gateway_conflict(v, false)
         || !v["type"].is_null() && !matches!(s(v, "type"), "error" | "response.failed")
@@ -346,15 +395,29 @@ impl Evidence {
         Self::inspect_body(code, content_type, bytes, false)
     }
 
+    #[cfg(test)]
     pub fn responses_gateway(content_type: &str, bytes: &[u8]) -> Self {
-        let mut evidence = Self::inspect_body(502, content_type, bytes, true);
-        if evidence.block.is_none() && !gateway_refusal(&evidence.event) {
-            evidence.block = Some("uncertain");
-        }
+        Self::responses_error(502, content_type, bytes)
+    }
+
+    pub fn responses_error(code: u16, content_type: &str, bytes: &[u8]) -> Self {
+        let mut evidence = Self::inspect_body(code, content_type, bytes, true);
+        evidence.guard_gateway(code);
         evidence
     }
 
-    fn inspect_body(code: u16, content_type: &str, bytes: &[u8], gateway: bool) -> Self {
+    pub fn guard_gateway(&mut self, code: u16) {
+        if self.block.is_none() && gateway_blocked(&self.event, code, false) {
+            self.block = Some(if generated(&self.event) {
+                "result"
+            } else {
+                "uncertain"
+            });
+        }
+    }
+
+    fn inspect_body(code: u16, content_type: &str, bytes: &[u8], responses: bool) -> Self {
+        let gateway = responses && code == 502;
         let Ok(raw) = std::str::from_utf8(bytes) else {
             return Self::unknown();
         };
@@ -406,6 +469,7 @@ impl Evidence {
                 || events[..events.len() - 1].iter().any(|ev| {
                     !declared
                         || gateway && gateway_conflict(ev, true)
+                        || responses && !gateway && gateway_signal(ev)
                         || !matches!(
                             s(ev, "type"),
                             "response.created" | "response.in_progress" | "response.queued"

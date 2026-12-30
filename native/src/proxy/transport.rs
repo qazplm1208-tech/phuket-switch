@@ -264,9 +264,9 @@ impl Wire {
             }
             return Evidence::unknown();
         }
-        if self.status == 502 && plan.responses() && !plan.read_only() {
+        if !option && plan.responses() && !plan.read_only() {
             // 502 空体或非结构化网关文字不能证明推理未送达；保留真实响应，不自动再次提交。
-            return Evidence::responses_gateway(&self.content_type, &bytes);
+            return Evidence::responses_error(self.status, &self.content_type, &bytes);
         }
         Evidence::inspect(self.status, &self.content_type, &bytes)
     }
@@ -321,6 +321,13 @@ impl Wire {
             && (self.sse || self.content_type.contains("application/json"))
         {
             evidence = self.peek(plan, true, self.peek_deadline()).await;
+            if plan.responses() && evidence.block.is_none() && retry::failure(&evidence.event) {
+                // 首个 SSE 事件也会直接到达自动选项降级入口。这里只判定能否重提，后续仍按原字节交付和计量。
+                evidence.guard_gateway(retry::status(&evidence.event));
+                if let Some(reason) = evidence.block {
+                    trace.log["retryBlocked"] = json!(reason);
+                }
+            }
         }
         trace.metrics.wait(self.wait);
         if let Some(until) = withheld {

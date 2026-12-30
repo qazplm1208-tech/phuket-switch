@@ -1,0 +1,253 @@
+//! 用本机实收的 POST 和创建帧核对提交边界。握手、首选业务码和实际 HTTP 码分别断言。
+use super::*;
+
+fn rejection() -> Value {
+    json!({"type":"response.failed","response":{"status":"failed","error":{
+        "status":502,"code":"bad_gateway","message":"合成拒绝","retry_after_ms":0}}})
+}
+
+fn inspect(v: &Value) -> Option<&'static str> {
+    retry::Evidence::responses_gateway("application/json", v.to_string().as_bytes()).block
+}
+
+#[test]
+fn independent_numeric_and_symbolic_evidence_preserves_display_priority() {
+    for code in [
+        "rate_limit_error",
+        "rate_limit_exceeded",
+        "too_many_requests",
+        "overloaded_error",
+        "service_unavailable",
+        "timeout",
+        "gateway_timeout",
+        "previous_response_not_found",
+        "previous_response_id_not_found",
+        "invalid_parameter",
+        "invalid_request_error",
+        "unsupported_parameter",
+        "unknown_parameter",
+        "unrecognized_parameter",
+        "invalid_argument",
+        "invalid_value",
+        "INVALID_ARGUMENT",
+    ] {
+        for path in [
+            "/response/error/code",
+            "/response/error/type",
+            "/response/code",
+            "/code",
+        ] {
+            let mut v = rejection();
+            match path {
+                "/response/error/code" => v["response"]["error"]["code"] = json!(code),
+                "/response/error/type" => v["response"]["error"]["type"] = json!(code),
+                "/response/code" => v["response"]["code"] = json!(code),
+                _ => v["code"] = json!(code),
+            }
+            assert_eq!(retry::status(&v), 502);
+            assert_eq!(inspect(&v), Some("uncertain"), "{code} {path}");
+            v["response"]["usage"] = json!({"output_tokens":1});
+            assert_eq!(inspect(&v), Some("result"));
+        }
+    }
+    for code in ["bad_gateway", "server_error", "custom_status_429"] {
+        let mut v = rejection();
+        v["response"]["error"]["code"] = json!(code);
+        v["response"]["error"]["message"] = json!("429 rate_limit_error 仅为文字");
+        assert_eq!(inspect(&v), None);
+    }
+}
+
+#[tokio::test]
+async fn conflicting_http_codes_do_not_switch_even_with_zero_retry_budget() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    t.provider(
+        "codex",
+        OPENAI,
+        &url,
+        "mock-backup",
+        json!({"inFailoverQueue":true}),
+        false,
+    );
+    t.cfg(json!({"autoRetryCount":0}));
+    let root = t.start(false).await;
+    let input = json!({"model":MODEL,"input":"相同合成问题"});
+    for (i, (http, value)) in [
+        (
+            502,
+            json!({"error":{"status":502,"code":"too_many_requests"}}),
+        ),
+        (429, json!({"status":429,"error":{"status_code":"502"}})),
+        (503, json!({"type":"error","error":{"code":"bad_gateway"}})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for stream in [false, true] {
+            let body = if stream {
+                event(value.clone())
+            } else {
+                value.to_string()
+            };
+            let mime = if stream {
+                "text/event-stream"
+            } else {
+                "application/json"
+            };
+            mock.push(Reply::raw(http, mime, body.clone()).header("retry-after", "0"));
+            let res = t.post(&root, input.clone()).send().await.unwrap();
+            assert_eq!(res.status().as_u16(), http);
+            assert_eq!(res.text().await.unwrap(), body);
+            let n = i * 2 + 1 + usize::from(stream);
+            let log = &t.wait_logs(n).await[0];
+            assert_eq!(mock.seen.lock().len(), n);
+            assert_eq!(log["upstreamStatus"], http);
+            assert_eq!(log["statusCode"], http);
+            assert_eq!(log["attempts"], 1);
+            assert_eq!(log["retryBlocked"], "uncertain");
+        }
+    }
+    // 非网关的异码只沿用既有规则，不能按正文或扩展属性扩大拦截。
+    mock.push(
+        Reply::json(
+            429,
+            json!({"error":{"status":429,"message":"502 仅是描述"},"metadata":{"status":502}}),
+        )
+        .header("retry-after", "0"),
+    );
+    mock.push(Reply::success("recovered"));
+    assert_eq!(t.post(&root, input).send().await.unwrap().status(), 200);
+    assert_eq!(mock.seen.lock().len(), 8);
+    t.core.close().await;
+}
+
+#[tokio::test]
+async fn first_non_gateway_code_cannot_hide_a_business_gateway() {
+    for route in ["原生", "回退事件", "回退快照"] {
+        let t = Sandbox::new();
+        let mock = Mock::default();
+        t.main(&mock.start().await);
+        let root = t.start(true).await;
+        let mut client = ws_client(&root, ROUTE).await;
+        let mut cases = vec![
+            json!({"type":"response.failed","status_code":429,"response":{"status":"failed","id":"resp_current","error":{"status":"502","retry_after_ms":0}}}),
+            json!({"type":"error","status":429,"error":{"code":"server_error","retry_after_ms":0}}),
+            json!({"type":"error","status":429,"error":{"status":429,"retry_after_ms":0},"response":{"error":{"code":"bad_gateway"}}}),
+        ];
+        if route == "回退快照" {
+            cases.push(
+                json!({"status_code":429,"response":{"status":"failed","error":{"status":502}}}),
+            );
+        }
+        for (i, v) in cases.into_iter().enumerate() {
+            match route {
+                "原生" => mock.ws(WsReply::Events(vec![v.clone()])),
+                "回退事件" => mock.push(Reply::sse(event(v.clone()))),
+                _ => mock.push(Reply::json(200, v.clone())),
+            }
+            let got = ws_turn(&mut client, json!({"model":MODEL,"input":"合成"})).await;
+            let expected = if v["type"].is_null() {
+                json!({"type":"response.failed","response":v})
+            } else {
+                v
+            };
+            assert_eq!(got, [expected]);
+            let log = &t.wait_logs(i + 1).await[0];
+            assert_eq!(log["attempts"], 1);
+            assert_eq!(log["statusCode"], 429);
+            assert_eq!(
+                log["upstreamStatus"].as_u64(),
+                (route != "原生").then_some(200)
+            );
+            assert_eq!(log["retryBlocked"], "uncertain");
+            assert_eq!(mock.frames.lock().len() + mock.seen.lock().len(), i + 1);
+        }
+        drop(client);
+        t.core.close().await;
+    }
+}
+
+#[tokio::test]
+async fn injected_option_cannot_bypass_conflict_guard() {
+    for status in [200, 400, 422] {
+        for stream in [false, true] {
+            let t = Sandbox::new();
+            let mock = Mock::default();
+            t.main(&mock.start().await);
+            t.cfg(json!({"autoRetryCount":0}));
+            let root = t.start(false).await;
+            let req = || {
+                t.post(&root, cache_input("synthetic", false))
+                    .header("session_id", "session-synthetic")
+            };
+            mock.push(Reply::success("baseline"));
+            req().send().await.unwrap().bytes().await.unwrap();
+            let e = json!({"type":"error","status":400,"error":{"status":502,"code":"invalid_request_error","message":"unsupported parameter","param":"prompt_cache_options.comparison_response_id"}});
+            let body = if stream { event(e) } else { e.to_string() };
+            let mime = if stream {
+                "text/event-stream"
+            } else {
+                "application/json"
+            };
+            mock.push(Reply::raw(status, mime, body.clone()));
+            let answer = req().send().await.unwrap();
+            assert_eq!(answer.status().as_u16(), status);
+            assert_eq!(answer.text().await.unwrap(), body);
+            let log = &t.wait_logs(2).await[0];
+            assert_eq!(mock.seen.lock().len(), 2);
+            assert_eq!(
+                mock.seen.lock()[1].body["prompt_cache_options"]["comparison_response_id"],
+                "baseline"
+            );
+            assert_eq!(log["upstreamStatus"], status);
+            assert_eq!(log["retryBlocked"], "uncertain");
+            assert_eq!(log["attempts"], 1);
+            t.core.close().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_previous_with_conflicting_gateway_never_expands_history() {
+    for path in ["原生", "回退事件", "回退拒绝"] {
+        let t = Sandbox::new();
+        let mock = Mock::default();
+        t.main(&mock.start().await);
+        t.cfg(json!({"autoRetryCount":0}));
+        let root = t.start(true).await;
+        let mut client = ws_client(&root, ROUTE).await;
+        let error = json!({"type":"error","status":400,"error":{"status_code":502,"code":"previous_response_not_found"}});
+        if path == "原生" {
+            mock.ws(WsReply::Events(vec![complete_event("prior")]));
+            mock.ws(WsReply::Events(vec![error]));
+        } else {
+            mock.push(Reply::success("prior"));
+            mock.push(if path == "回退事件" {
+                Reply::sse(event(error))
+            } else {
+                Reply::json(404, error)
+            });
+        }
+        let first = ws_turn(&mut client, json!({"model":MODEL,"input":"首轮"})).await;
+        assert_eq!(first.last().unwrap()["response"]["id"], "prior");
+        let next = ws_turn(
+            &mut client,
+            json!({"model":MODEL,"input":"增量","previous_response_id":"prior"}),
+        )
+        .await;
+        assert_eq!(next.last().unwrap()["type"], "error");
+        let log = &t.wait_logs(2).await[0];
+        assert_eq!(mock.frames.lock().len() + mock.seen.lock().len(), 2);
+        assert_eq!(log["attempts"], 1);
+        assert_eq!(log["retryBlocked"], "uncertain");
+        assert_eq!(
+            log["statusCode"],
+            if path == "回退拒绝" { 404 } else { 400 }
+        );
+        drop(client);
+        t.core.close().await;
+    }
+}

@@ -211,6 +211,7 @@ pub(super) struct HttpEvents {
     sse: Sse,
     original: Option<Sse>,
     seen_original: bool,
+    pub(super) wrapped_gateway_blocked: bool,
     saw_done: bool,
     translator: Option<Translator>,
     ended: bool,
@@ -224,6 +225,7 @@ impl HttpEvents {
     ) -> Result<Self> {
         let mut queue = VecDeque::new();
         let ended = !wire.sse;
+        let mut wrapped_gateway_blocked = false;
         if ended {
             let mut value = wire
                 .json(if direction.is_some() {
@@ -240,6 +242,9 @@ impl HttpEvents {
             if ws::terminal(&value) {
                 queue.push_back(Packet::new(value, synthetic));
             } else if retry::failure(&value) {
+                // 无事件类型的原始 JSON 会再包一层 response；在包装前按原字段核对，避免漏看内层响应号或异码。
+                wrapped_gateway_blocked = direction.is_none()
+                    && retry::gateway_blocked(&value, retry::status(&value), false);
                 queue.push_back(Packet::new(
                     json!({"type":"response.failed","response":value}),
                     synthetic,
@@ -302,6 +307,7 @@ impl HttpEvents {
             queue,
             ended,
             seen_original: false,
+            wrapped_gateway_blocked,
             saw_done: false,
             sse: Sse::new(MAX_BODY),
             original: direction.map(|_| Sse::new(16 * 1024 * 1024)),
