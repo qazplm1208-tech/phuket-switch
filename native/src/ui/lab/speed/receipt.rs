@@ -342,6 +342,7 @@ pub(super) struct Receipt {
     pub(super) rounds: Vec<[Sample; 2]>,
     pub(super) attempts: Option<u64>,
     pub(super) round: usize,
+    pub(super) reveal_models: bool,
 }
 
 impl Receipt {
@@ -442,6 +443,7 @@ impl Receipt {
             rounds,
             attempts: count.or(sum),
             round,
+            reveal_models: false,
         })
     }
 

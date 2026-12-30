@@ -583,6 +583,56 @@ async fn interrupted_confirmation_never_attributes_billing_to_an_unsubmitted_tes
 }
 
 #[tokio::test]
+async fn opening_details_reveals_the_model_evidence_once_without_resubmitting() {
+    let mut t = Check::new().await;
+    let job = t.confirm();
+    t.deliver(&job, Ok(sample(&job)));
+    let later = t.confirm();
+    t.deliver(&later, Err(crate::Error::bad("仅合成错误")));
+    t.w.press_text("请求明细");
+    let anchor = |t: &mut Check| {
+        for _ in 0..32 {
+            t.w.idle();
+        }
+        let frame = t.w.idle();
+        let screen = Rect::from_min_size(Pos2::ZERO, t.w.size);
+        let mut bottom = 0.;
+        for text in ["选择型号：", "基础型号：", "最终发出", "上游报告"] {
+            let rect = frame
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    let egui::Shape::Text(item) = &shape.shape else {
+                        return None;
+                    };
+                    let rect = item.visual_bounding_rect();
+                    (item.galley.text().contains(text)
+                        && screen
+                            .intersect(shape.clip_rect)
+                            .expand(1.)
+                            .contains_rect(rect))
+                    .then_some(rect)
+                })
+                .unwrap_or_else(|| panic!("明细未在可见窗口中展开：{text}"));
+            bottom = rect.bottom();
+        }
+        bottom
+    };
+    let before = anchor(&mut t);
+    t.w.run(vec![
+        Event::PointerMoved(pos2(700., 440.)),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -42.),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    assert!(anchor(&mut t) < before - 15., "手动滚动后不应被再次定位");
+    t.idle_calls();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
 async fn long_failures_keep_codes_with_reasons_without_pushing_details_off_screen() {
     let mut t = Check::new().await;
     t.w.press_text("1");

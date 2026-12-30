@@ -96,7 +96,7 @@ fn observation(pair: &[Sample; 2]) -> String {
     "总耗时不足以计算比值。".into()
 }
 
-fn detail(ui: &mut Ui, r: &Receipt) {
+fn detail(ui: &mut Ui, r: &Receipt) -> Rect {
     let pair = &r.rounds[r.round];
     let plan = &r.plan;
     let selected = if plan.default_model {
@@ -127,6 +127,7 @@ fn detail(ui: &mut Ui, r: &Receipt) {
     row(ui, "上游报告", pair, |s| {
         s.reported.as_deref().unwrap_or("未报告").into()
     });
+    let models = ui.min_rect();
     row(ui, "请求档位", pair, |s| s.requested.into());
     row(ui, "上游档位", pair, |s| s.actual.into());
     row(ui, "实际发起", pair, |s| {
@@ -154,6 +155,7 @@ fn detail(ui: &mut Ui, r: &Receipt) {
         ui,
         "实际发起包含超时和回退，不是连接数或扣费笔数。上游报告不代表型号验证；解码速度按文本流首末时间估算。",
     );
+    models
 }
 
 fn rounds(ui: &mut Ui, r: &mut Receipt) {
@@ -272,7 +274,19 @@ fn rounds(ui: &mut Ui, r: &mut Receipt) {
     if pair.iter().any(|s| s.legacy.is_some()) {
         hint(ui, "旧版仅有百分比，精度不足以判断是否全中或为零。");
     }
-    ui.collapsing("请求明细", |ui| detail(ui, r));
+    let details = ui.collapsing("请求明细", |ui| detail(ui, r));
+    // 等展开动画完成再露出这一轮的型号证据，只响应本次点开，不能持续把用户滚动拉回来。
+    if details.header_response.clicked() {
+        r.reveal_models =
+            egui::collapsing_header::CollapsingState::load(ui.ctx(), details.header_response.id)
+                .is_some_and(|state| state.is_open());
+    }
+    if details.fully_open()
+        && std::mem::take(&mut r.reveal_models)
+        && let Some(models) = details.body_returned
+    {
+        ui.scroll_to_rect(models.expand(4.), None);
+    }
 }
 
 // 先尝试单行，放不下时按标准和 Fast 分行。更窄时也只在完整的错误原因之间换行。
