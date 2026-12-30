@@ -72,7 +72,7 @@ pub(in crate::db) fn publish(
     c: &Connection,
     core: &Core,
     mut data: Vec<u8>,
-    evidence: origin::Evidence,
+    publication: origin::Publication,
 ) -> Result<()> {
     if data.len() > MAX_BYTES {
         return Err(Error::conflict("本批请求日志超过 64 MiB，已保留在内存中。"));
@@ -93,7 +93,7 @@ pub(in crate::db) fn publish(
             if data.len() > MAX_BYTES {
                 return Err(review());
             }
-            origin::tag(evidence, &mut data)?;
+            publication.tag(&mut data)?;
         }
         if index > 0 {
             match receipt(c, index - 1) {

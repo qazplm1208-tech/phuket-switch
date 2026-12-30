@@ -1317,13 +1317,17 @@ impl Db {
             let q = self.1.buffer.lock();
             !q.pending.is_empty() || (!q.unsaved.is_empty() && q.exit_evidence == Some(None))
         };
-        if needs_boundary {
+        let frozen_epoch = if needs_boundary {
             let current = log_clear::origin::capture(&db.conn)?;
             let mut q = self.1.buffer.lock();
             q.closing_boundary(current);
             // 只用同一次核对的快照，避免清空恰好发生在核对和暂存取证之间。
             q.exit_evidence.get_or_insert(current);
-        }
+            // 这一批此刻已经冻结；只保留代次用于以后禁止恢复，不能拿后来末行补发授权。
+            current.map(|value| value.0)
+        } else {
+            None
+        };
         let (rows, failed, prior) = {
             let q = self.1.buffer.lock();
             if q.pending.is_empty() && q.unsaved.is_empty() {
@@ -1367,8 +1371,9 @@ impl Db {
                 data.truncate(LOG_HEADER.len());
                 data.extend_from_slice(&safe);
             }
-            log_clear::origin::tag(evidence, &mut data)?;
-            extra::publish(&db.conn, core, data, evidence)?;
+            let publication = log_clear::origin::Publication::new(&db.conn, evidence, frozen_epoch);
+            publication.tag(&mut data)?;
+            extra::publish(&db.conn, core, data, publication)?;
         }
         // 重试直接入库成功时也已完成保存。走文件路径时：
         // 本次退出已经冻结入队。只有独占发布成功才撤掉内存中这一批，重复关闭不会再次发布。
@@ -2073,6 +2078,29 @@ mod tests {
         let off = crate::Core::isolated(temp.path()).unwrap();
         assert_eq!(off.db.logs(None, 10).unwrap()["total"], 0);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), bytes);
+        // 新发出的空库批次有单向证据，已经删空后只可清理；关闭采集并不自动清理。
+        let cleared = off.db.pending_log_review(&off).unwrap();
+        assert_eq!(cleared["state"], "cleared");
+        assert!(cleared["canRestore"] == false && cleared["canDiscard"] == true);
+        assert_eq!(
+            off.db
+                .resolve_pending_logs(&off, "restore", cleared["revision"].as_str().unwrap())
+                .unwrap_err()
+                .status,
+            403
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), bytes);
+        off.close().await;
+        drop(off);
+        // 用相同的九行白名单数据重建无侧记旧格式，保留原禁用断言。
+        let old = log_clear::project(&bytes.as_bytes()[LOG_HEADER.len()..])
+            .unwrap()
+            .unwrap();
+        let original = [LOG_HEADER, old.as_slice()].concat();
+        std::fs::write(&file, &original).unwrap();
+        let off = crate::Core::isolated(temp.path()).unwrap();
+        assert_eq!(off.db.logs(None, 10).unwrap()["total"], 0);
+        assert_eq!(std::fs::read(&file).unwrap(), original);
         assert_eq!(
             off.db.pending_log_review(&off).unwrap()["state"],
             "disabled"

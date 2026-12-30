@@ -280,8 +280,21 @@ async fn three_full_batches_do_not_extend_the_database_or_the_live_queue() {
 
 #[tokio::test]
 async fn extra_slots_do_not_revive_after_a_legacy_clear() {
+    // 先跑无证据原件，再跑带单向标记的新批。两种情况下附加槽的原见证都独立生效。
+    for legacy in [true, false] {
+        verify_legacy_clear(legacy).await;
+    }
+}
+
+async fn verify_legacy_clear(legacy: bool) {
     let dir = tmp();
     queue(dir.path(), 1).await;
+    if legacy {
+        let path = &paths(dir.path())[0];
+        let raw = fs::read(path).unwrap();
+        let old = project(&raw[LOG_HEADER.len()..]).unwrap().unwrap();
+        fs::write(path, [LOG_HEADER, old.as_slice()].concat()).unwrap();
+    }
     let c = Core::isolated(dir.path()).unwrap();
     c.db.add_log(&row(4), Some(4)).unwrap();
     drop(c);
@@ -291,7 +304,17 @@ async fn extra_slots_do_not_revive_after_a_legacy_clear() {
     let c = Core::isolated(dir.path()).unwrap();
     assert_eq!(count(&c, 2), 0);
     let current = inspect(&c).await;
-    assert_eq!(current["state"], "ambiguous");
+    if legacy {
+        assert_eq!(current["state"], "ambiguous");
+        assert_eq!(current["canRestore"], true);
+    } else {
+        assert_eq!(current["state"], "cleared");
+        assert_eq!(current["canRestore"], false);
+        assert_eq!(
+            decide(&c, &current, "restore").await.unwrap_err().status,
+            403
+        );
+    }
     assert!(decide(&c, &current, "discard").await.unwrap()["pendingRecoveryError"] == true);
     let old = inspect(&c).await;
     assert_eq!(old["state"], "cleared");
