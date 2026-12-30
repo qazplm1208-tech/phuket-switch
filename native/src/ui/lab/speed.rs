@@ -43,6 +43,8 @@ pub(super) struct History {
     owner: Option<u64>,
     account: Option<Id>,
     notice: Option<AccountNotice>,
+    // 连续换号时只记住不能再断言“从未测试”，不保留此前的账户、操作阶段或条件。
+    detached: bool,
     draft: Option<Plan>,
     pending: Option<(u64, Plan)>,
     receipts: Vec<Receipt>,
@@ -200,6 +202,7 @@ impl History {
 
     fn clear_results(&mut self) {
         self.notice = None;
+        self.detached = false;
         self.confirm_clear = false;
         self.receipts.clear();
         self.differences = [None; 2];
@@ -294,6 +297,7 @@ pub(in crate::ui) fn begin(app: &mut Studio, job: &Query) -> bool {
     {
         app.lab.speed.pending = Some((job.generation, plan));
         app.lab.speed.notice = None;
+        app.lab.speed.detached = false;
         app.lab.speed.failure = None;
         return true;
     }
@@ -392,7 +396,11 @@ pub(in crate::ui) fn receive(app: &mut Studio, reply: Reply) {
 }
 
 pub(in crate::ui) fn guard(app: &mut Studio) {
-    if app.lab.speed.current.is_none() && app.lab.speed.notice.is_none() && app.page != Page::Lab {
+    if app.lab.speed.current.is_none()
+        && app.lab.speed.notice.is_none()
+        && !app.lab.speed.detached
+        && app.page != Page::Lab
+    {
         return;
     }
     let auth = app.data("auth");
@@ -436,11 +444,18 @@ pub(in crate::ui) fn guard(app: &mut Studio) {
         } else {
             app.lab.speed.leaving(confirming, &auth, account)
         };
+        // 打开确认框不算提交。换号同时丢弃确认框与旧收据时，以真实的作业或收据为准。
+        let history = &app.lab.speed;
+        let had_work =
+            history.pending.is_some() || !history.receipts.is_empty() || history.failure.is_some();
+        let detached =
+            !app.hidden && !app.quit && (history.detached || notice.is_some() && had_work);
         // 原任务的忙碌标志保留到回执到达，避免切回来时并发再测。旧回执不再有接收人。
         app.lab.speed = History {
             owner,
             account,
             notice,
+            detached,
             ..History::default()
         };
         app.lab.compare = runner::Form::default();

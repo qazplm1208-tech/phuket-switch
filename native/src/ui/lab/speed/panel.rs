@@ -421,6 +421,10 @@ fn account_notice(ui: &mut Ui, notice: AccountNotice, busy: bool) {
             "本页不显示原账户的测速记录。"
         },
     );
+    if matches!(test, PriorTest::Unconfirmed) {
+        hint(ui, "如需开始新测试，请重新确认参数。");
+        return;
+    }
     hint(ui, "不能据此判断已发请求是否终止或扣费。");
     hint(
         ui,
@@ -453,7 +457,8 @@ pub(super) fn show(history: &mut History, ui: &mut Ui, height: f32, busy: bool) 
                 right(ui, |ui| clear_action(history, ui));
             }
         });
-        if busy && history.notice.is_none() {
+        let waiting_here = busy && history.notice.is_none() && !history.detached;
+        if waiting_here {
             ui.horizontal_wrapped(|ui| {
                 ui.spinner();
                 hint(ui, "正在等待测速结果，不会重复提交。");
@@ -468,7 +473,7 @@ pub(super) fn show(history: &mut History, ui: &mut Ui, height: f32, busy: bool) 
                 chip(ui, "上次结果", p.muted);
             }
             summary(ui, r);
-        } else if (!busy || history.notice.is_some()) && history.failure.is_none() {
+        } else if !waiting_here && history.failure.is_none() {
             ui.add_space((height * 0.26).max(54.));
             ui.vertical_centered(|ui| {
                 let (rect, _) = ui.allocate_exact_size(vec2(40., 40.), Sense::hover());
@@ -477,6 +482,12 @@ pub(super) fn show(history: &mut History, ui: &mut Ui, height: f32, busy: bool) 
                 ui.add_space(6.);
                 if let Some(notice) = history.notice {
                     account_notice(ui, notice, busy);
+                    return;
+                }
+                if history.detached {
+                    ui.strong("本页暂无可显示的结果");
+                    hint(ui, "测速记录仅限当前窗口和账户。");
+                    hint(ui, "切换账户后，旧记录不会恢复。");
                     return;
                 }
                 ui.strong("尚未开始测试");

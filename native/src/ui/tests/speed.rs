@@ -468,6 +468,115 @@ async fn previous_submission_stays_detached_for_both_reply_orders_and_an_auth_ga
 }
 
 #[tokio::test]
+async fn returning_after_a_switch_never_revives_old_work_or_claims_a_first_start() {
+    let account = |id| json!({"authenticated":true,"account":{"id":id}});
+    let neutral = |t: &mut Check| {
+        let text = t.visible();
+        assert!(text.contains("本页暂无可显示的结果") && text.contains("仅限当前窗口和账户"));
+        for old in [
+            "尚未开始测试",
+            "刚才的测试",
+            "仍在等待",
+            "正在等待测速结果",
+            "账单",
+            "扣费",
+            "原账户",
+            "旧提示甲",
+            "79019001",
+            "79019002",
+            "gpt-6.2-astra",
+            "上一份",
+            "上游档位",
+            "请求明细",
+            "没有可核对的回执",
+        ] {
+            assert!(!text.contains(old), "范围提示不应显示旧状态：{old}");
+        }
+        t.idle_calls();
+    };
+    for delayed in [false, true] {
+        let mut t = Check::new().await;
+        t.auth_reply(account(79019001));
+        let a = t.confirm();
+        t.deliver(&a, Ok(stamped(&a, 1, 1050)));
+        t.w.press_text("gpt-6.3-astra");
+        t.w.press_text("gpt-6.2-astra");
+        let b = t.confirm();
+        t.deliver(&b, Ok(stamped(&b, 2, 1250)));
+        let edit = texts(&t.w.idle())
+            .into_iter()
+            .find(|(s, _)| s.contains("优化 HTTP"))
+            .unwrap()
+            .1;
+        t.w.click(edit.left() + 4., edit.top() + 4.);
+        t.w.run(vec![Event::Text("旧提示甲".into())]);
+        assert!(t.visible().contains("旧提示甲"));
+        let late = delayed.then(|| t.confirm());
+        t.auth_reply(account(79019002));
+        let notice = t.visible();
+        assert!(notice.contains("已切换账户") && notice.contains("是否终止或扣费"));
+        assert_eq!(notice.contains("刚才的测试已提交"), delayed);
+        t.auth_reply(account(79019001));
+        neutral(&mut t);
+        if let Some(job) = late {
+            assert!(t.w.state.busy(KEY));
+            t.w.press_text(START);
+            assert!(t.w.state.modal.is_none());
+            t.idle_calls();
+            t.deliver(&job, Ok(stamped(&job, 3, 1388)));
+            assert!(!t.w.state.busy(KEY));
+            neutral(&mut t);
+        }
+        for id in [79019001, 79019002, 79019003, 79019001] {
+            t.auth_reply(account(id));
+            neutral(&mut t);
+        }
+        let fresh = t.confirm();
+        assert!(
+            t.visible().contains("正在等待测速结果")
+                && !s(&fresh.params, "prompt").contains("旧提示甲")
+        );
+        t.deliver(&fresh, Ok(stamped(&fresh, 4, 1729)));
+        assert!(t.visible().contains("1729 ms") && !t.visible().contains("上一份"));
+        t.w.press_text("清空结果");
+        t.w.press_text("确认清空这份");
+        t.auth_reply(account(79019002));
+        assert!(t.visible().contains("尚未开始测试"));
+        t.idle_calls();
+        t.w.state.core.close().await;
+    }
+}
+
+#[tokio::test]
+async fn interrupted_confirmation_never_attributes_billing_to_an_unsubmitted_test() {
+    let account = |id| json!({"authenticated":true,"account":{"id":id}});
+    for has_prior in [false, true] {
+        let mut t = Check::new().await;
+        t.auth_reply(account(41));
+        assert!(t.visible().contains("尚未开始测试"));
+        if has_prior {
+            let first = t.confirm();
+            t.deliver(&first, Ok(sample(&first)));
+        }
+        t.w.press_text(START);
+        t.auth_reply(account(42));
+        let shown = t.visible();
+        assert!(t.w.state.modal.is_none() && !t.w.state.busy(KEY));
+        assert!(shown.contains("刚才的测试未提交") && shown.contains("重新确认参数"));
+        for hint in ["已发请求", "账单", "扣费", "已提交", "仍在等待"] {
+            assert!(!shown.contains(hint));
+        }
+        t.auth_reply(account(41));
+        let next = t.visible();
+        assert_eq!(next.contains("本页暂无可显示的结果"), has_prior);
+        assert_eq!(next.contains("尚未开始测试"), !has_prior);
+        assert!(!next.contains("刚才的测试"));
+        t.idle_calls();
+        t.w.state.core.close().await;
+    }
+}
+
+#[tokio::test]
 async fn long_failures_keep_codes_with_reasons_without_pushing_details_off_screen() {
     let mut t = Check::new().await;
     t.w.press_text("1");
