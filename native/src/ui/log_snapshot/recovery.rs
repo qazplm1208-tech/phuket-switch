@@ -678,7 +678,7 @@ pub(in crate::ui) fn waiting(app: &mut Studio, ui: &mut Ui) -> Option<(Arc<Value
     job.snapshot = Weak::new();
     ui.horizontal_wrapped(|ui| {
         ui.add(egui::Spinner::new().size(16.));
-        ui.add(Label::new("正在更新本机暂存状态，请稍候…").selectable(false));
+        ui.add(Label::new("正在更新本机暂存状态，等待结果时请勿重复提交。").selectable(false));
         ui.add(
             Label::new(
                 RichText::new("已隐藏旧日志，处理后重新读取")
@@ -765,6 +765,13 @@ enum Intent {
 // 只解释回执中的清空不确定性，不按消息、代号或日期推断哪些记录能恢复。
 const MIXED_RESTORE: &str = "整批可能含清空前记录，不能只恢复新记录。";
 
+fn mixed_restore_notice(ui: &mut Ui, exit: &str) {
+    ui.colored_label(palette(ui).warn, MIXED_RESTORE);
+    ui.label(format!(
+        "无法确定哪些记录在清空前写入。\n若在旧版或另一个窗口清空过，拿不准请点「{exit}」保留暂存。"
+    ));
+}
+
 fn details(ui: &mut Ui, batch: &Batch, action: Option<Action>, intent: &mut Intent) {
     let p = palette(ui);
     ui.horizontal_wrapped(|ui| {
@@ -782,11 +789,9 @@ fn details(ui: &mut Ui, batch: &Batch, action: Option<Action>, intent: &mut Inte
             if batch.can_restore && batch.clear_uncertain {
                 // 只收紧这份摘要的行间距，给警示留一行，不挤走下方的操作。
                 ui.spacing_mut().item_spacing.y = 4.;
-                ui.label(format!(
-                    "{}若在旧版或同版另一实例中清空过，无法确认时请关闭核查。",
-                    batch.message
-                ));
-                ui.colored_label(p.warn, MIXED_RESTORE);
+                mixed_restore_notice(ui, "关闭");
+            } else if batch.clear_uncertain {
+                ui.label("无法确定哪些记录在清空前写入。本次核查不允许恢复。\n拿不准请点「关闭」保留暂存。");
             } else {
                 ui.label(batch.message);
             }
@@ -805,7 +810,11 @@ fn details(ui: &mut Ui, batch: &Batch, action: Option<Action>, intent: &mut Inte
                     (
                         Action::Discard,
                         "放弃这批暂存",
-                        "不可撤销 · 只处理这批暂存，不清空历史",
+                        if batch.clear_uncertain {
+                            "确认后永久放弃这批暂存，不清空历史。"
+                        } else {
+                            "不可撤销 · 只处理这批暂存，不清空历史"
+                        },
                     )
                 };
                 ui.label(RichText::new(warning).size(12.5).color(p.warn));
@@ -826,17 +835,19 @@ fn details(ui: &mut Ui, batch: &Batch, action: Option<Action>, intent: &mut Inte
             ui.label(scope);
             hint(ui, "不覆盖已有历史，相同记录不重复计入。");
             if batch.clear_uncertain {
-                ui.colored_label(
-                    p.warn,
-                    format!("{MIXED_RESTORE}\n若以前在旧版清空过，或在同版另一实例中清空过，\n无法确认整批都是清空后的记录时，请取消。"),
-                );
+                mixed_restore_notice(ui, "取消");
             } else {
                 ui.colored_label(p.warn, "若以前在旧版清空过，恢复可能使旧记录重新出现。");
             }
         }
         Some(Action::Discard) => {
             ui.label(batch.file.discard());
-            ui.colored_label(p.bad, "放弃不可撤销，不删除已入库历史。");
+            let warning = if batch.clear_uncertain {
+                "取消会保留暂存。放弃不可撤销，不删除已入库历史。"
+            } else {
+                "放弃不可撤销，不删除已入库历史。"
+            };
+            ui.colored_label(p.bad, warning);
         }
         Some(Action::Cleanup) => {
             ui.label(batch.file.cleanup());

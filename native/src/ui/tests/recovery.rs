@@ -186,10 +186,19 @@ async fn checks_are_explicit_cancel_is_final_and_clear_is_mutually_exclusive() {
         t.click(choice);
         t.no_action();
         if choice == RESTORE {
-            assert!(t.draw().contains("若以前在旧版清空过"));
+            let confirm = t.draw();
+            assert!(
+                confirm.contains("若在旧版或另一个窗口清空过")
+                    && confirm.contains("「取消」保留暂存")
+            );
             t.click("取消");
         } else {
-            assert!(t.draw().contains("不删除已入库历史"));
+            let confirm = t.draw();
+            assert!(
+                confirm.contains("不删除已入库历史")
+                    && confirm.contains("取消会保留暂存")
+                    && confirm.contains("放弃不可撤销")
+            );
             t.w.key(Key::Escape, Modifiers::NONE);
         }
         t.no_action();
@@ -219,12 +228,19 @@ async fn ambiguous_restore_warns_before_both_decisions_and_cancel_never_writes()
         body["message"] = json!(message);
         let hint = json!({"slot":"extraA","otherItems":5,"days":["2026-12-29","2026-12-30"]});
         t.offer_display(body, hint);
-        for (button, stop) in [(RESTORE, "请关闭核查。"), ("确认恢复", "请取消。")] {
+        for (button, stop) in [
+            (RESTORE, "「关闭」保留暂存"),
+            ("确认恢复", "「取消」保留暂存"),
+        ] {
             let text = t.draw();
             assert_eq!(text.matches(risk).count(), 1);
-            assert!(
-                text.contains("同版另一实例") && text.contains("无法确认") && text.contains(stop)
-            );
+            let explanation = "无法确定哪些记录在清空前写入。";
+            assert!(text.contains("若在旧版或另一个窗口清空过") && text.contains(stop));
+            assert!(text.find(risk).unwrap() < text.find(explanation).unwrap());
+            assert!(!text.contains("原库") && !text.contains("旧记录重新出现"));
+            if button == RESTORE {
+                assert!(text.contains("确认后永久放弃这批暂存，不清空历史。"));
+            }
             assert!(text.contains("附加 A") && text.contains("可核对 2 条"));
             let f = t.w.idle();
             let screen = Rect::from_min_size(Pos2::ZERO, t.w.size);
@@ -235,7 +251,16 @@ async fn ambiguous_restore_warns_before_both_decisions_and_cancel_never_writes()
                 .1;
             let action = label(&f, button);
             assert!(screen.contains_rect(warning) && screen.contains_rect(action));
-            assert!(warning.bottom() < action.top());
+            let advice = texts(&f)
+                .into_iter()
+                .find(|(s, _)| s.contains(stop))
+                .unwrap()
+                .1;
+            assert!(
+                screen.contains_rect(advice)
+                    && warning.bottom() < advice.top()
+                    && advice.bottom() < action.top()
+            );
             t.no_action();
             if button == RESTORE {
                 t.click(RESTORE);
@@ -261,6 +286,9 @@ async fn ambiguous_restore_warns_before_both_decisions_and_cancel_never_writes()
         let text = t.draw();
         assert!(!text.contains(risk));
         assert_eq!(text.contains(RESTORE), state == "ready");
+        if state == "ambiguous" {
+            assert!(text.contains("本次核查不允许恢复") && text.contains("「关闭」保留暂存"));
+        }
         if state == "ready" {
             t.click(RESTORE);
             let confirm = t.draw();
@@ -493,7 +521,11 @@ async fn ordinary_untracked_batch_then_pending_cleanup_never_restores_twice() {
     v["message"] =
         json!("暂存缺少可核对的原库见证，无法判定是否曾清空。恢复可能让旧记录重新出现。");
     t.offer(v);
-    assert!(t.draw().contains("恢复可能让旧记录重新出现"));
+    let summary = t.draw();
+    assert!(
+        summary.contains("整批可能含清空前记录，不能只恢复新记录。")
+            && summary.contains("无法确定哪些记录在清空前写入。")
+    );
     t.click(RESTORE);
     let post = t.post("确认恢复", "restore", 11);
     assert!(
@@ -738,6 +770,7 @@ async fn the_pending_view_uses_only_verified_filtered_rows_and_cannot_be_reactiv
     assert!(masked.contains("已隐藏旧日志") && !masked.contains("504 · 失败"));
     assert!(
         masked.contains("正在更新本机暂存状态")
+            && masked.contains("等待结果时请勿重复提交")
             && !masked.contains("正在恢复")
             && !masked.contains("本批")
             && !masked.contains("筛选后")
