@@ -431,3 +431,24 @@ fn policy_snapshot_only_reads_committed_values_and_rejects_bad_data() {
         .unwrap();
     assert!(policy_rows(&db).is_err());
 }
+
+#[test]
+fn policy_snapshot_stable_enabled_is_not_an_authorization_to_resume() {
+    let (_dir, db, other, _, _) = fixture();
+    db.set("proxySettings", &json!({"logRequests":true}))
+        .unwrap();
+    db.1.buffer.lock().pending.push_back(pending("已有请求"));
+    let _ = policy_rows(&db).unwrap();
+    assert_eq!(db.1.buffer.lock().pending.len(), 1);
+    write(&other, "proxySettings", &json!({"logRequests":false})).unwrap();
+    let _ = policy_rows(&db).unwrap();
+    {
+        let q = db.1.buffer.lock();
+        assert!(q.disabled && q.pending.is_empty());
+    }
+    write(&other, "proxySettings", &json!({"logRequests":true})).unwrap();
+    let invalid: Result<((), Value)> = db.policy_snapshot(|_, _| Err(Error::bad("无效策略")));
+    assert!(invalid.is_err() && db.1.buffer.lock().disabled);
+    let _ = policy_rows(&db).unwrap();
+    assert!(!db.1.buffer.lock().disabled);
+}

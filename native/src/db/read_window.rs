@@ -171,6 +171,12 @@ impl Db {
         let [Some(routing), Some(bypass), Some(settings)] = fields else {
             return Err(Error::conflict("未能取得完整网络配置。"));
         };
+        // 只有库内和内存都明确开启时，原开关发布才是空操作。照常在读许可内核对，
+        // 随即释放许可，避免字段解析拖住后台写入。释放后不再发布，后来提交的禁用优先。
+        if settings["logRequests"] == true && !self.1.buffer.lock().disabled {
+            drop(reader);
+            return Ok((decode(routing, bypass)?, settings));
+        }
         // 与 get 保持相同的发布顺序：仍持读许可，不持主锁，避免覆盖后提交的禁用。
         let parsed = decode(routing, bypass)?;
         self.update_log_switch(&settings);
