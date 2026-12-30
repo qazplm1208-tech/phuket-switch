@@ -325,6 +325,9 @@ struct LogRow {
 #[derive(Default)]
 struct LogBuffer {
     pending: VecDeque<Arc<LogRow>>,
+    // 提交被拒的行不参与公开页和计费。与待写队列共用 1,000 行上限。
+    unsaved: VecDeque<Arc<LogRow>>,
+    exit_evidence: Option<log_clear::origin::Evidence>,
     active: bool,
     disabled: bool,
     closing: bool,
@@ -619,6 +622,8 @@ impl Db {
         q.disabled = settings["logRequests"] == false;
         if q.disabled {
             q.pending.clear();
+            q.unsaved.clear();
+            q.exit_evidence = None;
             q.waiting = None;
         }
     }
@@ -983,7 +988,9 @@ impl Db {
                 let sql = "INSERT INTO proxy_logs(id,metadata) VALUES(?,?)";
                 let mut insert = tx.prepare_cached(sql)?;
                 for row in rows {
-                    insert.execute(params![row.id, row.body])?;
+                    if insert.execute(params![row.id, row.body])? != 1 {
+                        return Err(Error::conflict("请求日志未能完整写入。"));
+                    }
                 }
             }
             tx.prepare_cached("DELETE FROM proxy_logs WHERE rowid < (SELECT rowid FROM proxy_logs ORDER BY rowid DESC LIMIT 1 OFFSET ?1)")?.execute([(LOG_CAPACITY - 1) as i64])?;
@@ -1009,21 +1016,37 @@ impl Db {
     }
 
     pub(crate) fn record_response(&self, entry: &Value, owner: Option<i64>) {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            let _ = self.add_log(entry, owner);
+        let Ok(row) = Self::log_record(entry, owner) else {
             return;
         };
-        let Ok(row) = Self::log_record(entry, owner) else {
+        let row = Arc::new(row);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            // 无运行时时同样不能吞掉明确的写入拒绝；未核实开关时不采集。
+            let mut db = self.0.lock();
+            if !matches!(self.log_requests(&mut db), Ok(true)) || self.1.buffer.lock().closing {
+                return;
+            }
+            if Self::insert_logs(&mut db.conn, std::slice::from_ref(&row), false).is_err() {
+                let mut q = self.1.buffer.lock();
+                if !q.disabled {
+                    q.failed = q.failed.saturating_add(1);
+                    if q.unsaved.len() + q.pending.len() < LOG_CAPACITY {
+                        q.unsaved.push_back(row);
+                    }
+                }
+            }
             return;
         };
         let mut q = self.1.buffer.lock();
         if q.disabled || q.closing {
             return;
         }
-        if q.pending.len() == LOG_CAPACITY {
-            q.pending.pop_front();
+        if q.pending.len() + q.unsaved.len() == LOG_CAPACITY && q.pending.pop_front().is_none() {
+            // 失败保留区已满，不拿一条已经承诺可重试的数据给新记录腾位置。
+            q.failed = q.failed.saturating_add(1);
+            return;
         }
-        q.pending.push_back(Arc::new(row));
+        q.pending.push_back(row);
         if q.active {
             return;
         }
@@ -1087,6 +1110,7 @@ impl Db {
                     q.pending.pop_front();
                     if written.is_err() {
                         q.failed = q.failed.saturating_add(1);
+                        q.unsaved.push_back(row);
                     }
                 }
             }
@@ -1104,15 +1128,53 @@ impl Db {
         }
     }
 
+    // 不读取已借出的配置缓存。只有关机收尾且内存仍属本代时才允许发布。
+    fn may_publish(&self, c: &Connection) -> Result<bool> {
+        let settings = Inner::load_state(c, "proxySettings", &self.0.defaults)?;
+        if settings["logRequests"] == false {
+            self.update_log_switch(&settings);
+            return Ok(false);
+        }
+        if settings["logRequests"] != true {
+            return Err(Error::conflict("无法确认日志开关，未发布暂存。"));
+        }
+        let q = self.1.buffer.lock();
+        Ok(q.closing && !q.disabled && (!q.pending.is_empty() || !q.unsaved.is_empty()))
+    }
+
     pub(crate) async fn close_logs(&self, core: &crate::Core) -> Result<()> {
-        self.1.buffer.lock().closing = true;
+        if !Arc::ptr_eq(&core.db.1, &self.1) {
+            return Err(Error::conflict("无法将日志保存到其他实例。"));
+        }
+        let retry = std::mem::replace(&mut self.1.buffer.lock().closing, true);
         self.flush_logs().await;
         // 不跨等待持锁。退出取快照与暂存发布之间，不能插入一次清空。
         let db = self.0.lock();
-        let rows: Vec<_> = self.1.buffer.lock().pending.iter().cloned().collect();
-        if rows.is_empty() {
+        let (rows, failed, prior) = {
+            let q = self.1.buffer.lock();
+            if q.pending.is_empty() && q.unsaved.is_empty() {
+                return Ok(());
+            }
+            (
+                q.unsaved
+                    .iter()
+                    .chain(&q.pending)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                !q.unsaved.is_empty(),
+                q.exit_evidence,
+            )
+        };
+        if !self.may_publish(&db.conn)? {
             return Ok(());
         }
+        let evidence = if let Some(saved) = prior {
+            saved
+        } else {
+            let stamp = log_clear::origin::capture(&db.conn)?;
+            self.1.buffer.lock().exit_evidence = Some(stamp);
+            stamp
+        };
         // 不能在网络响应路径执行磁盘 I/O。这里只会在服务已停止、队列已冻结时运行。
         let mut data = Vec::new();
         data.extend_from_slice(LOG_HEADER);
@@ -1123,11 +1185,16 @@ impl Db {
             data.extend_from_slice(row.body.as_bytes());
             data.push(b'\n');
         }
-        log_clear::origin::attach(&db.conn, &mut data)?;
-        extra::publish(&db.conn, core, data)?;
+        if !(retry || failed) || log_clear::retry_memory(&db.conn, self, evidence, &data).is_err() {
+            log_clear::origin::tag(evidence, &mut data)?;
+            extra::publish(&db.conn, core, data, evidence)?;
+        }
+        // 重试直接入库成功时也已完成保存。走文件路径时：
         // 本次退出已经冻结入队。只有独占发布成功才撤掉内存中这一批，重复关闭不会再次发布。
         let mut queue = self.1.buffer.lock();
         queue.pending.clear();
+        queue.unsaved.clear();
+        queue.exit_evidence = None;
         queue.waiting = None;
         Ok(())
     }
@@ -1142,6 +1209,15 @@ impl Db {
         // 标记删除后进程退出，原文件可能已经消失；先看本库是否仍有未完成的清空。
         if !self.1.buffer.lock().pending.is_empty() {
             return Err(Error::conflict("还有请求日志等待写入，已保留待核查记录。"));
+        }
+        // 关闭采集只撤销内存队列，不替用户放弃退出前已经持久化的任何批次。
+        let disabled = self.1.buffer.lock().disabled;
+        if disabled
+            && (log_clear::read(&db.conn)?.is_some()
+                || files::pending_snapshot(core)?.is_some()
+                || extra::Inventory::scan(&db.conn, core)?.more(None))
+        {
+            return Err(Error::conflict("记录请求已关闭，已有暂存仍待核查。"));
         }
         let primary = (|| -> Result<()> {
             if let Some(hold) = log_clear::read(&db.conn)? {
@@ -1343,6 +1419,8 @@ impl Db {
                         // 此时仍持有数据库锁，后台写入不可能把旧批次重新落盘。
                         let mut q = self.1.buffer.lock();
                         q.pending.clear();
+                        q.unsaved.clear();
+                        q.exit_evidence = None;
                         q.waiting = None;
                         q.failed = 0;
                         if core.is_some() {
@@ -1453,6 +1531,9 @@ pub(crate) mod clear_tests;
 
 #[cfg(test)]
 mod history_tests;
+
+#[cfg(test)]
+mod retry_write_tests;
 
 #[cfg(test)]
 mod read_tests;
@@ -1719,7 +1800,11 @@ mod tests {
         std::fs::write(&file, &bytes).unwrap();
         let off = crate::Core::isolated(temp.path()).unwrap();
         assert_eq!(off.db.logs(None, 10).unwrap()["total"], 0);
-        assert!(!file.exists());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), bytes);
+        assert_eq!(
+            off.db.pending_log_review(&off).unwrap()["state"],
+            "disabled"
+        );
         off.close().await;
     }
 

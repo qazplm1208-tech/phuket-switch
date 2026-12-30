@@ -438,12 +438,17 @@ fn disabled_corrupt_or_oversized_batches_never_turn_into_history() {
                 .unwrap();
             drop(c);
             let c = Core::isolated(dir.path()).unwrap();
-            assert!(!hold(&c));
+            assert!(hold(&c));
+            assert!(c.db.billing_logs(2).unwrap().is_empty());
+            assert_eq!(c.db.pending_log_review(&c).unwrap()["state"], "disabled");
             c.db.set("proxySettings", &json!({"logRequests":true}))
+                .unwrap();
+            let v = c.db.pending_log_review(&c).unwrap();
+            c.db.resolve_pending_logs(&c, "discard", v["revision"].as_str().unwrap())
                 .unwrap();
             drop(c);
             let c = Core::isolated(dir.path()).unwrap();
-            assert!(c.db.billing_logs(2).unwrap().is_empty());
+            assert!(!hold(&c) && c.db.billing_logs(2).unwrap().is_empty());
             continue;
         }
         if kind == "禁用" {
@@ -901,4 +906,37 @@ async fn interrupted_extra_batch_commit_and_cleanup() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn disabled_after_sync_cancels_publication_without_creating_a_slot() {
+    let dir = temp();
+    let c = Core::isolated(dir.path()).unwrap();
+    let queued = Arc::new(Db::log_record(&entry("发布时关闭", 2), Some(2)).unwrap());
+    c.db.1.buffer.lock().pending.push_back(queued);
+    let db = c.data.join("phuket-switch.db");
+    HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |point| {
+            if point == "日志暂存即将发布" {
+                let other = Connection::open(&db).unwrap();
+                write(&other, "proxySettings", &json!({"logRequests":false})).unwrap();
+            }
+        }))
+    });
+    let out = c.db.close_logs(&c).await;
+    HOOK.with(|slot| *slot.borrow_mut() = None);
+    out.unwrap();
+    assert!(c.db.1.buffer.lock().pending.is_empty());
+    assert!(c.db.1.buffer.lock().disabled);
+    assert!(fs::read_dir(&c.data).unwrap().all(|p| {
+        !p.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains("pending-logs")
+    }));
+    drop(c);
+    let c = Core::isolated(dir.path()).unwrap();
+    c.db.set("proxySettings", &json!({"logRequests":true}))
+        .unwrap();
+    assert!(c.db.billing_logs(2).unwrap().is_empty());
 }

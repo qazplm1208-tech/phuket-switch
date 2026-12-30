@@ -410,6 +410,27 @@ fn consume(tx: &Transaction<'_>, source: [u8; 32]) -> Result<Hold> {
     Ok(row)
 }
 
+// 仅重试本次尚未成功发布的内存队列。争取写锁时不等待，原库已变则退回原见证的独立暂存。
+pub(super) fn retry_memory(
+    c: &Connection,
+    db: &Db,
+    evidence: origin::Evidence,
+    bytes: &[u8],
+) -> Result<()> {
+    let timeout: u32 = c.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+    c.busy_timeout(std::time::Duration::ZERO)?;
+    let start = Transaction::new_unchecked(c, TransactionBehavior::Immediate);
+    c.busy_timeout(std::time::Duration::from_millis(timeout.into()))?;
+    let tx = start?;
+    if !origin::unchanged(&tx, evidence) || !db.may_publish(&tx)? {
+        return Err(review());
+    }
+    let data = project(bytes.strip_prefix(LOG_HEADER).ok_or_else(review)?)?.ok_or_else(review)?;
+    import(&tx, &plan(&tx, &data)?)?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub(super) fn recover_file(c: &Connection, core: &Core, file: &PendingSnapshot) -> Result<()> {
     let bad = || Error::bad("上次退出时暂存的日志格式无效，未覆盖原记录。");
     let data = file.bytes.strip_prefix(LOG_HEADER).ok_or_else(bad)?;
@@ -419,7 +440,10 @@ pub(super) fn recover_file(c: &Connection, core: &Core, file: &PendingSnapshot) 
     {
         return Err(review());
     }
-    if state(&tx, "proxySettings")?["logRequests"] != false && data.iter().any(|x| *x != b'\n') {
+    if state(&tx, "proxySettings")?["logRequests"] == false {
+        return Err(review());
+    }
+    if data.iter().any(|x| *x != b'\n') {
         let batch = project(data)?.ok_or_else(bad)?;
         let checked = plan(&tx, &batch)?;
         if !checked.missing.is_empty() && origin::classify(&tx, &file.bytes) != Origin::Known {
@@ -455,9 +479,10 @@ pub(super) fn recover(c: &Connection, core: &Core, hold: &Hold) -> Result<()> {
         if !hold.witnessed || !any_rows(&tx)? {
             return Err(review());
         }
-        if state(&tx, "proxySettings")?["logRequests"] != false {
-            import(&tx, &plan(&tx, batch)?)?;
+        if state(&tx, "proxySettings")?["logRequests"] == false {
+            return Err(review());
         }
+        import(&tx, &plan(&tx, batch)?)?;
     } else if file.is_some() && !hold.consumed() {
         // 旧版确认过清空，但原路径还有文件，不能用普通启动导入绕过这条证据。
         return Err(review());

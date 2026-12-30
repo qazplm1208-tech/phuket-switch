@@ -375,7 +375,12 @@ impl PendingSlot {
 }
 
 // 每个位置只允许一个发布中的临时文件。占用、崩溃遗留或异物均不接管，不扫描目录。
-pub(crate) fn publish_pending(core: &Core, slot: PendingSlot, bytes: &[u8]) -> Result<bool> {
+pub(crate) fn publish_pending(
+    core: &Core,
+    slot: PendingSlot,
+    bytes: &[u8],
+    allowed: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(Error::conflict("本批暂存超过文件大小限制，未写入。"));
     }
@@ -395,6 +400,11 @@ pub(crate) fn publish_pending(core: &Core, slot: PendingSlot, bytes: &[u8]) -> R
     output.write_all(bytes)?;
     output.as_file().sync_all()?;
     check_path(core, &path)?;
+    #[cfg(test)]
+    crate::db::clear_tests::cut("日志暂存即将发布");
+    if !allowed()? {
+        return Ok(false);
+    }
     match output.persist_noclobber(path) {
         Ok(_) => Ok(true),
         Err(e) if e.error.kind() == ErrorKind::AlreadyExists => Ok(false),

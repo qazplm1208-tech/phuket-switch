@@ -76,20 +76,36 @@ fn digest(nonce: &[u8; 16], row: &[u8; 32], tail: &[u8]) -> [u8; 32] {
         .into()
 }
 
-// 保留原标头、行数和每行合法 JSON。旧内核按白名单忽略首行的扩展字段。
+// 首次退出时固定库代次和末行，不在重试时用更新的历史为旧队列重新背书。
+pub(in crate::db) type Evidence = Option<([u8; 16], Option<[u8; 32]>)>;
+
+pub(in crate::db) fn capture(c: &Connection) -> Result<Evidence> {
+    let timeout: u32 = c.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+    c.busy_timeout(std::time::Duration::ZERO)?;
+    let evidence = witness(c);
+    c.busy_timeout(std::time::Duration::from_millis(timeout.into()))?;
+    Ok(evidence.ok())
+}
+
+pub(super) fn unchanged(c: &Connection, original: Evidence) -> bool {
+    original.is_some() && witness(c).ok() == original
+}
+
+#[cfg(test)]
 pub(in crate::db) fn attach(c: &Connection, data: &mut Vec<u8>) -> Result<()> {
+    tag(capture(c)?, data)
+}
+
+// 保留原标头、行数和每行合法 JSON。旧内核按白名单忽略首行的扩展字段。
+pub(in crate::db) fn tag(evidence: Evidence, data: &mut Vec<u8>) -> Result<()> {
     let Some(tail) = data
         .strip_prefix(LOG_HEADER)
         .and_then(|b| b.strip_prefix(b"{"))
     else {
         return Err(review());
     };
-    let timeout: u32 = c.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
-    c.busy_timeout(std::time::Duration::ZERO)?;
-    let evidence = witness(c);
-    c.busy_timeout(std::time::Duration::from_millis(timeout.into()))?;
     // 无法取证仍须保住已经过滤的退出队列，不能误判为肯定未导入。
-    let Ok((nonce, Some(row))) = evidence else {
+    let Some((nonce, Some(row))) = evidence else {
         return Ok(());
     };
     let hash = digest(&nonce, &row, tail);

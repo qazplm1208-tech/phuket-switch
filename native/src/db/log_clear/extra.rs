@@ -68,7 +68,12 @@ fn forget(tx: &Transaction<'_>, i: usize, stamp: Stamp) -> Result<()> {
 
 // 主文件沿用原来的空位发布，旧收据只能匹配原身份，不能认领后来文件。
 // 附加槽避免抢占正在收尾的旧位置。占用、异物或无读取权限时，只尝试另一个独立空位。
-pub(in crate::db) fn publish(c: &Connection, core: &Core, mut data: Vec<u8>) -> Result<()> {
+pub(in crate::db) fn publish(
+    c: &Connection,
+    core: &Core,
+    mut data: Vec<u8>,
+    evidence: origin::Evidence,
+) -> Result<()> {
     if data.len() > MAX_BYTES {
         return Err(Error::conflict("本批请求日志超过 64 MiB，已保留在内存中。"));
     }
@@ -77,6 +82,9 @@ pub(in crate::db) fn publish(c: &Connection, core: &Core, mut data: Vec<u8>) -> 
         .into_iter()
         .enumerate()
     {
+        if !core.db.may_publish(c)? {
+            return Ok(());
+        }
         if index == 1 {
             // 附加路径只接收已审查的元数据，扩展字段和见证不从原文件照抄。
             let batch = project(&data[LOG_HEADER.len()..])?.ok_or_else(review)?;
@@ -85,7 +93,7 @@ pub(in crate::db) fn publish(c: &Connection, core: &Core, mut data: Vec<u8>) -> 
             if data.len() > MAX_BYTES {
                 return Err(review());
             }
-            origin::attach(c, &mut data)?;
+            origin::tag(evidence, &mut data)?;
         }
         if index > 0 {
             match receipt(c, index - 1) {
@@ -100,11 +108,14 @@ pub(in crate::db) fn publish(c: &Connection, core: &Core, mut data: Vec<u8>) -> 
         if index > 0 {
             data[..LOG_HEADER.len()].copy_from_slice(HEADERS[index - 1]);
         }
-        match files::publish_pending(core, slot, &data) {
+        match files::publish_pending(core, slot, &data, || core.db.may_publish(c)) {
             Ok(true) => return Ok(()),
             Ok(false) => {}
             Err(_) => blocked = true,
         }
+    }
+    if !core.db.may_publish(c)? {
+        return Ok(());
     }
     Err(Error::conflict(if blocked {
         "请求日志暂存位置不可用，已保留在内存中。请检查目录权限、磁盘空间和文件占用后重试。"
@@ -176,7 +187,7 @@ impl Inventory {
     pub(super) fn select(&self) -> Option<usize> {
         self.0.iter().position(|x| x.active() && !x.unavailable)
     }
-    pub(super) fn more(&self, except: Option<usize>) -> bool {
+    pub(in crate::db) fn more(&self, except: Option<usize>) -> bool {
         self.0
             .iter()
             .enumerate()
