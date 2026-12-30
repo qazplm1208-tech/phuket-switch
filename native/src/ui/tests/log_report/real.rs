@@ -819,6 +819,104 @@ async fn rate_limit_free_text_needs_a_local_click_and_cannot_follow_a_report() {
 }
 
 #[tokio::test]
+async fn limit_popup_marks_only_its_own_row_even_within_the_same_second() {
+    let mut a = failure();
+    a["retryAfterMs"] = Value::Null;
+    a["createdAt"] = json!("2026-12-29T23:13:45Z");
+    a["error"] = json!("合成甲文");
+    let mut b = a.clone();
+    b["createdAt"] = json!("2026-12-30T07:13:45.935+08:00");
+    b["error"] = json!("合成乙文");
+    let stamp = time_label(s(&a, "createdAt"));
+    assert_eq!(stamp, time_label(s(&b, "createdAt")));
+    let clock = stamp.split_once(' ').unwrap().1;
+    let mut t = Check::new(vec![a, b]).await;
+    // 两条记录同名同秒，前后点不同的入口，始终只有当前行可以直接收起。
+    for (first, shown, hidden) in [
+        (true, "合成甲文", "合成乙文"),
+        (false, "合成乙文", "合成甲文"),
+        (true, "合成甲文", "合成乙文"),
+    ] {
+        t.click("查看脱敏原文");
+        let frame = t.draw();
+        let ink = |s: &str| visible_ink(&frame, t.w.size, s);
+        let active = ink("收起脱敏原文");
+        let other = ink("查看脱敏原文");
+        assert_eq!(active.top() < other.top(), first);
+        assert!(!texts(&frame).iter().any(|(s, _)| s.contains(hidden)));
+        let title = ink("限流原文 · 仅本机");
+        let time = ink(clock);
+        let close = ink("收起原文");
+        assert!(active.right().max(other.right()) + 8. <= title.left());
+        assert!(title.right() + 4. <= time.left() && time.right() + 8. <= close.left());
+        assert!((time.center().y - title.center().y).abs() < 4.);
+        assert!(ink(shown).top() > title.bottom());
+    }
+    t.click("收起脱敏原文");
+    assert!(!texts(&t.draw()).iter().any(|(s, _)| s.contains("合成甲文")));
+    t.unchanged();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn limit_popup_does_not_guess_a_clock_from_invalid_or_missing_time() {
+    let mut t = Check::new(vec![]).await;
+    for stamp in [json!("无效值 07:13:45"), json!("07:13:45"), Value::Null] {
+        let mut row = failure();
+        row["createdAt"] = stamp;
+        t.w.state.put("logs", json!({"items":[row],"total":1}));
+        t.click("查看脱敏原文");
+        let frame = t.draw();
+        let title = visible_ink(&frame, t.w.size, "限流原文 · 仅本机");
+        let close = visible_ink(&frame, t.w.size, "收起原文");
+        assert!(!texts(&frame).iter().any(|(s, r)| {
+            r.left() > title.right()
+                && r.right() < close.left()
+                && (r.center().y - title.center().y).abs() < 4.
+                && s.contains(':')
+        }));
+        t.escape();
+    }
+    t.unchanged();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn waited_limit_popup_leaves_the_single_report_reachable_in_usage() {
+    let mut row = failure();
+    row["error"] = json!("合成长文，只在本机查看。\n".repeat(26));
+    let mut t = Check::new(vec![row.clone()]).await;
+    t.w.state.go_tab(Page::Usage, 2);
+    t.draw();
+    t.frame(vec![
+        Event::PointerMoved(pos2(640., 440.)),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -2400.),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..20 {
+        t.draw();
+    }
+    t.click(&format!(
+        "{}\nca11aabb0011",
+        time_label(s(&row, "createdAt"))
+    ));
+    t.visible("上游建议等待 30.00 s");
+    t.click("查看脱敏原文");
+    let frame = t.draw();
+    let close = visible_ink(&frame, t.w.size, "收起原文");
+    let preview = visible_ink(&frame, t.w.size, "预览单条报告");
+    assert!(close.right() + 12. <= preview.left());
+    let report = open(&mut t, "预览单条报告").await;
+    assert!(report.contains("429 失败 限流") && !report.contains("合成长文"));
+    assert!(!texts(&t.draw()).iter().any(|(s, _)| s.contains("合成长文")));
+    t.unchanged();
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
 async fn rate_limit_disclosure_is_bound_to_one_snapshot_and_keeps_exact_standard_reasons() {
     let mut a = failure();
     a["error"] = json!("该组每分钟请求数超限，请在 30 秒后重试。\n合成后缀甲");
@@ -891,10 +989,38 @@ async fn long_limit_text_scrolls_to_the_end_and_leaving_the_page_hides_it() {
                 .then(|| (shape.clip_rect, text.visual_bounding_rect()))
         })
     };
-    let (clip, text) = locate(&t.draw()).expect("缺少原文结尾");
+    // 在不悬停正文时也要看到滑块。滚到底后滑块随正文移动，不遮字。
+    let at_rest = |t: &mut Check| {
+        t.frame(vec![Event::PointerMoved(pos2(90., 90.))]);
+        for _ in 0..18 {
+            t.draw();
+        }
+        let frame = t.draw();
+        let (clip, text) = locate(&frame).expect("缺少原文结尾");
+        let close = visible_ink(&frame, t.w.size, "收起原文");
+        let mut parts = frame.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(r)
+                if r.fill.a() > 32
+                    && (2.0..=8.).contains(&r.rect.width())
+                    && (r.rect.right() - close.right()).abs() < 5.
+                    && r.rect.height() > 12.
+                    && clip.expand(4.).contains_rect(r.rect) =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        });
+        let rail = parts.next().expect("长原文缺少常显轨道");
+        let thumb = parts.next().expect("长原文缺少常显滑块");
+        assert!(rail.expand(0.5).contains_rect(thumb) && thumb.height() < rail.height());
+        assert!(text.right() + 6. <= rail.left());
+        (clip, text, rail, thumb)
+    };
+    let (clip, text, rail, first) = at_rest(&mut t);
+    assert!((rail.top() - first.top()).abs() < 1.);
     assert!(text.bottom() > clip.bottom());
     t.frame(vec![
-        Event::PointerMoved(clip.center()),
+        Event::PointerMoved(pos2(text.center().x, clip.center().y)),
         Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: vec2(0., -1800.),
@@ -904,7 +1030,9 @@ async fn long_limit_text_scrolls_to_the_end_and_leaving_the_page_hides_it() {
     for _ in 0..25 {
         t.draw();
     }
-    let (clip, text) = locate(&t.draw()).expect("原文应允许滚动");
+    let (clip, text, end_rail, last) = at_rest(&mut t);
+    assert_eq!(rail, end_rail);
+    assert!(last.top() > first.top() && (last.bottom() - rail.bottom()).abs() < 1.);
     assert!(text.top() < clip.top() && text.bottom() <= clip.bottom() + 1.);
     t.w.state.hidden = true;
     t.draw();

@@ -1072,20 +1072,64 @@ fn custom_limit_reason(row: &Value) -> Option<&str> {
 
 fn limit_original(ui: &mut Ui, row: &Value, raw: &str) {
     // 查看状态只属于这一行与本次快照。浮层不缓存原文，切换记录、离页或失焦时不跟随。
+    // 时分秒只供阅读。同一秒内的多条记录仍由各自的行和入口区分。
+    let source = ("限流原文", std::ptr::from_ref(row));
+    let popup_id = ui.make_persistent_id(source).with("本机浮层");
+    let label = if egui::Popup::is_id_open(ui.ctx(), popup_id) {
+        "收起脱敏原文"
+    } else {
+        "查看脱敏原文"
+    };
     let link = ui
-        .push_id(("限流原文", std::ptr::from_ref(row)), |ui| {
-            ui.link(RichText::new("查看脱敏原文").size(12.5))
-        })
+        .push_id(source, |ui| ui.link(RichText::new(label).size(12.5)))
         .inner;
     let screen = ui.ctx().content_rect();
-    let width = (screen.width() - 64.).clamp(200., 432.);
+    // 右侧留出浮层边距和「预览单条报告」，日志还要给「反馈请求问题」让位。
+    let reserve = if ui.layer_id().order == egui::Order::Foreground {
+        120.
+    } else {
+        220.
+    };
+    let available = ui.max_rect().right() - link.rect.right() - reserve;
+    let gap = 9.;
+    let width = available
+        .clamp(300., 432.)
+        .min((screen.width() - 64.).max(200.));
     let popup = egui::Popup::from_toggle_button_response(&link)
+        .id(popup_id)
+        .align(egui::RectAlign::RIGHT_START)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .width(width)
-        .gap(5.);
+        .gap(gap);
     if !link.clicked() && !popup.is_open() {
         return;
     }
+    let mut max_height = (screen.height() * 0.35).clamp(72., 240.);
+    let popup = if available < width {
+        // 等待提示把入口推到右侧时，改在入口下方或上方展开，不占用右侧的报告按钮。
+        let below = screen.bottom() - link.rect.bottom();
+        let chrome = 108.;
+        let (side, y, room) = if below >= chrome + 72. {
+            (egui::RectAlign::BOTTOM_START, link.rect.bottom(), below)
+        } else {
+            (
+                egui::RectAlign::TOP_START,
+                link.rect.top(),
+                link.rect.top() - screen.top(),
+            )
+        };
+        // 给标题、隐私提示和边距留出空间；正文超出后只在浮层内滚动。
+        max_height = max_height.min((room - chrome).max(72.));
+        let left = (ui.max_rect().right() - reserve - width + gap).max(screen.left());
+        popup.align(side).at_position(pos2(left, y))
+    } else {
+        // 从本条记录上沿向下展开，左侧时间与入口不动。长文接近窗底才往上让位。
+        let height = popup.get_expected_size().unwrap_or_default().y;
+        let top = (link.rect.top() - 2. * link.rect.height())
+            .min(screen.bottom() - height - ui.spacing().item_spacing.y)
+            .max(screen.top());
+        popup.at_position(pos2(link.rect.right(), top))
+    };
     // 在按下别处时就收起，避免启动报告的那一帧在弹窗后方继续画出普通文字。
     let press = ui.input(|i| {
         i.pointer
@@ -1108,8 +1152,22 @@ fn limit_original(ui: &mut Ui, row: &Value, raw: &str) {
     }
     popup.show(|ui| {
         ui.set_width(width);
+        ui.spacing_mut().item_spacing.y = 4.;
         ui.horizontal(|ui| {
             ui.strong("限流原文 · 仅本机");
+            // 与原行使用相同的本地时间转换；解析失败时不显示原串或猜测时间。
+            if let Ok(stamp) = chrono::DateTime::parse_from_rfc3339(s(row, "createdAt")) {
+                let clock = stamp
+                    .with_timezone(&chrono::Local)
+                    .format("%H:%M:%S")
+                    .to_string();
+                ui.label(
+                    RichText::new(clock)
+                        .monospace()
+                        .size(12.5)
+                        .color(palette(ui).secondary()),
+                );
+            }
             right(ui, |ui| {
                 if ui.link("收起原文").clicked() {
                     ui.close();
@@ -1121,8 +1179,16 @@ fn limit_original(ui: &mut Ui, row: &Value, raw: &str) {
         // 使用与请求日志相同的严格错误脱敏。保留原有换行和安全尾句，不做列表摘要截断。
         let mut clean = raw.to_owned();
         crate::error::redaction::message(&mut clean);
+        // 只在正文溢出时为细轨留出独立宽度，静止和悬停时都不覆盖文字。
+        ui.spacing_mut().scroll = egui::style::ScrollStyle {
+            bar_width: 4.,
+            bar_inner_margin: 8.,
+            foreground_color: true,
+            ..egui::style::ScrollStyle::solid()
+        };
+        ui.visuals_mut().extreme_bg_color = palette(ui).strong_border();
         ScrollArea::vertical()
-            .max_height((screen.height() * 0.35).clamp(72., 240.))
+            .max_height(max_height)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.add(Label::new(clean).wrap().selectable(false));
