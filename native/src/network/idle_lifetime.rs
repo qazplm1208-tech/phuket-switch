@@ -61,6 +61,8 @@ impl Watch {
 #[derive(Default)]
 pub(super) struct Slot {
     serial: u64,
+    detached: bool,
+    pub(super) ceiling: Option<Ceiling>,
     verified: Option<Instant>,
     first: Option<(Instant, Duration)>,
 }
@@ -97,6 +99,7 @@ impl Approval {
             && !state.overlap
             && state.last.is_some()
             && let Some(slot) = state.lifetime.as_mut()
+            && !slot.detached
             && slot.serial == self.turn
         {
             slot.verified = Some(Instant::now());
@@ -109,12 +112,29 @@ impl State {
         self.lifetime = Some(Box::default());
     }
 
+    pub(in crate::network::idle) fn escaped(&mut self) {
+        if let Some(slot) = &mut self.lifetime {
+            // 外借撤销本代的新采样资格，不延长或清除已生效的时限。
+            slot.detached = true;
+            slot.verified = None;
+            slot.first = None;
+        }
+    }
+
+    pub(super) fn lifetime_cap(&self, now: Instant) -> Option<Ceiling> {
+        self.lifetime.as_ref()?.ceiling.filter(|c| now < c.until)
+    }
+
     pub(super) fn new_turn(&mut self) -> u64 {
         let Some(slot) = self.lifetime.as_mut() else {
             return 0;
         };
+        if slot.detached {
+            return 0;
+        }
         let Some(turn) = slot.serial.checked_add(1) else {
-            self.lifetime = None;
+            slot.detached = true;
+            slot.verified = None;
             return 0;
         };
         slot.serial = turn;
@@ -140,6 +160,9 @@ impl State {
         let Some(slot) = self.lifetime.as_mut() else {
             return;
         };
+        if slot.detached || slot.ceiling.is_some_and(|c| now < c.until) {
+            return;
+        }
         let Some(confirmed) = slot.verified.take() else {
             return;
         };
@@ -162,7 +185,7 @@ impl State {
             && span.max(idle) <= span.min(idle) * 5 / 4
         {
             let ttl = (span.min(idle) * 3 / 4).max(BURST);
-            self.ceiling = Some(Ceiling {
+            slot.ceiling = Some(Ceiling {
                 ttl,
                 until: now + WINDOW,
             });

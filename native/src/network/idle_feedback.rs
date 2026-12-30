@@ -74,16 +74,19 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn constrain(&self, now: Instant, normal: Duration) -> Duration {
-        self.ceiling
+        // 两种上限只在取用时取较短者；被动观察不占用中止反馈的激活槽。
+        let normal = self
+            .ceiling
             .filter(|c| now < c.until)
-            .map_or(normal, |c| normal.min(c.ttl))
+            .map_or(normal, |c| normal.min(c.ttl));
+        self.lifetime_cap(now).map_or(normal, |c| normal.min(c.ttl))
     }
-    pub(super) fn escaped(&mut self) {
-        self.lifetime = None;
-    }
-
     pub(super) fn carry(&self, now: Instant, next: &mut Self) -> bool {
         next.ceiling = self.ceiling.filter(|c| now < c.until);
+        if let Some(slot) = next.lifetime.as_mut() {
+            slot.ceiling = self.lifetime_cap(now);
+            return next.ceiling.is_some() || slot.ceiling.is_some();
+        }
         next.ceiling.is_some()
     }
     fn enter(&mut self) {

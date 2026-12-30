@@ -57,16 +57,16 @@ fn 迟到成功和原始客户端外借都不能确认新租约() {
     let stale = complete(&g, 0);
     g.advice.lock().feedback.escaped();
     stale.success();
-    assert!(g.advice.lock().feedback.lifetime.is_none());
+    assert!(g.advice.lock().feedback.lifetime.as_ref().unwrap().detached);
 }
 #[tokio::test]
 async fn 裸客户端确实撤销该代资格() {
     let (c, _) = model();
     let g = c.select(Instant::now());
     let raw = c.checkout().await.unwrap().into_client();
-    assert!(g.advice.lock().feedback.lifetime.is_none());
+    assert!(g.advice.lock().feedback.lifetime.as_ref().unwrap().detached);
     drop(raw);
-    assert!(g.advice.lock().feedback.lifetime.is_none());
+    assert!(g.advice.lock().feedback.lifetime.as_ref().unwrap().detached);
     let now = Instant::now();
     g.advice.lock().observe(BURST, now);
     let next = c.select(now + Duration::from_secs(1));
@@ -147,13 +147,13 @@ fn 超时替换和非重叠样本不与失败混算() {
         let st = &mut hint.feedback;
         st.strike(now, Duration::from_millis(100));
         accept(st, now, 0, 100);
-        assert!(st.ceiling.is_none());
+        assert!(st.ceiling.is_none() && st.lifetime.as_ref().unwrap().ceiling.is_none());
         accept(st, now + Duration::from_millis(40), 1, 100);
-        assert!(st.ceiling.is_none());
+        assert!(st.ceiling.is_none() && st.lifetime.as_ref().unwrap().ceiling.is_none());
         accept(st, now + Duration::from_secs(1), 2, 340);
-        assert!(st.ceiling.is_none());
+        assert!(st.ceiling.is_none() && st.lifetime.as_ref().unwrap().ceiling.is_none());
         accept(st, t, 3, 350);
-        assert!(st.ceiling.is_none());
+        assert!(st.ceiling.is_none() && st.lifetime.as_ref().unwrap().ceiling.is_none());
         accept(st, t + Duration::from_secs(1), 4, 330);
         assert_eq!(
             st.constrain(t + Duration::from_secs(2), DEFAULT),
@@ -193,14 +193,26 @@ fn 更短明示有效且记忆不因重复信号续期() {
         let st = &mut hint.feedback;
         accept(st, now, 0, 100);
         accept(st, now + Duration::from_secs(1), 1, 105);
-        assert!(st.ceiling.is_some());
+        assert!(st.ceiling.is_none() && st.lifetime.as_ref().unwrap().ceiling.is_some());
     }
     let g = c.select(now + Duration::from_secs(2));
-    let until = g.advice.lock().feedback.ceiling.unwrap().until;
+    let until = g
+        .advice
+        .lock()
+        .feedback
+        .lifetime
+        .as_ref()
+        .unwrap()
+        .ceiling
+        .unwrap()
+        .until;
     {
         let mut h = g.advice.lock();
         accept(&mut h.feedback, now + Duration::from_secs(10), 2, 90);
-        assert_eq!(h.feedback.ceiling.unwrap().until, until);
+        assert_eq!(
+            h.feedback.lifetime.as_ref().unwrap().ceiling.unwrap().until,
+            until
+        );
         h.observe(BURST, now + Duration::from_secs(10));
     }
     assert_eq!(c.select(now + Duration::from_secs(11)).applied, BURST);
@@ -223,7 +235,11 @@ fn 未获业务确认和未读尽均不产生空闲样本() {
         let mut advice = generation.advice.lock();
         let st = &mut advice.feedback;
         st.retired(sample_link(v), open, close, end, end, DEFAULT);
-        assert!(st.lifetime.as_ref().unwrap().first.is_none() && st.ceiling.is_none());
+        assert!(
+            st.lifetime.as_ref().unwrap().first.is_none()
+                && st.lifetime.as_ref().unwrap().ceiling.is_none()
+                && st.ceiling.is_none()
+        );
     }
 }
 
@@ -284,4 +300,75 @@ async fn 只有非探测的明文默认解析代理池可登记且能关闭() {
     tokio::time::timeout(Duration::from_secs(5), core.close())
         .await
         .expect("单目标桥未随内核正常关停");
+}
+
+#[test]
+fn 被动保护期间真实中止仍能独立收紧并分别到期() {
+    let (c, _) = model();
+    let now = Instant::now();
+    let g = c.select(now);
+    {
+        let mut hint = g.advice.lock();
+        accept(&mut hint.feedback, now, 0, 100);
+        accept(&mut hint.feedback, now + Duration::from_secs(1), 1, 100);
+    }
+    let first = c.select(now + Duration::from_secs(2));
+    assert_eq!(first.applied, Duration::from_millis(75));
+    let passive_end;
+    let failure_end;
+    {
+        let mut hint = first.advice.lock();
+        let st = &mut hint.feedback;
+        passive_end = st.lifetime.as_ref().unwrap().ceiling.unwrap().until;
+        for n in [3, 4] {
+            let link = sample_link(n);
+            let ended = now + Duration::from_secs(u64::from(n));
+            let sent = ended + Duration::from_millis(50);
+            st.enter();
+            st.leave(Outcome::Complete(link), ended);
+            st.enter();
+            st.leave(
+                Outcome::Aborted(link, sent),
+                sent + Duration::from_millis(1),
+            );
+            assert_eq!(st.ceiling.is_some(), n == 4);
+        }
+        failure_end = st.ceiling.unwrap().until;
+        assert!(failure_end > passive_end);
+        assert_eq!(
+            st.lifetime.as_ref().unwrap().ceiling.unwrap().until,
+            passive_end
+        );
+    }
+    let next = c.select(now + Duration::from_secs(5));
+    assert_eq!(next.applied, Duration::from_micros(37500));
+    {
+        let mut h = next.advice.lock();
+        let st = &mut h.feedback;
+        st.escaped();
+        assert!(st.lifetime_cap(now + Duration::from_secs(6)).is_some());
+        assert!(st.lifetime_cap(passive_end).is_none());
+        assert_eq!(
+            st.constrain(passive_end, DEFAULT),
+            Duration::from_micros(37500)
+        );
+    }
+    assert_eq!(c.select(failure_end).applied, DEFAULT);
+}
+
+#[test]
+fn 已有中止上限不被空闲观察改写或续期() {
+    let (c, _) = model();
+    let now = Instant::now();
+    let g = c.select(now);
+    let mut hint = g.advice.lock();
+    let st = &mut hint.feedback;
+    st.strike(now, Duration::from_millis(200));
+    st.strike(now + Duration::from_secs(1), Duration::from_millis(200));
+    let until = st.ceiling.unwrap().until;
+    accept(st, now + Duration::from_secs(2), 1, 60);
+    accept(st, now + Duration::from_secs(3), 2, 60);
+    assert_eq!(st.ceiling.unwrap().until, until);
+    assert_eq!(st.ceiling.unwrap().ttl, Duration::from_millis(150));
+    assert!(st.lifetime.as_ref().unwrap().ceiling.is_none());
 }
