@@ -1409,16 +1409,18 @@ impl Db {
         };
         let (pending, recovery_failed, failed, waiting) = {
             let q = self.1.buffer.lock();
+            // 清空两侧无法判定的前缀只留给核查；提示、分页和用量共用同一个可见后缀。
+            let visible = q.visible_pending();
             let waiting = if q
                 .waiting
                 .is_some_and(|t| t.elapsed() >= Duration::from_millis(650))
             {
-                q.pending.len()
+                visible.len()
             } else {
                 0
             };
             (
-                q.pending.iter().rev().cloned().collect::<Vec<_>>(),
+                visible.rev().cloned().collect::<Vec<_>>(),
                 q.recovery_failed,
                 q.failed,
                 waiting,

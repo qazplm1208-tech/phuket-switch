@@ -76,11 +76,19 @@ async fn 两代拒写及锁内退出只给新批核查() {
             } else {
                 reject(&p)
             }
-            offer(&c, 1001, 3, 2);
+            // 将三条都排在首次观测新代之前，不让调度偶然把后两条变成已证实的新行。
+            {
+                let _gate = lock.then(|| c.db.0.lock());
+                offer(&c, 1001, 3, 2);
+            }
             if lock {
                 tokio::time::sleep(Duration::from_millis(760)).await;
-                assert_eq!(c.db.logs(None, 10).unwrap()["pendingLogWrites"], 3);
-                assert_eq!(owners(&c, 2), [1003, 1002, 1001, 50000]);
+                let page = c.db.logs(None, 10).unwrap();
+                assert!(page["pendingLogWrites"].is_null());
+                assert_eq!(page["total"], 1);
+                assert_eq!(owners(&c, 2), [50000]);
+                assert_eq!(c.db.log_snapshot(None).unwrap()["items"], page["items"]);
+                assert_eq!(c.db.1.buffer.lock().pending.len(), 3);
             } else {
                 idle(&c).await;
                 permit(&p);
@@ -364,4 +372,146 @@ async fn 空库拒写不能被追认但后来确已清空的旧批绝不再恢�
     let c = Core::isolated(dir.path()).unwrap();
     assert!(owners(&c, 1).is_empty());
     assert_eq!(c.db.pending_log_review(&c).unwrap()["state"], "none");
+}
+
+// 外部提交后再持有另一把写锁，不允许测试靠等写者空闲来隐藏跨代行。
+async fn overlap(c: &Core, p: &Connection, hidden: usize, anchors: usize) {
+    p.execute_batch("BEGIN IMMEDIATE").unwrap();
+    blocked(c, 33, 1).await;
+    {
+        let _gate = c.db.0.lock();
+        p.execute("DELETE FROM proxy_logs", []).unwrap();
+        offer(c, 40001, hidden, 1);
+        for i in 0..anchors {
+            let row = Db::log_record(&entry(50000 + i), Some(9)).unwrap();
+            p.execute(
+                "INSERT INTO proxy_logs VALUES(?,?)",
+                params![row.id, row.body],
+            )
+            .unwrap();
+        }
+        p.execute_batch("COMMIT;BEGIN IMMEDIATE").unwrap();
+    }
+}
+
+fn models(v: &Value) -> Vec<usize> {
+    v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["model"].as_str().unwrap().parse().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn 可见边界只给同代后缀计数翻页和用量() {
+    let (dir, c, p) = old(0).await;
+    overlap(&c, &p, 2, 1).await;
+    let first = c.db.log_snapshot(None).unwrap();
+    assert_eq!(first["total"], 1);
+    assert_eq!(models(&first), [50000]);
+    assert!(first["pendingLogWrites"].is_null());
+    let revision = first["revision"].as_str().unwrap();
+    assert_eq!(
+        c.db.log_snapshot(Some(revision)).unwrap()["unchanged"],
+        true
+    );
+    assert!(owners(&c, 1).is_empty());
+    assert_eq!(c.db.1.buffer.lock().pending.len(), 2);
+    offer(&c, 1001, 3, 2);
+    let a = c.db.logs(None, 2).unwrap();
+    let b = c.db.logs(Some("行1002"), 2).unwrap();
+    assert_eq!(a["total"], 4);
+    assert_eq!(b["total"], 4);
+    assert_eq!(a["pendingLogWrites"], 3);
+    assert_eq!(models(&a), [1003, 1002]);
+    assert_eq!(models(&b), [1001, 50000]);
+    let hidden = c.db.logs(Some("行40002"), 10).unwrap();
+    assert!(models(&hidden).is_empty());
+    assert_eq!(hidden["total"], 4);
+    let snap = c.db.log_snapshot(Some(revision)).unwrap();
+    assert_eq!(snap["unchanged"], false);
+    assert_eq!(snap["pendingLogWrites"], 3);
+    assert_eq!(models(&snap), [1003, 1002, 1001, 50000]);
+    assert_eq!(owners(&c, 2), [1003, 1002, 1001]);
+    assert_eq!(owners(&c, 9), [50000]);
+    assert!(owners(&c, 1).is_empty() && owners(&c, 8).is_empty());
+    p.execute_batch("ROLLBACK").unwrap();
+    idle(&c).await;
+    assert_eq!(owners(&c, 2), [1003, 1002, 1001]);
+    assert!(owners(&c, 1).is_empty());
+    c.try_close().await.unwrap();
+    drop(c);
+    let c = Core::isolated(dir.path()).unwrap();
+    assert_eq!(owners(&c, 2), [1003, 1002, 1001]);
+    assert!(owners(&c, 1).is_empty());
+    let info = c.db.pending_log_review(&c).unwrap();
+    assert_eq!(info["state"], "ambiguous");
+    assert_eq!(info["count"], 2);
+}
+
+#[tokio::test]
+async fn 可见边界满区轮转只淘汰可见行且再次清空不回灌() {
+    let (dir, c, p) = old(0).await;
+    overlap(&c, &p, 2, 3).await;
+    assert_eq!(owners(&c, 9), [50002, 50001, 50000]);
+    offer(&c, 1001, 1000, 2);
+    let mut expected = (1003..=2000).rev().collect::<Vec<_>>();
+    expected.extend([50002, 50001]);
+    let v = c.db.logs(None, LOG_CAPACITY).unwrap();
+    assert_eq!(v["total"], 1000);
+    assert_eq!(v["pendingLogWrites"], 998);
+    assert_eq!(models(&v), expected);
+    assert_eq!(
+        models(&c.db.logs(Some("行1003"), 10).unwrap()),
+        [50002, 50001]
+    );
+    assert_eq!(models(&c.db.log_snapshot(None).unwrap()), expected);
+    assert!(owners(&c, 1).is_empty());
+    {
+        let q = c.db.1.buffer.lock();
+        assert_eq!(q.pending.len(), LOG_CAPACITY);
+        assert_eq!(q.pending[0].id, "行40001");
+        assert_eq!(q.pending[1].id, "行40002");
+    }
+    p.execute_batch("DELETE FROM proxy_logs;COMMIT;BEGIN IMMEDIATE")
+        .unwrap();
+    let cleared = c.db.logs(None, 10).unwrap();
+    assert_eq!(cleared["total"], 0);
+    assert!(cleared["pendingLogWrites"].is_null());
+    offer(&c, 3001, 1, 2);
+    p.execute_batch("ROLLBACK").unwrap();
+    idle(&c).await;
+    c.try_close().await.unwrap();
+    drop(c);
+    let c = Core::isolated(dir.path()).unwrap();
+    assert_eq!(owners(&c, 2), [3001]);
+    assert!(owners(&c, 1).is_empty());
+    assert_eq!(c.db.pending_log_review(&c).unwrap()["state"], "none");
+}
+
+#[tokio::test]
+async fn 可见边界已满全是待核则拒收且锁内退出不丢原批() {
+    let (dir, c, p) = old(0).await;
+    overlap(&c, &p, LOG_CAPACITY, 0).await;
+    assert_eq!(c.db.logs(None, 10).unwrap()["total"], 0);
+    offer(&c, 1001, 1, 2);
+    let page = c.db.logs(None, 10).unwrap();
+    assert_eq!(page["logWriteFailures"], 1);
+    assert!(page["pendingLogWrites"].is_null() && models(&page).is_empty());
+    assert!(owners(&c, 1).is_empty() && owners(&c, 2).is_empty());
+    {
+        let q = c.db.1.buffer.lock();
+        assert_eq!(q.pending.len(), LOG_CAPACITY);
+        assert_eq!(q.pending[0].id, "行40001");
+        assert_eq!(q.pending[999].id, "行41000");
+    }
+    c.try_close().await.unwrap();
+    p.execute_batch("ROLLBACK").unwrap();
+    drop(c);
+    let c = Core::isolated(dir.path()).unwrap();
+    let info = c.db.pending_log_review(&c).unwrap();
+    assert_eq!(info["state"], "ambiguous");
+    assert_eq!(info["count"], LOG_CAPACITY);
+    assert!(owners(&c, 1).is_empty() && owners(&c, 2).is_empty());
 }

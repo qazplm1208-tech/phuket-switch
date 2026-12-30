@@ -52,10 +52,13 @@ impl Boundary {
         }
     }
     pub(super) fn pop(&mut self) -> bool {
-        let disputed = self.uncertain > 0;
-        self.uncertain = self.uncertain.saturating_sub(1);
-        self.witnessed = self.witnessed.saturating_sub(1);
-        self.delayed = self.delayed.saturating_sub(1);
+        self.remove(0)
+    }
+    fn remove(&mut self, index: usize) -> bool {
+        let disputed = index < self.uncertain;
+        self.uncertain -= usize::from(disputed);
+        self.witnessed -= usize::from(index < self.witnessed);
+        self.delayed -= usize::from(index < self.delayed);
         disputed
     }
     pub(super) fn reset(&mut self) {
@@ -66,13 +69,20 @@ impl Boundary {
 }
 
 impl LogBuffer {
+    pub(super) fn visible_pending(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &Arc<LogRow>> + ExactSizeIterator {
+        self.pending.iter().skip(self.boundary.uncertain)
+    }
+
     pub(super) fn evict_pending(&mut self) -> bool {
-        if self.pending.pop_front().is_some() {
-            self.boundary.pop();
-            true
-        } else {
-            false
+        // 待核前缀仍占实际容量。满区只淘汰最早的可见待写，全是待核行就拒收并计数。
+        let index = self.boundary.uncertain;
+        if self.pending.remove(index).is_none() {
+            return false;
         }
+        self.boundary.remove(index);
+        true
     }
 
     pub(super) fn pending_batch(&mut self) -> (Vec<Arc<LogRow>>, bool) {
