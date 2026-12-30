@@ -58,8 +58,9 @@ async fn local_502_shows_one_reason_and_rejects_forged_result_cells() {
     row["error"] = json!("合成私文：上游返回 HTTP 502");
     let mut t = Check::new(vec![row]).await;
     let frame = t.draw();
-    visible_ink(&frame, t.w.size, "本机 502：上游 HTTP 200，响应异常。");
-    visible_ink(&frame, t.w.size, "重发前请核对已有回复和实扣明细。");
+    visible_ink(&frame, t.w.size, "本机 502 · 失败");
+    visible_ink(&frame, t.w.size, "上游 HTTP 200，响应异常");
+    visible_ink(&frame, t.w.size, "重发前核对结果和实扣");
     assert!(!texts(&frame).iter().any(|(s, _)| s.contains("合成私文")));
     for invalid in [
         "503 失败 上游 HTTP 200，响应异常",
@@ -91,6 +92,78 @@ async fn local_502_shows_one_reason_and_rejects_forged_result_cells() {
     assert!(!body.contains("合成私文") && !body.contains("上游返回 HTTP 502"));
     t.click("复制这 1 条");
     assert!(t.copies == [body]);
+    t.w.state.core.close().await;
+}
+
+#[tokio::test]
+async fn local_stream_evidence_is_visible_but_never_appended_to_the_report() {
+    let mut row = sample("stream-502");
+    row.as_object_mut().unwrap().extend(
+        json!({
+            "statusCode":502,"outcome":"failed","streaming":true,"upstreamStatus":200,
+            "transportInterrupted":true,"terminalBeforeDisconnect":true,"retryBlocked":"result",
+            "observedOutput":true,"observedToolRequest":true,"observedUsage":true,
+            "error":"合成私文：工具已执行、已扣费","body":{"tool":"合成私文工具"}
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let mut t = Check::new(vec![row.clone()]).await;
+    let labels = [
+        "上游报完成后传输中断",
+        "已见回复文本",
+        "工具请求（执行未知）",
+        "已报用量（实扣待核）",
+        "重发可能重复操作",
+    ];
+    let check = |frame: &egui::FullOutput, size| {
+        let mut last = None;
+        for name in labels {
+            let ink = visible_ink(frame, size, name);
+            assert!(!last.is_some_and(|prior: Rect| prior.intersects(ink)));
+            last = Some(ink);
+        }
+        assert!(!texts(frame).iter().any(|(s, _)| s.contains("合成私文")
+            || s.contains("已扣费")
+            || s.contains("工具已执行")));
+    };
+    check(&t.draw(), t.w.size);
+    t.click("用量与转发详情");
+    for _ in 0..12 {
+        t.draw();
+    }
+    let frame = t.draw();
+    visible_ink(&frame, t.w.size, "上游报完成不代表客户端已收全");
+    visible_ink(&frame, t.w.size, "本次已阻止自动重放");
+    let report = open(&mut t, "预览单条报告").await;
+    for clue in labels {
+        assert!(!report.contains(clue));
+    }
+    assert!(!report.contains("合成私文") && !report.contains("observed"));
+    t.click("复制这 1 条");
+    assert!(t.copies == [report]);
+    t.copies.clear();
+    t.w.state.go_tab(Page::Usage, 2);
+    t.draw();
+    t.frame(vec![
+        Event::PointerMoved(pos2(640., 440.)),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -2400.),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..20 {
+        t.draw();
+    }
+    t.click(&format!(
+        "{}\nca11aabb0011",
+        time_label(s(&row, "createdAt"))
+    ));
+    t.visible("本次请求");
+    check(&t.draw(), t.w.size);
+    t.unchanged();
     t.w.state.core.close().await;
 }
 

@@ -1052,6 +1052,7 @@ pub(super) fn log_item(
     }
     let p = palette(ui);
     let (label, ok) = status(row);
+    let diagnosis = gateway::read(row);
     let is_model = usage::model_request(row);
     let reading = usage::cache_reading(row);
     let pair = reading.ok();
@@ -1111,6 +1112,8 @@ pub(super) fn log_item(
         }
         if unknown {
             chip(ui, label, color);
+        } else if diagnosis.is_some_and(gateway::Diagnosis::local) {
+            chip(ui, &format!("本机 {code} · {label}"), color);
         } else {
             chip(ui, &format!("{code} · {label}"), color);
         }
@@ -1137,26 +1140,17 @@ pub(super) fn log_item(
     let retry = usage::counter(&row["retryAfterMs"])
         .map(|_| format!("上游建议等待 {}", elapsed(&row["retryAfterMs"])));
     // 请求日志和用量明细共用这一行。502 只展示一次固定诊断，不再拼接错误原文。
-    let diagnosis = gateway::message(row);
-    let reason = match diagnosis {
-        Some(text) if row["attempts"].as_u64().is_some_and(|n| n > 1) => {
-            format!("末次尝试 · {text}")
-        }
-        Some(text) => text.to_owned(),
-        None => log_reason(row),
-    };
-    if !reason.is_empty() || !ok && retry.is_some() {
+    let reason = diagnosis
+        .is_none()
+        .then(|| log_reason(row))
+        .filter(|s| !s.is_empty());
+    if diagnosis.is_some() || reason.is_some() || !ok && retry.is_some() {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().interact_size.y = 20.;
-            if !reason.is_empty() {
+            if let Some(diagnosis) = diagnosis {
+                diagnosis.show(ui, row["attempts"].as_u64().is_some_and(|n| n > 1));
+            } else if let Some(reason) = reason {
                 ui.colored_label(p.bad, reason);
-            }
-            if diagnosis.is_some() {
-                ui.label(
-                    RichText::new("重发前请核对已有回复和实扣明细。")
-                        .size(13.)
-                        .color(p.muted),
-                );
             }
             if !ok && let Some(wait) = &retry {
                 ui.add(Label::new(RichText::new(wait).size(13.).color(p.muted)).extend());
@@ -1173,6 +1167,9 @@ pub(super) fn log_item(
     }
     if !s(row, "transport").is_empty() || !s(row, "upstreamTransport").is_empty() {
         facts.push(route);
+    }
+    if let Some(status) = diagnosis.and_then(gateway::Diagnosis::http) {
+        facts.push(format!("上游 HTTP {status}"));
     }
     if !is_model {
         facts.push("不计入模型成功率和用量".into());
@@ -1259,7 +1256,14 @@ pub(super) fn log_item(
         if ok && let Some(wait) = &retry {
             hint(ui, wait);
         }
-        if let Some(reason) = row["retryBlocked"].as_str() {
+        if let Some(diagnosis) = diagnosis {
+            if let Some(detail) = diagnosis.detail() {
+                hint(ui, detail);
+            }
+            if matches!(row["retryBlocked"].as_str(), Some("result" | "uncertain")) {
+                hint(ui, "本次已阻止自动重放。");
+            }
+        } else if let Some(reason) = row["retryBlocked"].as_str() {
             ui.label(if reason == "result" {
                 "已产生输出、用量或调用，不自动重放。"
             } else {
