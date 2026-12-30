@@ -269,6 +269,16 @@ impl Wire {
             return Self::option_evidence(plan, &decoder, frames);
         }
         if !option && plan.responses() && !plan.read_only() {
+            // 入口虽是 Responses，实际交给 Messages 的推理须按消息编号和停止原因判断。
+            if self.status == 502
+                && plan.method == Method::POST
+                && matches!(
+                    a.direction,
+                    Some(crate::protocol::Direction::OpenAiToClaude)
+                )
+            {
+                return Evidence::post_gateway("/v1/messages", &self.content_type, &bytes);
+            }
             // 502 空体或非结构化网关文字不能证明推理未送达；保留真实响应，不自动再次提交。
             return Evidence::responses_error(self.status, &self.content_type, &bytes);
         }

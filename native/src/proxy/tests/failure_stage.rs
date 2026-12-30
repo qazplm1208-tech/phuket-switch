@@ -790,3 +790,52 @@ async fn 消息转响应沿用实际发出的协议识别嵌套拒绝() {
     }
     t.core.close().await;
 }
+
+#[tokio::test]
+async fn 响应转消息按实际消息回执阻止重提并保留明确拒绝恢复() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    let target = t.provider("claude", CLAUDE, &url, "", json!({"model":"local"}), true);
+    t.provider("codex", OPENAI, &url, "", json!({"model":"local"}), true);
+    t.core.db.set("modelRoutes",&json!([{"enabled":true,"sourceClient":"codex","sourceModel":"local","targetProviderId":target["id"],"targetModel":"local"}])).unwrap();
+    t.cfg(json!({"autoRetryCount":1,"failoverEnabled":false}));
+    let root = t.start(false).await;
+    for (i, extra) in [
+        json!({"message":{"id":"msg_current"}}),
+        json!({"stop_reason":"end_turn"}),
+        json!({"request_id":"trace"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut err = json!({"type":"error","error":{"type":"api_error","message":"明确拒绝"}});
+        err.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let retry = i == 2;
+        mock.push(Reply::json(502, err).header("retry-after", "0"));
+        if retry {
+            mock.push(Reply::json(200,json!({"type":"message","id":"msg_next","model":"local","role":"assistant","content":[{"type":"text","text":"合成"}],"stop_reason":"end_turn"})));
+        }
+        let res = t
+            .post(&root, json!({"model":"local","input":"本机合成"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), if retry { 200 } else { 502 });
+        res.bytes().await.unwrap();
+        let logs = t.wait_logs(i + 1).await;
+        assert_eq!(logs[0]["attempts"], if retry { 2 } else { 1 });
+        if retry {
+            fields(&logs[0], Some(200), None);
+        } else {
+            fields(&logs[0], Some(502), Some("upstream_status"));
+            assert_eq!(logs[0]["retryBlocked"], "uncertain");
+        }
+        let seen = mock.seen.lock();
+        assert_eq!(seen.len(), i + 1 + usize::from(retry));
+        assert!(seen.iter().all(|r| r.path == "/v1/messages"));
+    }
+    t.core.close().await;
+}
