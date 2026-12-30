@@ -360,8 +360,21 @@ impl Pool {
                         && matches!(endpoint, Endpoint::Default))))
             || (!https && !matches!(route, Route::Direct))
             || matches!((route, endpoint), (Route::Proxy(_), Endpoint::Ip(_)));
+        // 仅普通的明文固定 CONNECT。预选、探测、指定解析、物理网卡和 TLS 均不参与。
+        let lifetime = (!probe
+            && url.scheme() == "http"
+            && matches!(endpoint, Endpoint::Default)
+            && matches!(route, Route::Proxy(proxy) if proxy.scheme() == "http"))
+        .then(idle::Watch::default);
         if adapt {
-            let (proxy, lease) = relay::start(core, url, route, endpoint, monitor.clock.clone())?;
+            let (proxy, lease) = relay::start(
+                core,
+                url,
+                route,
+                endpoint,
+                monitor.clock.clone(),
+                lifetime.clone(),
+            )?;
             monitor._lease = Some(lease);
             via = Some(proxy);
         } else {
@@ -388,7 +401,7 @@ impl Pool {
         }
         // 换代只调整空闲时间，不重新解析预选地址，也不新选出口或重建转发器。
         let observed = monitor.clone();
-        let clients = idle::Clients::new(
+        let mut clients = idle::Clients::new(
             move |ttl| {
                 let mut client = builder().pool_idle_timeout(ttl);
                 if let Some((name, addr)) = &resolved {
@@ -401,6 +414,9 @@ impl Pool {
             },
             probe,
         )?;
+        if let Some(watch) = lifetime {
+            watch.bind(&mut clients);
+        }
         Some(Self { clients, monitor })
     }
     // 单个探测池在入选业务池前只做串行的两次无凭据请求。

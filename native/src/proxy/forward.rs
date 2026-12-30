@@ -525,6 +525,19 @@ impl Pipe {
             }
         }
         self.trace.finish(self.wire.status);
+        // HTTP 读尽不等于业务完成。仅接受本次原生响应的已有成功终态，不另读正文。
+        if let Some(proof) = self.wire.approval.take()
+            && self.check_terminal
+            && self.wire.status == 200
+            && self.trace.log["statusCode"] == 200
+            && self.trace.log["attempts"] == 1
+            && self.trace.metrics.terminal == Some("completed")
+            && self.trace.metrics.failed.is_none()
+            && !self.trace.metrics.unknown
+            && self.trace.log.get("retryBlocked").is_none()
+        {
+            proof.success();
+        }
         Ok(last)
     }
     async fn next(&mut self) -> Result<Option<Bytes>> {

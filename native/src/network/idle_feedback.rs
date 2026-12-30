@@ -15,6 +15,9 @@ use std::{
 const WINDOW: Duration = Duration::from_secs(60);
 const REQUIRED: u8 = 2;
 
+#[path = "idle_lifetime.rs"]
+pub(super) mod lifetime;
+
 type Link = (SocketAddr, SocketAddr);
 fn link(info: &HttpInfo) -> Link {
     (info.local_addr(), info.remote_addr())
@@ -60,6 +63,7 @@ struct Ceiling {
 }
 #[derive(Default)]
 pub(super) struct State {
+    lifetime: Option<Box<lifetime::Slot>>,
     active: usize,
     overlap: bool,
     // 仅存上一个空闲起点的两端地址，取用即清除；不入日志、报告、数据库。
@@ -74,6 +78,10 @@ impl State {
             .filter(|c| now < c.until)
             .map_or(normal, |c| normal.min(c.ttl))
     }
+    pub(super) fn escaped(&mut self) {
+        self.lifetime = None;
+    }
+
     pub(super) fn carry(&self, now: Instant, next: &mut Self) -> bool {
         next.ceiling = self.ceiling.filter(|c| now < c.until);
         next.ceiling.is_some()
@@ -155,13 +163,19 @@ enum Outcome {
 }
 
 pub(crate) struct PoolUse {
+    turn: u64,
     generation: Arc<Generation>,
     end: Outcome,
 }
 impl PoolUse {
     pub(super) fn begin(generation: Arc<Generation>) -> Self {
-        generation.advice.lock().feedback.enter();
+        let turn = {
+            let mut advice = generation.advice.lock();
+            advice.feedback.enter();
+            advice.feedback.new_turn()
+        };
         Self {
+            turn,
             generation,
             end: Outcome::Unknown,
         }

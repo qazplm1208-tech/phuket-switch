@@ -27,6 +27,7 @@ trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 type Socket = Box<dyn Stream>;
 struct Binding {
+    lifetime: Option<super::idle::Watch>,
     target: Url,
     route: Route,
     endpoint: Endpoint,
@@ -237,6 +238,11 @@ impl Binding {
         if self.target.scheme() == "https" {
             self.clock.next("tls");
         }
+        let witness = self
+            .lifetime
+            .as_ref()
+            .and_then(|watch| watch.begin(&local).map(|stamp| (watch, stamp)));
+        let timed = witness.is_some();
         if local
             .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
             .await
@@ -249,17 +255,25 @@ impl Binding {
         let (mut ur, mut uw) = tokio::io::split(&mut upstream);
         let send = async {
             tokio::io::copy(&mut lr, &mut uw).await?;
-            uw.shutdown().await
+            let ended = timed.then(std::time::Instant::now);
+            uw.shutdown().await.map(|()| ended)
         };
         let receive = async {
             tokio::io::copy(&mut ur, &mut lw).await?;
-            lw.shutdown().await
+            let ended = timed.then(std::time::Instant::now);
+            lw.shutdown().await.map(|()| ended)
         };
         tokio::pin!(send, receive);
         let drain = Duration::from_secs(15);
         tokio::select! {
             res=&mut send=>if res.is_ok(){let _=timeout(drain,receive).await;},
-            res=&mut receive=>if res.is_ok(){let _=timeout(drain,send).await;},
+            res=&mut receive=>if let Ok(peer)=res {
+                // 排空仍按原方向和时限进行；半关、错误、超时本身均不是可采信的样本。
+                let sent = timeout(drain, send).await;
+                if let (Some((watch, stamp)), Some(peer), Ok(Ok(Some(local)))) = (witness, peer, sent) {
+                    watch.retired(stamp, peer, local);
+                }
+            },
         }
     }
 }
@@ -269,6 +283,7 @@ pub(super) fn start(
     route: &Route,
     endpoint: &Endpoint,
     clock: Clock,
+    lifetime: Option<super::idle::Watch>,
 ) -> Option<(reqwest::Proxy, Arc<DropGuard>)> {
     tokio::runtime::Handle::try_current().ok()?;
     let server = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
@@ -282,6 +297,7 @@ pub(super) fn start(
     target.set_query(None);
     target.set_fragment(None);
     let binding = Arc::new(Binding {
+        lifetime,
         target,
         route: route.clone(),
         endpoint: endpoint.clone(),
@@ -341,6 +357,7 @@ mod tests {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let target = Url::parse("https://service.native.invalid:8443").unwrap();
             let service = Binding {
+                lifetime: None,
                 target,
                 route: Route::Direct,
                 key: "a".repeat(64),

@@ -1,7 +1,8 @@
 //! 按上游和既有出口收紧 HTTP/1.1 空闲期限，不改变发送、读超时或重试。
 #[path = "idle_feedback.rs"]
 mod feedback;
-pub(crate) use feedback::PoolUse;
+pub(super) use feedback::lifetime::Watch;
+pub(crate) use feedback::{PoolUse, lifetime::Approval};
 use parking_lot::Mutex;
 use reqwest::Client;
 use std::{
@@ -123,6 +124,16 @@ pub(crate) struct Lease {
     pub(crate) feedback: Option<PoolUse>,
 }
 impl Lease {
+    // 原始客户端交出去后可能跨请求存活，不能再用这代的租约计数证明空闲。
+    pub(super) fn into_client(self) -> Client {
+        if self.feedback.as_ref().is_some_and(PoolUse::observed)
+            && let Some(generation) = &self.generation
+        {
+            generation.advice.lock().feedback.escaped();
+        }
+        self.client
+    }
+
     pub(super) fn fixed(client: Client) -> Self {
         Self {
             client,
@@ -142,6 +153,7 @@ impl Lease {
 }
 
 struct Shared {
+    watched: bool,
     factory: Box<dyn Fn(Duration) -> Option<Client> + Send + Sync>,
     active: Mutex<Arc<Generation>>,
 }
@@ -158,11 +170,17 @@ impl Clients {
             None
         };
         Some(Self(Arc::new(Shared {
+            watched: false,
             factory: Box::new(factory),
             active: Mutex::new(Arc::new(Generation::new(DEFAULT, Instant::now(), seed))),
         })))
     }
+    #[cfg(test)]
     fn select(&self, now: Instant) -> Arc<Generation> {
+        self.select_with(now, |generation| generation)
+    }
+
+    fn select_with<T>(&self, now: Instant, use_now: impl FnOnce(Arc<Generation>) -> T) -> T {
         let mut active = self.0.active.lock();
         let limit = active.next(now);
         if limit != active.applied {
@@ -171,6 +189,10 @@ impl Clients {
                 // 临时上限不能替代服务本身的有效声明，也不能因重复收到偏长声明就被冲掉。
                 let current = active.advice.lock();
                 let hint = next.advice.get_mut();
+                // 外借、单次样本与成功回执仅属旧代；新代只继承池的登记资格。
+                if self.0.watched {
+                    hint.feedback.watch();
+                }
                 if current.feedback.carry(now, &mut hint.feedback) {
                     hint.target = current.target;
                     hint.last = current.last;
@@ -178,10 +200,14 @@ impl Clients {
             }
             *active = Arc::new(next);
         }
-        active.clone()
+        use_now(active.clone())
     }
     pub(super) async fn checkout(&self) -> Option<Lease> {
-        let generation = self.select(Instant::now());
+        // 只在已登记的单目标池中，选代与标记在途之间不能插入连接回收通知。
+        let (generation, reserved) = self.select_with(Instant::now(), |generation| {
+            let reserved = self.0.watched.then(|| PoolUse::begin(generation.clone()));
+            (generation, reserved)
+        });
         let applied = generation.applied;
         // reqwest 构建后不能修改空闲期限。每代只构建一次，构建期间不持有任何选路锁。
         // 由底层在取用时逐连接检查空闲年龄，即使定时清理任务被延后也会排除过期连接。
@@ -200,7 +226,7 @@ impl Clients {
             .clone();
         Some(Lease {
             client,
-            feedback: Some(PoolUse::begin(generation.clone())),
+            feedback: Some(reserved.unwrap_or_else(|| PoolUse::begin(generation.clone()))),
             generation: Some(generation),
         })
     }

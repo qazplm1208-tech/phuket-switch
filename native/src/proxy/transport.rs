@@ -104,6 +104,7 @@ impl Deadline {
 }
 
 pub(super) struct Wire {
+    pub(super) approval: Option<crate::network::Approval>,
     response: reqwest::Response,
     feedback: Option<crate::network::PoolUse>,
     pending: VecDeque<Bytes>,
@@ -150,6 +151,7 @@ impl Wire {
         Self {
             response,
             feedback,
+            approval: None,
             pending: VecDeque::new(),
             failure: None,
             eof: false,
@@ -182,6 +184,7 @@ impl Wire {
             track.chunk(chunk.as_ref());
             if chunk.is_none() {
                 // 起点是实际读尽，不是收到响应头，也不包含后续业务处理。
+                self.approval = track.approval();
                 self.feedback = None;
             }
         }

@@ -3,7 +3,7 @@ mod bound_dns;
 mod bridge;
 mod hops;
 mod idle;
-pub(crate) use idle::PoolUse;
+pub(crate) use idle::{Approval, PoolUse};
 #[cfg(target_os = "macos")]
 mod native_mac;
 #[cfg(windows)]
@@ -478,7 +478,7 @@ pub async fn client(core: &Core, url: &str) -> Client {
     let Ok(url) = Url::parse(url) else {
         return core.client.clone();
     };
-    forwarding_client(core, &url).await.client
+    forwarding_client(core, &url).await.into_client()
 }
 
 pub(crate) async fn forwarding_client(core: &Core, url: &Url) -> idle::Lease {
