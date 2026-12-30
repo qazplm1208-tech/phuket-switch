@@ -190,6 +190,15 @@ impl Inventory {
             .enumerate()
             .filter_map(|(i, entry)| (entry.active() && !entry.unavailable).then_some(i))
     }
+    // 计的是待核查项，不是可恢复批数。无法核对的位置只计一个问题；
+    // 仅在凭据和后来原件能明确区分时，才将同一位置计成两项。
+    pub(super) fn review_items(&self) -> usize {
+        self.0
+            .iter()
+            .map(|entry| usize::from(entry.active()) + usize::from(entry.changed()))
+            .sum()
+    }
+
     pub(in crate::db) fn more(&self, except: Option<usize>) -> bool {
         self.0
             .iter()

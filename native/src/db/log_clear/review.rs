@@ -202,9 +202,67 @@ impl Source {
     }
 }
 
+// 不解析额外位置的内容，也不从同名后来原件、文件时间或已入库历史补日期。
+fn day_range(batch: &[u8], count: usize) -> Option<[chrono::NaiveDate; 2]> {
+    use chrono::{DateTime, Datelike, Utc};
+    #[derive(serde::Deserialize)]
+    struct DateOnly<'a> {
+        #[serde(rename = "createdAt")]
+        at: &'a str,
+    }
+    let mut dates = None;
+    let mut seen = 0;
+    for line in batch.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
+        seen += 1;
+        if seen > count {
+            return None;
+        }
+        let DateOnly { at } = serde_json::from_slice(line).ok()?;
+        if !(20..=40).contains(&at.len())
+            || !matches!(at.as_bytes()[10], b'T' | b't')
+            || at.ends_with("-00:00")
+        {
+            return None;
+        }
+        let date = DateTime::parse_from_rfc3339(at)
+            .ok()?
+            .with_timezone(&Utc)
+            .date_naive();
+        if !(1..=9999).contains(&date.year()) {
+            return None;
+        }
+        let [first, last] = dates.unwrap_or([date, date]);
+        dates = Some([first.min(date), last.max(date)]);
+    }
+    if seen == count { dates } else { None }
+}
+
+fn presentation(
+    selected: Option<usize>,
+    items: usize,
+    days: Option<[chrono::NaiveDate; 2]>,
+) -> Value {
+    if !(1..=6).contains(&items) {
+        return Value::Null;
+    }
+    let slot = match selected {
+        None => "main",
+        Some(0) => "extraA",
+        Some(1) => "extraB",
+        _ => return Value::Null,
+    };
+    json!({"slot":slot,"otherItems":items-1,"days":days})
+}
+
 impl Db {
     pub(crate) fn pending_log_review(&self, core: &Core) -> Result<Value> {
-        self.review_pending(core, None)
+        self.review_pending(core, None, None)
+    }
+
+    pub(crate) fn pending_log_review_v2(&self, core: &Core) -> Result<Value> {
+        let mut display = Value::Null;
+        let review = self.review_pending(core, None, Some(&mut display))?;
+        Ok(json!({"version":2,"review":review,"display":display}))
     }
 
     pub(crate) fn resolve_pending_logs(
@@ -213,10 +271,15 @@ impl Db {
         action: &str,
         revision: &str,
     ) -> Result<Value> {
-        self.review_pending(core, Some((action, revision)))
+        self.review_pending(core, Some((action, revision)), None)
     }
 
-    fn review_pending(&self, core: &Core, request: Option<(&str, &str)>) -> Result<Value> {
+    fn review_pending(
+        &self,
+        core: &Core,
+        request: Option<(&str, &str)>,
+        display: Option<&mut Value>,
+    ) -> Result<Value> {
         if !Arc::ptr_eq(&self.1, &core.db.1) || core.shutdown.is_cancelled() {
             return Err(stale());
         }
@@ -233,6 +296,7 @@ impl Db {
         let original = files::pending_snapshot(core);
         let primary_stamp = original.as_ref().ok().map(|f| f.as_ref().map(|v| v.stamp));
         let has_main = !matches!((&primary, &original), (Ok(None), Ok(None)));
+        let mut main_items = usize::from(has_main);
         let mut main = Some((primary, original));
         let mut indices = has_main
             .then_some(None)
@@ -292,6 +356,13 @@ impl Db {
                 None => *disabled.insert(state(&tx, "proxySettings")?["logRequests"] == false),
             };
             let (offer, plan) = winner.offer(&tx, off)?;
+            if display.is_some()
+                && winner.selected.is_none()
+                && winner.file_state == "different"
+                && offer.status != "damaged"
+            {
+                main_items += 1;
+            }
             if offer.can_restore {
                 break (offer, plan);
             }
@@ -351,6 +422,26 @@ impl Db {
         mac.update(status.as_bytes());
         let revision = hex::encode(mac.finalize().into_bytes());
         let Some((action, expected)) = request else {
+            if let Some(out) = display
+                && status != "damaged"
+            {
+                let items = main_items + extras.review_items();
+                if selected.is_some() || items > 1 {
+                    // 不把待新增的子集当成整批。日期只在 v2 主动核查后、释放事务和主锁后遍历一次。
+                    let allow_dates = count > 0 && status != "conflict" && !plan.conflict;
+                    drop(plan);
+                    drop(tx);
+                    drop(db);
+                    let days = if allow_dates {
+                        hold.batch
+                            .as_deref()
+                            .and_then(|data| day_range(data, count))
+                    } else {
+                        None
+                    };
+                    *out = presentation(selected, items, days);
+                }
+            }
             return Ok(
                 json!({"version":1,"state":status,"count":count,"fileState":file_state,
                 "canRestore":can_restore,"canDiscard":can_discard,"message":message,
@@ -447,3 +538,7 @@ impl Db {
 #[cfg(test)]
 #[path = "review_tests.rs"]
 mod selection_tests;
+
+#[cfg(test)]
+#[path = "display_tests.rs"]
+mod display_tests;

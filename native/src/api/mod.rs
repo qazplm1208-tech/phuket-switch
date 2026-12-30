@@ -227,9 +227,28 @@ pub async fn handle(core: &Core, method: &str, path: &str, mut params: Value) ->
     // 只接桌面日志页，不注册 HTTP 或助手工具。先校验原始对象，不把空值当作空对象。
     if path == "/api/desktop/logs/recovery" {
         if method == "GET" {
-            only(&params, &[])?;
+            only(&params, &["version"])?;
+            let expanded = match params.get("version") {
+                None => false,
+                Some(v) if v.as_u64() == Some(2) => true,
+                Some(v) if v.is_i64() || v.is_u64() => {
+                    return Err(Error::new(
+                        400,
+                        "UNSUPPORTED_RECOVERY_VERSION",
+                        "暂存核查不支持此版本。",
+                    ));
+                }
+                Some(_) => return Err(Error::bad("暂存核查版本必须为整数。")),
+            };
             let core = core.clone();
-            return tokio::task::spawn_blocking(move || core.db.pending_log_review(&core)).await?;
+            return tokio::task::spawn_blocking(move || {
+                if expanded {
+                    core.db.pending_log_review_v2(&core)
+                } else {
+                    core.db.pending_log_review(&core)
+                }
+            })
+            .await?;
         }
         if method != "POST" {
             return Err(Error::missing("接口不存在或方法不匹配。"));
