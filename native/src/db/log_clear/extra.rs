@@ -184,8 +184,11 @@ impl Inventory {
             Entry::current(c, core, 1)?,
         ]))
     }
-    pub(super) fn select(&self) -> Option<usize> {
-        self.0.iter().position(|x| x.active() && !x.unavailable)
+    pub(super) fn candidates(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| (entry.active() && !entry.unavailable).then_some(i))
     }
     pub(in crate::db) fn more(&self, except: Option<usize>) -> bool {
         self.0
@@ -280,7 +283,13 @@ impl Inventory {
         tx.commit()?;
         #[cfg(test)]
         super::super::clear_tests::cut("附加确认已提交");
-        Ok(settle(c, core, i, stamp).is_err())
+        // 首次决定已经提交时，清理失败只表示仍有收尾。若本来就在清理旧收据，
+        // 本次没有新的决定落库，未能收尾不能报告为成功。
+        match settle(c, core, i, stamp) {
+            Ok(()) => Ok(false),
+            Err(e) if entry.spent.is_some() => Err(e),
+            Err(_) => Ok(true),
+        }
     }
 }
 

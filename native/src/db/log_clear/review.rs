@@ -16,68 +16,55 @@ fn blocked(post: bool, state: &str, file: &str, message: &str) -> Result<Value> 
         "canRestore":false,"canDiscard":false,"revision":"","message":message}))
 }
 
-impl Db {
-    pub(crate) fn pending_log_review(&self, core: &Core) -> Result<Value> {
-        self.review_pending(core, None)
-    }
+type Refusal = (&'static str, &'static str, &'static str);
 
-    pub(crate) fn resolve_pending_logs(
-        &self,
-        core: &Core,
-        action: &str,
-        revision: &str,
-    ) -> Result<Value> {
-        self.review_pending(core, Some((action, revision)))
-    }
+struct Source {
+    selected: Option<usize>,
+    ordinary: bool,
+    file: Option<PendingSnapshot>,
+    stamp: Option<[u8; 32]>,
+    file_state: &'static str,
+    valid: bool,
+    hold: Hold,
+}
 
-    fn review_pending(&self, core: &Core, request: Option<(&str, &str)>) -> Result<Value> {
-        if !Arc::ptr_eq(&self.1, &core.db.1) || core.shutdown.is_cancelled() {
-            return Err(stale());
+struct Offer {
+    status: &'static str,
+    message: &'static str,
+    count: usize,
+    can_restore: bool,
+    can_discard: bool,
+}
+
+impl Offer {
+    // 同级沿用主、附加 A、附加 B 的固定次序。权限只来自当前候选的完整核查。
+    fn priority(&self) -> u8 {
+        if self.can_restore {
+            0
+        } else if !self.can_discard {
+            4
+        } else if matches!(self.status, "consumed" | "cleared") {
+            3
+        } else if self.status == "damaged" {
+            2
+        } else {
+            1
         }
-        let post = request.is_some();
-        let db = self.0.lock();
-        let mode = if post {
-            TransactionBehavior::Immediate
-        } else {
-            TransactionBehavior::Deferred
-        };
-        let tx = Transaction::new_unchecked(&db.conn, mode)?;
-        let extras = extra::Inventory::scan(&tx, core)?;
-        let primary = read_slot(&tx);
-        let original = files::pending_snapshot(core);
-        let primary_stamp = original.as_ref().ok().map(|f| f.as_ref().map(|v| v.stamp));
-        let has_main = !matches!((&primary, &original), (Ok(None), Ok(None)));
-        let blocked_main = primary.is_err()
-            || original.is_err()
-            || matches!((&primary,&original),(Ok(None),Ok(Some(f))) if !f.bytes.starts_with(LOG_HEADER)
-                || extras.more(None) && !matches!(project(&f.bytes[LOG_HEADER.len()..]),Ok(Some(_))));
-        let selected = if !has_main || blocked_main {
-            extras.select()
-        } else {
-            None
-        };
-        let remaining = extras.more(selected) || (selected.is_some() && has_main);
-        let (slot, original) = if let Some(index) = selected {
-            let (receipt, file) = extras.selected(core, index)?;
-            (Ok(receipt), Ok(file))
-        } else {
-            if !has_main && remaining {
-                return blocked(
-                    post,
-                    "unavailable",
-                    "unavailable",
-                    "附加暂存无法核对，请检查原件、链接和目录权限。",
-                );
-            }
-            (primary, original)
-        };
+    }
+}
+impl Source {
+    fn inspect(
+        tx: &Transaction<'_>,
+        selected: Option<usize>,
+        slot: Result<Option<Hold>>,
+        original: Result<Option<PendingSnapshot>>,
+    ) -> std::result::Result<Self, Refusal> {
         let Ok(file) = original else {
-            return blocked(
-                post,
+            return Err((
                 "unavailable",
                 "unavailable",
                 "暂存路径不可读、正被占用或含链接。请核对数据目录和权限后再试。",
-            );
+            ));
         };
         let place = if file.is_some() {
             "untracked"
@@ -85,35 +72,31 @@ impl Db {
             "missing"
         };
         let ordinary = matches!(&slot, Ok(None));
-        let hold = match slot {
-            Err(_) => {
-                return blocked(
-                    post,
+        let hold = match (slot, file.as_ref()) {
+            (Err(_), _) => {
+                return Err((
                     "damaged",
                     place,
                     "未能核对本库的隔离结构。请先检查数据目录和数据库，未导入或删除任何记录。",
-                );
+                ));
             }
-            Ok(None) if file.is_some() => {
+            (Ok(None), Some(file)) => {
                 // 普通暂存没有第二份正文；只在当前核查中构造过滤后的视图，确认时从原件重新核对。
-                let file = file.as_ref().ok_or_else(stale)?;
                 let Some(data) = file.bytes.strip_prefix(LOG_HEADER) else {
-                    return blocked(
-                        post,
+                    return Err((
                         "file_only",
                         place,
                         "原位置还有无法识别的文件，请核对数据目录。",
-                    );
+                    ));
                 };
                 let Ok(Some(batch)) = project(data) else {
-                    return blocked(
-                        post,
+                    return Err((
                         "damaged",
                         place,
                         "暂存内容无法安全核对，未导入。请检查原件。",
-                    );
+                    ));
                 };
-                let origin = origin::classify(&tx, &file.bytes);
+                let origin = origin::classify(tx, &file.bytes);
                 let witnessed = origin == Origin::Known;
                 Hold {
                     source: file.stamp,
@@ -122,8 +105,8 @@ impl Db {
                     batch: (origin != Origin::Cleared).then_some(batch),
                 }
             }
-            Ok(None) => return blocked(post, "none", place, "没有待核查的暂存批次。"),
-            Ok(Some(hold)) => hold,
+            (Ok(None), None) => return Err(("none", place, "没有待核查的暂存批次。")),
+            (Ok(Some(hold)), _) => hold,
         };
         let valid = hold.valid();
         let file_state = match &file {
@@ -132,28 +115,31 @@ impl Db {
             Some(f) if f.stamp == hold.source => "same",
             Some(_) => "different",
         };
-        {
-            let q = self.1.buffer.lock();
-            if q.closing || !q.pending.is_empty() {
-                return blocked(
-                    post,
-                    "busy",
-                    file_state,
-                    "还有日志等待写入或正在退出，请稍后重新核查。",
-                );
-            }
-        }
+
+        let stamp = file.as_ref().map(|f| f.stamp);
+        // 普通暂存及附加项只需要原件的核对结果；不让它们的原始副本留到下一候选。
+        let file = file.filter(|_| !ordinary && selected.is_none());
+        Ok(Self {
+            selected,
+            ordinary,
+            file,
+            stamp,
+            file_state,
+            valid,
+            hold,
+        })
+    }
+    fn offer<'a>(&'a self, tx: &Transaction<'_>, disabled: bool) -> Result<(Offer, Plan<'a>)> {
+        let hold = &self.hold;
+        let valid = self.valid;
+        let file_state = self.file_state;
         let checked = if valid {
-            hold.batch
-                .as_deref()
-                .map(|data| plan(&tx, data))
-                .transpose()
+            hold.batch.as_deref().map(|data| plan(tx, data)).transpose()
         } else {
             Err(review())
         };
         let damaged = checked.is_err();
         let plan = checked.ok().flatten().unwrap_or_default();
-        let disabled = state(&tx, "proxySettings")?["logRequests"] == false;
         let (status, message) = if damaged {
             (
                 "damaged",
@@ -189,7 +175,7 @@ impl Db {
                 "capacity",
                 "剩余位置不足，不会挤掉已有日志。可确认放弃这批暂存。",
             )
-        } else if !hold.witnessed || !any_rows(&tx)? {
+        } else if !hold.witnessed || !any_rows(tx)? {
             (
                 "ambiguous",
                 "暂存缺少可核对的原库见证，无法判定是否曾清空。恢复可能让旧记录重新出现。",
@@ -201,7 +187,137 @@ impl Db {
             )
         };
         let can_restore = matches!(status, "ready" | "ambiguous");
-        let can_discard = !damaged || file.is_none();
+        let can_discard = !damaged || self.stamp.is_none();
+
+        Ok((
+            Offer {
+                status,
+                message,
+                count: plan.count,
+                can_restore,
+                can_discard,
+            },
+            plan,
+        ))
+    }
+}
+
+impl Db {
+    pub(crate) fn pending_log_review(&self, core: &Core) -> Result<Value> {
+        self.review_pending(core, None)
+    }
+
+    pub(crate) fn resolve_pending_logs(
+        &self,
+        core: &Core,
+        action: &str,
+        revision: &str,
+    ) -> Result<Value> {
+        self.review_pending(core, Some((action, revision)))
+    }
+
+    fn review_pending(&self, core: &Core, request: Option<(&str, &str)>) -> Result<Value> {
+        if !Arc::ptr_eq(&self.1, &core.db.1) || core.shutdown.is_cancelled() {
+            return Err(stale());
+        }
+        let post = request.is_some();
+        let db = self.0.lock();
+        let mode = if post {
+            TransactionBehavior::Immediate
+        } else {
+            TransactionBehavior::Deferred
+        };
+        let tx = Transaction::new_unchecked(&db.conn, mode)?;
+        let extras = extra::Inventory::scan(&tx, core)?;
+        let primary = read_slot(&tx);
+        let original = files::pending_snapshot(core);
+        let primary_stamp = original.as_ref().ok().map(|f| f.as_ref().map(|v| v.stamp));
+        let has_main = !matches!((&primary, &original), (Ok(None), Ok(None)));
+        let mut main = Some((primary, original));
+        let mut indices = has_main
+            .then_some(None)
+            .into_iter()
+            .chain(extras.candidates().map(Some));
+        let mut fallback: Option<(Source, Offer)> = None;
+        let mut refused = None;
+        let mut disabled = None;
+        let mut winner;
+        // 只选一次，绝不在确认失败后尝试下一批。最多三个位置，各自投影、核对一次。
+        let (offer, plan) = loop {
+            let Some(selected) = indices.next() else {
+                if let Some((source, offer)) = fallback.take() {
+                    winner = source;
+                    // 后备项不可恢复，不能持有或复用其他批次的导入计划。
+                    break (offer, Plan::default());
+                }
+                let (state, file, message) = refused.unwrap_or(if extras.more(None) {
+                    (
+                        "unavailable",
+                        "unavailable",
+                        "附加暂存无法核对，请检查原件、链接和目录权限。",
+                    )
+                } else {
+                    ("none", "missing", "没有待核查的暂存批次。")
+                });
+                return blocked(post, state, file, message);
+            };
+            let (slot, file) = if let Some(index) = selected {
+                let (hold, file) = extras
+                    .selected(core, index)
+                    .map_err(|e| if post { stale() } else { e })?;
+                (Ok(hold), Ok(file))
+            } else {
+                main.take().ok_or_else(stale)?
+            };
+            winner = match Source::inspect(&tx, selected, slot, file) {
+                Ok(source) => source,
+                Err(problem) => {
+                    refused.get_or_insert(problem);
+                    continue;
+                }
+            };
+            {
+                let q = self.1.buffer.lock();
+                if q.closing || !q.pending.is_empty() {
+                    return blocked(
+                        post,
+                        "busy",
+                        winner.file_state,
+                        "还有日志等待写入或正在退出，请稍后重新核查。",
+                    );
+                }
+            }
+            let off = match disabled {
+                Some(value) => value,
+                None => *disabled.insert(state(&tx, "proxySettings")?["logRequests"] == false),
+            };
+            let (offer, plan) = winner.offer(&tx, off)?;
+            if offer.can_restore {
+                break (offer, plan);
+            }
+            drop(plan);
+            if fallback
+                .as_ref()
+                .is_none_or(|(_, old)| offer.priority() < old.priority())
+            {
+                fallback = Some((winner, offer));
+            }
+        };
+        drop(fallback);
+        let Offer {
+            status,
+            message,
+            count,
+            can_restore,
+            can_discard,
+        } = offer;
+        let selected = winner.selected;
+        let ordinary = winner.ordinary;
+        let hold = &winner.hold;
+        let file = &winner.file;
+        let file_state = winner.file_state;
+        let disabled = disabled.ok_or_else(stale)?;
+        let remaining = extras.more(selected) || (selected.is_some() && has_main);
         // 与日志快照分域。库内外写入、批次、开关和文件身份均参与判等，跨实例不能复用。
         let mut mac = Hmac::<Sha256>::new_from_slice(self.1.snapshot_key.get_or_init(rand::random))
             .expect("核查密钥长度固定");
@@ -227,8 +343,8 @@ impl Db {
         if let Some(data) = &hold.batch {
             mac.update(&seal(&hold.source, hold.witnessed, data));
         }
-        if let Some(file) = &file {
-            mac.update(&file.stamp);
+        if let Some(stamp) = &winner.stamp {
+            mac.update(stamp);
         }
         mac.update(&[u8::from(ordinary)]);
         mac.update(file_state.as_bytes());
@@ -236,7 +352,7 @@ impl Db {
         let revision = hex::encode(mac.finalize().into_bytes());
         let Some((action, expected)) = request else {
             return Ok(
-                json!({"version":1,"state":status,"count":plan.count,"fileState":file_state,
+                json!({"version":1,"state":status,"count":count,"fileState":file_state,
                 "canRestore":can_restore,"canDiscard":can_discard,"message":message,
                 "revision":if can_discard { revision.as_str() } else { "" }}),
             );
@@ -258,7 +374,7 @@ impl Db {
         if restore {
             import(&tx, &plan)?;
         }
-        if selected.is_none() && read_slot(&tx)?.as_ref() != (!ordinary).then_some(&hold)
+        if selected.is_none() && read_slot(&tx)?.as_ref() != (!ordinary).then_some(hold)
             || selected.is_some()
                 && files::pending_snapshot(core)
                     .ok()
@@ -311,7 +427,7 @@ impl Db {
             }
             tx.commit()?;
         } else {
-            commit(&db.conn, tx, core, file.as_ref(), Some(&hold))?;
+            commit(&db.conn, tx, core, file.as_ref(), Some(hold))?;
         }
         #[cfg(test)]
         super::super::clear_tests::cut(if restore {
@@ -327,3 +443,7 @@ impl Db {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "review_tests.rs"]
+mod selection_tests;
