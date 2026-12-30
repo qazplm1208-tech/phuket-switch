@@ -391,22 +391,68 @@ fn gateway_signal(v: &Value) -> bool {
 // 首选异码或无可用状态时，另一个明确的 502 不能授权切线、降级或展开历史。
 pub(super) fn gateway_blocked(v: &Value, code: u16, ambiguous: bool) -> bool {
     if code == 502 {
-        ambiguous || !gateway_refusal(v)
+        ambiguous || !gateway_refusal(v, Gateway::Responses)
     } else {
         gateway_signal(v)
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gateway {
+    Responses,
+    Chat,
+    Messages,
+    Gemini,
+}
+
+// 只在去掉客户端前缀的精确推理路径上使用，避免把文件、模型发现和计数作为生成。
+fn write_gateway(route: &str) -> Option<Gateway> {
+    match route {
+        "/v1/chat/completions" => Some(Gateway::Chat),
+        "/v1/messages" => Some(Gateway::Messages),
+        _ => {
+            let (model, op) = route.strip_prefix("/v1beta/models/")?.split_once(':')?;
+            (!model.is_empty()
+                && !model.contains('/')
+                && matches!(op, "generateContent" | "streamGenerateContent"))
+            .then_some(Gateway::Gemini)
+        }
+    }
+}
+
 // 仅用于真实的 Responses HTTP 502。空壳、相互矛盾的状态或已分配的响应编号，
 // 即使带 error 也不足以让本地代理再次提交。是否已有输出或用量由原有判据优先检查。
-fn gateway_conflict(v: &Value, prior: bool) -> bool {
+// 上述原规则不变。其他推理协议只在实际 HTTP 502 时复用并核对自己的响应字段。
+fn gateway_conflict(v: &Value, prior: bool, kind: Gateway) -> bool {
     let response = &v["response"];
     if !response.is_null() && !response.is_object() {
+        return true;
+    }
+    // 只读协议定义的回执位置，不把 error.id、请求追踪号或消息文字当作本轮号。
+    let receipt = match kind {
+        Gateway::Chat => matches!(s(v, "object"), "chat.completion" | "chat.completion.chunk"),
+        Gateway::Messages => {
+            populated(&v["message"]["id"])
+                || populated(&v["stop_reason"])
+                || populated(&v["message"]["stop_reason"])
+        }
+        Gateway::Gemini => {
+            populated(&v["promptFeedback"])
+                || gateway_nodes(v)
+                    .chain(wrapped_nodes(v).map(|(node, _)| node))
+                    .any(|node| populated(&node["responseId"]))
+        }
+        Gateway::Responses => false,
+    };
+    if receipt {
         return true;
     }
     gateway_nodes(v).any(|node| {
         let status = &node["status"];
         let status_ok = status.is_null()
+            // Gemini 的结构化错误同时提供数字 code 和符号 status，单有符号不能授权重提。
+            || kind == Gateway::Gemini && number(&node["code"]) == Some(502)
+                && matches!(status.as_str(), Some("UNAVAILABLE" | "INTERNAL"))
             || if prior {
                 matches!(status.as_str(), Some("queued" | "in_progress"))
             } else {
@@ -417,17 +463,19 @@ fn gateway_conflict(v: &Value, prior: bool) -> bool {
             || number(&node["code"]).is_some_and(|n| n != 502)
             || symbol_conflict(node)
     }) || [v, response].iter().any(|node| {
-        populated(&node["id"])
+        kind != Gateway::Gemini && populated(&node["id"])
             || populated(&node["response_id"])
             || prior && !node["error"].is_null()
     })
 }
 
 // WS 业务事件也复用同一拒绝判据，但不能将事件码记成 HTTP 响应头。
-fn gateway_refusal(v: &Value) -> bool {
+fn gateway_refusal(v: &Value, kind: Gateway) -> bool {
     if !v.is_object()
-        || gateway_conflict(v, false)
+        || gateway_conflict(v, false, kind)
         || wrapped_conflict(v)
+        || kind != Gateway::Responses
+            && (!v["response"].is_null() || v["type"] == "response.failed")
         || !v["type"].is_null() && !matches!(s(v, "type"), "error" | "response.failed")
     {
         return false;
@@ -478,7 +526,7 @@ impl Evidence {
         }
     }
     pub fn inspect(code: u16, content_type: &str, bytes: &[u8]) -> Self {
-        Self::inspect_body(code, content_type, bytes, false)
+        Self::inspect_body(code, content_type, bytes, None)
     }
 
     #[cfg(test)]
@@ -487,7 +535,7 @@ impl Evidence {
     }
 
     pub fn responses_error(code: u16, content_type: &str, bytes: &[u8]) -> Self {
-        let mut evidence = Self::inspect_body(code, content_type, bytes, true);
+        let mut evidence = Self::inspect_body(code, content_type, bytes, Some(Gateway::Responses));
         evidence.guard_gateway(code);
         evidence
     }
@@ -502,8 +550,20 @@ impl Evidence {
         }
     }
 
-    fn inspect_body(code: u16, content_type: &str, bytes: &[u8], responses: bool) -> Self {
-        let gateway = responses && code == 502;
+    pub(super) fn post_gateway(route: &str, content_type: &str, bytes: &[u8]) -> Self {
+        let Some(kind) = write_gateway(route) else {
+            return Self::inspect(502, content_type, bytes);
+        };
+        let mut proof = Self::inspect_body(502, content_type, bytes, Some(kind));
+        if proof.block.is_none() && !gateway_refusal(&proof.event, kind) {
+            proof.block = Some("uncertain");
+        }
+        proof
+    }
+
+    fn inspect_body(code: u16, content_type: &str, bytes: &[u8], kind: Option<Gateway>) -> Self {
+        let responses = kind == Some(Gateway::Responses);
+        let gateway = kind.is_some() && code == 502;
         let Ok(raw) = std::str::from_utf8(bytes) else {
             return Self::unknown();
         };
@@ -551,13 +611,14 @@ impl Evidence {
                 };
             }
             if !failure(last)
-                || gateway && ambiguous
+                // 其他协议没有 Responses 的无编号创建壳，拒绝之前不能有额外业务事件。
+                || gateway && (ambiguous || !responses && events.len() != 1)
                 // 真正的参数拒绝也必须是唯一业务事件；不能忽略前面的进度或本轮编号。
                 || responses && matches!(code, 400 | 422)
                     && (ambiguous || events.len() != 1) && cache::rejection(last, false).is_some()
                 || events[..events.len() - 1].iter().any(|ev| {
                     !declared
-                        || gateway && gateway_conflict(ev, true)
+                        || gateway && gateway_conflict(ev, true, Gateway::Responses)
                         || responses && !gateway && gateway_signal(ev)
                         || !matches!(
                             s(ev, "type"),

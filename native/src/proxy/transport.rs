@@ -223,6 +223,7 @@ impl Wire {
     async fn peek(
         &mut self,
         plan: &Plan,
+        a: &Attempt,
         option: bool,
         deadline: tokio::time::Instant,
     ) -> Evidence {
@@ -271,14 +272,32 @@ impl Wire {
             // 502 空体或非结构化网关文字不能证明推理未送达；保留真实响应，不自动再次提交。
             return Evidence::responses_error(self.status, &self.content_type, &bytes);
         }
+        if !option && self.status == 502 && plan.method == Method::POST {
+            // Messages 映射到 Responses 时按本次实际请求判定，不能把合法的嵌套拒绝当作空壳。
+            if plan.route == "/v1/messages"
+                && matches!(
+                    a.direction,
+                    Some(crate::protocol::Direction::ClaudeToOpenAi)
+                )
+            {
+                return Evidence::responses_error(502, &self.content_type, &bytes);
+            }
+            return Evidence::post_gateway(&plan.route, &self.content_type, &bytes);
+        }
         Evidence::inspect(self.status, &self.content_type, &bytes)
     }
-    pub async fn inspect(&mut self, plan: &Plan, trace: &mut Trace, injected: bool) -> Evidence {
+    pub async fn inspect(
+        &mut self,
+        plan: &Plan,
+        a: &Attempt,
+        trace: &mut Trace,
+        injected: bool,
+    ) -> Evidence {
         let mut evidence = Evidence::default();
         let mut withheld = None;
         if !plan.read_only() && !self.ok() {
             let until = self.peek_deadline();
-            evidence = self.peek(plan, false, until).await;
+            evidence = self.peek(plan, a, false, until).await;
             // 按实际入口判定，不依赖用户是否开启请求日志。
             let protect = (400..=599).contains(&self.status)
                 && plan.route != "/v1/messages/count_tokens"
@@ -323,7 +342,7 @@ impl Wire {
             && self.status == 200
             && (self.sse || self.content_type.contains("application/json"))
         {
-            evidence = self.peek(plan, true, self.peek_deadline()).await;
+            evidence = self.peek(plan, a, true, self.peek_deadline()).await;
             if plan.responses() && retry::failure(&evidence.event) {
                 // 首个 SSE 事件也会直接到达自动选项降级入口。这里只判定能否重提，后续仍按原字节交付和计量。
                 evidence.guard_gateway(retry::status(&evidence.event));
@@ -456,7 +475,7 @@ impl Post<'_> {
                 "上游返回了空响应或网页，未收到有效的模型回复。",
             ));
         }
-        let evidence = wire.inspect(plan, trace, injected).await;
+        let evidence = wire.inspect(plan, a, trace, injected).await;
         if !self.follow_up && evidence.block.is_none() {
             if injected
                 && matches!(wire.status, 200 | 400 | 422)

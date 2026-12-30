@@ -608,7 +608,13 @@ async fn gateway_guard_does_not_change_discovery_chat_or_other_retryable_codes()
     .into_iter()
     .enumerate()
     {
-        mock.push(Reply::json(status, json!({})).header("retry-after", "0"));
+        // Chat 为写入型推理，应以真实结构化拒绝验证原来的恢复次数；其余控制不变。
+        let error = if route == "/v1/chat/completions" {
+            json!({"error":{"message":"明确拒绝"}})
+        } else {
+            json!({})
+        };
+        mock.push(Reply::json(status, error).header("retry-after", "0"));
         let request = match route {
             "/v1/models" => {
                 mock.push(Reply::json(200, json!({"data":[{"id":"synthetic-model"}]})));
@@ -633,6 +639,154 @@ async fn gateway_guard_does_not_change_discovery_chat_or_other_retryable_codes()
         assert_eq!(reply.status(), 200);
         reply.bytes().await.unwrap();
         assert_eq!(mock.seen.lock().len(), 2 * (i + 1));
+    }
+    t.core.close().await;
+}
+
+#[tokio::test]
+async fn 写入型网关空壳和本轮回执不重提而明确拒绝仍能恢复() {
+    for (app, protocol, path) in [
+        ("codex", OPENAI, "/v1/chat/completions"),
+        ("claude", CLAUDE, "/v1/messages"),
+        (
+            "gemini",
+            GOOGLE,
+            "/gemini/v1beta/models/local:generateContent",
+        ),
+        (
+            "gemini",
+            GOOGLE,
+            "/gemini/v1beta/models/local:streamGenerateContent?alt=sse",
+        ),
+    ] {
+        let t = Sandbox::new();
+        let mock = Mock::default();
+        t.provider(
+            app,
+            protocol,
+            &mock.start().await,
+            "",
+            json!({"model":"local"}),
+            true,
+        );
+        t.cfg(json!({"autoRetryCount":1,"failoverEnabled":false}));
+        let root = t.start(false).await;
+        let (body, rejected, receipt, good) = match protocol {
+            CLAUDE => (
+                json!({"model":"local","messages":[{"role":"user","content":"合成"}],"max_tokens":8}),
+                json!({"type":"error","error":{"type":"api_error","message":"明确拒绝"},"request_id":"req_local"}),
+                json!({"message":{"id":"msg_local"}}),
+                json!({"id":"msg_next","type":"message","role":"assistant","content":[{"type":"text","text":"合成"}],"stop_reason":"end_turn"}),
+            ),
+            GOOGLE => (
+                json!({"contents":[{"parts":[{"text":"合成"}]}]}),
+                json!({"error":{"code":502,"status":"UNAVAILABLE","message":"明确拒绝"},"requestId":"req_local"}),
+                json!({"responseId":"current"}),
+                json!({"candidates":[{"content":{"parts":[{"text":"合成"}]},"finishReason":"STOP"}]}),
+            ),
+            _ => (
+                json!({"model":"local","messages":[{"role":"user","content":"合成"}]}),
+                json!({"error":{"id":"err_local","code":"bad_gateway","message":"明确拒绝"}}),
+                json!({"id":"chatcmpl_current"}),
+                json!({"choices":[{"message":{"role":"assistant","content":"合成"},"finish_reason":"stop"}]}),
+            ),
+        };
+        let mut started = rejected.clone();
+        started
+            .as_object_mut()
+            .unwrap()
+            .extend(receipt.as_object().unwrap().clone());
+        let mut cases = vec![json!({}), started];
+        if protocol == GOOGLE {
+            let mut nested = rejected.clone();
+            nested["error"]["responseId"] = json!("current");
+            cases.push(nested);
+        }
+        let blocked = cases.len();
+        cases.push(rejected);
+        for (i, v) in cases.into_iter().enumerate() {
+            let retry = i == blocked;
+            mock.push(Reply::json(502, v).header("retry-after", "0"));
+            if retry {
+                mock.push(if path.ends_with("alt=sse") {
+                    Reply::sse(event(good.clone()))
+                } else {
+                    Reply::json(200, good.clone())
+                });
+            }
+            let r = t
+                .core
+                .client
+                .post(format!("{root}{path}"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), if retry { 200 } else { 502 });
+            r.bytes().await.unwrap();
+            let logs = t.wait_logs(i + 1).await;
+            assert_eq!(mock.seen.lock().len(), i + 1 + usize::from(retry));
+            assert_eq!(logs[0]["attempts"], if retry { 2 } else { 1 });
+            if retry {
+                fields(&logs[0], Some(200), None);
+                assert!(logs[0]["retryBlocked"].is_null());
+            } else {
+                fields(&logs[0], Some(502), Some("upstream_status"));
+                assert_eq!(logs[0]["retryBlocked"], "uncertain");
+            }
+        }
+        t.core.close().await;
+    }
+}
+
+#[test]
+fn 网关范围不包含计数文件或相似后缀() {
+    for path in [
+        "/v1/files",
+        "/v1/models",
+        "/v1/messages/count_tokens",
+        "/v1/responses/compact",
+        "/v1beta/models/m:countTokens",
+        "/v1beta/files/m:generateContent",
+        "/v1beta/models/m/n:generateContent",
+        "/v1beta/models/:generateContent",
+        "/v1beta/models/m:generateContentExtra",
+    ] {
+        assert!(
+            retry::Evidence::post_gateway(path, "application/json", b"{}")
+                .block
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn 消息转响应沿用实际发出的协议识别嵌套拒绝() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.provider("claude", CLAUDE, &url, "", json!({"model":"local"}), true);
+    let upstream = t.provider("codex", OPENAI, &url, "", json!({"model":"local"}), true);
+    t.core.db.set("modelRoutes",&json!([{"enabled":true,"sourceClient":"claude","sourceModel":"local","targetProviderId":upstream["id"],"targetModel":"local"}])).unwrap();
+    t.cfg(json!({"autoRetryCount":1,"failoverEnabled":false}));
+    let root = t.start(false).await;
+    for assigned in [true, false] {
+        let mut event = json!({"type":"response.failed","response":{"status":"failed","error":{"code":"bad_gateway","message":"明确拒绝"}}});
+        if assigned {
+            event["response"]["id"] = json!("resp_current");
+        }
+        mock.push(Reply::json(502, event).header("retry-after", "0"));
+        if !assigned {
+            mock.push(Reply::success("resp_next"));
+        }
+        let r=t.core.client.post(format!("{root}/v1/messages"))
+            .json(&json!({"model":"local","max_tokens":8,"messages":[{"role":"user","content":"本机合成"}]}))
+            .send().await.unwrap();
+        assert_eq!(r.status().as_u16(), if assigned { 502 } else { 200 });
+        r.bytes().await.unwrap();
+        let seen = mock.seen.lock();
+        assert_eq!(seen.len(), if assigned { 1 } else { 3 });
+        assert!(seen.iter().all(|entry| entry.path == ROUTE));
     }
     t.core.close().await;
 }
