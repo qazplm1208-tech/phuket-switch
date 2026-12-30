@@ -20,6 +20,7 @@ pub(super) struct Stream {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Diagnosis {
     Unknown,
+    ConnectFailed,
     BeforeHeaders,
     Upstream,
     Partial,
@@ -35,6 +36,7 @@ impl Diagnosis {
     fn title(self) -> &'static str {
         match self {
             Self::Unknown => "无法确认上游状态",
+            Self::ConnectFailed => "未建立上游连接",
             Self::BeforeHeaders => "未取到响应头，送达未知",
             Self::Upstream => "上游返回 HTTP 502",
             Self::Partial => "收到部分输出后中断",
@@ -53,6 +55,7 @@ impl Diagnosis {
             Self::Stream(s) if s.end == End::AfterCompletion => "重发前核对是否收全",
             Self::Stream(s) if s.output => "重发前先查已有回复",
             Self::Stream(s) if s.usage => "重发前先查账单",
+            Self::ConnectFailed => "先查网络或代理，重试前核对回复与用量",
             Self::BeforeHeaders => "先核对请求记录和账单",
             Self::Upstream => "重发前先查上游记录",
             Self::Partial => "先核对已有回复和实扣",
@@ -218,7 +221,9 @@ fn evidence(row: &Value, outcome: usage::Outcome) -> Option<Diagnosis> {
         }
     }
     match (stage, status) {
-        (Some("before_headers"), None) if http && failed && row["retryBlocked"] != "result" => {
+        (Some(phase @ ("before_headers" | "connect_failed")), None)
+            if http && failed && row["retryBlocked"] != "result" =>
+        {
             // 多次尝试时，首字或用量可能来自前一次，不能当成本次已送达的凭据。
             if attempts == 1
                 && (!row["firstTokenMs"].is_null()
@@ -229,7 +234,25 @@ fn evidence(row: &Value, outcome: usage::Outcome) -> Option<Diagnosis> {
             {
                 return None;
             }
-            Some(Diagnosis::BeforeHeaders)
+            if phase == "before_headers" {
+                return Some(Diagnosis::BeforeHeaders);
+            }
+            // 只有内核明确记录的末次建连失败才缩小诊断范围。旧记录缺字段或观察冲突时不猜。
+            if row["inference"] != true
+                || row.get("retryBlocked").is_some()
+                || [
+                    "observedOutput",
+                    "observedToolRequest",
+                    "observedUsage",
+                    "transportInterrupted",
+                    "terminalBeforeDisconnect",
+                ]
+                .iter()
+                .any(|&key| row.get(key).is_some_and(|v| v != false))
+            {
+                return None;
+            }
+            Some(Diagnosis::ConnectFailed)
         }
         (Some("upstream_status"), Some(502)) if failed => Some(Diagnosis::Upstream),
         (Some("stream_interrupted"), None | Some(200..=203 | 206..=299)) if partial => {
@@ -375,6 +398,100 @@ mod tests {
         assert_eq!(read(&valid).unwrap().title(), "上游传输中断");
         valid.as_object_mut().unwrap().remove("upstreamStatus");
         assert!(!matches!(read(&valid), Some(Diagnosis::Stream(_))));
+    }
+
+    #[test]
+    fn connection_failure_requires_an_explicit_last_http_attempt() {
+        let valid = row(json!({"failureStage":"connect_failed","inference":true}));
+        for entry in [
+            valid.clone(),
+            {
+                let mut fallback = valid.clone();
+                fallback["transport"] = json!("websocket");
+                fallback["streaming"] = json!(true);
+                fallback["fallbackReason"] = json!("ws_unavailable");
+                fallback
+            },
+            row(
+                json!({"failureStage":"connect_failed","inference":true,"attempts":2,"firstTokenMs":88,
+                "ttftMs":74,"inputTokens":200,"outputTokens":13,"totalTokens":213,
+                "retryEvents":[{"status":429,"reason":"retry"}]}),
+            ),
+        ] {
+            let diagnosis = read(&entry).unwrap();
+            assert_eq!(diagnosis, Diagnosis::ConnectFailed);
+            assert!(diagnosis.local() && diagnosis.http().is_none());
+            assert_eq!(diagnosis.title(), "未建立上游连接");
+            assert!(diagnosis.advice().contains("网络或代理"));
+        }
+        for key in [
+            "statusCode",
+            "attempts",
+            "inference",
+            "outcome",
+            "transport",
+            "upstreamTransport",
+            "failureStage",
+        ] {
+            let mut incomplete = valid.clone();
+            incomplete.as_object_mut().unwrap().remove(key);
+            assert_ne!(read(&incomplete), Some(Diagnosis::ConnectFailed));
+        }
+        for wrong in [
+            json!({"inference":false}),
+            json!({"inference":1}),
+            json!({"model":"files:upload"}),
+            json!({"effectiveModel":"files:content"}),
+            json!({"fileAction":"upload"}),
+            json!({"outcome":"cancelled"}),
+            json!({"outcome":"truncated"}),
+            json!({"outcome":"incomplete"}),
+            json!({"statusCode":499}),
+            json!({"statusCode":502.0}),
+            json!({"attempts":0}),
+            json!({"attempts":1.0}),
+            json!({"attempts":"2"}),
+            json!({"attempts":1000000000}),
+            json!({"transport":"websocket","upstreamTransport":"websocket"}),
+            json!({"streaming":"true"}),
+            json!({"upstreamStatus":null}),
+            json!({"upstreamStatus":200}),
+            json!({"upstreamStatus":502}),
+            json!({"retryBlocked":"uncertain"}),
+            json!({"retryBlocked":"result"}),
+            json!({"retryBlocked":null}),
+            json!({"streaming":true,"streamInterrupted":true}),
+            json!({"firstTokenMs":0}),
+            json!({"ttftMs":7}),
+            json!({"inputTokens":1}),
+            json!({"outputTokens":2}),
+            json!({"cachedTokens":2}),
+            json!({"totalTokens":"0"}),
+        ] {
+            let mut r = valid.clone();
+            r.as_object_mut()
+                .unwrap()
+                .extend(wrong.as_object().unwrap().clone());
+            assert_ne!(read(&r), Some(Diagnosis::ConnectFailed));
+        }
+        for flag in [
+            "observedOutput",
+            "observedToolRequest",
+            "observedUsage",
+            "transportInterrupted",
+            "terminalBeforeDisconnect",
+        ] {
+            for value in [json!(true), json!(null), json!("false"), json!(1)] {
+                let mut r = valid.clone();
+                r["attempts"] = json!(2);
+                r[flag] = value;
+                assert_eq!(read(&r), Some(Diagnosis::Unknown));
+            }
+        }
+        let old = row(
+            json!({"inference":true,"error":"未建立上游连接","body":{"failureStage":"connect_failed"}}),
+        );
+        assert_eq!(read(&old), Some(Diagnosis::Unknown));
     }
 
     #[test]

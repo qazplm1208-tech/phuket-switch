@@ -40,6 +40,15 @@ fn checked_rows(body: &str, count: usize) -> Option<Vec<[&str; 9]>> {
         let fields: [&str; 9] = line.split(" | ").collect::<Vec<_>>().try_into().ok()?;
         for (i, &part) in fields.iter().enumerate() {
             let valid = match i {
+                // 只为新结果格复核报告中可见的矛盾。多次发送时首字可来自前次。
+                5 if part == "502 失败 未建立上游连接" => {
+                    !fields[1].contains('（')
+                        && matches!(fields[3], "HTTP → HTTP" | "WS → HTTP")
+                        && !fields[4].contains("未发出")
+                        && matches!(fields[6].as_bytes().first(), Some(b'1'..=b'9'))
+                        && !fields[7].contains("不自动重发")
+                        && (fields[6] != "1" || fields[8].ends_with(" / —"))
+                }
                 // 新诊断只认完整结果格，不能与旧状态码、终态或任意后缀组合。
                 5 => {
                     matches!(
@@ -384,6 +393,7 @@ mod tests {
             ok
         };
         for cell in [
+            "502 失败 未建立上游连接",
             "502 失败 未取到响应头，送达未知",
             "502 失败 上游返回 HTTP 502",
             "502 流中断 部分输出后中断",
@@ -404,6 +414,9 @@ mod tests {
             }
         }
         for invalid in [
+            "502 流中断 未建立上游连接",
+            "502 完成 未建立上游连接",
+            "502 失败 未建立上游连接，未扣费",
             "502 失败 部分输出后中断",
             "502 流中断 上游返回 HTTP 502",
             "502 流中断 未取到响应头，送达未知",
@@ -416,6 +429,38 @@ mod tests {
         assert!(accepted("502 失败 网关或响应异常"));
         assert!(accepted("502 流中断 网关或响应异常"));
         assert!(accepted("429 失败 限流"));
+    }
+
+    #[test]
+    fn connection_cell_checks_only_compatible_request_columns() {
+        let table = format!(
+            "## 请求记录\n\n{}\n{}\n| 未记录 | Codex P1 G1 | C1 / M1 | HTTP → HTTP | 未记录 | 502 失败 未建立上游连接 | 1 | — | 480 / — |\n",
+            readable::COLUMNS,
+            readable::RULE
+        );
+        assert!(valid_selection(&table, 1));
+        assert!(valid_selection(
+            &table
+                .replace("HTTP → HTTP", "WS → HTTP")
+                .replace("1 | — | 480 / —", "2 | 429 同供应商重试 | 480 / 88"),
+            1
+        ));
+        for (was, now) in [
+            ("Codex P1", "Codex（文件） P1"),
+            ("Codex P1", "Codex（非模型或未识别） P1"),
+            ("HTTP → HTTP", "WS → WS"),
+            ("HTTP → HTTP", "HTTP → 未发送"),
+            ("| 1 |", "| 0 |"),
+            ("| 1 |", "| — |"),
+            ("| 1 |", "| 01 |"),
+            ("| — | 480", "| 结果不确定，不自动重发 | 480"),
+            ("480 / —", "480 / 0"),
+        ] {
+            assert!(
+                !valid_selection(&table.replace(was, now), 1),
+                "矛盾字段未拒绝：{now}"
+            );
+        }
     }
 
     #[test]
