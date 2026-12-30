@@ -309,7 +309,8 @@ fn gateway_conflict(v: &Value, prior: bool) -> bool {
         })
 }
 
-fn gateway_refusal(v: &Value) -> bool {
+// WS 业务事件也复用同一拒绝判据，但不能将事件码记成 HTTP 响应头。
+pub(super) fn gateway_refusal(v: &Value) -> bool {
     if !v.is_object()
         || gateway_conflict(v, false)
         || !v["type"].is_null() && !matches!(s(v, "type"), "error" | "response.failed")

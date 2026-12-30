@@ -193,6 +193,7 @@ pub(super) struct HttpEvents {
     sse: Sse,
     original: Option<Sse>,
     seen_original: bool,
+    saw_done: bool,
     translator: Option<Translator>,
     ended: bool,
 }
@@ -283,10 +284,20 @@ impl HttpEvents {
             queue,
             ended,
             seen_original: false,
+            saw_done: false,
             sse: Sse::new(MAX_BODY),
             original: direction.map(|_| Sse::new(16 * 1024 * 1024)),
             translator: direction.map(|d| Translator::new(d, model)),
         })
+    }
+    // 结束符不下发给 WS；它之后的拒绝，以及事件名和载荷不一致的拒绝，均不能据此重发。
+    pub fn ambiguous_gateway(&self) -> bool {
+        self.saw_done
+            || self.sse.conflicting_name
+            || self
+                .original
+                .as_ref()
+                .is_some_and(|sse| sse.conflicting_name)
     }
     fn queue_frames(&mut self, frames: Vec<Frame>) -> Result<()> {
         for frame in frames {
@@ -298,7 +309,7 @@ impl HttpEvents {
                         break;
                     }
                 }
-                Frame::Done => (),
+                Frame::Done => self.saw_done = true,
                 _ => {
                     return Err(Error::new(
                         502,
@@ -321,6 +332,7 @@ impl HttpEvents {
             if let Some(chunk) = self.wire.next().await? {
                 if let Some(original) = self.original.as_mut() {
                     for frame in original.push(&chunk) {
+                        self.saw_done |= matches!(frame, Frame::Done);
                         if let Frame::Data(v) = frame {
                             trace.metrics.generation |= retry::generated(&v);
                             if retry::failure(&v) && !self.seen_original {
