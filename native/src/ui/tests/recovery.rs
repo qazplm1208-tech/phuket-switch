@@ -373,7 +373,7 @@ async fn no_inferred_permission_and_no_fallback_on_legacy_or_untrusted_receipts(
             .send(Err(crate::Error::missing("fixture-pending")))
             .is_ok()
     );
-    assert!(t.draw().contains("此版本不支持核查暂存"));
+    assert!(t.draw().contains("当前内核没有暂存核查入口"));
     t.click("关闭");
     t.no_action();
     for (key, invalid) in [
@@ -859,18 +859,37 @@ fn label_point(w: &mut Window, name: &str) -> Pos2 {
 async fn invalid_or_old_envelopes_are_read_only_without_a_second_get() {
     let mut t = Rig::start().await;
     let hint = json!({"slot":"extraA","otherItems":1,"days":null});
-    for result in [
-        Err(crate::Error::bad("fixture-pending")),
-        Err(crate::Error::missing("private.invalid")),
-        Ok(batch(51)),
+    let version = "当前内核不支持这个核查版本。请更新 Phuket Switch 后重试。";
+    let missing = "当前内核没有暂存核查入口。请更新 Phuket Switch 后重试。";
+    let invalid = "核查请求不兼容或格式无效。";
+    for (result, expected) in [
+        (
+            Err(crate::Error::bad("fixture-pending 版本不支持")),
+            invalid,
+        ),
+        (
+            Err(crate::Error::new(
+                400,
+                "UNSUPPORTED_RECOVERY_VERSION",
+                "private.invalid",
+            )),
+            version,
+        ),
+        (Err(crate::Error::missing("private.invalid")), missing),
+        (Ok(batch(51)), version),
     ] {
         assert!(t.get(READ).send(result).is_ok());
         let error = t.draw();
-        assert!(error.contains("此版本不支持核查暂存") && error.contains("请更新"));
+        assert!(error.lines().any(|s| s == expected));
+        if expected == invalid {
+            assert!(!error.contains("请更新") && !error.contains("不支持这个核查版本"));
+        }
         assert!(
             !error.contains("重新核查") && !error.contains(RESTORE) && !error.contains(DISCARD)
         );
+        assert_no_batch_hint(&error);
         t.no_action();
+        assert!(t.reads.try_recv().is_err());
         t.click("关闭");
     }
     for bad in [
@@ -915,6 +934,38 @@ async fn invalid_or_old_envelopes_are_read_only_without_a_second_get() {
         read_only.contains(EXTRA_A) && !read_only.contains(RESTORE) && !read_only.contains(DISCARD)
     );
     t.click("关闭");
+    t.close().await;
+}
+
+#[tokio::test]
+async fn recovery_protocol_errors_discard_the_old_confirmation_without_retry() {
+    let mut t = Rig::start().await;
+    for (status, code, expected) in [
+        (400, "INVALID_REQUEST", "核查请求不兼容或格式无效。"),
+        (
+            400,
+            "UNSUPPORTED_RECOVERY_VERSION",
+            "当前内核不支持这个核查版本",
+        ),
+        (404, "NOT_FOUND", "当前内核没有暂存核查入口"),
+    ] {
+        t.offer_display(
+            batch(54),
+            json!({"slot":"extraA","otherItems":1,"days":null}),
+        );
+        t.click(DISCARD);
+        let post = t.post("确认放弃", "discard", 54);
+        assert!(
+            post.send(Err(crate::Error::new(status, code, marker(54))))
+                .is_ok()
+        );
+        let text = t.draw();
+        assert!(text.contains(expected) && !text.contains("重新核查") && !text.contains("已生效"));
+        assert_no_batch_hint(&text);
+        t.click("关闭");
+        assert!(t.reads.try_recv().is_err());
+        t.no_action();
+    }
     t.close().await;
 }
 

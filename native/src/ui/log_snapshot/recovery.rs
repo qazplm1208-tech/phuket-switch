@@ -4,7 +4,9 @@ use super::*;
 const PATH: &str = "/api/desktop/logs/recovery";
 const REVIEW_WINDOW: Duration = Duration::from_secs(20);
 const CHANGED: &str = "暂存或本机日志已变化，原核查结果已失效。请重新核查。";
-const UNSUPPORTED: &str = "此版本不支持核查暂存。请更新 Phuket Switch 后重试。仍可查看本机日志。";
+const INCOMPATIBLE: &str = "核查请求不兼容或格式无效。";
+const UNSUPPORTED: &str = "当前内核不支持这个核查版本。请更新 Phuket Switch 后重试。";
+const NO_ENTRY: &str = "当前内核没有暂存核查入口。请更新 Phuket Switch 后重试。";
 const INVALID: &str = "无法核实暂存状态，未开放处理操作。请重新核查。";
 const UNKNOWN: &str = "没有取得可核对的处理结果。请先重新核查，不要重复提交。";
 
@@ -450,9 +452,12 @@ fn submit(app: &mut Studio, view: Panel) {
 }
 
 fn failure(error: &crate::Error, otherwise: &'static str) -> &'static str {
-    match error.status {
-        404 => UNSUPPORTED,
-        409 => CHANGED,
+    // 旧内核拒绝新字段和新版参数错误都可能返回 INVALID_REQUEST，不能据此推断版本。
+    match (error.status, error.code.as_str()) {
+        (400, "INVALID_REQUEST") => INCOMPATIBLE,
+        (400, "UNSUPPORTED_RECOVERY_VERSION") => UNSUPPORTED,
+        (404, _) => NO_ENTRY,
+        (409, _) => CHANGED,
         _ => otherwise,
     }
 }
@@ -544,9 +549,6 @@ pub(super) fn guard(app: &mut Studio) {
             match rx.try_recv() {
                 // 旧内核会拒绝新参数，也可能只回旧版八字段。两种情况都不重发空对象。
                 Ok(Ok(value)) if value["version"].as_u64() == Some(1) => {
-                    view.step = Step::Error(UNSUPPORTED)
-                }
-                Ok(Err(e)) if e.status == 400 && e.code == "INVALID_REQUEST" => {
                     view.step = Step::Error(UNSUPPORTED)
                 }
                 Ok(Ok(value)) => {
@@ -811,6 +813,10 @@ fn dialog(app: &mut Studio, ui: &Ui) {
     let mut close = false;
     let waiting = app.busy(KEY);
     let available = current(app);
+    let incompatible = matches!(
+        view.step,
+        Step::Error(INCOMPATIBLE | UNSUPPORTED | NO_ENTRY)
+    );
     let screen = ui.ctx().content_rect();
     let (selected, display) = match &view.step {
         Step::Offer(review, action) => (*action, review.display.as_ref()),
@@ -843,7 +849,7 @@ fn dialog(app: &mut Studio, ui: &Ui) {
                     }
                     Step::Error(message) => {
                         ui.colored_label(p.warn, *message);
-                        if !available && *message != UNSUPPORTED {
+                        if !available && !incompatible {
                             hint(ui, "关闭后查看本机日志的最新状态。");
                         }
                     }
@@ -879,7 +885,8 @@ fn dialog(app: &mut Studio, ui: &Ui) {
                         }
                     } else if available
                         && !waiting
-                        && !matches!(view.step, Step::Checking(..) | Step::Error(UNSUPPORTED))
+                        && !incompatible
+                        && !matches!(view.step, Step::Checking(..))
                         && button(ui, "重新核查").clicked()
                     {
                         intent = Intent::Check;
