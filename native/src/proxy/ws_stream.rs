@@ -31,7 +31,7 @@ pub(super) fn interrupted() -> Error {
     Error::new(
         502,
         "WS_UPSTREAM_INTERRUPTED",
-        "上游 WebSocket 在完成前断开，本轮未重放。同线路同模型的新请求将在五分钟内暂用 HTTP。",
+        "上游 WebSocket 在完成前断开，本地代理未因此重发请求。同线路同模型的新请求将在五分钟内暂用 HTTP。",
     )
 }
 pub(super) fn has_token(headers: &HeaderMap, name: &str, token: &str) -> bool {

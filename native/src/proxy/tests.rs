@@ -1237,6 +1237,10 @@ async fn ws_interruption_never_replays_then_new_request_uses_http() {
         fail[0]["error"]["code"], "WS_UPSTREAM_INTERRUPTED",
         "{fail:?}"
     );
+    assert_eq!(
+        fail[0]["error"]["message"],
+        "上游 WebSocket 在完成前断开，本地代理未因此重发请求。同线路同模型的新请求将在五分钟内暂用 HTTP。"
+    );
     assert_eq!(mock.frames.lock().len(), 1);
     assert!(mock.seen.lock().is_empty());
     let mut next = ws_client(&root, ROUTE).await;
@@ -1774,6 +1778,10 @@ async fn ws_http_snapshot_keeps_cancelled_and_pending_distinct_from_success() {
         } else {
             assert_eq!(events.len(), 2);
             assert_eq!(events[1]["error"]["code"], "TRUNCATED");
+            assert_eq!(
+                events[1]["error"]["message"],
+                "上游响应流在完成前中断，本地代理未因此重发请求。"
+            );
             assert_eq!(rows[0]["outcome"], "truncated");
             assert_eq!(rows[0]["statusCode"], 502);
             assert!(rows[0]["failureStage"] != "upstream_status");

@@ -169,7 +169,11 @@ pub(super) fn resend() -> Error {
     )
 }
 pub(super) fn truncated() -> Error {
-    Error::new(502, "TRUNCATED", "上游响应流在完成前中断，本轮未重放。")
+    Error::new(
+        502,
+        "TRUNCATED",
+        "上游响应流在完成前中断，本地代理未因此重发请求。",
+    )
 }
 pub(super) fn upstream_failure(plan: &Plan, code: u16, v: &Value) -> Error {
     let detail = retry::detail(v);
