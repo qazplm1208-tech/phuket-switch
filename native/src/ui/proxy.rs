@@ -1735,10 +1735,25 @@ fn log_pages(app: &mut Studio, ui: &mut Ui, total: usize) {
 fn logs(app: &mut Studio, ui: &mut Ui) {
     usage::check_owner(app);
     if app.log_snapshot.recovery.writing() {
-        if let Some(data) = log_snapshot::recovery::waiting(app, ui) {
+        if let Some((data, progress)) = log_snapshot::recovery::waiting(app, ui) {
             let (_, rows) = app.proxy.matching_logs(&data);
             let page = rows.chunks(LOG_PAGE_SIZE).nth(app.proxy.view.page);
-            log_snapshot::recovery::previous(ui, page.unwrap_or_default());
+            let scope = if app.proxy.health_scope().is_some() {
+                "健康筛选后"
+            } else if app.proxy.scoped_logs() {
+                "用量筛选后"
+            } else if app.proxy.view.filter != 0 || !app.proxy.view.search.trim().is_empty() {
+                "筛选后"
+            } else {
+                "未筛选"
+            };
+            log_snapshot::recovery::previous(
+                ui,
+                &progress,
+                scope,
+                rows.len(),
+                page.unwrap_or_default(),
+            );
         }
         return;
     }

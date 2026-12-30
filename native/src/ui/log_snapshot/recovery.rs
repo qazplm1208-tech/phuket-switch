@@ -28,6 +28,7 @@ struct Write {
     snapshot: Weak<Value>,
     started: Instant,
     action: Action,
+    checked: u64,
     inbox: Inbox,
     detached: bool,
 }
@@ -369,6 +370,7 @@ fn submit(app: &mut Studio, view: Panel) {
         snapshot: view.snapshot,
         started: Instant::now(),
         action,
+        checked: batch.count,
         inbox: request(app, "POST", params),
         detached: false,
     });
@@ -484,7 +486,7 @@ pub(super) fn guard(app: &mut Studio) {
 }
 
 // 只借用提交时的同一份已核实快照。失焦、换代或等待过久后不再展示，不改变在途写入。
-pub(in crate::ui) fn waiting(app: &mut Studio, ui: &mut Ui) -> Option<Arc<Value>> {
+pub(in crate::ui) fn waiting(app: &mut Studio, ui: &mut Ui) -> Option<(Arc<Value>, String)> {
     let data = app.data(KEY);
     let owner = identity(app);
     let eligible =
@@ -498,33 +500,67 @@ pub(in crate::ui) fn waiting(app: &mut Studio, ui: &mut Ui) -> Option<Arc<Value>
         && job.snapshot.ptr_eq(&Arc::downgrade(&data));
     if show {
         ui.ctx().request_repaint_after(left);
-    } else {
-        job.snapshot = Weak::new();
-    }
-    ui.horizontal_wrapped(|ui| {
-        ui.spinner();
-        ui.add(Label::new("正在更新本机暂存状态，请稍候…").selectable(false));
-        let text = if show {
-            "上次快照 · 本页只读"
-        } else {
-            "已隐藏旧日志，处理后重新读取"
+        // 只用用户确认时的核对数，不把它当成已新增记录数。清理残留没有待导入条数。
+        let progress = match job.action {
+            Action::Cleanup => "正在清理暂存残留".to_owned(),
+            action => {
+                let verb = if action == Action::Restore {
+                    "恢复"
+                } else {
+                    "放弃"
+                };
+                if job.checked > 0 {
+                    format!("正在{verb}暂存（本批 {} 条）", job.checked)
+                } else {
+                    format!("正在{verb}本批暂存")
+                }
+            }
         };
+        return Some((data, progress));
+    }
+    job.snapshot = Weak::new();
+    ui.horizontal_wrapped(|ui| {
+        ui.add(egui::Spinner::new().size(16.));
+        ui.add(Label::new("正在更新本机暂存状态，请稍候…").selectable(false));
         ui.add(
-            Label::new(RichText::new(text).size(13.).color(palette(ui).secondary()))
-                .selectable(false),
+            Label::new(
+                RichText::new("已隐藏旧日志，处理后重新读取")
+                    .size(13.)
+                    .color(palette(ui).secondary()),
+            )
+            .selectable(false),
         );
     });
-    show.then_some(data)
+    None
 }
 
 // 不复用可展开的日志卡片，也不复制行。只排版当前页的时间、固定状态和耗时。
-pub(in crate::ui) fn previous(ui: &mut Ui, rows: &[&Value]) {
-    if rows.is_empty() {
-        return;
-    }
+pub(in crate::ui) fn previous(
+    ui: &mut Ui,
+    progress: &str,
+    scope: &str,
+    matched: usize,
+    rows: &[&Value],
+) {
     let p = palette(ui);
     quiet_group(ui, |ui| {
         ui.spacing_mut().interact_size.y = 19.;
+        ui.spacing_mut().item_spacing.y = 5.;
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::Spinner::new().size(16.));
+            ui.add(
+                Label::new(RichText::new(progress).font(heading(13.5)).color(p.text))
+                    .selectable(false),
+            );
+            let note = format!("上次快照 · {scope} {matched} 条 / 本页 {} 条", rows.len());
+            ui.add(
+                Label::new(RichText::new(note).size(13.).color(p.secondary())).selectable(false),
+            );
+            chip(ui, "本页只读", p.muted);
+        });
+        if rows.is_empty() {
+            return;
+        }
         let cell = |ui: &mut Ui, text: &str, color| {
             ui.add(
                 Label::new(RichText::new(text).monospace().size(13.).color(color))

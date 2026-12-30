@@ -213,6 +213,11 @@ async fn restoring_rereads_the_list_once_without_releasing_original_usage_filter
     t.no_action();
     t.reply_read(json!({"snapshotVersion":1,"revision":"start","unchanged":true}));
     let tx = t.post("确认恢复", "restore", 3);
+    let progress = t.draw();
+    assert!(
+        progress.contains("正在恢复暂存（本批 2 条）")
+            && progress.contains("上次快照 · 用量筛选后 1 条 / 本页 1 条")
+    );
     log_snapshot::confirm_clear(&mut t.w.state, Some(1));
     assert!(t.w.state.modal.is_none());
     log_snapshot::refresh(&mut t.w.state);
@@ -536,6 +541,17 @@ async fn handled_batches_with_work_left_only_show_an_inline_receipt() {
             assert!(screen.contains("保留原位置的另一文件") && !screen.contains("核对一致的原件"));
         }
         let post = t.post(confirm, verb, n);
+        let waiting = t.draw();
+        assert!(
+            waiting.contains("上次快照 · 未筛选 2 条 / 本页 2 条") && waiting.contains("本页只读")
+        );
+        let expected = match choice {
+            RESTORE => "正在恢复暂存（本批 2 条）",
+            DISCARD => "正在放弃暂存（本批 2 条）",
+            _ => "正在清理暂存残留",
+        };
+        assert!(waiting.contains(expected) && !waiting.contains("本批 0 条"));
+        t.no_action();
         assert!(
             post.send(Ok(
                 json!({"action":verb,"ok":true,"pendingRecoveryError":true})
@@ -609,7 +625,9 @@ async fn the_pending_view_uses_only_verified_filtered_rows_and_cannot_be_reactiv
     let post = t.post("确认恢复", "restore", 26);
     let waiting = t.draw();
     assert!(
-        waiting.contains("上次快照 · 本页只读")
+        waiting.contains("上次快照 · 筛选后 1 条 / 本页 1 条")
+            && waiting.contains("本页只读")
+            && waiting.contains("正在恢复暂存（本批 2 条）")
             && waiting.contains("504 · 失败")
             && waiting.contains("30.00 s")
     );
@@ -631,6 +649,12 @@ async fn the_pending_view_uses_only_verified_filtered_rows_and_cannot_be_reactiv
     log_snapshot::defer(&mut t.w.state);
     let masked = t.draw();
     assert!(masked.contains("已隐藏旧日志") && !masked.contains("504 · 失败"));
+    assert!(
+        masked.contains("正在更新本机暂存状态")
+            && !masked.contains("正在恢复")
+            && !masked.contains("本批")
+            && !masked.contains("筛选后")
+    );
     assert!(t.reads.try_recv().is_err());
     assert!(
         post.send(Err(crate::Error::conflict("fixture-pending")))
@@ -659,6 +683,9 @@ async fn a_pending_snapshot_does_not_cross_an_owner_or_data_change() {
         let hidden = t.draw();
         assert!(
             !hidden.contains("上次快照")
+                && !hidden.contains("正在放弃")
+                && !hidden.contains("本批")
+                && hidden.contains("正在更新本机暂存状态")
                 && !hidden.contains("200 · 完成")
                 && hidden.contains("已隐藏旧日志")
         );
@@ -675,4 +702,54 @@ async fn a_pending_snapshot_does_not_cross_an_owner_or_data_change() {
         }
         t.close().await;
     }
+}
+
+#[tokio::test]
+async fn pending_history_counts_use_the_search_and_page_not_the_batch() {
+    let mut t = Rig::start().await;
+    let mut data = snapshot("twenty", false);
+    let rows: Vec<_> = (0..20)
+        .map(|i| {
+            let mut row = super::usage_log::sample(&format!("row{i}"));
+            row["latencyMs"] = json!(if i < 18 { 87 } else { 1200 });
+            row
+        })
+        .collect();
+    data["total"] = json!(rows.len());
+    data["items"] = json!(rows);
+    log_snapshot::refresh(&mut t.w.state);
+    t.reply_read(data);
+    t.click("搜索模型、分组、会话、来源或状态码");
+    t.w.run(vec![Event::Text("qa-orchid".into())]);
+    t.click("下一页");
+    let mut offer = batch(28);
+    offer["count"] = json!(3);
+    t.offer(offer);
+    t.click(DISCARD);
+    let post = t.post("确认放弃", "discard", 28);
+    let text = t.draw();
+    assert!(
+        text.contains("正在放弃暂存（本批 3 条）")
+            && text.contains("上次快照 · 筛选后 20 条 / 本页 2 条")
+    );
+    assert_eq!(text.matches("1.20 s").count(), 2);
+    assert!(!text.contains("87 ms") && !text.contains("qa-orchid"));
+    t.no_action();
+    assert!(
+        post.send(Err(crate::Error::conflict("fixture-pending")))
+            .is_ok()
+    );
+    assert!(t.draw().contains("已失效"));
+    t.click("关闭");
+    t.click("文件");
+    t.offer(batch(29));
+    t.click(RESTORE);
+    let _held = t.post("确认恢复", "restore", 29);
+    let empty = t.draw();
+    assert!(
+        empty.contains("正在恢复暂存（本批 2 条）")
+            && empty.contains("上次快照 · 筛选后 0 条 / 本页 0 条")
+    );
+    assert!(!empty.contains("1.20 s") && !empty.contains("本机时间"));
+    t.close().await;
 }
