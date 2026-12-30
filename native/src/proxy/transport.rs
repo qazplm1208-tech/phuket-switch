@@ -189,7 +189,12 @@ impl Wire {
     }
 
     // 只预读有界前缀判定重试。证据不足不重放；明确拒绝的正文还需独立检查。
-    async fn peek(&mut self, option: bool, deadline: tokio::time::Instant) -> Evidence {
+    async fn peek(
+        &mut self,
+        plan: &Plan,
+        option: bool,
+        deadline: tokio::time::Instant,
+    ) -> Evidence {
         let max = if option { MAX_OPTION } else { MAX_DIAGNOSTIC };
         if !(self.sse && option)
             && self
@@ -242,6 +247,10 @@ impl Wire {
             }
             return Evidence::unknown();
         }
+        if self.status == 502 && plan.responses() && !plan.read_only() {
+            // 502 空体或非结构化网关文字不能证明推理未送达；保留真实响应，不自动再次提交。
+            return Evidence::responses_gateway(&self.content_type, &bytes);
+        }
         Evidence::inspect(self.status, &self.content_type, &bytes)
     }
     pub async fn inspect(&mut self, plan: &Plan, trace: &mut Trace, injected: bool) -> Evidence {
@@ -249,11 +258,7 @@ impl Wire {
         let mut withheld = None;
         if !plan.read_only() && !self.ok() {
             let until = self.peek_deadline();
-            evidence = self.peek(false, until).await;
-            // 502 空体或非结构化网关文字不能证明推理未送达；保留真实响应，不自动再次提交。
-            if self.status == 502 && plan.responses() && evidence.event.is_null() {
-                evidence.block.get_or_insert("uncertain");
-            }
+            evidence = self.peek(plan, false, until).await;
             // 按实际入口判定，不依赖用户是否开启请求日志。
             let protect = (400..=599).contains(&self.status)
                 && plan.route != "/v1/messages/count_tokens"
@@ -298,7 +303,7 @@ impl Wire {
             && self.status == 200
             && (self.sse || self.content_type.contains("application/json"))
         {
-            evidence = self.peek(true, self.peek_deadline()).await;
+            evidence = self.peek(plan, true, self.peek_deadline()).await;
         }
         trace.metrics.wait(self.wait);
         if let Some(until) = withheld {

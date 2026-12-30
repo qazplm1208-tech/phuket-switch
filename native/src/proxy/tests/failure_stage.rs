@@ -97,7 +97,7 @@ async fn missing_headers_on_final_attempt_cannot_reuse_an_old_502() {
                 data.extend_from_slice(&chunk[..n]);
             }
             if i == 0 {
-                conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}").await.unwrap();
+                conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 32\r\n\r\n{\"error\":{\"code\":\"bad_gateway\"}}").await.unwrap();
             }
             conn.shutdown().await.unwrap();
         }
@@ -347,5 +347,166 @@ async fn responses_gateway_without_a_receipt_never_resubmits_http_or_ws_fallback
     assert_eq!(rows[0]["attempts"], 2);
     assert_eq!(mock.seen.lock().len(), 5);
     drop(ws);
+    t.core.close().await;
+}
+
+// 真实 502 不等于供应商已明确拒单，空体之外还需辨别空壳、矛盾和已有结果。
+#[test]
+fn responses_gateway_requires_a_consistent_error_and_prioritizes_results() {
+    use super::super::retry::Evidence;
+    let json_gate = |value: Value| {
+        Evidence::responses_gateway("application/json", value.to_string().as_bytes()).block
+    };
+    for value in [
+        json!({}),
+        json!({"message":"没有拒单凭证"}),
+        json!({"error":null}),
+        json!({"status":502,"error":{}}),
+        json!({"error":{"message":" \t","code":null}}),
+        json!({"error":{"request_id":"mock"}}),
+        json!({"type":"error","message":"仅外层消息"}),
+        json!({"error":{"status":200,"code":"bad_gateway"}}),
+        json!({"error":{"status_code":302,"message":"冲突"}}),
+        json!({"status":200,"error":{"code":"bad_gateway"}}),
+        json!({"error":{"message":"错误"},"response":{"id":"resp_qa"}}),
+        json!({"type":"response.failed","response":{"status":"queued","error":{"code":"bad_gateway"}}}),
+    ] {
+        assert_eq!(json_gate(value), Some("uncertain"));
+    }
+    for value in [
+        json!({"error":{"message":"拒绝"}}),
+        json!({"error":{"code":"bad_gateway"}}),
+        json!({"error":{"type":"server_error"},"usage":{"input_tokens":0}}),
+        json!({"type":"response.failed","response":{"status":"failed","error":{"status":502}}}),
+    ] {
+        assert_eq!(json_gate(value), None);
+    }
+    for value in [
+        json!({"error":{},"usage":{"input_tokens":1}}),
+        json!({"error":{"code":"bad_gateway"},"status":"completed","output_text":"合成"}),
+        json!({"error":{"data":{"usage":{"output_tokens":2}}}}),
+    ] {
+        assert_eq!(json_gate(value), Some("result"));
+    }
+    let sse_gate =
+        |text: &str| Evidence::responses_gateway("text/event-stream", text.as_bytes()).block;
+    let end = event(
+        json!({"type":"response.failed","response":{"status":"failed","error":{"code":"bad_gateway"}}}),
+    );
+    for text in [
+        ": ping\n\n".to_owned(),
+        "event: error\n\n".to_owned(),
+        "event: error\ndata: {}\n\n".to_owned(),
+        event(json!({"type":"response.failed","response":{"error":{}}})),
+        format!("data: [DONE]\n\n{end}"),
+        format!("event: response.completed\n{end}"),
+        event(json!({"type":"response.created","response":{"status":"completed"}})) + &end,
+    ] {
+        assert_eq!(sse_gate(&text), Some("uncertain"));
+    }
+    assert_eq!(
+        sse_gate(&format!("event: response.failed\n{end}data: [DONE]\n\n")),
+        None
+    );
+    let delta = event(json!({"type":"response.output_text.delta","delta":"片段"}));
+    for tail in [&end[..], "data: {\n\n"] {
+        assert_eq!(sse_gate(&format!("{delta}{tail}")), Some("result"));
+    }
+}
+
+#[tokio::test]
+async fn unclear_gateway_never_fails_over_but_manual_repeat_still_reaches_the_provider() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    let url = mock.start().await;
+    t.main(&url);
+    t.provider(
+        "codex",
+        OPENAI,
+        &url,
+        "mock-backup",
+        json!({"inFailoverQueue":true}),
+        false,
+    );
+    let root = t.start(true).await;
+    let input = json!({"model":MODEL,"input":"重复的合成请求","store":false});
+    let submit = || {
+        t.post(&root, input.clone())
+            .header("idempotency-key", "same")
+            .header("session_id", "same")
+    };
+    mock.push(Reply::json(502, json!({})));
+    mock.push(Reply::success("manual"));
+    let response = submit().send().await.unwrap();
+    assert_eq!(response.status(), 502);
+    assert_eq!(response.text().await.unwrap(), "{}");
+    assert_eq!(mock.seen.lock().len(), 1);
+    let response = submit().send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.json::<Value>().await.unwrap()["id"], "manual");
+    assert_eq!(mock.seen.lock().len(), 2);
+    let mut ws = ws_client(&root, ROUTE).await;
+    mock.push(Reply::raw(
+        502,
+        "text/event-stream",
+        "event: error\ndata: {}\n\n",
+    ));
+    let events = ws_turn(&mut ws, input).await;
+    assert_eq!(events.last().unwrap()["status"], 502);
+    assert_eq!(mock.seen.lock().len(), 3);
+    let rows = t.wait_logs(3).await;
+    for i in [0, 2] {
+        assert_eq!(rows[i]["attempts"], 1);
+        assert_eq!(rows[i]["failoverCount"], 0);
+        assert_eq!(rows[i]["retryBlocked"], "uncertain");
+        fields(&rows[i], Some(502), Some("upstream_status"));
+    }
+    fields(&rows[1], Some(200), None);
+    assert_eq!(rows[1]["attempts"], 1);
+    drop(ws);
+    t.core.close().await;
+}
+
+#[tokio::test]
+async fn gateway_guard_does_not_change_discovery_chat_or_other_retryable_codes() {
+    let t = Sandbox::new();
+    let mock = Mock::default();
+    t.main(&mock.start().await);
+    let root = t.start(false).await;
+    for (i, (route, status)) in [
+        ("/v1/models", 502),
+        ("/v1/chat/completions", 502),
+        (ROUTE, 429),
+        (ROUTE, 503),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        mock.push(Reply::json(status, json!({})).header("retry-after", "0"));
+        let request = match route {
+            "/v1/models" => {
+                mock.push(Reply::json(200, json!({"data":[{"id":"synthetic-model"}]})));
+                t.core.client.get(format!("{root}{route}"))
+            }
+            "/v1/chat/completions" => {
+                mock.push(Reply::json(
+                    200,
+                    json!({"choices":[{"message":{"role":"assistant","content":"合成"}}]}),
+                ));
+                t.core
+                    .client
+                    .post(format!("{root}{route}"))
+                    .json(&json!({"model":MODEL,"messages":[{"role":"user","content":"合成"}]}))
+            }
+            _ => {
+                mock.push(Reply::success("accepted"));
+                t.post(&root, json!({"model":MODEL,"input":"合成"}))
+            }
+        };
+        let reply = request.send().await.unwrap();
+        assert_eq!(reply.status(), 200);
+        reply.bytes().await.unwrap();
+        assert_eq!(mock.seen.lock().len(), 2 * (i + 1));
+    }
     t.core.close().await;
 }

@@ -37,6 +37,8 @@ pub(crate) struct Sse {
     has_data: bool,
     at_start: bool,
     prev_cr: bool,
+    // 只为 502 重试判据保留冲突证据，不更改原始事件或普通统计。
+    pub(super) conflicting_name: bool,
 }
 impl Sse {
     pub fn new(limit: usize) -> Self {
@@ -48,6 +50,7 @@ impl Sse {
             has_data: false,
             at_start: true,
             prev_cr: false,
+            conflicting_name: false,
         }
     }
     pub(crate) fn preview(&mut self, limit: usize) {
@@ -103,6 +106,12 @@ impl Sse {
             if !self.name.is_empty() {
                 let name = String::from_utf8_lossy(&self.name);
                 let name = name.trim();
+                if !name.is_empty()
+                    && let Frame::Data(v) = &frame
+                {
+                    let kind = s(v, "type");
+                    self.conflicting_name |= !kind.is_empty() && kind != name;
+                }
                 let failed = self.data.measuring()
                     && matches!(
                         name,

@@ -281,6 +281,54 @@ fn result_at(v: &Value, depth: u8) -> bool {
             .any(|k| result_at(&v[*k], depth + 1))
 }
 
+// 仅用于真实的 Responses HTTP 502。空壳、相互矛盾的状态或已分配的响应编号，
+// 即使带 error 也不足以让本地代理再次提交。是否已有输出或用量由原有判据优先检查。
+fn gateway_conflict(v: &Value, prior: bool) -> bool {
+    let response = &v["response"];
+    if !response.is_null() && !response.is_object() {
+        return true;
+    }
+    [v, response, &v["error"], &response["error"]]
+        .iter()
+        .any(|node| {
+            let status = &node["status"];
+            let status_ok = status.is_null()
+                || if prior {
+                    matches!(status.as_str(), Some("queued" | "in_progress"))
+                } else {
+                    status == "failed" || number(status) == Some(502)
+                };
+            !status_ok
+                || !node["status_code"].is_null() && number(&node["status_code"]) != Some(502)
+                || number(&node["code"]).is_some_and(|n| n != 502)
+        })
+        || [v, response].iter().any(|node| {
+            populated(&node["id"])
+                || populated(&node["response_id"])
+                || prior && !node["error"].is_null()
+        })
+}
+
+fn gateway_refusal(v: &Value) -> bool {
+    if !v.is_object()
+        || gateway_conflict(v, false)
+        || !v["type"].is_null() && !matches!(s(v, "type"), "error" | "response.failed")
+    {
+        return false;
+    }
+    // 只接受唯一的结构化错误。顶层 message、孤立事件名、请求编号或退避参数都不算。
+    let error = match (v.get("error"), v["response"].get("error")) {
+        (Some(e), None) | (None, Some(e)) if e.is_object() => e,
+        _ => return false,
+    };
+    // 已识别的异类状态不能借 502 获得重试；保留已有的嵌套错误说明、错误类型与错误码。
+    match status(error) {
+        502 => true,
+        0 => !s(error, "message").trim().is_empty(),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Evidence {
     pub event: Value,
@@ -294,6 +342,18 @@ impl Evidence {
         }
     }
     pub fn inspect(code: u16, content_type: &str, bytes: &[u8]) -> Self {
+        Self::inspect_body(code, content_type, bytes, false)
+    }
+
+    pub fn responses_gateway(content_type: &str, bytes: &[u8]) -> Self {
+        let mut evidence = Self::inspect_body(502, content_type, bytes, true);
+        if evidence.block.is_none() && !gateway_refusal(&evidence.event) {
+            evidence.block = Some("uncertain");
+        }
+        evidence
+    }
+
+    fn inspect_body(code: u16, content_type: &str, bytes: &[u8], gateway: bool) -> Self {
         let Ok(raw) = std::str::from_utf8(bytes) else {
             return Self::unknown();
         };
@@ -310,10 +370,17 @@ impl Evidence {
             let mut frames = decoder.push(bytes);
             frames.extend(decoder.finish());
             let mut events = Vec::new();
+            let mut done = false;
+            let mut ambiguous = decoder.conflicting_name;
             for frame in frames {
                 match frame {
-                    Frame::Data(v) => events.push(v),
-                    Frame::Done => (),
+                    Frame::Data(v) => {
+                        ambiguous |= done;
+                        events.push(v);
+                    }
+                    Frame::Done => done = true,
+                    // 后续坏帧不能抹掉前面已完整解析的消费证据。
+                    _ if gateway => ambiguous = true,
                     _ => return Self::unknown(),
                 }
             }
@@ -334,8 +401,10 @@ impl Evidence {
                 };
             }
             if !failure(last)
+                || gateway && ambiguous
                 || events[..events.len() - 1].iter().any(|ev| {
                     !declared
+                        || gateway && gateway_conflict(ev, true)
                         || !matches!(
                             s(ev, "type"),
                             "response.created" | "response.in_progress" | "response.queued"
