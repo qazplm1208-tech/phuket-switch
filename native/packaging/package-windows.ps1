@@ -100,6 +100,7 @@ if (-not $SkipBuild) {
     $cargo = Resolve-PackageTool '' 'cargo.exe' @()
     # 避免发行文件中的源码路径、依赖路径和 PDB 索引带出构建机用户名。
     $originalFlags = $env:CARGO_ENCODED_RUSTFLAGS
+    $originalAwsFlags = $env:AWS_LC_SYS_CFLAGS_x86_64_pc_windows_msvc
     $flags = @()
     if ($originalFlags) { $flags += $originalFlags }
     elseif ($env:RUSTFLAGS) { $flags += ($env:RUSTFLAGS -split '\s+') }
@@ -113,10 +114,16 @@ if (-not $SkipBuild) {
     $flags += '-Clink-arg=/PDBALTPATH:%_PDB%'
     try {
         $env:CARGO_ENCODED_RUSTFLAGS = ($flags -join [char]31)
+        # 登录加密依赖使用 MSVC 编译，Rust 的路径映射不会改写其源文件名。
+        $registry = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+        if ($registry -notmatch '\s') {
+            $env:AWS_LC_SYS_CFLAGS_x86_64_pc_windows_msvc = "$originalAwsFlags /experimental:deterministic /pathmap:$registry=cargo".Trim()
+        }
         Invoke-PackageTool $cargo @('build','--manifest-path',$manifest,'--release','--locked','--offline',
             '--target-dir',$target,'--target','x86_64-pc-windows-msvc','--bin','phuket-switch','--bin','phuket-dl')
     } finally {
         $env:CARGO_ENCODED_RUSTFLAGS = $originalFlags
+        $env:AWS_LC_SYS_CFLAGS_x86_64_pc_windows_msvc = $originalAwsFlags
     }
     $BinDir = Join-Path $target 'x86_64-pc-windows-msvc\release'
 } elseif (-not $BinDir) {

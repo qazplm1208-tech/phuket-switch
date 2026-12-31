@@ -61,6 +61,11 @@ if [[ "$skip" -eq 0 ]]; then
         CARGO_ENCODED_RUSTFLAGS="${RUSTFLAGS// /$'\037'}"
     fi
     export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+${CARGO_ENCODED_RUSTFLAGS}$(printf '\037')}--remap-path-prefix=$HOME=home$(printf '\037')--remap-path-prefix=$root=workspace"
+    # 同时映射登录加密依赖中由 Apple Clang 写入的 C 源码路径。
+    registry="${CARGO_HOME:-$HOME/.cargo}"
+    if [[ "$registry" != *[[:space:]]* ]]; then
+        export AWS_LC_SYS_CFLAGS="${AWS_LC_SYS_CFLAGS:+$AWS_LC_SYS_CFLAGS }-fmacro-prefix-map=$registry=cargo"
+    fi
     cargo build --manifest-path "$native/Cargo.toml" --release --locked --offline \
         --target "$target" --target-dir "$target_root" --bin phuket-switch --bin phuket-dl
 fi

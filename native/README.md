@@ -1,6 +1,6 @@
 # Phuket Switch 原生版
 
-**2.0.2 · Rust 正式版** · [下载与发行说明](https://github.com/qazplm1208-tech/phuket-switch/releases/tag/v2.0.2) · [1.x 旧版说明](../README-1.x.md)。
+**2.0.3 · Rust 正式版** · [下载与发行说明](https://github.com/qazplm1208-tech/phuket-switch/releases/tag/v2.0.3) · [1.x 旧版说明](../README-1.x.md)。
 
 桌面用 Rust 和 egui/eframe 原生绘制，窗口、托盘、管理接口、SQLite、模型代理在同一进程。桌面不依赖浏览器、Electron 或 Node。执行下载、媒体解码和官方订阅操作时按需调用辅助程序。
 
@@ -55,7 +55,7 @@
 
 ## 外观与常用功能
 
-[2.0.2 变更说明](发行说明.md)
+[2.0.3 变更说明](发行说明.md)
 
 - 默认保留经典主题。在「扩展与设置」右上角点「外观与壁纸」，或按 Ctrl + 逗号（Mac 用 ⌘ + 逗号），可调磨砂玻璃透明度、模糊、配色、圆角及壁纸焦点；可选内置「云上白龙守望者」或本机图片。
 - 切换官方订阅与 API 后，到「用量 → Codex 官方 → 接续旧对话」选择需要的对话。核对来源、目标与预览后再创建分支。原对话不变，后续内容不双向同步。

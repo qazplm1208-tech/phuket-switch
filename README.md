@@ -1,6 +1,6 @@
 # Phuket Switch
 
-**[v2.0.2 · Rust 原生正式版](https://github.com/qazplm1208-tech/phuket-switch/releases/tag/v2.0.2)**　[使用指南](native/README.md) · [更新日志](CHANGELOG.md) · [构建与打包](native/packaging/使用说明.md) · [旧版 1.x](README-1.x.md)
+**[v2.0.3 · Rust 原生正式版](https://github.com/qazplm1208-tech/phuket-switch/releases/tag/v2.0.3)**　[使用指南](native/README.md) · [更新日志](CHANGELOG.md) · [构建与打包](native/packaging/使用说明.md) · [旧版 1.x](README-1.x.md)
 
 Phuket Switch 在本机管理多个 AI 供应商、模型目录、账号和代理。支持 Codex、Claude Code 与 Claude 桌面端、Gemini CLI、Antigravity CLI 和 DeepSeek Harness。既可以用 [PhuketAI](https://ai.pukitcore.com) 的分组，也可以添加自己的兼容 API。
 
@@ -8,18 +8,18 @@ Phuket Switch 在本机管理多个 AI 供应商、模型目录、账号和代�
 
 | 设备 | 对应版本 |
 | --- | --- |
-| Windows x64 | [安装版](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.2/Phuket.Switch.Native.Setup.2.0.2.exe) · [便携 ZIP](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.2/Phuket.Switch.Native.2.0.2.zip) · [便携自解压](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.2/Phuket.Switch.Native.2.0.2.exe) |
-| Mac（Apple Silicon） | [ARM64 DMG](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.2/Phuket.Switch.Native.2.0.2-arm64.dmg) |
-| Mac（Intel） | [x64 DMG](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.2/Phuket.Switch.Native.2.0.2-x64.dmg) |
+| Windows x64 | [安装版](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.3/Phuket.Switch.Native.Setup.2.0.3.exe) · [便携 ZIP](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.3/Phuket.Switch.Native.2.0.3.zip) · [便携自解压](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.3/Phuket.Switch.Native.2.0.3.exe) |
+| Mac（Apple Silicon） | [ARM64 DMG](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.3/Phuket.Switch.Native.2.0.3-arm64.dmg) |
+| Mac（Intel） | [x64 DMG](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.3/Phuket.Switch.Native.2.0.3-x64.dmg) |
 
-安装包自带下载器、FFmpeg 和 FFprobe，不需要安装 Electron、Node 或 Python。Windows 为当前用户安装，无发行商签名；macOS 为临时签名，未经 Apple 公证。请核对[文件摘要](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.2/SHA256SUMS.txt)。
+安装包自带下载器、FFmpeg 和 FFprobe，不需要安装 Electron、Node 或 Python。Windows 为当前用户安装，无发行商签名；macOS 为临时签名，未经 Apple 公证。请核对[文件摘要](https://github.com/qazplm1208-tech/phuket-switch/releases/download/v2.0.3/SHA256SUMS.txt)。
 
-## 2.0.2 更新重点
+## 2.0.3 更新重点
 
-- **请求中断**：在「本地代理 → 请求日志」搜索 `502`，区分建连失败、等待响应头时中断、上游报错和已输出后断流。送达情况不明时，先核对回复和平台用量，避免重复发送。
-- **暂存恢复**：保存日志失败和模型请求失败分别提示。在「核查暂存」逐批处理，未知或矛盾的结果不会开放恢复和放弃。
-- **查找与报告**：Ctrl+K（Mac 用 ⌘K）可组合搜索供应商、分组与模型。由用量或通道监控进入日志，能保留筛选、定位单条记录并预览脱敏报告。
-- **测速与升级**：按实际型号比较标准与 Fast。Windows 差分升级可先验证旧块、补下载缺失片段，减少反复下载整包。
+- **VIP 分流**：在「本地代理 → 极速模式 → 专属通道」打开 Astra 分流。VIP 主线的标准和 Fast 请求走 VIP Only Astra，普通主线走 Only Astra。两套绑定分别保存，缺少 VIP 专线时提示配置，不会转到普通组。
+- **新旧站登录**：仍用 [ai.pukitcore.com](https://ai.pukitcore.com)。旧站用邮箱，新站支持用户名、已绑定的邮箱、动态验证码和个人访问令牌。登录前先识别接口，不会拿密码依次尝试两套服务。
+- **分组与密钥**：按账号权限列出分组，绑定受限密钥时收窄模型列表。连接检测先验证工作台，成功后再测本机连接。
+- **用量与监控**：新站分开显示账号余额、密钥额度和网站消耗，未上报的数据不当作零。通道监控区分质量检查与近 24 小时请求成功率。
 
 [查看完整更新和升级提醒](native/发行说明.md)
 
