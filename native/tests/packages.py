@@ -92,7 +92,10 @@ def main():
             require(artifacts.digest(file)==artifacts.digest(args.bin_dir/name),"主程序或下载器与编译产物不一致。")
             raw=file.read_bytes().lower()
             for value in [b"c:\\users\\",b"c:/users/",b"\\\\?\\c:\\users\\",b"c:\\documents and settings\\"]:
-                require(value not in raw,"程序含构建机绝对路径，请检查路径重映射。")
+                # C 依赖的宽字符诊断也可能带有用户目录。绝不把被拦截的实际路径写入日志。
+                if value in raw or value.decode("ascii").encode("utf-16le") in raw:
+                    print(f"::error title=发行路径检查失败::{name} 含构建机用户目录，请检查长短路径重映射。",flush=True)
+                    raise RuntimeError("程序含构建机绝对路径，请检查路径重映射。")
         for name in names[:2]:
             verify(artifacts,root/name,payload,stage,str(args.sevenzip))
         print("已验收：安装包、便携自解压包、ZIP、更新清单、差分块",len(blockdata["files"][0]["sizes"]),flush=True)

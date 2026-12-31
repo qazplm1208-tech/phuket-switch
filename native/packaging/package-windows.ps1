@@ -116,9 +116,14 @@ if (-not $SkipBuild) {
         $env:CARGO_ENCODED_RUSTFLAGS = ($flags -join [char]31)
         # 登录加密依赖使用 MSVC 编译，Rust 的路径映射不会改写其源文件名。
         $registry = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-        if ($registry -notmatch '\s') {
-            $env:AWS_LC_SYS_CFLAGS_x86_64_pc_windows_msvc = "$originalAwsFlags /experimental:deterministic /pathmap:$registry=cargo".Trim()
-        }
+        # aws-lc-sys 同时使用依赖的长路径和 Windows 8.3 短路径，二者不会被同一条映射命中。
+        $registry = (Get-Item -LiteralPath $registry).FullName
+        $fs = New-Object -ComObject Scripting.FileSystemObject
+        $shortRegistry = $fs.GetFolder($registry).ShortPath
+        $mapped = @($registry, $shortRegistry) | Where-Object { $_ -and $_ -notmatch '\s' } | Select-Object -Unique
+        $maps = @($mapped | ForEach-Object { "/pathmap:$_=cargo" })
+        if (!$maps.Count) { throw 'Cargo 目录含空格且未提供可映射的短路径，请改用无空格的 CARGO_HOME。' }
+        $env:AWS_LC_SYS_CFLAGS_x86_64_pc_windows_msvc = "$originalAwsFlags /experimental:deterministic $($maps -join ' ')".Trim()
         Invoke-PackageTool $cargo @('build','--manifest-path',$manifest,'--release','--locked','--offline',
             '--target-dir',$target,'--target','x86_64-pc-windows-msvc','--bin','phuket-switch','--bin','phuket-dl')
     } finally {
