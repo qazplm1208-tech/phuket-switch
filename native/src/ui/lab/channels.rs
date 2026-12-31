@@ -1,6 +1,9 @@
 use super::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+#[path = "monitor.rs"]
+mod monitor;
+
 const MONITORS: &str = "/api/monitors";
 const REFRESH: Duration = Duration::from_secs(60);
 const MAX_PARALLEL: usize = 3;
@@ -196,6 +199,9 @@ impl Monitor {
     }
 
     fn channels(&mut self, app: &mut Studio, ui: &mut Ui) {
+        if app.data("auth")["backend"] == "newapi" {
+            return monitor::show(self, app, ui);
+        }
         let key = format!("通道.实时.{}", self.owner);
         let left = countdown(ui, &mut self.cloud_due);
         app.load(&key, MONITORS);

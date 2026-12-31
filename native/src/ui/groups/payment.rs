@@ -803,12 +803,23 @@ fn detail(app: &mut Studio, ui: &mut Ui, order: &Value) {
     }
 }
 
+pub(super) fn recharge_url(auth: &Value) -> String {
+    let path = if auth["backend"] == "newapi" {
+        "/wallet"
+    } else {
+        "/purchase"
+    };
+    format!("{}{path}", crate::BASE_URL)
+}
+
 pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
     let data = app.data("account");
-    let profile = if data.is_object() {
-        &*data
+    let profile = account::profile(auth, &data);
+    let newapi = auth["backend"] == "newapi";
+    let link = if newapi {
+        "打开官网钱包"
     } else {
-        &auth["account"]
+        "官网充值页"
     };
     card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -816,12 +827,22 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
             if button(ui, "刷新余额").clicked() {
                 app.reload("account", ACCOUNT);
             }
-            if button(ui, "官网充值页").clicked() {
-                app.open_url(&format!("{}/purchase", crate::BASE_URL));
+            if button(ui, link).clicked() {
+                app.open_url(&recharge_url(auth));
             }
         });
+        if newapi {
+            hint(
+                ui,
+                "充值、兑换和订单查询请在官网钱包完成。请核对网页上的账号，完成后点击「刷新余额」。",
+            );
+        }
         feedback(app, ui, "account");
     });
+    // 新站不加载旧站结算、兑换或订单，也不轮询之前打开的订单。
+    if newapi {
+        return;
+    }
     if let Some(order) = app.groups.payment.active.clone() {
         detail(app, ui, &order);
         return;
@@ -841,6 +862,19 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn website_recharge_only_uses_the_fixed_site_and_matching_wallet_path() {
+        let auth = json!({
+            "backend":"newapi","baseUrl":"https://example.invalid/",
+            "account":{"id":7,"username":"demo","balance":5}
+        });
+        assert_eq!(recharge_url(&auth), "https://ai.pukitcore.com/wallet");
+        assert_eq!(
+            recharge_url(&json!({})),
+            "https://ai.pukitcore.com/purchase"
+        );
+    }
 
     #[test]
     fn only_positive_decimal_amounts_and_safe_checkout_links_are_accepted() {

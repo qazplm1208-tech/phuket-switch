@@ -6,6 +6,7 @@ mod groups;
 mod http;
 mod keys;
 mod models;
+pub(crate) mod newapi;
 mod payments;
 mod providers;
 mod usage;
@@ -15,10 +16,11 @@ mod views;
 mod tests;
 
 use crate::{Core, Error, Result};
-use auth::Session;
+pub(crate) use auth::Session;
 use serde_json::{Value, json};
 
 pub use auth::Cloud;
+pub(crate) use auth::session_owner;
 #[cfg(feature = "desktop")]
 pub(crate) use groups::classify as example_group;
 pub use keys::{group_key, raw_key};
@@ -102,9 +104,15 @@ fn page(params: &Value, size_field: &str) -> Result<(i64, i64)> {
 /// 原始结果不能直接作为管理路由返回。后台对账不代替用户确认服务协议。
 pub async fn remote(core: &Core, method: &str, route: &str, params: &Value) -> Result<Value> {
     http::validate_route(method, route, params)?;
-    Session::required(core)?
-        .request(method, route, params, false)
-        .await
+    let session = Session::required(core)?;
+    if session.is_newapi() {
+        return match (method, route) {
+            ("GET", "auth/me") => auth::account_for(&session).await,
+            ("GET", "usage") => newapi::usage::logs(&session, params).await,
+            _ => Err(newapi::unsupported()),
+        };
+    }
+    session.request(method, route, params, false).await
 }
 
 /// 只匹配完整路径。仅创建新密钥和待完成的两步登录返回各自的一次性凭据。
@@ -123,38 +131,62 @@ pub async fn handle(core: &Core, method: &str, path: &str, params: Value) -> Res
         ("POST", ["", "api", "phuket", "login"]) => auth::login(core, p).await,
         ("POST", ["", "api", "phuket", "logout"]) => {
             fields(p, &[])?;
-            auth::logout(core)
+            auth::logout(core).await
         }
         ("GET", ["", "api", "phuket", "account"]) => {
             fields(p, &[])?;
             auth::account(core).await
         }
         (_, ["", "api", "phuket", "payment" | "redeem", ..]) => {
+            if Session::open(core)?.is_newapi() {
+                return Err(Error::new(
+                    422,
+                    "NEW_API_WALLET",
+                    "新版账户请在官网钱包查看订单、充值或兑换。",
+                ));
+            }
             payments::handle(core, method, &parts[3..], p).await
         }
         ("GET", ["", "api", "phuket", "groups"]) => {
             fields(p, &[])?;
             let session = Session::open(core)?;
             let groups = groups::merged(&session).await?;
-            Ok(json!({
+            let mut view = json!({
                 "authenticated":session.signed_in,
                 "description": if session.signed_in {"公开目录及当前账号可用的分组。"} else {"公开目录，实际权限以账号为准。"},
                 "groups":groups
-            }))
+            });
+            if session.is_newapi()
+                || !session.signed_in && auth::status(core)?["backend"] == "newapi"
+            {
+                view["backend"] = json!("newapi");
+            }
+            session.check()?;
+            Ok(view)
         }
         (_, ["", "api", "phuket", "keys", ..]) => keys::handle(core, method, &parts[4..], p).await,
         ("GET", ["", "api", "phuket", "usage"]) => usage::load(core, p).await,
         ("GET", ["", "api", "monitors"]) => {
             fields(p, &[])?;
-            let raw = Session::open(core)?
-                .get("channel-monitors", &Value::Null)
-                .await?;
+            let session = Session::open(core)?;
+            if session.is_newapi() || (!session.signed_in && session.public_newapi().await?) {
+                return newapi::health::monitors(&session).await;
+            }
+            let raw = session.get("channel-monitors", &Value::Null).await?;
             Ok(views::monitors(&raw))
         }
         ("GET", ["", "api", "monitors", id, "status"]) => {
             fields(p, &[])?;
-            let route = format!("channel-monitors/{}/status", path_id(id)?);
-            let raw = Session::open(core)?.get(&route, &Value::Null).await?;
+            let id = path_id(id)?;
+            let session = Session::open(core)?;
+            if session.is_newapi() || (!session.signed_in && session.public_newapi().await?) {
+                return newapi::health::detail(&session, id).await;
+            }
+            if newapi::catalog::is_group_id(id) {
+                return Err(Error::conflict("通道所属站点已变更，请先刷新。"));
+            }
+            let route = format!("channel-monitors/{id}/status");
+            let raw = session.get(&route, &Value::Null).await?;
             Ok(views::monitor_detail(&raw))
         }
         ("POST", ["", "api", "monitors", "probe-local"]) => providers::probe(core, p).await,

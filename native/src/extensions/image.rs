@@ -218,9 +218,13 @@ pub(super) fn status(core: &Core) -> Result<Value> {
 
 async fn group(core: &Core, req: &Value) -> Result<Value> {
     let id = req["groupId"].as_i64().unwrap_or(32);
-    let listed = cloud::handle(core, "GET", "/api/phuket/groups", json!({}))
-        .await
-        .unwrap_or_default();
+    let panel = core.db.get("phuketSession")?["backend"] == "newapi";
+    let listed = match cloud::handle(core, "GET", "/api/phuket/groups", json!({})).await {
+        Ok(rows) => rows,
+        Err(err) if panel => return Err(err),
+        Err(_) => Value::Null,
+    };
+    let panel = panel || listed["backend"] == "newapi";
     let groups = array(&listed["groups"]);
     let fallback = json!({"id":32,"name":"生图-image","status":"active","adapterCategory":"image_prompt","models":[]});
     let item = groups
@@ -235,7 +239,7 @@ async fn group(core: &Core, req: &Value) -> Result<Value> {
                 None
             }
         })
-        .or_else(|| (id == 32).then_some(&fallback))
+        .or_else(|| (!panel && id == 32).then_some(&fallback))
         .filter(|g| {
             g["adapterCategory"] == "image_prompt"
                 && g["operating_access"]["allowed"] != false
@@ -300,6 +304,11 @@ async fn acquire(core: &Core, group: &Value, cfg: &Value, req: &Value) -> Result
         "key":cfg["apiKey"],"item":{"group_id":id,"id":cfg["keyId"],"name":cfg["keyName"]}})
     });
     let mut source = json!({"name":"phuket-switch-image"});
+    let panel = cloud::newapi::catalog::is_group_id(id);
+    if panel {
+        source["model"] = req["defaultModel"].clone();
+        source["availableModels"] = req["models"].clone();
+    }
     for key in ["apiKey", "phuketKeyId", "autoCreatePhuketKey"] {
         if let Some(v) = req.get(key) {
             source[key] = v.clone();
@@ -314,18 +323,19 @@ async fn acquire(core: &Core, group: &Value, cfg: &Value, req: &Value) -> Result
             Error::bad("请先登录 PhuketAI 账号以自动获取生图分组密钥，或手动填写生图 API 密钥。")
         });
     }
-    if !manual
-        && !explicit
-        && cfg["groupId"] == id
-        && cfg["keyId"].is_number()
-        && let Ok(found) = cloud::group_key(core, id, &json!({"phuketKeyId":cfg["keyId"]})).await
-    {
-        return Ok(found);
+    if !manual && !explicit && cfg["groupId"] == id && cfg["keyId"].is_number() {
+        let mut selected = source.clone();
+        selected["phuketKeyId"] = cfg["keyId"].clone();
+        match cloud::group_key(core, id, &selected).await {
+            Ok(found) => return Ok(found),
+            Err(err) if panel => return Err(err),
+            Err(_) => {}
+        }
     }
     let result = cloud::group_key(core, id, &source).await;
     match result {
         Ok(value) => Ok(value),
-        Err(err) if explicit || manual => Err(err),
+        Err(err) if explicit || manual || panel => Err(err),
         Err(err) => {
             // 仅当云端明确表示无可用密钥时才尝试新建，不因超时、权限或网络错误重复发放。
             if err.status == 404 && group["status"] == "active" {
@@ -410,10 +420,26 @@ pub(super) async fn apply(core: &Core, req: &Value) -> Result<Value> {
             "请先在「客户端切换 → Codex」选择并激活一个 Codex 对话供应商，再开启 Codex 原生生图接入。",
         ));
     }
-    let owner = core.db.get("phuketSession")?["account"]["id"].clone();
+    let owner = crate::cloud::session_owner(&core.db.get("phuketSession")?);
     let group = group(core, req).await?;
     let (models, default) = models(&group, &old, req);
-    let credentials = acquire(core, &group, &old, req).await?;
+    let credentials = if group["id"]
+        .as_i64()
+        .is_some_and(cloud::newapi::catalog::is_group_id)
+    {
+        let allowed = cloud::allowed_models(&group);
+        if models.iter().any(|name| !allowed.contains(name)) {
+            return Err(Error::bad(
+                "所选生图模型不在新站分组的可用列表内，请刷新后选择。",
+            ));
+        }
+        let mut effective = req.clone();
+        effective["models"] = json!(models);
+        effective["defaultModel"] = json!(default);
+        acquire(core, &group, &old, &effective).await?
+    } else {
+        acquire(core, &group, &old, req).await?
+    };
     let key = field(&credentials, "key");
     if key.is_empty() || credentials["item"]["group_id"] != group["id"] {
         return Err(Error::bad("所选密钥不属于当前生图分组。"));
@@ -431,7 +457,9 @@ pub(super) async fn apply(core: &Core, req: &Value) -> Result<Value> {
         cfg["customInstructions"] = json!(secrets.clean(note));
     }
     let _guard = core.changes.lock().await;
-    if !req["apiKey"].is_string() && core.db.get("phuketSession")?["account"]["id"] != owner {
+    if !req["apiKey"].is_string()
+        && crate::cloud::session_owner(&core.db.get("phuketSession")?) != owner
+    {
         return Err(Error::conflict(
             "获取生图分组期间账号已切换，请刷新后重试。",
         ));

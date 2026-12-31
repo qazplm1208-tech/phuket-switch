@@ -18,6 +18,8 @@ pub(super) fn hide_echo(value: &mut Value, secret: &str) {
             }
         }
         Value::Object(map) => {
+            // 新站的分组和价格用名称作对象键。意外回显也不能当成可展示的组名。
+            map.retain(|k, _| k != secret && (secret.len() < 6 || !k.contains(secret)));
             for item in map.values_mut() {
                 hide_echo(item, secret);
             }

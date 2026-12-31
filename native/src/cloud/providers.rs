@@ -1,4 +1,4 @@
-use super::{Session, fields, groups, http, keys, models, text, views};
+use super::{Session, fields, groups, http, keys, models, newapi, text, views};
 use crate::{Core, Error, Result, db::provider_view, now};
 use futures_util::future::join_all;
 use reqwest::{RequestBuilder, header};
@@ -14,6 +14,13 @@ enum Endpoint {
     Models,
     Gemini,
     Usage,
+    TokenUsage,
+}
+
+fn panel_group(provider: &Value) -> bool {
+    provider["phuketGroupId"]
+        .as_i64()
+        .is_some_and(newapi::catalog::is_group_id)
 }
 
 fn same_target(before: &Value, after: &Value) -> bool {
@@ -74,6 +81,13 @@ async fn request(core: &Core, p: &Value, endpoint: Endpoint) -> Result<RequestBu
         Endpoint::Models => format!("{root}/v1/models"),
         Endpoint::Gemini => format!("{root}/v1beta/models"),
         Endpoint::Usage => "/v1/usage".to_owned(),
+        Endpoint::TokenUsage => {
+            http::check_group_endpoint(core, base)?;
+            if url.origin() != http::service(core)?.origin() {
+                return Err(Error::bad("只能查询当前站点的密钥用量。"));
+            }
+            "/api/usage/token/".to_owned()
+        }
     };
     url.set_path(&route);
     let mut req = core.http(url.as_str()).await.get(url.clone()).header(
@@ -82,6 +96,9 @@ async fn request(core: &Core, p: &Value, endpoint: Endpoint) -> Result<RequestBu
     );
     if url.origin().ascii_serialization() == crate::BASE_URL {
         req = req.header(header::USER_AGENT, http::agent());
+    }
+    if matches!(endpoint, Endpoint::TokenUsage) {
+        return Ok(req);
     }
     match protocol {
         "gemini-native" => req = req.header("x-goog-api-key", http::secret_header(key)?),
@@ -101,6 +118,29 @@ async fn get(core: &Core, provider: &Value, endpoint: Endpoint) -> Result<Value>
 }
 
 pub(super) async fn usage(core: &Core, provider: &Value) -> Result<Value> {
+    if panel_group(provider) {
+        let req = request(core, provider, Endpoint::TokenUsage).await?;
+        let session = Session::open(core)?;
+        let unit = session.panel_unit().await?;
+        let (raw, _) = http::response_json(core, req).await?;
+        session.check()?;
+        let data = &raw["data"];
+        if raw["code"] != true || raw["success"] == false || data["object"] != "token_usage" {
+            return Err(Error::upstream("站点没有返回有效的密钥用量。"));
+        }
+        // 有权限时才有账号余额；令牌的剩余额度和不限额都不是钱包余额。
+        let amount = |value: &Value| views::integer(value).map(|n| n as f64 / unit);
+        let mut view = views::snapshot(&json!({
+            "balance":amount(&data["user_quota"]["total_available"]),
+            "totalActualCost":amount(&data["total_used"])
+        }))?;
+        view["remaining"] = if data["unlimited_quota"] == false {
+            json!(amount(&data["total_available"]))
+        } else {
+            Value::Null
+        };
+        return Ok(view);
+    }
     let data = get(core, provider, Endpoint::Usage).await?;
     let mut view = views::snapshot(&data)?;
     if let Some(key) = provider["apiKey"].as_str() {
@@ -139,6 +179,13 @@ async fn discover(core: &Core, p: &Value) -> Result<Vec<String>> {
             }
         })
         .filter(|m| groups::valid_model(m) && *m != key && (key.len() < 8 || !m.contains(key)))
+        .filter(|m| {
+            !panel_group(p)
+                || (newapi::catalog::valid_model(m)
+                    && !key
+                        .strip_prefix("sk-")
+                        .is_some_and(|raw| raw.len() >= 8 && m.contains(raw)))
+        })
         .take(4096)
         .map(str::to_owned)
         .collect())
@@ -242,7 +289,10 @@ pub async fn test_provider(core: &Core, provider: &Value) -> Result<Value> {
 }
 
 async fn group_models(core: &Core, targets: &[&Value]) -> HashMap<i64, Vec<String>> {
-    if !targets.iter().any(|p| p["phuketGroupId"].is_number()) {
+    if !targets
+        .iter()
+        .any(|p| p["phuketGroupId"].is_number() && !panel_group(p))
+    {
         return HashMap::new();
     }
     let Ok(session) = Session::open(core) else {
@@ -265,7 +315,7 @@ fn update_catalog(
     added: &mut Vec<String>,
 ) -> Result<bool> {
     discovered.retain(|s| !s.ends_with("--fast") && !s.ends_with("--ultrafast"));
-    if discovered.is_empty() {
+    if discovered.is_empty() && !panel_group(initial) {
         return Ok(false);
     }
     let id = initial["id"].as_str().unwrap_or_default();
@@ -282,7 +332,9 @@ fn update_catalog(
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if let Some(name) = selected {
+    if let Some(name) = selected
+        && !panel_group(initial)
+    {
         discovered.push(name.to_owned());
     }
     let names = models::sorted(discovered);
@@ -355,8 +407,10 @@ pub async fn refresh_models(core: &Core, params: &Value) -> Result<Value> {
         let outcomes = join_all(pending).await;
         for (provider, outcome) in batch.iter().copied().zip(outcomes) {
             let discovered = outcome.ok().and_then(Result::ok);
+            // 新站的模型端点按令牌和有效分组过滤，不能再并入整个账号目录或旧的手选项。
             let group = provider["phuketGroupId"]
                 .as_i64()
+                .filter(|id| !newapi::catalog::is_group_id(*id))
                 .and_then(|id| by_id.get(&id));
             if discovered.is_none() && group.is_none_or(Vec::is_empty) {
                 errors.push(json!({"providerId":provider["id"],"name":provider["name"]}));

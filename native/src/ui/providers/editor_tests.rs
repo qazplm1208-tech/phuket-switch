@@ -386,6 +386,32 @@ async fn switching_client_preserves_protocol_picker_and_claude_mapping() {
 }
 
 #[tokio::test]
+async fn panel_key_limits_narrow_the_prefilled_group_without_asking_for_secrets() {
+    let mut w = Panel::new();
+    let gid = crate::cloud::newapi::catalog::group_id("用户名下分组").unwrap();
+    let id = crate::cloud::newapi::keys::key_id(7).unwrap();
+    let group = json!({"id":gid,"name":"用户名下分组","platform":"openai","status":"active",
+        "protocol":"openai-responses","supportedAppTypes":["codex"],"models":[{"name":"gpt-a"},{"name":"gpt-b"}]});
+    w.app.put(
+        "auth",
+        json!({"authenticated":true,"backend":"newapi","account":{"id":1}}),
+    );
+    w.app.put("groups", json!({"groups":[group]}));
+    w.app.put("keys",json!({"items":[{"id":id,"group_id":gid,"status":"active","name":"受限测试","key_display":"掩码","allowed_models":["gpt-b"]}]}));
+    w.app.edit_provider(None);
+    hit(&mut w, "自定义供应商");
+    hit(&mut w, "用户名下分组");
+    let state = w.app.providers.editor.as_ref().unwrap();
+    let body = state.form(Some(&group));
+    assert_eq!(body["phuketKeyId"], id);
+    assert_eq!(body["model"], "gpt-b");
+    assert_eq!(body["availableModels"], json!(["gpt-b"]));
+    assert!(state.key.is_empty() && body.get("apiKey").is_none());
+    assert!(w.app.core.db.snapshot().unwrap().is_empty());
+    w.app.core.close().await;
+}
+
+#[tokio::test]
 async fn group_menu_rebinds_only_active_credentials_and_manual_entry_is_cleared() {
     let mut w = Panel::new();
     let group = json!({"id":711,"name":"示例分组","platform":"openai","status":"active","protocol":"openai-responses","supportedAppTypes":["codex"],"models":[{"name":"tiny"}]});

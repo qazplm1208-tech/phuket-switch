@@ -500,8 +500,7 @@ pub(in crate::ui) fn guard(app: &mut Studio) {
     }
     if reset {
         // 原隔离键还含用户名、邮箱，资料变化不等于换号。提示只认两个已认证的正整数编号。
-        let account = auth["account"]["id"]
-            .as_i64()
+        let account = crate::cloud::session_owner(&auth)
             .filter(|&id| owner.is_some() && id > 0)
             .map(Id::new);
         let notice = if app.hidden || app.quit {

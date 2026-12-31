@@ -446,9 +446,7 @@ fn date(ms: i64) -> Result<String> {
 
 fn owner(core: &Core) -> Result<Option<i64>> {
     let session = core.db.get("phuketSession")?;
-    Ok(session["account"]["id"]
-        .as_i64()
-        .filter(|&id| id > 0 && !s(&session, "token").is_empty()))
+    Ok(cloud::session_owner(&session).filter(|&id| id > 0 && !s(&session, "token").is_empty()))
 }
 
 fn check_owner(core: &Core, expected: i64) -> Result<()> {

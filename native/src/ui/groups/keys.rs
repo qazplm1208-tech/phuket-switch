@@ -182,10 +182,15 @@ fn editor(app: &mut Studio, ui: &mut Ui, auth: &Value, groups: &[Value]) {
         .iter()
         .filter(|g| available(g, auth))
         .map(|g| {
-            (
-                g["id"].to_string(),
-                format!("{} · #{}", s(g, "name"), display(&g["id"])),
-            )
+            let name = if g["id"]
+                .as_i64()
+                .is_some_and(crate::cloud::newapi::catalog::is_group_id)
+            {
+                s(g, "name").to_owned()
+            } else {
+                format!("{} · #{}", s(g, "name"), display(&g["id"]))
+            };
+            (g["id"].to_string(), name)
         })
         .collect();
     let busy = app.busy(KEY_CREATE) || app.busy(KEY_CHANGE);
@@ -432,6 +437,7 @@ fn key_card(
     let active = item["status"] == "active";
     let status = s(item, "status");
     let p = palette(ui);
+    let shown_id = crate::cloud::newapi::keys::token_id(id).unwrap_or(id);
     let (quota, share) = quota_display(item);
     let summary = app.data(SUMMARY);
     let backup = arr(&summary["dashboard"]["keyUsageFallback"])
@@ -448,7 +454,7 @@ fn key_card(
         let title = short(value_or(name, "未命名密钥"), 11);
         let mask = value_or(s(item, "key_display"), "****");
         let mut detail = format!(
-            "{}  ·  #{id}\n到期：{}\n最近使用：{}\n当前并发：{}",
+            "{}  ·  #{shown_id}\n到期：{}\n最近使用：{}\n当前并发：{}",
             name,
             time_label(s(item, "expires_at")),
             time_label(s(item, "last_used_at")),
@@ -492,7 +498,7 @@ fn key_card(
                 .on_hover_text(name);
                 chip(ui, state(status), if active { p.good } else { p.warn });
                 ui.monospace(value_or(s(item, "key_display"), "****"));
-                hint(ui, &format!("#{id}  ·  {group_name}"));
+                hint(ui, &format!("#{shown_id}  ·  {group_name}"));
             });
             ui.horizontal_wrapped(|ui| {
                 hint(ui, &format!("额度（已用 / 上限，点）  {quota}"));

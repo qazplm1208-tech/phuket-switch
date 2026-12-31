@@ -6,8 +6,17 @@ const MODEL_PAGE: usize = 20;
 
 fn summary(ui: &mut Ui, account: &Value, dashboard: &Value, costs: &data::AccountCosts) {
     let stats = &dashboard["stats"];
+    let panel = account["quotaUnit"].is_number();
     let share = web::cache_share(stats);
     let today = costs.today_note.clone().unwrap_or_else(|| {
+        if panel {
+            return if costs.today.is_some() {
+                "网站当日用量"
+            } else {
+                "用量未上报"
+            }
+            .into();
+        }
         if costs.today.is_some() {
             "网站实扣".into()
         } else {
@@ -15,6 +24,14 @@ fn summary(ui: &mut Ui, account: &Value, dashboard: &Value, costs: &data::Accoun
         }
     });
     let lifetime = costs.total_note.clone().unwrap_or_else(|| {
+        if panel {
+            return if costs.total.is_some() {
+                "网站累计用量"
+            } else {
+                "用量未上报"
+            }
+            .into();
+        }
         if costs.total.is_some() {
             format!(
                 "累计充值 {}",
@@ -25,7 +42,9 @@ fn summary(ui: &mut Ui, account: &Value, dashboard: &Value, costs: &data::Accoun
         }
     });
     // 累计一栏需说明缺项或部分来源时，把原有充值信息放回余额旁。
-    let balance_note = if costs.total_note.is_some() || costs.total.is_none() {
+    let balance_note = if panel {
+        "站点计价单位".to_owned()
+    } else if costs.total_note.is_some() || costs.total.is_none() {
         format!(
             "累计充值 {} 点",
             web::account_value(&account["total_recharged"])
@@ -63,6 +82,12 @@ fn summary(ui: &mut Ui, account: &Value, dashboard: &Value, costs: &data::Accoun
     for row in metrics.chunks(columns) {
         metric_row(ui, row);
     }
+    if panel {
+        hint(
+            ui,
+            "按站点额度换算，可能包含订阅消耗，不等同于钱包扣款。时间按北京时间统计。",
+        );
+    }
     if stats.is_null() && !costs.fallback {
         quiet_group(ui, |ui| {
             hint(
@@ -99,7 +124,14 @@ fn trend(
         ui.horizontal_wrapped(|ui| {
             section(ui, &format!("{}消耗趋势", period.title()));
             if charges.iter().flatten().any(|v| v.points() == 0.) {
-                hint(ui, "0 实扣为零");
+                hint(
+                    ui,
+                    if data["backend"] == "newapi" {
+                        "0 用量为零"
+                    } else {
+                        "0 实扣为零"
+                    },
+                );
             }
             if charges.iter().filter(|c| c.is_none()).count() > timeline.gaps {
                 hint(ui, "— 未上报");
@@ -110,6 +142,8 @@ fn trend(
             if let Some(total) = costs.total {
                 let name = if costs.total_note.is_some() {
                     "密钥累计（部分）"
+                } else if data["backend"] == "newapi" {
+                    "账户累计消耗"
                 } else {
                     "账户累计实扣"
                 };
@@ -117,7 +151,16 @@ fn trend(
                     hint(ui, &format!("{name} {}", web::credits(Some(total))))
                 });
             } else {
-                right(ui, |ui| hint(ui, "累计实扣未上报"));
+                right(ui, |ui| {
+                    hint(
+                        ui,
+                        if data["backend"] == "newapi" {
+                            "累计用量未上报"
+                        } else {
+                            "累计实扣未上报"
+                        },
+                    )
+                });
             }
         });
         let extra = timeline.show_range(ui);
@@ -193,7 +236,7 @@ fn trend(
     });
 }
 
-fn models(ui: &mut Ui, dashboard: &Value, order: &[usize], page: &mut usize) {
+fn models(ui: &mut Ui, dashboard: &Value, order: &[usize], page: &mut usize, cost_label: &str) {
     section(ui, "模型消耗");
     let list = arr(&dashboard["models"]);
     if list.is_empty() {
@@ -218,7 +261,7 @@ fn models(ui: &mut Ui, dashboard: &Value, order: &[usize], page: &mut usize) {
                             "输出词元",
                             "缓存读取",
                             "缓存写入",
-                            "实际费用（点）",
+                            cost_label,
                         ] {
                             hint(ui, name);
                         }
@@ -245,7 +288,7 @@ fn models(ui: &mut Ui, dashboard: &Value, order: &[usize], page: &mut usize) {
     });
 }
 
-fn recent(ui: &mut Ui, logs: &[Value], cache: &data::OnlineCache) {
+fn recent(ui: &mut Ui, logs: &[Value], cache: &data::OnlineCache, cost_label: &str) {
     ui.horizontal_wrapped(|ui| {
         section(ui, "近期调用明细");
         chip(ui, &logs.len().to_string(), palette(ui).muted);
@@ -271,7 +314,7 @@ fn recent(ui: &mut Ui, logs: &[Value], cache: &data::OnlineCache) {
                             "输入词元",
                             "输出词元",
                             "耗时",
-                            "实际费用（点）",
+                            cost_label,
                         ] {
                             hint(ui, heading);
                         }
@@ -301,7 +344,11 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         }
         return;
     }
-    let end = chrono::Local::now().date_naive();
+    let end = if auth["backend"] == "newapi" {
+        (chrono::Utc::now() + chrono::Duration::hours(8)).date_naive()
+    } else {
+        chrono::Local::now().date_naive()
+    };
     if app
         .usage
         .day
@@ -347,22 +394,24 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         return;
     }
     let owner = app.data("account");
-    let account = if owner.is_object() {
-        &*owner
-    } else {
-        &auth["account"]
-    };
+    let account = crate::ui::groups::account::profile(&auth, &owner);
     let dashboard = &data["dashboard"];
     summary(ui, account, dashboard, &app.usage.online.costs);
     if dashboard.is_null() {
         return;
     }
     trend(ui, &data, period, end, &app.usage.online.costs);
+    let cost_label = if data["backend"] == "newapi" {
+        "站点消耗（点）"
+    } else {
+        "实际费用（点）"
+    };
     models(
         ui,
         dashboard,
         &app.usage.online.model_order,
         &mut app.usage.model_page,
+        cost_label,
     );
     if app.error(NAMES).is_some() {
         ui.horizontal_wrapped(|ui| {
@@ -375,5 +424,10 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
             }
         });
     }
-    recent(ui, arr(&dashboard["recentLogs"]), &app.usage.online);
+    recent(
+        ui,
+        arr(&dashboard["recentLogs"]),
+        &app.usage.online,
+        cost_label,
+    );
 }

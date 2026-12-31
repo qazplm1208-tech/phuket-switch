@@ -14,11 +14,12 @@ fn summary_day(
 
 pub(super) fn load(app: &mut Studio) -> chrono::NaiveDate {
     let cached = app.cache.contains_key(SUMMARY);
-    let end = summary_day(
-        &mut app.groups.summary_end,
-        cached,
-        chrono::Local::now().date_naive(),
-    );
+    let today = if app.data("auth")["backend"] == "newapi" {
+        (chrono::Utc::now() + chrono::Duration::hours(8)).date_naive()
+    } else {
+        chrono::Local::now().date_naive()
+    };
+    let end = summary_day(&mut app.groups.summary_end, cached, today);
     let start = end - chrono::Days::new(6);
     app.load_with(
         SUMMARY,
@@ -32,16 +33,32 @@ fn daily(dashboard: &Value) -> web::AccountCosts {
     web::AccountCosts::from_dashboard(dashboard)
 }
 
-fn strip(ui: &mut Ui, account: &Value, dashboard: &Value) {
+fn account_totals(account: &Value, dashboard: &Value, newapi: bool) -> [(&'static str, String); 2] {
+    if newapi {
+        // 账户接口已按站点的 quotaUnit 换算。累计消耗不是充值额，也不能再次折算。
+        [
+            ("累计消耗", credits(&account["usedQuota"])),
+            ("累计请求", web::count_text(&account["requests"])),
+        ]
+    } else {
+        [
+            ("累计充值", credits(&account["total_recharged"])),
+            (
+                "今日请求",
+                web::count_text(&dashboard["stats"]["today_requests"]),
+            ),
+        ]
+    }
+}
+
+fn strip(ui: &mut Ui, account: &Value, dashboard: &Value, newapi: bool) {
     let costs = daily(dashboard);
+    let [amount, requests] = account_totals(account, dashboard, newapi);
     let cells = [
         ("可用余额", credits(&account["balance"])),
-        ("累计充值", credits(&account["total_recharged"])),
+        amount,
         ("今日消耗", web::credits(costs.today)),
-        (
-            "今日请求",
-            web::count_text(&dashboard["stats"]["today_requests"]),
-        ),
+        requests,
     ];
     let p = palette(ui);
     card(ui, |ui| {
@@ -78,6 +95,12 @@ fn strip(ui: &mut Ui, account: &Value, dashboard: &Value) {
             }
         });
         let stats = &dashboard["stats"];
+        if newapi && web::count(&stats["today_requests"]).is_some() {
+            hint(
+                ui,
+                &format!("今日请求 {}", web::count_text(&stats["today_requests"])),
+            );
+        }
         if stats.get("total_cache_read_tokens").is_some() {
             hint(
                 ui,
@@ -363,12 +386,12 @@ fn model_list(ui: &mut Ui, models: &[Value]) {
     });
 }
 
-pub(super) fn show(app: &mut Studio, ui: &mut Ui, account: &Value) {
+pub(super) fn show(app: &mut Studio, ui: &mut Ui, account: &Value, newapi: bool) {
     let end = load(app);
     let data = app.data(SUMMARY);
     let dashboard = &data["dashboard"];
     feedback(app, ui, SUMMARY);
-    strip(ui, account, dashboard);
+    strip(ui, account, dashboard, newapi);
     if dashboard.is_null() {
         return;
     }
@@ -397,6 +420,26 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, account: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn newapi_totals_are_already_converted_and_never_stand_in_for_recharges() {
+        let account =
+            json!({"quotaUnit":500000,"usedQuota":0.00004,"requests":1234,"total_recharged":9.25});
+        let daily = json!({"stats":{"today_requests":3}});
+        assert_eq!(
+            account_totals(&account, &daily, true),
+            [
+                ("累计消耗", "0.00004 点".into()),
+                ("累计请求", "1,234".into())
+            ]
+        );
+        assert_eq!(
+            account_totals(&account, &daily, false),
+            [("累计充值", "9.25 点".into()), ("今日请求", "3".into())]
+        );
+        let missing = account_totals(&json!({"total_recharged":0}), &daily, true);
+        assert!(missing.iter().all(|(_, value)| value == "—"));
+    }
+
     #[test]
     fn cached_summary_keeps_its_request_day_across_midnight() {
         let mut end = None;

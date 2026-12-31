@@ -143,11 +143,13 @@ impl OnlineCache {
     }
     pub fn key_label(&self, raw: &Value) -> String {
         match number_id(raw) {
-            Some(id) => self
-                .names
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| format!("#{id}")),
+            Some(id) => self.names.get(&id).cloned().unwrap_or_else(|| {
+                let shown = i64::try_from(id)
+                    .ok()
+                    .and_then(|n| crate::cloud::newapi::keys::token_id(n).ok())
+                    .map_or(id, |raw| raw as u64);
+                format!("#{shown}")
+            }),
             None => "—".into(),
         }
     }

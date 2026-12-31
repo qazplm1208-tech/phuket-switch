@@ -649,7 +649,7 @@ impl Trace {
             core.db
                 .get("phuketSession")
                 .ok()
-                .and_then(|v| v["account"]["id"].as_i64())
+                .and_then(|v| crate::cloud::session_owner(&v))
         } else {
             None
         };

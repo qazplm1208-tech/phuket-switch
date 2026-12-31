@@ -32,6 +32,43 @@ pub(super) struct Image {
 }
 
 impl Image {
+    fn new_site_group(&mut self, rows: &[Value]) {
+        let available: Vec<_> = rows
+            .iter()
+            .filter(|g| {
+                g["adapterCategory"] == "image_prompt"
+                    && g["operating_access"]["allowed"] != false
+                    && g["id"]
+                        .as_i64()
+                        .is_some_and(crate::cloud::newapi::catalog::is_group_id)
+            })
+            .collect();
+        let selected = match available.as_slice() {
+            [only] => Some(*only),
+            _ => available
+                .into_iter()
+                .find(|g| display(&g["id"]) == self.group),
+        };
+        let group = selected.map(|g| display(&g["id"])).unwrap_or_default();
+        if self.group != group {
+            self.group = group;
+            self.manual.clear();
+            self.models.clear();
+            self.model.clear();
+            self.key_choice = "auto".into();
+        }
+        if let Some(g) = selected {
+            let names = crate::cloud::allowed_models(g);
+            self.models.retain(|m| names.contains(m));
+            if !names.contains(&self.model) {
+                self.model = names.first().cloned().unwrap_or_default();
+            }
+            if !self.model.is_empty() {
+                self.models.insert(self.model.clone());
+            }
+        }
+    }
+
     pub(super) fn clear_sensitive(&mut self) {
         self.manual.clear();
     }
@@ -45,7 +82,7 @@ impl Image {
             live["claude"]["injected"],
             live["codex"]["injected"]
         );
-        let owner = auth["account"]["id"].as_i64();
+        let owner = crate::cloud::session_owner(auth);
         if self.loaded == stamp && self.owner == owner {
             return;
         }
@@ -234,19 +271,35 @@ impl Image {
                 }
             });
             hint(ui, "生图分组");
+            let panel = app.data("auth")["backend"] == "newapi" && logged;
+            if panel && app.data("groups")["backend"] == "newapi" {
+                self.new_site_group(groups);
+            }
             let mut options: Vec<_> = groups
                 .iter()
                 .filter(|g| g["adapterCategory"] == "image_prompt")
                 .filter_map(|g| {
-                    g["id"]
-                        .as_i64()
-                        .map(|id| (id.to_string(), format!("{} · #{id}", s(g, "name"))))
+                    g["id"].as_i64().map(|id| {
+                        (
+                            id.to_string(),
+                            if panel {
+                                s(g, "name").to_owned()
+                            } else {
+                                format!("{} · #{id}", s(g, "name"))
+                            },
+                        )
+                    })
                 })
                 .collect();
-            if options.is_empty() {
+            if options.is_empty() && !panel {
                 options.push(("32".into(), "生图-image · #32".into()));
             }
-            if !options.iter().any(|(k, _)| k == &self.group)
+            if panel && (options.is_empty() || app.data("groups")["backend"] != "newapi") {
+                hint(ui, "新站暂未返回可用的生图分组，请检查账号权限或刷新分组。");
+                return;
+            }
+            if !panel
+                && !options.iter().any(|(k, _)| k == &self.group)
                 && self.group == display(&cfg["groupId"])
             {
                 options.push((
@@ -305,7 +358,11 @@ impl Image {
             if self.key_choice == "auto" && logged {
                 hint(
                     ui,
-                    "优先复用有效的同组密钥。若分组无可用密钥，确认应用后会尝试新建。",
+                    if panel {
+                        "只复用可核实的同组密钥。没有可用密钥时，请明确选择新建。"
+                    } else {
+                        "优先复用有效的同组密钥。若分组无可用密钥，确认应用后会尝试新建。"
+                    },
                 );
             }
             if logged {
@@ -323,6 +380,13 @@ impl Image {
     }
 
     fn models(&mut self, ui: &mut Ui, groups: &[Value], cfg: &Value) {
+        if self.group.is_empty() {
+            return;
+        }
+        let panel = self
+            .group
+            .parse::<i64>()
+            .is_ok_and(crate::cloud::newapi::catalog::is_group_id);
         let group = groups.iter().find(|g| display(&g["id"]) == self.group);
         let mut available: Vec<_> = group
             .into_iter()
@@ -332,7 +396,7 @@ impl Image {
             .filter(|m| !m.is_empty())
             .map(str::to_owned)
             .collect();
-        if display(&cfg["groupId"]) == self.group {
+        if !panel && display(&cfg["groupId"]) == self.group {
             for m in arr(&cfg["models"]).iter().filter_map(Value::as_str) {
                 if !available.iter().any(|n| n == m) {
                     available.push(m.into());
@@ -343,6 +407,10 @@ impl Image {
             if !available.contains(m) {
                 available.push(m.clone());
             }
+        }
+        if panel && available.is_empty() {
+            hint(ui, "该分组没有可用的生图模型。");
+            return;
         }
         if available.is_empty() {
             available.push("gpt-image-2".into());
@@ -385,6 +453,9 @@ impl Image {
                         }
                     });
                 });
+            if panel {
+                return;
+            }
             ui.horizontal_wrapped(|ui| {
                 filter(ui, &mut self.other_model, "手动补充模型名称");
                 if button(ui, "添加模型").clicked() && !self.other_model.trim().is_empty() {
@@ -418,6 +489,11 @@ impl Image {
             "new" => {
                 req["autoCreatePhuketKey"] = json!(true);
                 "将为此分组新建一把密钥。"
+            }
+            "auto"
+                if self.owner.is_some() && crate::cloud::newapi::catalog::is_group_id(group_id) =>
+            {
+                "只复用已核实的同组密钥，不会自动创建。"
             }
             "auto" if self.owner.is_some() => "优先复用同组密钥；没有可用密钥时会尝试新建。",
             "auto" => "使用已保存的生图密钥。",
@@ -476,6 +552,14 @@ impl Image {
                 );
             }
             let valid = !busy
+                && !self.group.is_empty()
+                && (app.data("auth")["backend"] != "newapi"
+                    || app.data("auth")["authenticated"] != true
+                    || arr(&app.data("groups")["groups"]).iter().any(|g| {
+                        g["adapterCategory"] == "image_prompt"
+                            && display(&g["id"]) == self.group
+                            && g["operating_access"]["allowed"] == true
+                    }))
                 && (!self.native || chat)
                 && (self.native || self.codex || self.claude)
                 && !self.model.is_empty()
@@ -607,4 +691,26 @@ impl Image {
             }
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn new_site_image_catalog_never_reuses_old_defaults_or_chooses_between_multiple_groups() {
+    let a = crate::cloud::newapi::catalog::group_id("image-a").unwrap();
+    let b = crate::cloud::newapi::catalog::group_id("image-b").unwrap();
+    let make = |id: i64| json!({"id":id,"adapterCategory":"image_prompt","models":[{"name":"gpt-image-local"}]});
+    let mut v = Image {
+        group: "32".into(),
+        model: "gpt-image-2".into(),
+        ..Default::default()
+    };
+    v.new_site_group(&[]);
+    assert!(v.group.is_empty() && v.model.is_empty());
+    v.new_site_group(&[make(a), make(b)]);
+    assert!(v.group.is_empty());
+    v.new_site_group(&[make(a)]);
+    assert_eq!(v.group, a.to_string());
+    assert_eq!(v.model, "gpt-image-local");
+    v.new_site_group(&[make(b), make(a)]);
+    assert_eq!(v.group, a.to_string());
 }

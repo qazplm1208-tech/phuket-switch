@@ -1,4 +1,4 @@
-use super::{Session, views};
+use super::{Session, newapi::catalog, views};
 use crate::{Core, Result};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -98,10 +98,18 @@ fn reference() -> Vec<Value> {
 }
 
 pub(super) async fn merged(session: &Session<'_>) -> Result<Vec<Value>> {
-    let catalog = session.get("model-plaza", &Value::Null);
+    let newapi = if session.signed_in {
+        session.is_newapi()
+    } else {
+        session.public_newapi().await?
+    };
+    if newapi {
+        return catalog::merged(session).await;
+    }
+    let plaza = session.get("model-plaza", &Value::Null);
     let (public, available, rates) = if session.signed_in {
         let (public, available, rates) = tokio::join!(
-            catalog,
+            plaza,
             session.get("groups/available", &Value::Null),
             session.get("groups/rates", &Value::Null)
         );
@@ -111,7 +119,7 @@ pub(super) async fn merged(session: &Session<'_>) -> Result<Vec<Value>> {
             rates.unwrap_or_default(),
         )
     } else {
-        let Ok(public) = catalog.await else {
+        let Ok(public) = plaza.await else {
             session.check()?;
             return Ok(reference());
         };
@@ -125,7 +133,9 @@ pub(super) async fn merged(session: &Session<'_>) -> Result<Vec<Value>> {
         .into_iter()
         .chain(views::rows(&available, "groups"))
     {
-        let Some(id) = views::integer(&row["id"]).filter(|id| *id > 0) else {
+        let Some(id) =
+            views::integer(&row["id"]).filter(|id| *id > 0 && !catalog::is_group_id(*id))
+        else {
             continue;
         };
         let pos = *index.entry(id).or_insert_with(|| {

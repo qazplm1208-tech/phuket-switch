@@ -269,8 +269,33 @@ async fn validate_provider(
         {
             return Err(Error::bad("分组密钥只能绑定到 PhuketAI 官方服务地址。"));
         }
-        let bound = combined["phuketGroupId"].as_i64();
+        let mut bound = combined["phuketGroupId"].as_i64();
+        if bound.is_none()
+            && let Some(id) = patch["phuketKeyId"].as_i64()
+            && cloud::newapi::keys::token_id(id).is_ok()
+        {
+            // 只传令牌编号时，先解析它的实际分组，再统一走分组、模型和协议授权。
+            let session = cloud::Session::required(core)?;
+            let info = cloud::newapi::keys::inspect(&session, id).await?;
+            let group = info["group_id"]
+                .as_i64()
+                .ok_or_else(|| Error::bad("未能确认令牌分组。"))?;
+            patch["phuketGroupId"] = json!(group);
+            bound = Some(group);
+        }
         let mut selection = patch.clone();
+        if bound.is_some_and(cloud::newapi::catalog::is_group_id) {
+            for name in [
+                "model",
+                "availableModels",
+                "claudeModelMap",
+                "phuketGroupName",
+            ] {
+                if !combined[name].is_null() {
+                    selection[name] = combined[name].clone();
+                }
+            }
+        }
         selection["appType"] = json!(app);
         selection["protocol"] = json!(protocol);
         selection["baseUrl"] = combined["baseUrl"].clone();

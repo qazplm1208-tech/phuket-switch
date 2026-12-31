@@ -360,12 +360,22 @@ fn validate(p: &Value) -> Result<()> {
 
 pub(super) async fn catalog(core: &Core) -> Result<(bool, Vec<Value>)> {
     let result = call(core, "GET", "/api/phuket/groups", json!({})).await;
-    if let Ok(mut result) = result
-        && let Value::Array(groups) = result["groups"].take()
-        && !groups.is_empty()
-    {
-        let live = groups.iter().any(|g| g["status"] != "unknown");
-        return Ok((live, groups));
+    let panel = core.db.get("phuketSession")?["backend"] == "newapi";
+    match result {
+        Ok(mut data) => {
+            let panel = panel || data["backend"] == "newapi";
+            if let Value::Array(groups) = data["groups"].take()
+                && (panel || !groups.is_empty())
+            {
+                let live = panel || groups.iter().any(|g| g["status"] != "unknown");
+                return Ok((live, groups));
+            }
+            if panel {
+                return Err(Error::upstream("新站未返回有效的账号分组目录。"));
+            }
+        }
+        Err(err) if panel => return Err(err),
+        Err(_) => {}
     }
     // 断网时只展示本地已知分组，不据此推断账号权限。
     let mut groups = vec![
@@ -394,7 +404,12 @@ pub(super) async fn group(core: &Core, gid: i64) -> Result<Value> {
     let (_, groups) = catalog(core).await?;
     groups
         .into_iter()
-        .find(|g| g["id"] == gid && g["protocol"].is_string() && !matches!(gid, 32 | 129))
+        .find(|g| {
+            g["id"] == gid
+                && g["protocol"].is_string()
+                && !matches!(gid, 32 | 129)
+                && g["operating_access"]["allowed"] != false
+        })
         .ok_or_else(|| Error::bad("未找到可用于对话的 PhuketAI 分组。"))
 }
 
@@ -416,6 +431,9 @@ pub(super) async fn acquire(
     create_if_absent: bool,
 ) -> Result<Value> {
     let mut request = pick(p, &["apiKey", "phuketKeyId", "autoCreatePhuketKey"]);
+    if cloud::newapi::catalog::is_group_id(gid) && !s(p, "model").is_empty() {
+        request["model"] = p["model"].clone();
+    }
     let explicit = request.get("apiKey").is_some()
         || request.get("phuketKeyId").is_some()
         || request["autoCreatePhuketKey"] == true;

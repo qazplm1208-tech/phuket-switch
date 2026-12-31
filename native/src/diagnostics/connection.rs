@@ -5,6 +5,7 @@ use super::{
     metrics::error,
     number, s, text,
 };
+use crate::cloud::newapi;
 use crate::{BASE_URL, Core, Error, Result, cloud, now};
 use regex::Regex;
 use reqwest::header::{COOKIE, HeaderValue};
@@ -164,6 +165,7 @@ fn current(core: &Core, previous: &Value) -> Result<Value> {
     let session = core.db.get("phuketSession")?;
     let owner = &previous["account"]["id"];
     if s(&session, "token").is_empty()
+        || session["backend"] != previous["backend"]
         || owner != &session["account"]["id"]
         || (owner.as_i64().unwrap_or_default() <= 0 && previous["token"] != session["token"])
     {
@@ -176,8 +178,32 @@ fn current(core: &Core, previous: &Value) -> Result<Value> {
     Ok(session)
 }
 
-async fn context(core: &Core, id: i64) -> Result<Context> {
+async fn context(core: &Core, id: i64, selected: Option<&str>) -> Result<Context> {
     let session = login(core)?;
+    if session["backend"] == "newapi" {
+        let active = cloud::Session::required(core)?;
+        active.require_dashboard()?;
+        let item = newapi::keys::inspect(&active, id).await?;
+        let gid = item["group_id"].as_i64().ok_or_else(unsupported)?;
+        let group = newapi::catalog::group(&active, gid).await?;
+        newapi::keys::models_for(&group, &item, selected)?;
+        if !allowed(&group) || group["protocol"] != "openai-responses" {
+            return Err(unsupported());
+        }
+        let mut saved = current(core, &session)?;
+        if selected.is_some() {
+            // 仅工作台发送时使用控制台凭据；不将其写入缓存或转交推理端口。
+            let access = active.dashboard_login().await?;
+            saved["token"] = json!(access.access);
+        }
+        return Ok(Context {
+            item,
+            key: String::new(),
+            session: saved,
+            group,
+            media: HashSet::new(),
+        });
+    }
     let (raw, groups) = tokio::try_join!(
         cloud::raw_key(core, id),
         cloud::handle(core, "GET", "/api/phuket/groups", json!({}))
@@ -213,7 +239,25 @@ fn model_list(ctx: &Context, data: &Value) -> Result<Value> {
 pub(super) async fn models(core: &Core, params: &Value) -> Result<Value> {
     fields(params, &["keyId"])?;
     let id = key_id(params, true)?;
-    let ctx = context(core, id).await?;
+    let ctx = context(core, id, None).await?;
+    if ctx.session["backend"] == "newapi" {
+        let session = cloud::Session::required(core)?;
+        let raw = newapi::keys::token_id(id)?;
+        let values = session
+            .panel(
+                "GET",
+                &format!("phuket/workbench/{raw}/models"),
+                &Value::Null,
+            )
+            .await?;
+        current(core, &ctx.session)?;
+        let permitted = newapi::keys::models_for(&ctx.group, &ctx.item, None)?;
+        let mut result = model_list(&ctx, &values)?;
+        if let Some(list) = result.as_array_mut() {
+            list.retain(|m| permitted.iter().any(|name| m["id"] == *name));
+        }
+        return Ok(result);
+    }
     let data = cloud::remote(
         core,
         "GET",
@@ -235,16 +279,24 @@ fn service(core: &Core) -> Result<Url> {
 }
 
 fn workbench(mut url: Url, id: i64, model: &str, session: &Value) -> Result<Post> {
-    url.set_path("/api/v1/workbench/chat/completions");
+    let panel = session["backend"] == "newapi";
+    if panel {
+        let token = newapi::keys::token_id(id)?;
+        url.set_path(&format!("/api/phuket/workbench/{token}/chat/completions"));
+    } else {
+        url.set_path("/api/v1/workbench/chat/completions");
+    }
     let mut post = Post::new(
         url,
         model,
         json!({"model":model,"messages":[{"role":"user","content":PROMPT}],"stream":true,"max_tokens":32}),
     );
-    post.headers
-        .insert("x-api-key-id", HeaderValue::from(id as u64));
-    post.headers
-        .insert("x-user-ui-request", HeaderValue::from_static("1"));
+    if !panel {
+        post.headers
+            .insert("x-api-key-id", HeaderValue::from(id as u64));
+        post.headers
+            .insert("x-user-ui-request", HeaderValue::from_static("1"));
+    }
     let token = s(session, "token");
     if let Some(cookie) = token.strip_prefix("cookie:") {
         post.secret(COOKIE, cookie)?;
@@ -598,14 +650,26 @@ impl Check<'_> {
                     "本地代理服务未启动，请先启动本地代理，或选择「本机直连 API」。",
                 );
             } else {
+                let granted;
                 let key = if via_proxy {
                     "local-diagnostics"
                 } else if self.provider.is_object() {
                     s(&self.provider, "apiKey")
+                } else if ctx.session["backend"] == "newapi" {
+                    let active = cloud::Session::required(core)?;
+                    granted =
+                        newapi::keys::diagnostic_key(&active, &ctx.item, &ctx.group, model).await?;
+                    current(core, &ctx.session)?;
+                    granted.as_str()
                 } else {
                     &ctx.key
                 };
-                local = step(transport, local_post(endpoint, model, key)?, &secrets).await;
+                let mut local_secrets = secrets.to_vec();
+                local_secrets.push(key);
+                if let Some(raw) = key.strip_prefix("sk-") {
+                    local_secrets.push(raw);
+                }
+                local = step(transport, local_post(endpoint, model, key)?, &local_secrets).await;
                 local["target"] = json!(self.target);
             }
         }
@@ -674,8 +738,11 @@ pub(super) async fn check(core: &Core, params: &Value) -> Result<Value> {
             .ok_or_else(|| Error::bad("请选择本机直连或本地代理。"))?,
     };
     let provider_id = params.get("providerId").map(|v| text(v, 512)).transpose()?;
-    let ctx = context(core, id).await?;
-    if !chat_model(model) || ctx.media.contains(model) {
+    if !chat_model(model) {
+        return Err(unsupported());
+    }
+    let ctx = context(core, id, Some(model)).await?;
+    if ctx.media.contains(model) {
         return Err(unsupported());
     }
     let provider = if let Some(pid) = provider_id

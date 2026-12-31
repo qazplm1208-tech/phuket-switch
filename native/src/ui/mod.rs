@@ -815,7 +815,7 @@ impl Studio {
                     if key == "auth" || path == "/api/phuket/login" || path == "/api/phuket/logout"
                     {
                         let auth = self.data(&key);
-                        let owner = auth["account"]["id"].as_i64();
+                        let owner = crate::cloud::session_owner(&auth);
                         if owner != self.account_owner
                             && (path != "/api/phuket/login" || auth["authenticated"] == true)
                         {
@@ -876,12 +876,23 @@ impl Studio {
                         let auth = self.data("auth");
                         if auth["authenticated"] == true
                             && account["id"] == auth["account"]["id"]
+                            && (auth["backend"] == "newapi") == account["quotaUnit"].is_number()
                             && !account.is_null()
                         {
                             let mut status = (*auth).clone();
                             status["account"] = (*account).clone();
                             self.put("auth", status);
                         }
+                    }
+                    // 分组页可能早于登录窗口识别站点。更新匿名入口时不得覆盖已登录账号。
+                    if key == "groups"
+                        && self.data("groups")["backend"] == "newapi"
+                        && self.data("groups")["authenticated"] == false
+                        && !self.busy("auth")
+                        && self.data("auth")["authenticated"] == false
+                        && self.data("auth")["backend"] != "newapi"
+                    {
+                        self.reload("auth", "/api/phuket/status");
                     }
                     if key == "启动诊断" {
                         let result = self.data(&key);
@@ -918,12 +929,32 @@ impl Studio {
                 Err(err) => {
                     let msg = crate::redact(&err.message);
                     let cancelled = err.code == "CODEX_ACCOUNT_CANCELLED";
+                    let local_logout = err.code == "LOGOUT_LOCAL_ONLY";
                     cache.failure = Some(crate::Error {
                         message: msg.clone(),
                         ..err
                     });
                     if key == "主题切换" {
                         self.invalidate("settings");
+                    }
+                    if local_logout {
+                        // 远端撤销失败也必须立刻撤下本地旧账号、密钥与订单视图。
+                        groups::signed_out(self, Some(msg.clone()));
+                        self.account_owner = None;
+                        for name in [
+                            "usage",
+                            "billing",
+                            "channels",
+                            "logs-health",
+                            "accounts",
+                            "charge",
+                        ] {
+                            self.invalidate(name);
+                        }
+                        self.reload("auth", "/api/phuket/status");
+                        if self.page == Page::Groups && self.tab != 0 {
+                            continue;
+                        }
                     }
                     if !cancelled && (!success.is_empty() || key == "应用更新") {
                         self.warn(msg)

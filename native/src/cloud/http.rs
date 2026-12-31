@@ -207,7 +207,7 @@ fn network_error(e: reqwest::Error) -> Error {
 }
 
 // 不回传上游原始错误、响应头或任意业务错误码，避免回显旧令牌、Cookie 和兑换码。
-fn response_error(status: u16, data: &Value, headers: &HeaderMap) -> Error {
+pub(super) fn response_error(status: u16, data: &Value, headers: &HeaderMap) -> Error {
     let e = if data["error"].is_object() {
         &data["error"]
     } else {
@@ -301,7 +301,7 @@ pub(super) async fn send(core: &Core, request: RequestBuilder) -> Result<Respons
     }
 }
 
-async fn read(mut response: Response) -> Result<Value> {
+pub(super) async fn read(mut response: Response) -> Result<Value> {
     if response.status() == 204 {
         return Ok(Value::Null);
     }

@@ -1,11 +1,14 @@
-use super::{MAX_ID, fields, http, malformed, views};
+use super::{MAX_ID, fields, http, malformed, newapi, views};
 use crate::{Core, Error, Result};
 use chrono::Utc;
 use parking_lot::Mutex;
 use reqwest::header::{HeaderMap, SET_COOKIE};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::watch;
 
 const SESSION: &str = "phuketSession";
@@ -18,6 +21,9 @@ struct State {
     rotation: u64,
     binding: Option<[u8; 32]>,
     refreshing: Option<watch::Receiver<Option<RefreshResult>>>,
+    // 验证中的流程只在内存里保存，界面拿到的是本机一次性引用。
+    pending: Option<(String, String, newapi::Challenge)>,
+    discovery: Option<(String, Instant, Option<newapi::Site>)>,
 }
 
 #[derive(Default, Clone)]
@@ -49,6 +55,11 @@ fn binding(value: &Value) -> Option<[u8; 32]> {
     let token = credential(&value["token"])?;
     let mut tag = Sha256::new();
     tag.update(token.as_bytes());
+    if value["backend"] == "newapi" {
+        tag.update([1]);
+        tag.update(value["origin"].as_str()?.as_bytes());
+        tag.update(value["account"]["id"].as_i64()?.to_le_bytes());
+    }
     tag.update([0]);
     tag.update(
         value["refreshToken"]
@@ -64,6 +75,7 @@ fn new_epoch(state: &mut State, identity: Option<[u8; 32]>) {
     state.rotation = 0;
     state.binding = identity;
     state.refreshing = None;
+    state.pending = None;
 }
 
 fn replace(core: &Core, state: &mut State, value: &Value) -> Result<()> {
@@ -72,9 +84,38 @@ fn replace(core: &Core, state: &mut State, value: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn logout(core: &Core) -> Result<Value> {
-    replace(core, &mut core.cloud.0.lock(), &Value::Null)?;
+pub(super) async fn logout(core: &Core) -> Result<Value> {
+    let prior = {
+        let mut state = core.cloud.0.lock();
+        let current = core.db.get(SESSION)?;
+        replace(core, &mut state, &Value::Null)?;
+        current
+    };
+    if prior["backend"] == "newapi" && prior["renewable"] == true {
+        // 先清除本机登录。远端不可用也不恢复凭据，更不注销其他设备。
+        let result =
+            tokio::time::timeout(Duration::from_secs(8), newapi::logout(core, &prior)).await;
+        if !matches!(result, Ok(Ok(()))) {
+            return Err(Error::new(
+                502,
+                "LOGOUT_LOCAL_ONLY",
+                "本机已退出，未能确认网站会话已撤销，可在官网检查登录设备。",
+            ));
+        }
+    }
     Ok(Value::Null)
+}
+
+// 两套站点都是从 1 开始分配用户编号。仅本机状态和对账索引分区，真实编号用于接口及展示。
+pub(crate) fn session_owner(data: &Value) -> Option<i64> {
+    let id = data["account"]["id"].as_i64()?;
+    if data["backend"] == "newapi" {
+        (1..(1_i64 << 52))
+            .contains(&id)
+            .then_some(id | (1_i64 << 52))
+    } else {
+        Some(id)
+    }
 }
 
 fn hide_credentials(view: &mut Value, session: &Value) {
@@ -99,26 +140,62 @@ fn display(core: &Core, session: &Value) -> Value {
     };
     let mut displayed =
         json!({"authenticated": authenticated, "account": account, "baseUrl": core.base_url});
+    if session["backend"] == "newapi" {
+        displayed["backend"] = json!("newapi");
+        displayed["account"] =
+            if authenticated && session["origin"] == core.base_url.trim_end_matches('/') {
+                views::pick(
+                    &session["account"],
+                    "id username email group balance usedQuota requests status quotaUnit",
+                )
+            } else {
+                displayed["authenticated"] = json!(false);
+                Value::Null
+            };
+    }
     hide_credentials(&mut displayed["account"], session);
     displayed
 }
 
 pub(super) fn status(core: &Core) -> Result<Value> {
-    let _state = core.cloud.0.lock();
-    Ok(display(core, &core.db.get(SESSION)?))
+    let state = core.cloud.0.lock();
+    let mut status = display(core, &core.db.get(SESSION)?);
+    if status["authenticated"] != true
+        && state.discovery.as_ref().is_some_and(|(url, until, site)| {
+            url == &core.base_url && Instant::now() < *until && site.is_some()
+        })
+    {
+        status["backend"] = json!("newapi");
+    }
+    Ok(status)
 }
 
 /// 固定一次多步骤操作所使用的登录代次，防止跨账号读取分组或写入密钥。
-pub(super) struct Session<'a> {
+pub(crate) struct Session<'a> {
     pub core: &'a Core,
     pub signed_in: bool,
     epoch: u64,
+    newapi: bool,
 }
 
 impl<'a> Session<'a> {
     pub fn open(core: &'a Core) -> Result<Self> {
         let mut state = core.cloud.0.lock();
-        let identity = binding(&core.db.get(SESSION)?);
+        let saved = core.db.get(SESSION)?;
+        let newapi = saved["backend"] == "newapi";
+        if newapi
+            && (saved["origin"] != core.base_url.trim_end_matches('/') || binding(&saved).is_none())
+        {
+            return Err(changed());
+        }
+        if !newapi
+            && saved["token"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("newapi:"))
+        {
+            return Err(changed());
+        }
+        let identity = binding(&saved);
         if state.binding != identity {
             new_epoch(&mut state, identity);
         }
@@ -127,7 +204,62 @@ impl<'a> Session<'a> {
             core,
             signed_in,
             epoch: state.epoch,
+            newapi,
         })
+    }
+
+    pub fn is_newapi(&self) -> bool {
+        self.newapi
+    }
+
+    async fn site(&self, force: bool) -> Result<Option<newapi::Site>> {
+        if !force
+            && let Some((url, until, site)) = &self.core.cloud.0.lock().discovery
+            && url == &self.core.base_url
+            && Instant::now() < *until
+        {
+            return Ok(*site);
+        }
+        let result = newapi::probe(self.core).await?;
+        let mut state = self.core.cloud.0.lock();
+        self.current(&state)?;
+        state.discovery = Some((
+            self.core.base_url.clone(),
+            Instant::now() + Duration::from_secs(300),
+            result,
+        ));
+        Ok(result)
+    }
+
+    pub async fn public_newapi(&self) -> Result<bool> {
+        if self.signed_in {
+            return Ok(self.newapi);
+        }
+        match self.site(false).await {
+            Ok(site) => Ok(site.is_some()),
+            Err(e) if e.status == 502 => {
+                self.check()?;
+                Ok(self
+                    .core
+                    .cloud
+                    .0
+                    .lock()
+                    .discovery
+                    .as_ref()
+                    .is_some_and(|(url, _, site)| url == &self.core.base_url && site.is_some()))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) async fn panel_unit(&self) -> Result<f64> {
+        if self.is_newapi() && self.signed_in {
+            return self.quota_unit();
+        }
+        self.site(false)
+            .await?
+            .map(|s| s.unit)
+            .ok_or_else(newapi::unsupported)
     }
 
     pub fn required(core: &'a Core) -> Result<Self> {
@@ -156,6 +288,9 @@ impl<'a> Session<'a> {
     }
 
     pub fn check(&self) -> Result<()> {
+        if self.newapi {
+            return self.with_current(|_| Ok(()));
+        }
         if self.core.cloud.0.lock().epoch != self.epoch {
             return Err(changed());
         }
@@ -163,7 +298,7 @@ impl<'a> Session<'a> {
     }
 
     // 返回请求所用的令牌、轮换编号及是否已经刷新。锁只保护短暂的数据库读写。
-    async fn access(&self, rejected: Option<u64>) -> Result<(String, u64, bool)> {
+    pub(super) async fn access(&self, rejected: Option<u64>) -> Result<(String, u64, bool)> {
         let mut receiver = {
             let mut state = self.core.cloud.0.lock();
             let session = self.current(&state)?;
@@ -171,7 +306,11 @@ impl<'a> Session<'a> {
             if rejected.is_some_and(|n| n != state.rotation) {
                 return Ok((access.to_owned(), state.rotation, true));
             }
-            let refreshable = credential(&session["refreshToken"]).is_some();
+            let refreshable = if self.newapi {
+                session["renewable"] == true
+            } else {
+                credential(&session["refreshToken"]).is_some()
+            };
             let expires_soon = session["expiresAt"]
                 .as_i64()
                 .is_some_and(|at| Utc::now().timestamp_millis() >= at.saturating_sub(60_000));
@@ -223,6 +362,9 @@ impl<'a> Session<'a> {
         allow_agreement: bool,
     ) -> Result<Value> {
         http::validate_route(method, route, params)?;
+        if self.newapi {
+            return Err(newapi::unsupported());
+        }
         if !self.signed_in {
             let (data, _) = http::call(self.core, None, method, route, params).await?;
             self.check()?;
@@ -349,6 +491,27 @@ fn same_user(old: &Value, new: &Value) -> bool {
 }
 
 async fn refresh(core: &Core, epoch: u64, previous: Value) -> Result<()> {
+    if previous["backend"] == "newapi" {
+        let refreshed = newapi::refresh(core, &previous).await;
+        let mut state = core.cloud.0.lock();
+        let current = core.db.get(SESSION)?;
+        if state.epoch != epoch || binding(&current) != binding(&previous) {
+            return Err(changed());
+        }
+        let next = match refreshed {
+            Ok(next) => next,
+            Err(e) => {
+                if e.status == 401 {
+                    replace(core, &mut state, &Value::Null)?;
+                }
+                return Err(e);
+            }
+        };
+        core.db.set(SESSION, &next)?;
+        state.binding = binding(&next);
+        state.rotation = state.rotation.wrapping_add(1);
+        return Ok(());
+    }
     let body = json!({"refresh_token": credential(&previous["refreshToken"]).ok_or_else(changed)?});
     let response = http::call(core, None, "POST", "auth/refresh", &body).await;
     let mut state = core.cloud.0.lock();
@@ -388,8 +551,17 @@ async fn refresh(core: &Core, epoch: u64, previous: Value) -> Result<()> {
 
 pub(super) async fn account(core: &Core) -> Result<Value> {
     let session = Session::required(core)?;
-    let raw = session.get("auth/me", &Value::Null).await?;
-    let mut profile = views::account(&raw).ok_or_else(malformed)?;
+    account_for(&session).await
+}
+
+pub(super) async fn account_for(session: &Session<'_>) -> Result<Value> {
+    let core = session.core;
+    let mut profile = if session.is_newapi() {
+        newapi::profile(session).await?
+    } else {
+        let raw = session.get("auth/me", &Value::Null).await?;
+        views::account(&raw).ok_or_else(malformed)?
+    };
     session.with_current(|current| {
         hide_credentials(&mut profile, current);
         if !same_user(&current["account"], &profile) {
@@ -467,7 +639,16 @@ fn login_field<'a>(params: &'a Value, key: &str, max: usize) -> Result<&'a str> 
 }
 
 fn password_body(p: &Value) -> Result<Value> {
-    let raw = login_field(p, "email", 4096)?.replace('＠', "@");
+    let raw = login_field(
+        p,
+        if p.get("username").is_some() {
+            "username"
+        } else {
+            "email"
+        },
+        4096,
+    )?
+    .replace('＠', "@");
     let filtered: String = raw
         .chars()
         .filter(|&c| !invisible(c) && !c.is_control() && !matches!(c, '\u{a0}' | '\u{3000}'))
@@ -479,6 +660,17 @@ fn password_body(p: &Value) -> Result<Value> {
         .collect();
     reject_api_key(email)?;
     reject_api_key(&password)?;
+    if p.get("username").is_some() && !email.contains('@') {
+        if email.is_empty()
+            || email.encode_utf16().count() > 128
+            || email.contains(char::is_whitespace)
+            || email.contains("://")
+            || password.is_empty()
+        {
+            return Err(Error::bad("请填写有效的用户名或邮箱和密码。"));
+        }
+        return Ok(json!({"username":email,"password":password}));
+    }
     let valid = email.split_once('@').is_some_and(|(local, domain)| {
         !local.is_empty()
             && !domain.contains('@')
@@ -588,6 +780,7 @@ pub(super) async fn login(core: &Core, p: &Value) -> Result<Value> {
         p,
         &[
             "email",
+            "username",
             "password",
             "totpCode",
             "tempToken",
@@ -600,9 +793,10 @@ pub(super) async fn login(core: &Core, p: &Value) -> Result<Value> {
     if has("acceptAgreement") && !p["acceptAgreement"].is_boolean() {
         return Err(Error::bad("服务协议确认参数必须是布尔值。"));
     }
-    if has("email") != has("password")
+    if has("email") && has("username")
+        || (has("email") || has("username")) != has("password")
         || has("tempToken") != has("totpCode")
-        || [has("email"), has("tempToken"), has("token")]
+        || [has("password"), has("tempToken"), has("token")]
             .into_iter()
             .filter(|v| *v)
             .count()
@@ -610,14 +804,84 @@ pub(super) async fn login(core: &Core, p: &Value) -> Result<Value> {
         || (has("refreshToken") && !has("token"))
     {
         return Err(Error::bad(
-            "请选择邮箱密码登录、两步验证或 Token 登录，不能混用凭据。",
+            "请选择用户名或邮箱密码、两步验证或 Token 登录，不能混用凭据。",
         ));
     }
     let before = Session::open(core)?;
+    if has("tempToken")
+        && p["tempToken"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("newapi-challenge:"))
+    {
+        let code = login_field(p, "totpCode", 32)?.trim();
+        if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::bad("请输入 6 位动态验证码。"));
+        }
+        let (handle, origin, pending) =
+            {
+                let mut state = core.cloud.0.lock();
+                before.current(&state)?;
+                if !state.pending.as_ref().is_some_and(|(h, url, _)| {
+                    p["tempToken"] == h.as_str() && url == &core.base_url
+                }) {
+                    return Err(Error::bad("本次登录验证已失效，请重新登录。"));
+                }
+                state.pending.take().ok_or_else(changed)?
+            };
+        let result = newapi::finish_challenge(core, &pending, code).await;
+        if let Err(e) = result {
+            let mut state = core.cloud.0.lock();
+            before.current(&state)?;
+            if state.pending.is_none() && pending.expires > Utc::now().timestamp() {
+                state.pending = Some((handle, origin, pending));
+            }
+            return Err(e);
+        }
+        return store_login(&before, result?, p);
+    }
+    let mut input = if has("token") {
+        supplied_login(p)?
+    } else if has("password") {
+        password_body(p)?
+    } else {
+        Value::Null
+    };
+    if !input.is_null() {
+        let site = before.site(true).await?;
+        before.with_current(|_| Ok(()))?;
+        if let Some(site) = site {
+            // 旧站兼容粘贴时的不可见字符；新站登录必须对原始口令做加密和校验。
+            if has("password") {
+                input["password"] = p["password"].clone();
+            }
+            return match newapi::authenticate(core, site, input, has("token")).await? {
+                newapi::Outcome::Signed(value) => store_login(&before, value, p),
+                newapi::Outcome::Pending(challenge) => {
+                    let handle = format!("newapi-challenge:{}", crate::id());
+                    let mut state = core.cloud.0.lock();
+                    before.current(&state)?;
+                    state.pending = Some((handle.clone(), core.base_url.clone(), challenge));
+                    Ok(
+                        json!({"authenticated":false,"backend":"newapi","baseUrl":core.base_url,"account":null,
+                        "requires2fa":true,"tempToken":handle,"maskedEmail":""}),
+                    )
+                }
+            };
+        }
+        if input.get("username").is_some() {
+            return Err(Error::bad("当前站点仍使用旧版登录，请改用邮箱。"));
+        }
+        if input["token"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("nap_"))
+        {
+            return Err(Error::bad("当前站点未启用新版个人访问令牌登录。"));
+        }
+    }
     let accept = p["acceptAgreement"] != false;
     let mut fallback = None;
     let mut session = if has("token") {
-        supplied_login(p)?
+        input
     } else {
         let (route, body) = if has("tempToken") {
             let temp =
@@ -631,7 +895,7 @@ pub(super) async fn login(core: &Core, p: &Value) -> Result<Value> {
                 json!({"temp_token":temp,"totp_code":code}),
             )
         } else {
-            ("auth/login", password_body(p)?)
+            ("auth/login", input)
         };
         let (data, headers) = http::call(core, None, "POST", route, &body).await?;
         let challenge = &data["data"];
@@ -673,12 +937,17 @@ pub(super) async fn login(core: &Core, p: &Value) -> Result<Value> {
         Err(e) => return Err(e),
     };
     hide_credentials(&mut account, &session);
+    session["account"] = account;
+    store_login(&before, session, p)
+}
+
+fn store_login(before: &Session<'_>, mut session: Value, p: &Value) -> Result<Value> {
+    let core = before.core;
     for name in ["password", "tempToken", "totpCode"] {
         if let Some(raw) = p[name].as_str() {
-            views::hide_echo(&mut account, raw);
+            views::hide_echo(&mut session["account"], raw);
         }
     }
-    session["account"] = account;
     let mut state = core.cloud.0.lock();
     before.current(&state)?;
     replace(core, &mut state, &session)?;

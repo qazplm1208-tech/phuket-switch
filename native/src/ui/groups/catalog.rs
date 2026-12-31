@@ -93,6 +93,26 @@ pub(super) struct Binding {
     model: String,
     source: String,
     manual: String,
+    limits: Option<Vec<String>>,
+    matched_source: String,
+}
+
+pub(in crate::ui) fn key_limits(item: &Value) -> Option<Vec<String>> {
+    let list = item["allowed_models"].as_array()?;
+    Some(
+        list.iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+pub(in crate::ui) fn scoped_models(group: &Value, limits: Option<&[String]>) -> Vec<String> {
+    let mut models = cloud::allowed_models(group);
+    if let Some(allowed) = limits {
+        models.retain(|m| allowed.contains(m));
+    }
+    models
 }
 
 pub(in crate::ui) fn endpoint(group: &Value, protocol: &str) -> String {
@@ -140,8 +160,12 @@ pub(super) fn bind(app: &mut Studio, group: &Value, key: Option<&Value>) {
     } else {
         group["supportedAppTypes"][0].as_str().unwrap_or("codex")
     };
-    let model = cloud::recommended(&cloud::allowed_models(group), protocol(group, client))
-        .unwrap_or_default();
+    let limits = key.and_then(key_limits);
+    let model = cloud::recommended(
+        &scoped_models(group, limits.as_deref()),
+        protocol(group, client),
+    )
+    .unwrap_or_default();
     let name = key
         .map(|k| s(k, "name"))
         .filter(|s| !s.is_empty())
@@ -154,6 +178,8 @@ pub(super) fn bind(app: &mut Studio, group: &Value, key: Option<&Value>) {
         model,
         source: String::new(),
         manual: String::new(),
+        limits,
+        matched_source: String::new(),
     });
     app.invalidate(PROVIDER);
 }
@@ -185,7 +211,6 @@ pub(super) fn binding(app: &mut Studio, ui: &mut Ui, auth: &Value) {
         app.load_with("keys", KEYS, json!({"page":1,"pageSize":50}));
     }
     let keys = app.data("keys");
-    let models = cloud::allowed_models(group);
     let busy = app.busy(PROVIDER);
     let mut submit = false;
     let mut cancel = false;
@@ -219,14 +244,12 @@ pub(super) fn binding(app: &mut Studio, ui: &mut Ui, auth: &Value) {
     if !draft.source.is_empty() && !options.iter().any(|(id, _)| id == &draft.source) {
         draft.source = "manual".to_owned();
     }
+    let panel = cloud::newapi::catalog::is_group_id(draft.group_id);
+    let mut models = scoped_models(group, draft.limits.as_deref());
     let clients = arr(&group["supportedAppTypes"])
         .iter()
         .filter_map(Value::as_str)
         .map(|c| (c.to_owned(), app_name(c).to_owned()))
-        .collect::<Vec<_>>();
-    let choices = models
-        .iter()
-        .map(|s| (s.clone(), s.clone()))
         .collect::<Vec<_>>();
     card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -261,6 +284,7 @@ pub(super) fn binding(app: &mut Studio, ui: &mut Ui, auth: &Value) {
             ui.label("供应商名称");
             input(ui, &mut draft.name, "输入名称");
             if let Some(id) = draft.key_id {
+                let id = cloud::newapi::keys::token_id(id).unwrap_or(id);
                 hint(
                     ui,
                     &format!("使用已选的分组密钥 #{id}。无需复制或填写密钥原文。"),
@@ -290,6 +314,25 @@ pub(super) fn binding(app: &mut Studio, ui: &mut Ui, auth: &Value) {
                     );
                 }
             }
+            if panel && !importing {
+                let id = draft.source.parse::<i64>().ok();
+                let limits = arr(&keys["items"])
+                    .iter()
+                    .find(|k| id.is_some_and(|i| k["id"] == i) && k["group_id"] == draft.group_id)
+                    .and_then(key_limits);
+                if draft.limits != limits || draft.matched_source != draft.source {
+                    draft.limits = limits;
+                    draft.matched_source.clone_from(&draft.source);
+                    models = scoped_models(group, draft.limits.as_deref());
+                    if !models.contains(&draft.model) {
+                        draft.model = cloud::recommended(&models, wire).unwrap_or_default();
+                    }
+                }
+            }
+            let choices = models
+                .iter()
+                .map(|s| (s.clone(), s.clone()))
+                .collect::<Vec<_>>();
             ui.label("默认模型");
             if !choices.is_empty() {
                 select(ui, "分组绑定模型", &mut draft.model, &choices, "选择模型");
@@ -302,7 +345,15 @@ pub(super) fn binding(app: &mut Studio, ui: &mut Ui, auth: &Value) {
                     models.len()
                 ),
             );
-            let ready = !draft.name.trim().is_empty()
+            let incompatible = panel && draft.limits.is_some() && models.is_empty();
+            if incompatible {
+                ui.colored_label(
+                    palette(ui).warn,
+                    "此密钥没有该分组可用的模型，请换一把密钥。",
+                );
+            }
+            let ready = !incompatible
+                && !draft.name.trim().is_empty()
                 && (importing
                     || (!draft.source.is_empty()
                         && (draft.source != "manual" || !draft.manual.trim().is_empty())));
@@ -436,10 +487,15 @@ fn prices(ui: &mut Ui, group: &Value, page: &mut usize) {
         return;
     }
     ui.spacing_mut().item_spacing.y = 5.;
+    let newapi = models.iter().any(|m| m.get("newapi_pricing").is_some());
     ui.label(
-        RichText::new("元 / 百万词元，按次或按图另标")
-            .size(11.8)
-            .color(palette(ui).muted),
+        RichText::new(if newapi {
+            "美元 / 百万词元（已计分组倍率），按次另标"
+        } else {
+            "元 / 百万词元，按次或按图另标"
+        })
+        .size(11.8)
+        .color(palette(ui).muted),
     );
     let count = models.len().div_ceil(10);
     *page = (*page).clamp(1, count);
@@ -452,6 +508,28 @@ fn prices(ui: &mut Ui, group: &Value, page: &mut usize) {
                 chip(ui, "受限", palette(ui).warn);
             }
         });
+        if newapi {
+            let prices = &m["newapi_pricing"];
+            if prices["currency"] != "USD" {
+                hint(ui, "暂无可核实单价，以网站实际计费为准。");
+            } else if let Some(n) = number(&prices["per_request_price"]) {
+                hint(ui, &format!("每次  ${}", decimal(n, 6)));
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    for (label, key) in [
+                        ("输入", "input_price"),
+                        ("输出", "output_price"),
+                        ("缓存读取", "cache_read_price"),
+                        ("缓存写入", "cache_write_price"),
+                    ] {
+                        if let Some(n) = number(&prices[key]) {
+                            hint(ui, &format!("{label}  ${}", decimal(n * 1_000_000., 6)));
+                        }
+                    }
+                });
+            }
+            continue;
+        }
         let row = |ui: &mut Ui, tier: &Value| {
             let p = &m["pricing"];
             ui.horizontal_wrapped(|ui| {
@@ -558,7 +636,11 @@ fn group_card(app: &mut Studio, ui: &mut Ui, g: &Value, auth: &Value) {
                     )
                     .on_hover_text(name);
                 }
-                hint(ui, &format!("#{id}"));
+                if cloud::newapi::catalog::is_group_id(id) {
+                    hint(ui, "New API");
+                } else {
+                    hint(ui, &format!("#{id}"));
+                }
                 if let Some(rate) = sale.or_else(|| number(&g["rate_multiplier"])) {
                     if sale.is_some()
                         && let Some(old) = number(&g["pricing_offer"]["standard_rate"])
@@ -971,6 +1053,15 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui, auth: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_import_selects_only_the_token_and_group_intersection() {
+        let group = json!({"models":[{"name":"a"},{"name":"b"},{"name":"c","operating_access":{"allowed":false}}]});
+        let restricted = key_limits(&json!({"allowed_models":["b","c","d"]}));
+        assert_eq!(scoped_models(&group, restricted.as_deref()), vec!["b"]);
+        assert_eq!(scoped_models(&group, None), vec!["a", "b"]);
+        assert!(scoped_models(&group, Some(&[])).is_empty());
+    }
 
     #[test]
     fn discounts_price_units_and_protocol_specific_group_urls() {

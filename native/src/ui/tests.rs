@@ -12,6 +12,7 @@ mod inspection;
 mod log_report;
 mod log_snapshot;
 mod log_view;
+mod newapi_login;
 mod quick_find;
 mod recovery;
 mod speed;

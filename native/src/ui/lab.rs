@@ -152,7 +152,7 @@ fn owner(app: &mut Studio, ui: &mut Ui) -> bool {
         return false;
     }
     let logged = auth["authenticated"] == true;
-    let next = logged.then(|| auth["account"]["id"].as_i64().unwrap_or_default());
+    let next = logged.then(|| crate::cloud::session_owner(&auth).unwrap_or_default());
     if app.lab.owner != next {
         app.lab.owner = next;
         app.lab.connection = check::Form::default();

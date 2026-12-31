@@ -438,6 +438,7 @@ fn choose_group(app: &mut Studio, ui: &mut Ui, state: &mut Editor, groups: &Valu
 impl Studio {
     fn credentials(&mut self, ui: &mut Ui, state: &mut Editor, logged: bool, changed: bool) {
         let new = state.id.is_empty();
+        let before = state.binding.clone();
         if let Some(group) = state.group.filter(|_| logged) {
             self.load_with("keys", "/api/phuket/keys", json!({"page":1,"pageSize":50}));
             let keys = self.data("keys");
@@ -484,6 +485,32 @@ impl Studio {
             if self.error("keys").is_some() {
                 self.feedback(ui, "keys");
             }
+            if state.binding != before
+                && crate::cloud::newapi::catalog::is_group_id(group)
+                && let Some(g) = arr(&self.data("groups")["groups"])
+                    .iter()
+                    .find(|g| g["id"] == group)
+            {
+                let id = state.binding.parse::<i64>().ok();
+                let limits = arr(&keys["items"])
+                    .iter()
+                    .find(|k| id.is_some_and(|n| k["id"] == n) && k["group_id"] == group)
+                    .and_then(groups::catalog::key_limits);
+                let choices = groups::catalog::scoped_models(g, limits.as_deref());
+                if limits.is_some() {
+                    state.models.retain(|m| choices.contains(m));
+                    if state.models.is_empty() {
+                        state.models.clone_from(&choices);
+                    }
+                    if !choices.contains(&state.model) {
+                        state.model = crate::cloud::recommended(&state.models, &state.protocol)
+                            .unwrap_or_default();
+                    }
+                    if state.app == "claude" {
+                        state.claude = crate::cloud::claude_map(&state.models);
+                    }
+                }
+            }
         } else {
             state.binding.clear();
         }
@@ -515,12 +542,24 @@ impl Studio {
 
     fn model_fields(&mut self, ui: &mut Ui, state: &mut Editor, groups: &Value, changed: bool) {
         let new = state.id.is_empty();
+        let panel = state
+            .group
+            .is_some_and(crate::cloud::newapi::catalog::is_group_id);
+        let selected = state.binding.parse::<i64>().ok();
+        let limits = arr(&self.data("keys")["items"])
+            .iter()
+            .find(|k| {
+                selected.is_some_and(|i| k["id"] == i)
+                    && state.group.is_some_and(|g| k["group_id"] == g)
+            })
+            .and_then(groups::catalog::key_limits);
+        let saved = !new && !changed;
         let source_models = arr(&groups["groups"])
             .iter()
             .find(|g| state.group.is_some_and(|id| g["id"] == id))
-            .map(crate::cloud::allowed_models)
+            .filter(|_| !panel || !saved || !state.binding.is_empty())
+            .map(|g| groups::catalog::scoped_models(g, limits.as_deref()))
             .unwrap_or_default();
-        let saved = !new && !changed;
         let fetch = "编辑器.刷新模型";
         if let Some(Ok(reply)) = self.take_result(fetch) {
             let updated = arr(&reply["providers"])
@@ -530,11 +569,24 @@ impl Studio {
                 && saved
             {
                 let before = state.models.len();
-                state.merge_models(
-                    crate::api::model_names(updated)
-                        .into_iter()
-                        .chain(source_models.iter().cloned()),
-                );
+                if panel {
+                    let listed = arr(&updated["availableModels"])
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|name| {
+                            limits
+                                .as_ref()
+                                .is_none_or(|list| list.iter().any(|n| n == name))
+                        })
+                        .map(str::to_owned);
+                    state.merge_models(listed);
+                } else {
+                    state.merge_models(
+                        crate::api::model_names(updated)
+                            .into_iter()
+                            .chain(source_models.iter().cloned()),
+                    );
+                }
                 self.notice(format!(
                     "当前有 {} 个模型，新增 {} 个。",
                     state.models.len(),
@@ -550,7 +602,7 @@ impl Studio {
                 .iter()
                 .find(|g| state.group.is_some_and(|id| g["id"] == id))
             {
-                state.merge_models(crate::cloud::allowed_models(g));
+                state.merge_models(groups::catalog::scoped_models(g, limits.as_deref()));
             }
             self.put("groups", reply);
         }

@@ -12,6 +12,8 @@ default = ["desktop"]
 desktop = ["dep:eframe", "dep:egui", "dep:tray-icon", "dep:image", "dep:webbrowser","dep:memmap2", "dep:raw-window-handle", "dep:winit", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:dispatch2", "windows-sys/Win32_UI_Controls_Dialogs", "windows-sys/Win32_Graphics_Dwm"]
 
 [dependencies]
+aws-lc-rs = { version = "=1.18.1", default-features = false, features = ["non-fips", "alloc", "prebuilt-nasm"] }
+zeroize = "1.9"
 memmap2 = { version = "0.9", optional = true }
 axum = { version = "=0.8.8", features = ["ws", "multipart"] }
 tokio = { version = "1.52", features = ["full"] }
@@ -67,13 +69,11 @@ webbrowser = { version = "1", optional = true }
 
 [dev-dependencies]
 chacha20poly1305 = "0.10.1"
-zeroize = "1.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7"
 security-framework-sys = "2.17"
 chacha20poly1305 = "0.10.1"
-zeroize = "1.9"
 objc2 = { version = "0.6", optional = true }
 objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = ["std", "NSApplication", "NSWindow", "NSPanel", "NSResponder", "NSSavePanel", "NSOpenPanel"] }
 objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSArray", "NSString", "NSURL"] }

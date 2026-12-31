@@ -873,7 +873,15 @@ impl Studio {
                     let (text, balance) = if auth["authenticated"] == true {
                         (
                             short(user, if compact { 5 } else { 10 }),
-                            format!("{} credits", short(&display(&account["balance"]), 10)),
+                            format!(
+                                "{} {}",
+                                short(&display(&account["balance"]), 10),
+                                if auth["backend"] == "newapi" {
+                                    "点"
+                                } else {
+                                    "credits"
+                                }
+                            ),
                         )
                     } else {
                         ("登录 PhuketAI".into(), String::new())
@@ -913,7 +921,7 @@ impl Studio {
                         status_item(ui, Some(Icon::Person), None, &text, &balance, "", false)
                     };
                     if account_button.clicked() {
-                        self.go_tab(Page::Groups, 2)
+                        groups::open_account(self)
                     }
                     let start = ui.cursor().left();
                     if let Some(idx) = status_plate

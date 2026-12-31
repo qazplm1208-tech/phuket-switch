@@ -118,7 +118,7 @@ pub(super) fn owner(auth: &Value) -> Option<u64> {
         let account = &auth["account"];
         let mut h = DefaultHasher::new();
         (
-            account["id"].as_i64(),
+            crate::cloud::session_owner(auth),
             s(account, "id"),
             s(account, "username"),
             s(account, "email"),

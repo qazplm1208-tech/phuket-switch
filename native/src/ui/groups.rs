@@ -1,7 +1,7 @@
 use super::*;
 use std::time::{Duration, Instant};
 
-mod account;
+pub(super) mod account;
 pub(super) mod catalog;
 mod keys;
 mod overview;
@@ -37,6 +37,7 @@ pub(super) struct State {
     // 概览可由密钥页先加载，跨过午夜后仍按原请求的截止日读取同一份快照。
     summary_end: Option<chrono::NaiveDate>,
     login: account::Login,
+    logout_notice: Option<String>,
     catalog: catalog::Catalog,
     keys: keys::Keys,
     binding: Option<catalog::Binding>,
@@ -200,6 +201,26 @@ fn reset_session(app: &mut Studio) {
     );
 }
 
+pub(super) fn signed_out(app: &mut Studio, notice: Option<String>) {
+    reset_session(app);
+    // 退出后留在当前页，不把它识别成一次新的登录跳转。
+    if app.page == Page::Groups {
+        app.groups.previous_tab = app.tab;
+        app.groups.logout_notice = notice;
+    }
+}
+
+pub(super) fn open_account(app: &mut Studio) {
+    let auth = app.data("auth");
+    app.go_tab(Page::Groups, 2);
+    // 已在账户页时没有页签变化。关闭过登录框后，顶栏仍应能再次打开。
+    if auth["authenticated"] != true && !app.groups.login.open && !app.busy(LOGIN) {
+        app.groups.login.return_tab = None;
+        app.groups.login.open = true;
+        app.invalidate(LOGIN);
+    }
+}
+
 fn finish(app: &mut Studio, key: &str) -> Option<Value> {
     match app.take_result(key)? {
         Ok(v) => {
@@ -311,11 +332,7 @@ pub(super) fn group_supports(group: &Value, app: &str) -> bool {
 fn tab_bar(app: &mut Studio, ui: &mut Ui, auth: &Value) -> bool {
     let logged = auth["authenticated"] == true;
     let balance = app.data("account");
-    let amount = if balance.is_object() {
-        &balance["balance"]
-    } else {
-        &auth["account"]["balance"]
-    };
+    let amount = &account::profile(auth, &balance)["balance"];
     let recharge = format!("{} · 充值", credits(amount));
     let actions_width = if logged {
         let label = ui.painter().layout_no_wrap(
@@ -378,7 +395,7 @@ fn owner(auth: &Value) -> Option<u64> {
     let account = &auth["account"];
     // 只保留换号检测标记，不在页面状态里复制账号邮箱。
     let mut hasher = DefaultHasher::new();
-    let id = account["id"].as_i64().unwrap_or_default();
+    let id = crate::cloud::session_owner(auth).unwrap_or_default();
     id.hash(&mut hasher);
     if id <= 0 {
         (s(account, "email"), s(account, "username")).hash(&mut hasher);
@@ -452,7 +469,9 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         }
         app.groups.rechecked_auth = failed;
         keys::consume(app);
-        payment::consume(app);
+        if auth["backend"] != "newapi" {
+            payment::consume(app);
+        }
     }
     if let Some(provider) = finish(app, PROVIDER) {
         app.groups.binding = None;
@@ -469,7 +488,7 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) {
         app.load("groups", GROUPS);
     }
     if !logged && matches!(app.tab, 1 | 3) {
-        account::login_gate(app, ui);
+        account::login_gate(app, ui, &auth);
         return;
     }
     if app.groups.binding.is_some() && matches!(app.tab, 0 | 1) {

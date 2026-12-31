@@ -293,7 +293,16 @@ async fn password_and_two_factor_preserve_session_privacy() {
     let saved = f.core.db.get("phuketSession").unwrap();
     assert!(saved["expiresAt"].as_i64().unwrap() >= before + 120_000);
     assert!(!saved.to_string().contains("sample-new-password"));
-    let calls = f.calls.lock().clone();
+    let mut calls = f.calls.lock().clone();
+    let probe = calls.remove(0);
+    assert!(
+        probe.method == Method::GET
+            && probe.path() == "/api/status"
+            && probe.bearer().is_empty()
+            && probe.body.is_null()
+            && probe.uri.query().is_none()
+            && !probe.headers.contains_key("cookie")
+    );
     assert_eq!(
         calls[0].body,
         json!({"email":"user@example.test","password":"  sample-new-password  "})
@@ -352,12 +361,11 @@ async fn token_normalization_cookie_and_auth_validation() {
         .await;
     no_secrets(&response);
     assert_eq!(response["account"]["balance"], 8);
-    assert!(
-        f.calls
-            .lock()
-            .iter()
-            .all(|c| c.bearer() == "Bearer sample-user-access")
-    );
+    assert!(f.calls.lock().iter().all(|c| if c.path() == "/api/status" {
+        c.method == Method::GET && c.bearer().is_empty() && c.body.is_null()
+    } else {
+        c.bearer() == "Bearer sample-user-access"
+    }));
     let cookie = f
         .api(
             "POST",
@@ -581,12 +589,11 @@ async fn public_catalog_fallback_and_private_permission_merge() {
         group(142),
         &json!({"allowed_groups":null})
     ));
-    assert!(
-        f.calls
-            .lock()
-            .iter()
-            .all(|c| c.uri.query() == Some("timezone=Asia%2FShanghai"))
-    );
+    assert!(f.calls.lock().iter().all(|c| if c.path() == "/api/status" {
+        c.uri.query().is_none() && c.method == Method::GET && c.bearer().is_empty()
+    } else {
+        c.uri.query() == Some("timezone=Asia%2FShanghai")
+    }));
     let offline = Fixture::new(|_| Reply::raw(503, json!({}))).await;
     let reference = offline.get("/api/phuket/groups").await;
     assert!(
@@ -806,6 +813,8 @@ async fn key_resolution_never_mints_without_explicit_authorization() {
     assert_eq!(creation.body, json!({"name":"single","group_id":65}));
 }
 
+#[path = "newapi/login_tests.rs"]
+mod newapi_login;
 #[path = "usage_tests.rs"]
 mod usage_tests;
 
@@ -1293,6 +1302,7 @@ async fn reflected_credentials_in_labels_are_not_displayed_or_saved_as_names() {
 #[tokio::test]
 async fn explicitly_supplied_authorization_uses_only_the_official_identity_endpoint() {
     let f = Fixture::new(|c| match c.path() {
+        "/api/status" => Reply::raw(404, json!({})),
         "/api/v1/user/agreement" => Reply::data(json!({"required":false})),
         "/api/v1/auth/me" if c.bearer() == "Bearer sample-user-access" => {
             Reply::data(json!({"id":9,"username":"authorized","balance":10}))
@@ -1318,7 +1328,12 @@ async fn explicitly_supplied_authorization_uses_only_the_official_identity_endpo
     );
     assert!(f.calls.lock().iter().all(|c| c.method == "GET"
         && c.body.is_null()
-        && c.bearer() == "Bearer sample-user-access"
+        && if c.path() == "/api/status" {
+            c.bearer().is_empty()
+        } else {
+            c.bearer() == "Bearer sample-user-access"
+                && matches!(c.path(), "/api/v1/user/agreement" | "/api/v1/auth/me")
+        }
         && !c.headers.contains_key("cookie")
         && c.uri.query().is_none()));
     let previous = f.calls.lock().len();

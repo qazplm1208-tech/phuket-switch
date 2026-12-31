@@ -88,7 +88,7 @@ fn reading(value: &Value, kind: Reading) -> Option<Value> {
     }
 }
 
-fn normalize_row(row: &mut Value) {
+pub(super) fn normalize_row(row: &mut Value) {
     let Some(fields) = row.as_object_mut() else {
         return;
     };
@@ -156,8 +156,11 @@ async fn dashboard(session: &Session<'_>, q: &Value) -> Result<Value> {
 }
 
 pub(super) async fn load(core: &Core, params: &Value) -> Result<Value> {
-    let query = date_query(params)?;
     let session = Session::open(core)?;
+    if session.signed_in && session.is_newapi() {
+        return super::newapi::usage::dashboard(&session, params).await;
+    }
+    let query = date_query(params)?;
     if session.signed_in {
         return dashboard(&session, &query).await;
     }

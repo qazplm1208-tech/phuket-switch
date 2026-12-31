@@ -18,6 +18,7 @@ pub mod network;
 pub mod protocol;
 pub mod proxy;
 pub mod runtime;
+mod secure_store;
 #[cfg(feature = "desktop")]
 pub mod ui;
 pub mod updates;
