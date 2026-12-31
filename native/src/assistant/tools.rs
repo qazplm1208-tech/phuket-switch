@@ -183,7 +183,8 @@ async fn dedicated(core: &Core, progress: &mut Progress, astra: bool) -> Result<
         )
     };
     let result = match call(core, "POST", route, params.clone()).await {
-        Err(e) if e.status == 404 && e.message.contains("没有可复用的有效密钥") => {
+        Err(e) if !astra && e.status == 404 && e.message.contains("没有可复用的有效密钥") =>
+        {
             params["autoCreatePhuketKey"] = json!(true);
             call(core, "POST", route, params).await?
         }
@@ -247,8 +248,12 @@ async fn codex(core: &Core, args: &Value, progress: &mut Progress) -> Output {
         ("setupUltraFast", false, "UltraFast"),
     ] {
         if args[key] == true {
-            dedicated(core, progress, astra).await?;
-            notes.push(format!("已绑定 {label}"));
+            let result = dedicated(core, progress, astra).await?;
+            if astra && crate::astra::vip(&result["provider"]) {
+                notes.push("已绑定 VIP Only Astra".into());
+            } else {
+                notes.push(format!("已绑定 {label}"));
+            }
         }
     }
     let cfg = merge(core.db.get("fastMode")?);

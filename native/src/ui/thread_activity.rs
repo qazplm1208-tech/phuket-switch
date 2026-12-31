@@ -147,9 +147,11 @@ fn scope(app: &Studio) -> Option<u64> {
         "serviceTier",
         "ultraFastProviderId",
         "astraOnlyProviderId",
+        "vipAstraOnlyProviderId",
     ] {
         s(&fast, key).hash(&mut hash);
     }
+    (fast["routeAstraToOnlyAstra"] == true).hash(&mut hash);
     for key in ["codexContextWindow", "codexAutoCompactTokenLimit"] {
         fast[key].as_i64().hash(&mut hash);
     }

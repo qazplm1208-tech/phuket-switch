@@ -25,6 +25,7 @@ fn validate_fast(cfg: &Value) -> Result<()> {
             "injectCodexCatalogFast",
             "fastModelMap",
             "astraOnlyProviderId",
+            "vipAstraOnlyProviderId",
             "routeAstraToOnlyAstra",
             "speedMode",
             "ultraFastProviderId",
@@ -69,7 +70,11 @@ fn validate_fast(cfg: &Value) -> Result<()> {
         }
         text(value, 256)?;
     }
-    for (field, limit) in [("astraOnlyProviderId", 128), ("ultraFastProviderId", 512)] {
+    for (field, limit) in [
+        ("astraOnlyProviderId", 128),
+        ("vipAstraOnlyProviderId", 128),
+        ("ultraFastProviderId", 512),
+    ] {
         if !cfg[field].is_null() {
             text(&cfg[field], limit)?;
         }

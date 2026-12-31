@@ -3578,3 +3578,5 @@ async fn files_and_inference_finish_while_an_external_writer_holds_sqlite() {
 }
 
 mod cache_receipt;
+#[path = "vip_astra_tests.rs"]
+mod vip_astra_tests;

@@ -16,25 +16,12 @@ use tokio_util::io::ReaderStream;
 use super::transport::*;
 use crate::{Core, Error, Result};
 
-static ONLY_ASTRA: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[\s_-])only[-_\s]?astra(?:$|[\s_-])|仅\s*astra").unwrap()
-});
 static ULTRA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)ultra[-_\s]?fast").unwrap());
 static ASTRA: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:^|[-_/:])astra(?:[-_]|$)").unwrap());
 
 pub(super) fn is_astra(model: &str) -> bool {
     ASTRA.is_match(model.trim())
-}
-
-pub(super) fn only_astra(p: &Value) -> bool {
-    p["phuketGroupId"] == 155
-        || p["id"] == 155
-        || ONLY_ASTRA.is_match(&format!(
-            "{} {}",
-            string(p, "name"),
-            string(p, "phuketGroupName")
-        ))
 }
 
 fn ultra(p: &Value) -> bool {
@@ -62,14 +49,14 @@ pub(super) fn providers<'a>(
     failover: bool,
     dsh: bool,
     model: &str,
-) -> Vec<&'a Value> {
+) -> Result<Vec<&'a Value>> {
     let current = |app: &str| {
         all.iter()
             .find(|p| p["appType"] == app && p["isCurrent"] == true)
     };
     if dsh {
         let Some(primary) = current("deepseek-harness").filter(|p| responses(p)) else {
-            return vec![];
+            return Ok(vec![]);
         };
         let mut list = vec![primary];
         if failover {
@@ -83,27 +70,17 @@ pub(super) fn providers<'a>(
                 }));
             }
         }
-        return list;
+        return Ok(list);
     }
 
-    let codex = current("codex");
-    let primary = codex.or_else(|| current("gpt-native"));
-    let fast = codex
+    let primary = crate::astra::main_provider(all);
+    let fast = primary
         .map(|p| &p["codexFastConfig"])
         .filter(|cfg| cfg.is_object())
         .unwrap_or(global);
+    let vip = primary.is_some_and(crate::astra::vip);
     let dedicated = if fast["routeAstraToOnlyAstra"] == true && is_astra(model) {
-        all.iter()
-            .find(|p| {
-                responses(p)
-                    && fast["astraOnlyProviderId"].is_string()
-                    && p["id"] == fast["astraOnlyProviderId"]
-            })
-            .or_else(|| codex.filter(|p| responses(p) && only_astra(p)))
-            .or_else(|| {
-                all.iter()
-                    .find(|p| normal_app(p) && responses(p) && only_astra(p))
-            })
+        Some(crate::astra::selected(all, primary, fast).ok_or_else(|| crate::astra::missing(vip))?)
     } else {
         None
     };
@@ -112,11 +89,11 @@ pub(super) fn providers<'a>(
         .filter(|p| {
             responses(p)
                 && normal_app(p)
+                && (dedicated.is_none() || crate::astra::vip(p) == vip)
                 && (primary.is_some_and(|c| c["id"] == p["id"])
                     || (p["id"] != fast["ultraFastProviderId"]
-                        && p["id"] != fast["astraOnlyProviderId"]
                         && !ultra(p)
-                        && !only_astra(p)))
+                        && !crate::astra::reserved(p, fast)))
         })
         .collect();
     let native = normal.iter().copied().filter(|p| {
@@ -154,7 +131,7 @@ pub(super) fn providers<'a>(
             }
         }
     }
-    list
+    Ok(list)
 }
 
 pub(super) fn valid_id(id: &str) -> bool {
@@ -349,7 +326,7 @@ pub(super) async fn send(
             settings["failoverEnabled"] != false,
             route.dsh,
             hint,
-        )
+        )?
     };
     let content_type = content_type(&head.headers);
     let upload = if head.method == Method::POST {

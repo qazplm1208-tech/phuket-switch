@@ -87,47 +87,20 @@ fn extended(name: &str) -> bool {
         && (astra(name) || super::matches_re!(r"(?i)^gpt-(?:[6-9]|\d{2,})(?:\.\d+)?(?:-|$)", name))
 }
 
-fn group(p: &Value, ultra: bool) -> bool {
-    let id = p["phuketGroupId"].as_u64().or_else(|| p["id"].as_u64());
-    let title = format!(
-        "{} {}",
-        str_field(p, "name"),
-        str_field(p, "phuketGroupName")
-    );
-    if ultra {
-        matches!(id, Some(153 | 154)) || super::matches_re!(r"(?i)ultra[-_\s]?fast", &title)
-    } else {
-        id == Some(155)
-            || super::matches_re!(
-                r"(?i)(?:^|[\s_-])only[-_\s]?astra(?:$|[\s_-])|仅\s*astra",
-                &title
-            )
-    }
-}
-
-fn dedicated<'a>(all: &'a [Value], p: &'a Value, fast: &Value, ultra: bool) -> Option<&'a Value> {
-    if !ultra && fast["routeAstraToOnlyAstra"] != true {
-        return None;
-    }
-    let id = str_field(
-        fast,
-        if ultra {
-            "ultraFastProviderId"
-        } else {
-            "astraOnlyProviderId"
-        },
-    );
+fn dedicated_ultra<'a>(all: &'a [Value], p: &'a Value, fast: &Value) -> Option<&'a Value> {
+    let id = str_field(fast, "ultraFastProviderId");
     let candidates = || all.iter().filter(|p| p["protocol"] == "openai-responses");
     if !id.is_empty()
         && let Some(bound) = candidates().find(|p| p["id"] == id)
     {
         return Some(bound);
     }
-    if p["protocol"] == "openai-responses" && group(p, ultra) {
+    if p["protocol"] == "openai-responses" && crate::proxy::speed::ultra(p) {
         return Some(p);
     }
-    candidates()
-        .find(|p| matches!(str_field(p, "appType"), "codex" | "gpt-native") && group(p, ultra))
+    candidates().find(|p| {
+        matches!(str_field(p, "appType"), "codex" | "gpt-native") && crate::proxy::speed::ultra(p)
+    })
 }
 
 pub(super) struct Selection<'a> {
@@ -146,10 +119,10 @@ impl<'a> Selection<'a> {
         proxy: bool,
         require_ultra: bool,
     ) -> Result<Self> {
-        let ultra = dedicated(all, current, fast, true);
-        let only_astra = dedicated(all, current, fast, false);
+        let ultra = dedicated_ultra(all, current, fast);
+        let only_astra = crate::astra::selected(all, Some(current), fast);
         let target = if !proxy && tier(fast) == "ultrafast" {
-            if require_ultra && ultra.is_none() && !group(current, true) {
+            if require_ultra && ultra.is_none() && !crate::proxy::speed::ultra(current) {
                 return Err(Error::conflict(MISSING_ULTRA));
             }
             ultra.unwrap_or(current)

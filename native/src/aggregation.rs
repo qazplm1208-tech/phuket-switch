@@ -242,7 +242,7 @@ pub(crate) fn catalog(
             continue;
         }
         let fast = &current["codexFastConfig"];
-        let only = speed::only_astra(p) || fast["astraOnlyProviderId"] == id;
+        let only = crate::astra::reserved(p, fast);
         let ultra = speed::ultra(p) || fast["ultraFastProviderId"] == id;
         if (only || ultra) && (only && ultra || app != "codex" || p["protocol"] != OPENAI) {
             continue;

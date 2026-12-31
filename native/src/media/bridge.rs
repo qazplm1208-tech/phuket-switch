@@ -46,8 +46,7 @@ pub(super) fn eligible(provider: &Value, model: &str) -> bool {
 pub(super) fn native_astra(provider: &Value, model: &str) -> bool {
     files::is_astra(model)
         && (provider["phuketGroupId"] == 155
-            || (provider["phuketGroupId"].is_null()
-                && files::only_astra(provider)
+            || (crate::astra::only(provider)
                 && Url::parse(string(provider, "baseUrl")).is_ok_and(|url| {
                     matches!(
                         url.host_str(),

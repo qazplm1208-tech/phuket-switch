@@ -694,8 +694,16 @@ fn group_card(app: &mut Studio, ui: &mut Ui, g: &Value, auth: &Value) {
                 if matches!(id, 153 | 154) || lower.contains("ultrafast") {
                     chip(ui, "UltraFast 专属", p.warn);
                 }
-                if id == 155 || lower.contains("onlyastra") || lower.contains("仅astra") {
-                    chip(ui, "仅 Astra", p.muted);
+                if crate::astra::only(g) {
+                    chip(
+                        ui,
+                        if crate::astra::vip(g) {
+                            "VIP Only Astra"
+                        } else {
+                            "仅 Astra"
+                        },
+                        p.muted,
+                    );
                 }
                 if blocked {
                     chip(ui, "账号受限", p.warn);

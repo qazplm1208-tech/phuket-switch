@@ -503,12 +503,23 @@ impl Plan {
         };
         let target = rule.map(|(r, _)| s(r, "targetModel").to_owned());
         let fast = core.db.get("fastMode")?;
+        let main_index = current_codex.or_else(|| current("gpt-native"));
+        let main = main_index.map(|i| &all[i]);
         let cfg_fast = current_codex
             .map(|i| &all[i]["codexFastConfig"])
             .filter(|v| v.is_object())
             .unwrap_or(&fast);
-        let ultra = speed::special(&all, current_codex, cfg_fast, false);
-        let only = speed::special(&all, current_codex, cfg_fast, true);
+        let ultra = speed::ultra_provider(&all, current_codex, cfg_fast);
+        let astra_cfg = main
+            .map(|p| &p["codexFastConfig"])
+            .filter(|v| v.is_object())
+            .unwrap_or(&fast);
+        let only = if !dsh && !anthropic && !google && (gpt || discovery) {
+            crate::astra::selected(&all, main, astra_cfg)
+                .and_then(|p| all.iter().position(|candidate| candidate["id"] == p["id"]))
+        } else {
+            None
+        };
         let mut local_names = Vec::new();
         if discovery {
             if claude_discovery || dsh {
@@ -542,7 +553,15 @@ impl Plan {
                     .unwrap_or_default();
                 local_names.extend(
                     all.iter()
-                        .filter(|p| p["isCurrent"] == true)
+                        .enumerate()
+                        .filter(|(i, p)| {
+                            p["isCurrent"] == true
+                                && (astra_cfg["routeAstraToOnlyAstra"] != true
+                                    || !crate::astra::reserved(p, astra_cfg)
+                                    || main_index == Some(*i)
+                                    || only == Some(*i))
+                        })
+                        .map(|(_, p)| p)
                         .flat_map(speed::names),
                 );
                 local_names.extend(astra.iter().cloned());
@@ -631,11 +650,10 @@ impl Plan {
                         p["protocol"] == OPENAI
                             && matches!(s(p, "appType"), "codex" | "gpt-native")
                             && (!gpt
-                                || Some(*i) == current_codex
+                                || Some(*i) == main_index
                                 || (p["id"] != cfg_fast["ultraFastProviderId"]
-                                    && p["id"] != cfg_fast["astraOnlyProviderId"]
-                                    && !speed::ultra(p)
-                                    && !speed::only_astra(p)))
+                                    && !crate::astra::reserved(p, astra_cfg)
+                                    && !speed::ultra(p)))
                     })
                     .map(|(i, _)| i)
                     .collect::<Vec<_>>();
@@ -663,24 +681,23 @@ impl Plan {
                     );
                 }
                 let requested = if model.is_empty() {
-                    current_codex.map(|i| s(&all[i], "model")).unwrap_or("")
+                    main.map(|p| s(p, "model")).unwrap_or("")
                 } else {
                     &model
                 };
-                if gpt && cfg_fast["routeAstraToOnlyAstra"] == true && speed::astra(requested) {
+                if gpt && astra_cfg["routeAstraToOnlyAstra"] == true && speed::astra(requested) {
                     model = requested.to_owned();
+                    let vip = main.is_some_and(crate::astra::vip);
                     if !failover {
                         candidates.clear();
+                    } else {
+                        candidates.retain(|&i| crate::astra::vip(&all[i]) == vip);
                     }
                     if let Some(i) = only {
                         candidates.insert(0, i);
                     } else {
                         candidates.clear();
-                        missing = Some(Error::new(
-                            503,
-                            "ASTRA_ONLY_PROVIDER_MISSING",
-                            "未配置仅 Astra 专属供应商，请先绑定 Only astra 分组。",
-                        ));
+                        missing = Some(crate::astra::missing(vip));
                     }
                 }
             }

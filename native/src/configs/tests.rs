@@ -241,6 +241,36 @@ fn context_catalog_fast_and_reasoning_contract() {
 }
 
 #[test]
+fn vip_astra_catalog_follows_primary_without_merging_both_tiers() {
+    let (_root, c) = fixture();
+    let paths = Paths::new(&c);
+    let make = |gid: i64, group: &str, model: &str| {
+        provider(
+            &c,
+            "codex",
+            json!({"model":model,"phuketGroupId":gid,"phuketGroupName":group}),
+        )
+    };
+    let normal = make(155, "Only Astra", "gpt-6.2-astra");
+    let vip = make(724, "VIP Only Astra", "gpt-6.3-astra");
+    let main = make(142, "VIP专属分组 Pro 500", "gpt-6.2-sol");
+    let mut cfg = crate::db::fast_defaults();
+    cfg["routeAstraToOnlyAstra"] = json!(true);
+    cfg["astraOnlyProviderId"] = normal["id"].clone();
+    cfg["vipAstraOnlyProviderId"] = vip["id"].clone();
+    c.db.set("fastMode", &cfg).unwrap();
+    enable(&c, &main);
+    let from_vip = read(&paths.catalog);
+    assert!(from_vip.contains("gpt-6.3-astra--fast"));
+    assert!(!from_vip.contains("gpt-6.2-astra"));
+    let regular = make(49, "Pro 500", "gpt-6.2-sol");
+    enable(&c, &regular);
+    let from_normal = read(&paths.catalog);
+    assert!(from_normal.contains("gpt-6.2-astra--fast"));
+    assert!(!from_normal.contains("gpt-6.3-astra"));
+}
+
+#[test]
 fn dedicated_groups_and_routes_require_explicit_catalog_sync() {
     let (_root, c) = fixture();
     let f = Paths::new(&c);

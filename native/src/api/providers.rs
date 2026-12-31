@@ -1,6 +1,6 @@
 //! 本地供应商、专属通道和速度偏好。配置切换串行，模型探活和远端请求不占用数据库锁。
 use super::*;
-use crate::{aggregation::is_alias, canonical, db::provider_view, protocol_for};
+use crate::{aggregation::is_alias, astra, canonical, db::provider_view, protocol_for};
 use url::Url;
 
 fn check_app(app: &str) -> Result<&str> {
@@ -64,7 +64,28 @@ fn merged(mut base: Value, patch: &Value) -> Result<Value> {
         .extend(fields.clone());
     Ok(base)
 }
+// 旧版只有一个绑定槽。先迁移已保存的 VIP 目标，再合并本次修改，避免配置普通组时丢失它。
+fn migrate_astra(core: &Core, cfg: &mut Value) {
+    let normal = astra::binding(false);
+    let vip = astra::binding(true);
+    if let Some(id) = cfg[normal].as_str()
+        && core
+            .db
+            .provider(id)
+            .is_ok_and(|p| astra::can_bind(&p, true))
+    {
+        let old = cfg[normal].take();
+        if cfg[vip].is_null() {
+            cfg[vip] = old;
+        }
+    }
+}
+
 pub(crate) fn normalize_fast(core: &Core, input: &Value) -> Result<Value> {
+    normalize_fast_for(core, input, &core.db.get("fastMode")?)
+}
+
+fn normalize_fast_for(core: &Core, input: &Value, previous: &Value) -> Result<Value> {
     only(
         input,
         &[
@@ -73,6 +94,7 @@ pub(crate) fn normalize_fast(core: &Core, input: &Value) -> Result<Value> {
             "speedMode",
             "ultraFastProviderId",
             "astraOnlyProviderId",
+            "vipAstraOnlyProviderId",
             "routeAstraToOnlyAstra",
             "respectClientServiceTier",
             "catalogSpeedVariants",
@@ -95,6 +117,24 @@ pub(crate) fn normalize_fast(core: &Core, input: &Value) -> Result<Value> {
         ],
     )?;
     let mut config = merged(crate::db::fast_defaults(), input)?;
+    let mut saved = previous.clone();
+    migrate_astra(core, &mut saved);
+    let normal = astra::binding(false);
+    let vip = astra::binding(true);
+    // 旧客户端可能原样回传旧槽；新请求不允许把 VIP 供应商写进普通槽。
+    if saved[normal] != previous[normal] && config[normal].is_string() {
+        if config[normal] == previous[normal] {
+            config[normal] = Value::Null;
+        }
+        if config[vip].is_null() {
+            config[vip] = saved[vip].clone();
+        }
+    }
+    for k in [normal, vip, "routeAstraToOnlyAstra", "ultraFastProviderId"] {
+        if input.get(k).is_none() && saved.get(k).is_some() {
+            config[k] = saved[k].clone();
+        }
+    }
     if !matches!(
         field(&config, "strategy"),
         "tier_only" | "fast_suffix" | "hybrid"
@@ -102,12 +142,27 @@ pub(crate) fn normalize_fast(core: &Core, input: &Value) -> Result<Value> {
         return Err(Error::bad("不支持此加速策略。"));
     }
     validate_map(&config["fastModelMap"], false)?;
-    for k in ["ultraFastProviderId", "astraOnlyProviderId"] {
-        if !config[k].is_null() {
-            let p = core.db.provider(field(&config, k)).ok();
-            if !p.is_some_and(|v| v["protocol"] == "openai-responses") {
-                return Err(Error::bad("专属通道需要绑定有效的 Responses 供应商。"));
-            }
+    if !config["ultraFastProviderId"].is_null()
+        && !core
+            .db
+            .provider(field(&config, "ultraFastProviderId"))
+            .is_ok_and(|v| v["protocol"] == "openai-responses")
+    {
+        return Err(Error::bad("专属通道需要绑定有效的 Responses 供应商。"));
+    }
+    for is_vip in [false, true] {
+        let k = astra::binding(is_vip);
+        if !config[k].is_null()
+            && !core
+                .db
+                .provider(field(&config, k))
+                .is_ok_and(|p| astra::can_bind(&p, is_vip))
+        {
+            return Err(Error::bad(if is_vip {
+                "VIP Astra 分流只能绑定 VIP Only Astra 分组的 Responses 供应商。"
+            } else {
+                "普通 Astra 分流只能绑定非 VIP 的 Responses 供应商。"
+            }));
         }
     }
     let number = |k: &str, min: u64| -> Result<Option<u64>> {
@@ -241,7 +296,8 @@ async fn validate_provider(
         validate_map(map, true)?
     }
     if !patch["codexFastConfig"].is_null() {
-        patch["codexFastConfig"] = normalize_fast(core, &patch["codexFastConfig"])?
+        let previous = existing.map_or(&Value::Null, |p| &p["codexFastConfig"]);
+        patch["codexFastConfig"] = normalize_fast_for(core, &patch["codexFastConfig"], previous)?
     }
     let url = endpoint(field(&combined, "baseUrl"))?;
     let sources = key_inputs(&patch)?;
@@ -319,25 +375,47 @@ async fn validate_provider(
     }
     Ok(patch)
 }
-fn save_fast(core: &Core, cfg: &Value, sync_menu: bool) -> Result<()> {
+fn save_fast(core: &Core, cfg: &Value, sync_menu: bool, changed: &Value) -> Result<()> {
     let mut settings = core.db.get("settings")?;
     settings["defaultGptFastConfig"] = cfg.clone();
-    if let Some(current) = core.db.current("codex")?
-        && let Some(mut pref) = current["codexFastConfig"].as_object().cloned()
+    let mut current = core.db.current("codex")?;
+    if current.is_none()
+        && [
+            astra::binding(false),
+            astra::binding(true),
+            "routeAstraToOnlyAstra",
+        ]
+        .iter()
+        .any(|&k| changed.get(k).is_some())
     {
+        current = core.db.current("gpt-native")?;
+    }
+    if let Some(current) = current
+        && current["codexFastConfig"].is_object()
+    {
+        let mut pref = current["codexFastConfig"].clone();
+        migrate_astra(core, &mut pref);
         for key in [
             "catalogSpeedVariants",
             "ultraFastProviderId",
-            "astraOnlyProviderId",
+            astra::binding(false),
+            astra::binding(true),
             "routeAstraToOnlyAstra",
             "codexContextWindow",
             "codexAutoCompactTokenLimit",
         ] {
-            if !sync_menu && matches!(key, "catalogSpeedVariants" | "ultraFastProviderId") {
+            if matches!(key, "catalogSpeedVariants" | "ultraFastProviderId") {
+                if !sync_menu || current["appType"] != "codex" {
+                    continue;
+                }
+            } else if changed.get(key).is_none()
+                || current["appType"] != "codex"
+                    && matches!(key, "codexContextWindow" | "codexAutoCompactTokenLimit")
+            {
                 continue;
             }
             if let Some(v) = cfg.get(key) {
-                pref.insert(key.into(), v.clone());
+                pref[key] = v.clone();
             }
         }
         core.db
@@ -399,16 +477,71 @@ fn update_settings(core: &Core, params: &Value) -> Result<Value> {
     }
     Ok(next)
 }
-fn dedicated_match(v: &Value, astra: bool) -> bool {
+fn ultra_match(v: &Value) -> bool {
     let id = v["id"].as_i64().or_else(|| v["phuketGroupId"].as_i64());
     let name = format!("{}{}", field(v, "name"), field(v, "phuketGroupName"))
         .to_lowercase()
         .replace([' ', '_', '-'], "");
-    if astra {
-        id == Some(155) || name.contains("onlyastra") || name.contains("仅astra")
+    matches!(id, Some(153 | 154)) || name.contains("ultrafast")
+}
+
+async fn astra_group(core: &Core, gid: Option<i64>, vip: bool) -> Result<Value> {
+    let target = if vip {
+        "VIP Only Astra"
     } else {
-        matches!(id, Some(153 | 154)) || name.contains("ultrafast")
+        "普通 Only Astra"
+    };
+    let session = cloud::Session::open(core)?;
+    if !session.signed_in {
+        return Err(Error::new(
+            401,
+            "LOGIN_REQUIRED",
+            format!("未找到本地 {target} 供应商，请先登录 PhuketAI 或手动绑定同类供应商。"),
+        ));
     }
+    let response = cloud::handle(core, "GET", "/api/phuket/groups", json!({})).await?;
+    let panel = session.is_newapi();
+    if response["authenticated"] != true || (response["backend"] == "newapi") != panel {
+        return Err(Error::conflict(
+            "分组目录与当前登录状态不一致，请刷新后重试。",
+        ));
+    }
+    session.with_current(|saved| {
+        // 旧站目录合并了广场与账号可用组；权限只决定能否选用，不能决定主线是否为 VIP。
+        let allowed = saved["account"]["allowed_groups"].as_array();
+        response["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|g| {
+                let Some(id) = g["id"].as_i64() else {
+                    return false;
+                };
+                id > 0
+                    && cloud::newapi::catalog::is_group_id(id) == panel
+                    && gid.is_none_or(|expected| id == expected)
+                    && g["protocol"] == "openai-responses"
+                    && g["status"] == "active"
+                    && g["operating_access"]["allowed"] != false
+                    && g["supportedAppTypes"]
+                        .as_array()
+                        .is_some_and(|apps| apps.iter().any(|app| app == "codex"))
+                    && (g["is_exclusive"] != true
+                        || allowed.is_none_or(|ids| {
+                            ids.iter().any(|v| {
+                                v.as_i64().or_else(|| v.as_str()?.parse().ok()) == Some(id)
+                            })
+                        }))
+                    && astra::matches(g, vip)
+            })
+            .min_by_key(|g| !vip && g["id"] != 155)
+            .cloned()
+            .ok_or_else(|| {
+                Error::bad(format!(
+                    "未找到已授权且与当前主线匹配的 {target} 分组，请刷新目录并配置同类供应商。"
+                ))
+            })
+    })
 }
 async fn setup(core: &Core, params: &Value, astra: bool) -> Result<Value> {
     only(
@@ -421,19 +554,40 @@ async fn setup(core: &Core, params: &Value, astra: bool) -> Result<Value> {
             "enableProxyTakeover",
             "enableCodexMenu",
             "applyToCodex",
+            "vip",
         ],
     )?;
     bools(
         params,
-        &["enableProxyTakeover", "enableCodexMenu", "applyToCodex"],
+        &[
+            "enableProxyTakeover",
+            "enableCodexMenu",
+            "applyToCodex",
+            "vip",
+        ],
     )?;
-    let default = if astra { 155 } else { 153 };
+    if !astra && params.get("vip").is_some() {
+        return Err(Error::bad("仅 Astra 一键配置支持指定 VIP 线路。"));
+    }
+    let list = core.db.snapshot()?;
+    let main = astra::main_provider(&list);
+    let current = main.filter(|p| p["appType"] == "codex");
+    let vip = astra && main.is_some_and(astra::vip);
+    if params["vip"]
+        .as_bool()
+        .is_some_and(|expected| expected != vip)
+    {
+        return Err(Error::conflict(
+            "当前主线路与预期的 VIP 类型不一致，请刷新后重新配置 Only Astra。",
+        ));
+    }
     let binding = if astra {
-        "astraOnlyProviderId"
+        astra::binding(vip)
     } else {
         "ultraFastProviderId"
     };
     let mut cfg = core.db.get("fastMode")?;
+    migrate_astra(core, &mut cfg);
     let gid = match params.get("groupId") {
         None => None,
         Some(g) => Some(
@@ -442,7 +596,6 @@ async fn setup(core: &Core, params: &Value, astra: bool) -> Result<Value> {
                 .ok_or_else(|| Error::bad("分组编号不正确。"))?,
         ),
     };
-    let current = core.db.current("codex")?;
     let do_takeover = if astra {
         params["enableProxyTakeover"] != false
     } else {
@@ -460,44 +613,99 @@ async fn setup(core: &Core, params: &Value, astra: bool) -> Result<Value> {
     {
         return Err(Error::conflict("请先选择 Codex 供应商。"));
     }
-    let list = core.db.providers(Some("codex"))?;
-    let mut prior = None;
-    if key_inputs(params)? == 0 {
-        prior = list
-            .iter()
+    let prior = if key_inputs(params)? == 0 {
+        let mut pref = main.map_or(Value::Null, |p| p["codexFastConfig"].clone());
+        if astra {
+            migrate_astra(core, &mut pref);
+        }
+        list.iter()
             .filter(|p| {
+                let same_group = if astra {
+                    matches!(field(p, "appType"), "codex" | "gpt-native") && astra::matches(p, vip)
+                } else {
+                    p["appType"] == "codex" && ultra_match(p)
+                };
                 p["protocol"] == "openai-responses"
-                    && dedicated_match(p, astra)
+                    && same_group
                     && gid.is_none_or(|g| p["phuketGroupId"] == g)
             })
-            .min_by_key(|p| (p["id"] != cfg[binding], p["phuketGroupId"] != default))
-            .cloned();
-    }
+            .min_by_key(|p| {
+                (
+                    astra && p["id"] != pref[binding],
+                    p["id"] != cfg[binding],
+                    astra && main.is_none_or(|v| v["id"] != p["id"]),
+                    if astra {
+                        !vip && p["phuketGroupId"] != 155
+                    } else {
+                        p["phuketGroupId"] != 153
+                    },
+                )
+            })
+            .cloned()
+    } else {
+        None
+    };
     let provider = if let Some(p) = prior {
+        if do_takeover && current.is_none() && p["appType"] != "codex" {
+            return Err(Error::conflict(
+                "已找到原生 GPT 分组，请先选择 Codex 主供应商，或关闭接管后仅配置 Astra 分流。",
+            ));
+        }
         p
     } else {
-        let response = cloud::handle(core, "GET", "/api/phuket/groups", json!({})).await?;
-        let group = response["groups"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|g| {
-                g["protocol"] == "openai-responses"
-                    && dedicated_match(g, astra)
-                    && gid.is_none_or(|id| g["id"] == id)
-            })
-            .min_by_key(|g| g["id"] != default)
-            .ok_or_else(|| Error::bad("未找到可用的专属分组。"))?;
+        let group = if astra {
+            astra_group(core, gid, vip).await?
+        } else {
+            let response = cloud::handle(core, "GET", "/api/phuket/groups", json!({})).await?;
+            response["groups"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|g| {
+                    g["protocol"] == "openai-responses"
+                        && ultra_match(g)
+                        && gid.is_none_or(|id| g["id"] == id)
+                })
+                .min_by_key(|g| g["id"] != 153)
+                .cloned()
+                .ok_or_else(|| Error::bad("未找到可用的专属分组。"))?
+        };
         let g = group["id"]
             .as_i64()
             .ok_or_else(|| Error::bad("分组信息不完整。"))?;
-        let models = cloud::allowed_models(group);
-        let key = cloud::group_key(core, g, params).await?;
+        let models = cloud::allowed_models(&group);
+        let key = if astra {
+            let mut request = params.clone();
+            request["groupId"] = group["id"].clone();
+            request["phuketGroupName"] = group["name"].clone();
+            request["appType"] = json!("codex");
+            request["protocol"] = json!("openai-responses");
+            request["availableModels"] = json!(models);
+            cloud::group_key(core, g, &request).await.map_err(|e| {
+                if e.status == 404 && e.message.contains("没有可复用的有效密钥") {
+                    // 旧版助手会对这个 404 自动重试新建；专属分流只复用，不隐式创建。
+                    let target = if vip {
+                        "VIP Only Astra"
+                    } else {
+                        "普通 Only Astra"
+                    };
+                    Error::conflict(format!(
+                        "{target} 分组没有可复用的密钥，请先为该组配置有效密钥。"
+                    ))
+                } else {
+                    e
+                }
+            })?
+        } else {
+            cloud::group_key(core, g, params).await?
+        };
         let mut p = json!({"protocol":"openai-responses","baseUrl":format!("{}/v1",core.base_url.trim_end_matches('/')),"apiKey":key["key"],
             "phuketGroupId":g,"phuketGroupName":group["name"],"phuketPlatform":group["platform"],"rateMultiplier":group["rate_multiplier"],
             "availableModels":models,"model":cloud::recommended(&models,"openai-responses")});
         if let Some(old) = list.iter().find(|p| {
             p["phuketGroupId"] == g
+                && p["appType"] == "codex"
+                && (!astra || astra::matches(p, vip))
                 && p["protocol"] == "openai-responses"
                 && p["baseUrl"] == p_url(core)
         }) {
@@ -509,8 +717,11 @@ async fn setup(core: &Core, params: &Value, astra: bool) -> Result<Value> {
         }
     };
     cfg[binding] = provider["id"].clone();
+    let mut changed = json!({});
     if astra {
         cfg["routeAstraToOnlyAstra"] = json!(true);
+        changed[binding] = cfg[binding].clone();
+        changed["routeAstraToOnlyAstra"] = json!(true);
     } else if do_takeover {
         cfg["catalogSpeedVariants"] = json!(true);
     }
@@ -518,18 +729,20 @@ async fn setup(core: &Core, params: &Value, astra: bool) -> Result<Value> {
     let mut result = json!({"fastMode":cfg,"system":not_applied()});
     if do_takeover {
         // 先找到承载目录的供应商；只有接管实际成功，才改变当前项。
-        let menu = current.as_ref().unwrap_or_else(|| {
+        let menu = current.unwrap_or_else(|| {
             if astra {
                 return &provider;
             }
             list.iter()
                 .find(|p| {
-                    p["id"] != cfg["ultraFastProviderId"]
-                        && p["id"] != cfg["astraOnlyProviderId"]
-                        && !dedicated_match(p, false)
-                        && !dedicated_match(p, true)
+                    p["appType"] == "codex"
+                        && p["id"] != cfg["ultraFastProviderId"]
+                        && p["id"] != cfg[astra::binding(false)]
+                        && p["id"] != cfg[astra::binding(true)]
+                        && !ultra_match(p)
+                        && !astra::only(p)
                 })
-                .or_else(|| list.first())
+                .or_else(|| list.iter().find(|p| p["appType"] == "codex"))
                 .unwrap_or(&provider)
         });
         let pid = field(menu, "id");
@@ -539,7 +752,7 @@ async fn setup(core: &Core, params: &Value, astra: bool) -> Result<Value> {
         }
         result["system"] = v["system"].clone();
         result["proxy"] = v["proxy"].clone();
-    } else if astra && current.is_none() {
+    } else if astra && main.is_none() && provider["appType"] == "codex" {
         core.db.set_current("codex", field(&provider, "id"))?;
     } else if !astra
         && params["applyToCodex"] == true
@@ -548,11 +761,11 @@ async fn setup(core: &Core, params: &Value, astra: bool) -> Result<Value> {
     {
         result["system"] = configs::apply(
             core,
-            &p,
+            p,
             &json!({"fast":cfg,"proxyRoot":core.proxy_root("codex")}),
         )?;
     }
-    save_fast(core, &cfg, !astra && do_takeover)?;
+    save_fast(core, &cfg, !astra && do_takeover, &changed)?;
     result["provider"] = provider_view(&core.db.provider(field(&provider, "id"))?);
     Ok(result)
 }
@@ -676,6 +889,7 @@ pub(super) async fn handle(core: &Core, method: &str, path: &str, params: Value)
                 core,
                 &cfg,
                 params["applyToCodex"] == true && core.proxy_root("codex").is_some(),
+                &params["config"],
             )?;
             Ok(json!({"config":cfg,"system":system}))
         }

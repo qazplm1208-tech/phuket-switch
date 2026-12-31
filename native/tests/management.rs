@@ -406,6 +406,347 @@ async fn fast_settings_reject_invalid_limits_and_do_not_implicitly_write_codex()
     assert!(file.contains("500000") && file.contains("450000"));
 }
 
+const SETUP_ASTRA: &str = "/api/fast-mode/setup-astra-only";
+
+fn grouped(core: &Core, app: &str, alias: &str, group: &str, id: i64) -> Value {
+    let mut p = example(app, alias, "gpt-6.3-astra");
+    p["phuketGroupId"] = json!(id);
+    p["phuketGroupName"] = json!(group);
+    core.db.create_provider(&p).unwrap()
+}
+
+#[tokio::test]
+async fn astra_bindings_survive_reopen_and_removing_one_preserves_the_other() {
+    let (_tmp, core) = sandbox();
+    let ordinary = grouped(&core, "codex", "日常", "Only Astra", 155);
+    let vip = grouped(&core, "codex", "专属", "VIP Only Astra", 724);
+    let main = grouped(&core, "codex", "主线", "VIP Pro 500", 142);
+    let cfg = json!({"routeAstraToOnlyAstra":true,"astraOnlyProviderId":ordinary["id"],"vipAstraOnlyProviderId":vip["id"]});
+    let pid = main["id"].as_str().unwrap();
+    core.db.set_current("codex", pid).unwrap();
+    core.db
+        .update_provider(pid, &json!({"codexFastConfig":cfg}))
+        .unwrap();
+    call(&core, "PUT", "/api/fast-mode", json!({"config":cfg}), 200).await;
+    let db = db::Db::open(&core.data).unwrap();
+    assert_eq!(
+        db.get("fastMode").unwrap()["vipAstraOnlyProviderId"],
+        vip["id"]
+    );
+    db.delete_provider(ordinary["id"].as_str().unwrap())
+        .unwrap();
+    for prefs in [
+        db.get("fastMode").unwrap(),
+        db.get("settings").unwrap()["defaultGptFastConfig"].clone(),
+        db.provider(pid).unwrap()["codexFastConfig"].clone(),
+    ] {
+        assert!(prefs["astraOnlyProviderId"].is_null());
+        assert_eq!(prefs["vipAstraOnlyProviderId"], vip["id"]);
+        assert_eq!(prefs["routeAstraToOnlyAstra"], true);
+    }
+}
+
+#[tokio::test]
+async fn astra_setup_follows_codex_then_native_and_keeps_both_bindings() {
+    let (_temp, core) = sandbox();
+    let primary = grouped(&core, "codex", "VIP Only Astra", "Pro 500", 49);
+    let native = grouped(&core, "gpt-native", "常用线路", "VIP Pro 500", 142);
+    let regular = grouped(&core, "codex", "VIP Only Astra", "Only Astra", 155);
+    let vip = grouped(
+        &core,
+        "gpt-native",
+        "普通别名",
+        "VIP Only Astra",
+        5_103_401_333,
+    );
+    let ultra = grouped(&core, "codex", "高速", "UltraFast", 153);
+    let mut cfg = db::fast_defaults();
+    cfg["ultraFastProviderId"] = ultra["id"].clone();
+    core.db.set("fastMode", &cfg).unwrap();
+    core.db
+        .set_current("gpt-native", native["id"].as_str().unwrap())
+        .unwrap();
+    let wrong = json!({"vip":false,"enableProxyTakeover":false});
+    call(&core, "POST", SETUP_ASTRA, wrong.clone(), 409).await;
+    assert_eq!(core.db.get("fastMode").unwrap(), cfg);
+    let first = call(
+        &core,
+        "POST",
+        SETUP_ASTRA,
+        json!({"vip":true,"enableProxyTakeover":false}),
+        200,
+    )
+    .await;
+    assert_eq!(first["provider"]["id"], vip["id"]);
+    assert_eq!(first["fastMode"]["vipAstraOnlyProviderId"], vip["id"]);
+    assert!(first["fastMode"]["astraOnlyProviderId"].is_null());
+    assert!(core.db.current("codex").unwrap().is_none());
+    let id = primary["id"].as_str().unwrap();
+    core.db.set_current("codex", id).unwrap();
+    let second = call(&core, "POST", SETUP_ASTRA, wrong, 200).await;
+    assert_eq!(second["provider"]["id"], regular["id"]);
+    let fast = &second["fastMode"];
+    assert_eq!(fast["astraOnlyProviderId"], regular["id"]);
+    assert_eq!(fast["vipAstraOnlyProviderId"], vip["id"]);
+    assert_eq!(fast["routeAstraToOnlyAstra"], true);
+    assert_eq!(fast["ultraFastProviderId"], ultra["id"]);
+    assert_eq!(
+        &core.db.get("settings").unwrap()["defaultGptFastConfig"],
+        fast
+    );
+    assert_eq!(core.db.current("codex").unwrap().unwrap()["id"], id);
+    assert_eq!(core.db.snapshot().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn astra_setup_migrates_old_vip_before_replacing_the_regular_slot() {
+    let (_temp, core) = sandbox();
+    let main = grouped(&core, "codex", "主线", "Pro 500", 49);
+    let ordinary = grouped(&core, "codex", "普通", "Only Astra", 155);
+    let vip = grouped(&core, "codex", "贵宾", "VIP Only Astra", 724);
+    let mut old = db::fast_defaults();
+    old.as_object_mut()
+        .unwrap()
+        .remove("vipAstraOnlyProviderId");
+    old["astraOnlyProviderId"] = vip["id"].clone();
+    old["routeAstraToOnlyAstra"] = json!(true);
+    core.db.set("fastMode", &old).unwrap();
+    let id = main["id"].as_str().unwrap();
+    core.db.set_current("codex", id).unwrap();
+    old["codexContextWindow"] = json!(320000);
+    core.db
+        .update_provider(id, &json!({"codexFastConfig": old}))
+        .unwrap();
+    let result = call(
+        &core,
+        "POST",
+        SETUP_ASTRA,
+        json!({"enableProxyTakeover":false}),
+        200,
+    )
+    .await;
+    let pref = &core.db.provider(id).unwrap()["codexFastConfig"];
+    for cfg in [&result["fastMode"], pref] {
+        assert_eq!(cfg["vipAstraOnlyProviderId"], vip["id"]);
+        assert_eq!(cfg["astraOnlyProviderId"], ordinary["id"]);
+        assert_eq!(cfg["routeAstraToOnlyAstra"], true);
+    }
+    assert_eq!(pref["codexContextWindow"], 320000);
+    let url = "/api/fast-mode";
+    for bad in [
+        json!({"astraOnlyProviderId":vip["id"]}),
+        json!({"vipAstraOnlyProviderId":ordinary["id"]}),
+        json!({"vipAstraOnlyProviderId":main["id"]}),
+        json!({"vipAstraOnlyProviderId":"不存在"}),
+    ] {
+        call(&core, "PUT", url, json!({"config":bad}), 400).await;
+        call(
+            &core,
+            "PUT",
+            "/api/settings",
+            json!({"defaultGptFastConfig":bad}),
+            400,
+        )
+        .await;
+        call(
+            &core,
+            "PUT",
+            &format!("/api/providers/{id}"),
+            json!({"codexFastConfig":bad}),
+            400,
+        )
+        .await;
+    }
+    assert_eq!(core.db.get("fastMode").unwrap(), result["fastMode"]);
+    let saved = call(
+        &core,
+        "PUT",
+        url,
+        json!({"config":{"astraOnlyProviderId":null,"routeAstraToOnlyAstra":true}}),
+        200,
+    )
+    .await;
+    assert!(saved["config"]["astraOnlyProviderId"].is_null());
+    assert_eq!(saved["config"]["vipAstraOnlyProviderId"], vip["id"]);
+    assert_eq!(
+        core.db.provider(id).unwrap()["codexFastConfig"]["vipAstraOnlyProviderId"],
+        vip["id"]
+    );
+}
+
+#[tokio::test]
+async fn astra_setup_defaults_to_regular_and_never_falls_back_from_vip() {
+    let (_temp, core) = sandbox();
+    let regular = grouped(&core, "codex", "VIP Only Astra", "Only Astra", 155);
+    let vip_main = grouped(&core, "codex", "普通别名", "VIP Pro 500", 142);
+    call(&core, "POST", SETUP_ASTRA, json!({"vip":"true"}), 400).await;
+    call(
+        &core,
+        "POST",
+        "/api/fast-mode/setup-ultrafast",
+        json!({"vip":false}),
+        400,
+    )
+    .await;
+    let setup = json!({"enableProxyTakeover":false});
+    let first = call(&core, "POST", SETUP_ASTRA, setup.clone(), 200).await;
+    assert_eq!(first["provider"]["id"], regular["id"]);
+    core.db
+        .set_current("codex", vip_main["id"].as_str().unwrap())
+        .unwrap();
+    let error = call(&core, "POST", SETUP_ASTRA, setup, 401).await;
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("VIP Only Astra")
+    );
+    assert_eq!(core.db.get("fastMode").unwrap(), first["fastMode"]);
+    assert_eq!(core.db.snapshot().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn astra_setup_checks_authorized_directory_before_using_any_key() {
+    use axum::{Json, Router, http::Uri};
+    use std::sync::{Arc, Mutex};
+
+    // 集成测试链接正式凭据保护层。仅在 Windows 用 DPAPI 处理合成会话，不访问系统钥匙串。
+    for new_api in [false, true] {
+        if new_api && !cfg!(windows) {
+            continue;
+        }
+        let (_temp, mut core) = sandbox();
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        core.base_url = format!("http://{}", socket.local_addr().unwrap());
+        core.client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let calls = keys.clone();
+        let router = Router::new().fallback(move |method: Method, uri: Uri| {
+            let calls = calls.clone();
+            async move {
+                let path = uri.path();
+                if path.starts_with("/api/token") || path.starts_with("/api/v1/keys") {
+                    calls.lock().unwrap().push(format!("{method} {path}"));
+                }
+                let token = json!({
+                    "id":7,"user_id":9,"name":"合成样本","key":"abcd**********WXYZ",
+                    "group":"VIP Only Astra","status":1,"created_time":500,"accessed_time":500,
+                    "expired_time":-1,"remain_quota":5000,"used_quota":0,"unlimited_quota":false,
+                    "model_limits_enabled":false,"model_limits":"","allow_ips":"",
+                    "allow_user_quota_query":false,"auto_groups":null,"cross_group_retry":false
+                });
+                let data = match path {
+                    "/api/v1/model-plaza" => json!({"groups":[
+                        {"id":155,"name":"Only Astra","platform":"openai","status":"active"},
+                        {"id":721,"name":"VIP Only Astra","status":"disabled"},
+                        {"id":722,"name":"VIP Only Astra","status":"active","operating_access":{"allowed":false}},
+                        {"id":723,"name":"VIP Only Astra","status":"active","is_exclusive":true}
+                    ]}),
+                    "/api/v1/groups/available" => json!([
+                        {"id":724,"name":"VIP Only Astra","platform":"openai","status":"active",
+                         "is_exclusive":true,"models":[{"name":"gpt-6.3-astra"}]}
+                    ]),
+                    "/api/v1/groups/rates" => json!({}),
+                    "/api/v1/keys" => json!({"total":2,"items":[
+                        {"id":8,"group_id":155,"status":"active","key":"synthetic-ordinary"},
+                        {"id":7,"group_id":724,"status":"active","key":"synthetic-vip"}
+                    ]}),
+                    "/api/status" => json!({"setup":true,"version":"mock","quota_per_unit":500000,
+                        "password_login_enabled":true,"password_login_encryption_enabled":false,"turnstile_check":false}),
+                    "/api/user/self" => json!({"id":9,"username":"tester","group":"default",
+                        "status":1,"quota":50000,"used_quota":0,"request_count":0}),
+                    "/api/user/self/groups" => json!({"Only Astra":{},"VIP Only Astra":{}}),
+                    "/api/user/models" => json!(["gpt-6.3-astra"]),
+                    "/api/pricing" => json!([{"model_name":"gpt-6.3-astra",
+                        "enable_groups":["all"],"supported_endpoint_types":["openai-response"]}]),
+                    "/api/token/" => json!({"page":1,"page_size":100,"total":1,"items":[token]}),
+                    "/api/token/7" => token,
+                    "/api/token/7/key" => json!({"key":format!("abcd{}WXYZ","n".repeat(40))}),
+                    _ => panic!("意外的本机模拟请求：{method} {path}"),
+                };
+                Json(if new_api {
+                    json!({"success":true,"message":"","data":data})
+                } else {
+                    json!({"code":0,"data":data})
+                })
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+        if new_api {
+            call(
+                &core,
+                "POST",
+                "/api/phuket/login",
+                json!({"token":"nap_synthetic"}),
+                200,
+            )
+            .await;
+        } else {
+            core.db
+                .set(
+                    "phuketSession",
+                    &json!({"token":"synthetic-session","account":{"id":9,"allowed_groups":[724]}}),
+                )
+                .unwrap();
+        }
+        let main = grouped(&core, "codex", "测试主线", "VIP Pro 500", 142);
+        core.db
+            .set_current("codex", main["id"].as_str().unwrap())
+            .unwrap();
+        let catalog = call(&core, "GET", "/api/phuket/groups", Value::Null, 200).await;
+        let groups = catalog["groups"].as_array().unwrap();
+        let regular = &groups.iter().find(|g| g["name"] == "Only Astra").unwrap()["id"];
+        let target = &groups
+            .iter()
+            .find(|g| g["name"] == "VIP Only Astra" && (new_api || g["id"] == 724))
+            .unwrap()["id"];
+        for wrong in [regular.clone(), json!(721), json!(722), json!(723)] {
+            call(
+                &core,
+                "POST",
+                SETUP_ASTRA,
+                json!({"groupId":wrong,"autoCreatePhuketKey":true,"enableProxyTakeover":false}),
+                400,
+            )
+            .await;
+        }
+        assert!(keys.lock().unwrap().is_empty());
+        assert_eq!(core.db.snapshot().unwrap().len(), 1);
+        let saved = call(
+            &core,
+            "POST",
+            SETUP_ASTRA,
+            json!({"vip":true,"enableProxyTakeover":false}),
+            200,
+        )
+        .await;
+        assert_eq!(&saved["provider"]["phuketGroupId"], target);
+        assert_eq!(saved["provider"]["phuketGroupName"], "VIP Only Astra");
+        assert!(saved["provider"].get("apiKey").is_none());
+        assert_eq!(
+            saved["fastMode"]["vipAstraOnlyProviderId"],
+            saved["provider"]["id"]
+        );
+        assert!(saved["fastMode"]["astraOnlyProviderId"].is_null());
+        let expected = if new_api {
+            vec![
+                "GET /api/token/",
+                "GET /api/token/7",
+                "POST /api/token/7/key",
+            ]
+        } else {
+            vec!["GET /api/v1/keys"]
+        };
+        assert_eq!(*keys.lock().unwrap(), expected);
+        server.abort();
+        let _ = server.await;
+    }
+}
+
 fn free_port() -> u16 {
     std::net::TcpListener::bind(("127.0.0.1", 0))
         .unwrap()

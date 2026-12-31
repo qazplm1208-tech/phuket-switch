@@ -65,7 +65,7 @@ const LOG_HEADER: &[u8] = b"{\"phuketSwitchPendingLogs\":1}\n";
 
 pub fn fast_defaults() -> Value {
     json!({"enabled":true,"serviceTier":"priority","speedMode":"fast","ultraFastProviderId":null,
-        "astraOnlyProviderId":null,"routeAstraToOnlyAstra":false,"respectClientServiceTier":false,
+        "astraOnlyProviderId":null,"vipAstraOnlyProviderId":null,"routeAstraToOnlyAstra":false,"respectClientServiceTier":false,
         "catalogSpeedVariants":true,"strategy":"tier_only","injectCodexCatalogFast":true,
         "fastModelMap":{"gpt-6-astra":"gpt-6-astra-fast","gpt-6.1-sol":"gpt-6.1-sol-fast"}})
 }
@@ -875,10 +875,17 @@ impl Db {
         }
         let unbind = |cfg: &mut Value| {
             let mut changed = false;
-            if cfg["astraOnlyProviderId"] == id {
-                cfg["astraOnlyProviderId"] = Value::Null;
+            for slot in [crate::astra::binding(false), crate::astra::binding(true)] {
+                if cfg[slot] == id {
+                    cfg[slot] = Value::Null;
+                    changed = true;
+                }
+            }
+            if changed
+                && cfg["astraOnlyProviderId"].is_null()
+                && cfg["vipAstraOnlyProviderId"].is_null()
+            {
                 cfg["routeAstraToOnlyAstra"] = json!(false);
-                changed = true;
             }
             if cfg["ultraFastProviderId"] == id {
                 cfg["ultraFastProviderId"] = Value::Null;

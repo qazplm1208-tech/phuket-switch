@@ -107,7 +107,7 @@ async fn workspace(core: &Core) -> Result<(Value, String)> {
     let result = json!({
         "authenticated":!s(&session,"token").is_empty(),"account":account,"clients":clients,"liveCliStates":live,
         "proxy":proxy_view(&status),"fastMode":pick(&settings,&["speedMode","serviceTier","catalogSpeedVariants","routeAstraToOnlyAstra",
-            "astraOnlyProviderId","ultraFastProviderId","codexContextWindow","codexAutoCompactTokenLimit","respectClientServiceTier"]),
+            "astraOnlyProviderId","vipAstraOnlyProviderId","ultraFastProviderId","codexContextWindow","codexAutoCompactTokenLimit","respectClientServiceTier"]),
         "directBypass":direct_view(&direct),
         "startupNetworkCheck":{"status":network["status"],"directOk":network["direct"]["ok"],"directLatencyMs":network["direct"]["latencyMs"],
             "directError":network["direct"]["error"],"proxyConfigured":network["proxy"]["configured"],"proxyOk":network["proxy"]["ok"],

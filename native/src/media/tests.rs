@@ -633,6 +633,55 @@ async fn aggregate_files_target_is_explicit_and_cannot_fail_over_to_another_acco
 }
 
 #[tokio::test]
+async fn vip_astra_files_follow_the_same_tier_and_do_not_upload_if_missing() {
+    let (_tmp, core) = isolated();
+    let mock = server(|_, _, _| Json(json!({"ok":true})).into_response()).await;
+    let make = |id: i64, name: &str, key: &str| {
+        let mut p = provider(&mock.base);
+        p["phuketGroupId"] = json!(id);
+        p["phuketGroupName"] = json!(name);
+        p["apiKey"] = json!(key);
+        p["inFailoverQueue"] = json!(true);
+        core.db.create_provider(&p).unwrap()
+    };
+    let main = make(142, "VIP专属分组 Pro 500", "test-vip");
+    core.db
+        .set_current("codex", main["id"].as_str().unwrap())
+        .unwrap();
+    let normal = make(155, "Only Astra", "test-normal-astra");
+    let cfg = json!({"routeAstraToOnlyAstra":true,"astraOnlyProviderId":normal["id"]});
+    core.db.set("fastMode", &cfg).unwrap();
+    let upload = || {
+        request(
+            "POST",
+            "/v1/files?model=gpt-6.3-astra--fast",
+            "multipart/form-data; boundary=t",
+            "--t--",
+        )
+    };
+    assert_eq!(
+        forward(&core, upload()).await.unwrap_err().code,
+        "VIP_ASTRA_ONLY_PROVIDER_MISSING"
+    );
+    assert!(mock.hits.lock().is_empty());
+    let mut vip = make(724, "VIP Only Astra", "test-vip-astra");
+    let _ = bytes(forward(&core, upload()).await.unwrap()).await;
+    {
+        let hits = mock.hits.lock();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].headers["authorization"], "Bearer test-vip-astra");
+    }
+    let all = core.db.snapshot().unwrap();
+    let list = files::providers(&all, &cfg, true, false, "gpt-6.3-astra").unwrap();
+    assert_eq!(list.len(), 2);
+    assert!(list.iter().all(|p| crate::astra::vip(p)));
+    vip["baseUrl"] = json!("https://ai.pukitcore.com/v1");
+    assert!(bridge::native_astra(&vip, "gpt-6.3-astra"));
+    vip["baseUrl"] = json!("https://example.invalid/v1");
+    assert!(!bridge::native_astra(&vip, "gpt-6.3-astra"));
+}
+
+#[tokio::test]
 async fn files_routes_failover_and_rewind_disk_body() {
     let (_tmp, core) = isolated();
     let mock = server(|hit, _, _| {

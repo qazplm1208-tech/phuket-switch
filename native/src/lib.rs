@@ -8,6 +8,7 @@ pub mod accounts;
 pub(crate) mod aggregation;
 pub mod api;
 pub mod assistant;
+pub(crate) mod astra;
 pub mod cloud;
 pub mod configs;
 pub mod diagnostics;

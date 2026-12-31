@@ -1,5 +1,6 @@
 use super::*;
 
+mod astra_channel;
 mod gateway;
 
 const LOG_PAGE_SIZE: usize = 18;
@@ -129,7 +130,8 @@ pub(super) struct State {
     map_from: String,
     map_to: String,
     show_fast_map: bool,
-    bind_group: Option<bool>,
+    bind_astra: Option<astra_channel::Form>,
+    bind_ultra: bool,
     bind_key: String,
     bind_secret: String,
 }
@@ -155,7 +157,8 @@ impl Default for State {
             map_from: String::new(),
             map_to: String::new(),
             show_fast_map: false,
-            bind_group: None,
+            bind_astra: None,
+            bind_ultra: false,
             bind_key: String::new(),
             bind_secret: String::new(),
         }
@@ -247,7 +250,8 @@ impl State {
     pub(super) fn clear_binding(&mut self) {
         self.bind_secret = String::new();
         self.bind_key.clear();
-        self.bind_group = None;
+        self.bind_astra = None;
+        self.bind_ultra = false;
     }
 }
 // 只记弱引用。即使用户在看统计或临时范围，也要及时作废已移出的普通日志展开项。
@@ -768,54 +772,99 @@ fn fast(app: &mut Studio, ui: &mut Ui) {
     app.feedback(ui, "保存加速");
     section(ui, "专属通道");
     card(ui, |ui| {
+        let providers = arr(&all);
+        let main = astra_channel::main_provider(providers);
+        let vip = main.is_some_and(crate::astra::vip);
+        let label = if vip { "VIP Only Astra" } else { "Only Astra" };
         let mut astra = cfg["routeAstraToOnlyAstra"] == true;
-        if toggle(ui, &mut astra, "Astra 模型优先使用仅 Astra 分组") {
+        if toggle(
+            ui,
+            &mut astra,
+            "Astra 跟随主线：VIP 走 VIP Only Astra，普通走 Only Astra",
+        ) {
             cfg["routeAstraToOnlyAstra"] = astra.into();
+            app.proxy.bind_astra = None;
         }
-        let mut choices = vec![("".to_owned(), "按分组自动识别".into())];
-        choices.extend(compatible.iter().map(|v| {
-            (
-                s(v, "id").into(),
-                format!("{}  ·  {}", s(v, "name"), app_name(s(v, "appType"))),
-            )
-        }));
-        for (idx, (key, name)) in [
-            ("astraOnlyProviderId", "仅 Astra"),
-            ("ultraFastProviderId", "UltraFast"),
-        ]
-        .iter()
-        .enumerate()
-        {
+        for (is_astra, name) in [(true, label), (false, "UltraFast")] {
+            let mut choices = vec![("".to_owned(), "按分组自动识别".into())];
+            choices.extend(
+                compatible
+                    .iter()
+                    .filter(|v| !is_astra || crate::astra::can_bind(v, vip))
+                    .map(|v| {
+                        (
+                            s(v, "id").into(),
+                            format!("{}  ·  {}", s(v, "name"), app_name(s(v, "appType"))),
+                        )
+                    }),
+            );
             ui.horizontal_wrapped(|ui| {
-                ui.allocate_ui(vec2(95., 32.), |ui| {
-                    ui.label(*name);
+                ui.allocate_ui(vec2(112., 32.), |ui| {
+                    ui.label(name);
                 });
-                let mut selected = s(&cfg, key).to_owned();
-                if select(ui, ("专属", idx), &mut selected, &choices, "自动识别") {
-                    cfg[*key] = if selected.is_empty() {
+                let mut selected = if is_astra {
+                    astra_channel::bound(providers, &cfg, vip)
+                } else {
+                    s(&cfg, "ultraFastProviderId")
+                }
+                .to_owned();
+                let id = ("专属", is_astra, is_astra && vip);
+                let width = (ui.available_width() - 100.).clamp(112., 320.);
+                if select_width(ui, id, &mut selected, &choices, "自动识别", width) {
+                    let value = if selected.is_empty() {
                         Value::Null
                     } else {
                         json!(selected)
                     };
+                    if is_astra {
+                        app.proxy.bind_astra = None;
+                        astra_channel::bind(providers, &mut cfg, vip, value);
+                    } else {
+                        cfg["ultraFastProviderId"] = value;
+                    }
                 }
                 if ui
-                    .add_enabled_ui(!official, |ui| button(ui, "一键配置"))
+                    .add_enabled_ui(!official && (!is_astra || all.is_array()), |ui| {
+                        button(ui, "一键配置")
+                    })
                     .inner
-                    .on_disabled_hover_text("请先从官方订阅切换到 Codex 供应商。")
+                    .on_disabled_hover_text(if official {
+                        "请先从官方订阅切换到 Codex 供应商。"
+                    } else {
+                        "请等待供应商列表加载。"
+                    })
                     .clicked()
                 {
                     app.proxy.clear_sensitive();
-                    app.proxy.bind_group = Some(idx == 0)
+                    if is_astra {
+                        app.proxy.bind_astra =
+                            Some(astra_channel::Form::new(main, &app.data("auth")));
+                    } else {
+                        app.proxy.bind_ultra = true;
+                    }
                 }
             });
+            if is_astra
+                && astra
+                && all.is_array()
+                && crate::astra::selected(providers, main, &cfg).is_none()
+            {
+                ui.colored_label(
+                    p.warn,
+                    format!("未找到 {label}，请绑定供应商或点击「一键配置」。"),
+                );
+            }
         }
         hint(
             ui,
-            "需要切换专属分组时直接绑定已保存的 Responses 供应商，一键配置可复用本机配置或同组网站密钥。",
+            "可绑定已保存的 Responses 供应商，或一键复用本机配置、同组网站密钥。",
         );
-        if let Some(astra) = app.proxy.bind_group {
-            let group = if astra { 155 } else { 153 };
-            let label = if astra { "仅 Astra" } else { "UltraFast" };
+        if let Some(form) = app.proxy.bind_astra.take() {
+            form.show(app, ui, providers, main, label, official || !all.is_array());
+        }
+        if app.proxy.bind_ultra {
+            let group = 153;
+            let label = "UltraFast";
             ui.separator();
             ui.strong(format!("配置 {label} · 分组 {group}"));
             let mut opts = vec![
@@ -843,14 +892,8 @@ fn fast(app: &mut Studio, ui: &mut Ui) {
                     } else {
                         json!({"groupId":group})
                     };
-                    let route = if astra {
-                        params["enableProxyTakeover"] = json!(true);
-                        "/api/fast-mode/setup-astra-only"
-                    } else {
-                        params["enableCodexMenu"] = json!(true);
-                        params["applyToCodex"] = json!(true);
-                        "/api/fast-mode/setup-ultrafast"
-                    };
+                    params["enableCodexMenu"] = json!(true);
+                    params["applyToCodex"] = json!(true);
                     let create = app.proxy.bind_key == "new";
                     if create {
                         params["autoCreatePhuketKey"] = json!(true)
@@ -870,7 +913,7 @@ fn fast(app: &mut Studio, ui: &mut Ui) {
                         },
                         "专属绑定",
                         "POST",
-                        route,
+                        "/api/fast-mode/setup-ultrafast",
                         params,
                         "专属通道已配置。",
                         FAST_REFRESH,
@@ -1091,7 +1134,8 @@ fn public_stop_hint(text: &str) -> bool {
             | "无法续接上轮响应，请使用完整上下文重新发送。"
             | "当前供应商无法续接，请重新发送完整上下文。"
             | "未配置 UltraFast 专属供应商，请先绑定 UltraFast 分组。"
-            | "未配置仅 Astra 专属供应商，请先绑定 Only astra 分组。"
+            | crate::astra::NORMAL_MISSING
+            | crate::astra::VIP_MISSING
             | "未配置 UltraFast 专属供应商（Pro500 ultrafast），请先在 Phuket Switch 绑定 UltraFast 分组。"
             | "未配置仅 Astra 专属供应商（Only astra），请先在 Phuket Switch 绑定或一键配置 Only astra 分组。"
             | "此聚合模型已失效，请刷新目录后重新选择。"

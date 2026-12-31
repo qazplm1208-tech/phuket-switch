@@ -18,15 +18,7 @@ pub(crate) fn ultra(p: &Value) -> bool {
     ) || NAME.is_match(s(p, "name"))
         || NAME.is_match(s(p, "phuketGroupName"))
 }
-pub(crate) fn only_astra(p: &Value) -> bool {
-    static NAME: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:^|[\s_-])only[-_\s]?astra(?:$|[\s_-])|仅\s*astra").unwrap()
-    });
-    p["phuketGroupId"] == 155
-        || p["id"] == 155
-        || NAME.is_match(s(p, "name"))
-        || NAME.is_match(s(p, "phuketGroupName"))
-}
+pub(crate) use crate::astra::only as only_astra;
 pub(crate) fn astra(model: &str) -> bool {
     static MODEL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)(?:^|[-_/:])astra(?:[-_]|$)").unwrap());
@@ -56,29 +48,16 @@ pub(super) fn mode(tier: &str, cfg: &Value) -> &'static str {
         },
     }
 }
-pub(super) fn special(
-    all: &[Value],
-    current: Option<usize>,
-    cfg: &Value,
-    astra: bool,
-) -> Option<usize> {
-    if astra && cfg["routeAstraToOnlyAstra"] != true {
-        return None;
-    }
-    let bound = &cfg[if astra {
-        "astraOnlyProviderId"
-    } else {
-        "ultraFastProviderId"
-    }];
-    let is_group = if astra { only_astra } else { ultra };
+pub(super) fn ultra_provider(all: &[Value], current: Option<usize>, cfg: &Value) -> Option<usize> {
+    let bound = &cfg["ultraFastProviderId"];
     all.iter()
         .position(|p| bound.is_string() && p["id"] == *bound && p["protocol"] == OPENAI)
-        .or_else(|| current.filter(|&i| all[i]["protocol"] == OPENAI && is_group(&all[i])))
+        .or_else(|| current.filter(|&i| all[i]["protocol"] == OPENAI && ultra(&all[i])))
         .or_else(|| {
             all.iter().position(|p| {
                 p["protocol"] == OPENAI
                     && matches!(s(p, "appType"), "codex" | "gpt-native")
-                    && is_group(p)
+                    && ultra(p)
             })
         })
 }
